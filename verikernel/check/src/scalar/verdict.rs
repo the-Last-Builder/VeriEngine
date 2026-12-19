@@ -8,12 +8,13 @@ use super::{
 };
 use crate::advice;
 use crate::operands::{OperandError, OperandIssue};
-use verikernel_format::hint::Hints;
+use verikernel_format::hint::{Guidance, Hints};
 use verikernel_format::{emit::EmitError, launch::*, operator::*, program::*, WireError};
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::geometry::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::CoreLaunch;
+use verikernel_model::machine::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::{grid::*, *};
 use verikernel_model::theorems::*;
@@ -118,6 +119,7 @@ fn unsupported(e: PrepareError) -> bool {
         | PrepareError::Program(WireError::Capacity)
         | PrepareError::Launch(WireError::Capacity)
         | PrepareError::Graph(GraphError::NodeCapacity)
+        | PrepareError::SymbolicDomain(super::symbolic_domain::SymbolicDomainError::Unsupported)
         | PrepareError::UnsupportedDomain
         | PrepareError::UnsupportedLabels => true,
         PrepareError::Lower(
@@ -300,9 +302,66 @@ fn accept<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared) -> (result: Ve
     Verdict::Pass(CheckedKernel { s, p, l, ptx: k.ptx })
 }
 
-fn decide_indexed<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared) -> (result: Verdict<'a>)
+fn try_indexed(k: &Prepared, guide: &mut Guide) -> (ok: bool)
+    requires
+        indexed(&k.contract, k.outputs@),
+        numerics_well_formed(&k.contract),
+        static_vectors(&k.contract),
+        kernel_abi_valid(&k.contract, &k.program, &k.launch),
+        grid_geometry(&k.launch),
+        k.threads == grid_threads(&k.launch),
+        grid_register_budget(&k.program, &k.launch),
+        kernel_program_valid(&k.program, &k.launch),
+        spec_ast_refines_program(k.launch, k.program, k.module),
+        k.module.lines@ == kernel_lines(&k.program),
+        k.jumps.bound(k.module.lines@),
+        old(guide).sound(&k.contract),
+    ensures
+        final(guide).sound(&k.contract),
+        ok ==> kernel_satisfies_spec(&k.contract, &k.program, &k.launch),
+{
+    if k.jumps.joint() || k.jumps.cta() {
+        return false;
+    }
+    if inout_buffer(&k.contract).is_some() {
+        return false;
+    }
+    if replay::normalized::check(k, guide) {
+        return true;
+    }
+    proof {
+        lemma_ast_refines_labels_unique_and_scoped(k.launch, k.program, k.module);
+    }
+    let Ok((stores, steps)) = replay::coordinate::run(k, guide) else {
+        return false;
+    };
+    if !outputs::coordinate::check_sym(guide, &k.contract, &k.outputs, &stores, k.threads) {
+        return false;
+    }
+    proof {
+        assert(outputs::coordinate::assembled_sym(&k.contract, stores@, k.threads, steps@));
+        assembly::lemma_images(
+            &k.contract,
+            &k.program,
+            &k.launch,
+            super::image::coordinate::sym_runs(stores@, k.threads, steps@),
+            outputs::coordinate::sym_cells(stores@, k.threads),
+            outputs::coordinate::sym_floats(stores@, k.threads),
+        );
+    }
+    true
+}
+
+fn decide_indexed<'a>(
+    s: &'a [u8],
+    p: &'a [u8],
+    l: &'a [u8],
+    k: Prepared,
+    guide: &mut Guide,
+) -> (result: Verdict<'a>)
     requires
         k.bound(s@, p@, l@),
+        old(guide).sound(&k.contract),
     ensures
         result.justified(s@, p@, l@),
 {
@@ -314,22 +373,28 @@ fn decide_indexed<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared) -> (re
     if let Some(buffer) = inout_buffer(&k.contract) {
         return Verdict::Inconclusive(Pending::GridInOut { buffer });
     }
-    let (stores, steps) = match replay::coordinate::run(&k) {
+    if replay::normalized::check(&k, guide) {
+        return accept(s, p, l, k);
+    }
+    proof {
+        lemma_ast_refines_labels_unique_and_scoped(k.launch, k.program, k.module);
+    }
+    let (stores, steps) = match replay::coordinate::run(&k, guide) {
         Ok(projection) => projection,
         Err(e) => return Verdict::Inconclusive(Pending::Execution(e)),
     };
-    if !outputs::coordinate::check(&k.contract, &k.outputs, &stores, k.threads) {
+    if !outputs::coordinate::check_sym(guide, &k.contract, &k.outputs, &stores, k.threads) {
         return Verdict::Inconclusive(Pending::Output(outputs::Issue::Unsupported));
     }
     proof {
-        assert(outputs::coordinate::assembled(&k.contract, stores@, k.threads, steps as nat));
+        assert(outputs::coordinate::assembled_sym(&k.contract, stores@, k.threads, steps@));
         assembly::lemma_images(
             &k.contract,
             &k.program,
             &k.launch,
-            super::image::coordinate::runs(stores@, k.threads, steps as nat),
-            outputs::coordinate::cells(stores@, k.threads),
-            outputs::coordinate::floats(stores@, k.threads),
+            super::image::coordinate::sym_runs(stores@, k.threads, steps@),
+            outputs::coordinate::sym_cells(stores@, k.threads),
+            outputs::coordinate::sym_floats(stores@, k.threads),
         );
     }
     accept(s, p, l, k)
@@ -363,13 +428,18 @@ fn decide_grid<'a>(
     };
     let data = match result {
         Ok(data) => data,
-        Err(ledger::Error::Replay { thread, stop }) => return Verdict::Inconclusive(
-            if joint {
-                Pending::Warp { first_thread: thread, stop }
-            } else {
-                Pending::Thread { thread, stop }
-            },
-        ),
+        Err(ledger::Error::Replay { thread, stop }) => {
+            if !joint && matches!(stop, replay::Stop::Budget { .. }) && try_indexed(&k, guide) {
+                return accept(s, p, l, k);
+            }
+            return Verdict::Inconclusive(
+                if joint {
+                    Pending::Warp { first_thread: thread, stop }
+                } else {
+                    Pending::Thread { thread, stop }
+                },
+            );
+        },
         Err(ledger::Error::Inconsistent { thread }) => return Verdict::Inconclusive(
             Pending::ThreadLedger { thread },
         ),
@@ -419,7 +489,7 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
         result.justified(s@, p@, l@),
 {
     if matches!(k.replay, super::ReplayPlan::Indexed) {
-        return decide_indexed(s, p, l, k);
+        return decide_indexed(s, p, l, k, guide);
     }
     if k.threads != 1 || k.jumps.joint() {
         return decide_grid(s, p, l, k, guide);
@@ -430,7 +500,12 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
     }
     let r = match replay::replay(guide, &k, replay::unit_coords(), k.fetch_limit) {
         Ok(r) => r,
-        Err(e) => return Verdict::Inconclusive(Pending::Execution(e)),
+        Err(e) => {
+            if matches!(e, replay::Stop::Budget { .. }) && try_indexed(&k, guide) {
+                return accept(s, p, l, k);
+            }
+            return Verdict::Inconclusive(Pending::Execution(e));
+        },
     };
     if let Err(gap) = coverage::complete(&k.contract, &r.writes) {
         if let coverage::Gap::Missing(cell) = gap {
@@ -483,6 +558,34 @@ pub fn verify<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], hints: Option<&Hints>) 
     };
     let plan = advice::plan(s, p, l, hints, &k.contract, &k.program);
     let mut guide = Guide::new(plan);
+    let verdict = decide(s, p, l, k, &mut guide);
+    Report { verdict, work: guide.finish() }
+}
+
+/// Check the three authoritative frames with extended 3-primitive advisory guidance.
+/// Guidance is strictly erasable: removing or mutating it never alters `(S, P, L)` or PTX bytes.
+pub fn verify_guided<'a>(
+    s: &'a [u8],
+    p: &'a [u8],
+    l: &'a [u8],
+    guidance: Option<&Guidance>,
+) -> (report: Report<'a>)
+    ensures
+        report.verdict.justified(s@, p@, l@),
+{
+    let k = match prepare(s, p, l) {
+        Ok(k) => k,
+        Err(e) => {
+            let verdict = if unsupported(e) {
+                Verdict::Inconclusive(Pending::Preparation(e))
+            } else {
+                Verdict::Invalid(e)
+            };
+            return Report { verdict, work: Work::empty() };
+        },
+    };
+    let plan = advice::plan_guided(s, p, l, guidance, &k.contract, &k.program);
+    let mut guide = Guide::new_guided(plan);
     let verdict = decide(s, p, l, k, &mut guide);
     Report { verdict, work: guide.finish() }
 }

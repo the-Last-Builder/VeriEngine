@@ -350,12 +350,12 @@ RS
 }
 
 shard_7() {
-# Restore the original attention import verbatim. A module and the proof
+# Restore the original reduction import verbatim. A module and the proof
 # function can share a name; the explicit import outranks the numerics glob.
-for file in check/src/{attention,lifting}.rs ../verimath/check/src/numerics/mod.rs; do
+for file in check/src/{reduction,lifting}.rs ../verimath/check/src/numerics/mod.rs; do
   cp "$file" "$tmp/${file##*/}"
 done
-sed -i '/^use verimath_check::numerics::/i #[cfg(verus_only)]\nuse crate::lifting::lemma_online_softmax_step_sound;' check/src/attention.rs
+sed -i '/^use verimath_check::numerics::/i #[cfg(verus_only)]\nuse crate::lifting::lemma_online_softmax_step_sound;' check/src/reduction.rs
 cat >>check/src/lifting.rs <<'RS'
 pub mod lemma_online_softmax_step_sound {
     use vstd::prelude::*;
@@ -368,7 +368,7 @@ pub mod lemma_online_softmax_step_sound {
     verus! { pub fn result(x: bool) -> (r: bool) ensures r == !x, { !x } }
 }
 RS
-cat >>check/src/attention.rs <<'RS'
+cat >>check/src/reduction.rs <<'RS'
 verus! {
     pub fn checked(x: bool) -> (r: bool) ensures r == x, {
         lemma_online_softmax_step_sound::result(x)
@@ -376,7 +376,7 @@ verus! {
 }
 RS
 reject 'verified-attributes'
-for file in check/src/{attention,lifting}.rs ../verimath/check/src/numerics/mod.rs; do
+for file in check/src/{reduction,lifting}.rs ../verimath/check/src/numerics/mod.rs; do
   mv "$tmp/${file##*/}" "$file"
 done
 

@@ -1,6 +1,7 @@
 //! F32 registers track both the ideal data flow and every allowed physical result.
 use super::address;
-use super::float::{sfu as constant_sfu, *};
+use super::float::{sfu as constant_sfu, symbolic::*, *};
+use super::image::coordinate::*;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
@@ -222,8 +223,8 @@ proof fn lemma_operand(
     }
 }
 
-pub closed spec fn transfer(
-    addr: &address::AddrBank,
+pub(in crate::scalar) closed spec fn transfer_pred(
+    pred_val: Option<bool>,
     before: Seq<Option<Float>>,
     after: Seq<Option<Float>>,
     inst: KernelInst,
@@ -233,16 +234,15 @@ pub closed spec fn transfer(
             &&& writes(before, after, dst_f)
             &&& copied(before, src_f32, after[dst_f.id as int]->Some_0)
         },
-        KernelInst::SelpF32 { dst_f, a_f32, b_f, pred } => {
-            let condition = address::predicate_value(addr, pred);
-            &&& condition is Some
+        KernelInst::SelpF32 { dst_f, a_f32, b_f, .. } => {
+            &&& pred_val is Some
             &&& writes(before, after, dst_f)
             &&& initialized(before, b_f)
             &&& match a_f32 {
                 F32Operand::Reg { reg } => initialized(before, reg),
                 F32Operand::Bits { .. } | F32Operand::Rounded { .. } => true,
             }
-            &&& if condition->Some_0 {
+            &&& if pred_val->Some_0 {
                 copied(before, a_f32, after[dst_f.id as int]->Some_0)
             } else {
                 after[dst_f.id as int] == before[b_f.id as int]
@@ -269,6 +269,347 @@ pub closed spec fn transfer(
             )
         },
         _ => rounded::transfer(before, after, inst),
+    }
+}
+
+pub(in crate::scalar) proof fn lemma_selp_pred_some(
+    pred_val: Option<bool>,
+    before: Seq<Option<Float>>,
+    after: Seq<Option<Float>>,
+    inst: KernelInst,
+)
+    requires
+        transfer_pred(pred_val, before, after, inst),
+        inst is SelpF32,
+    ensures
+        pred_val is Some,
+{
+}
+
+pub closed spec fn transfer(
+    addr: &address::AddrBank,
+    before: Seq<Option<Float>>,
+    after: Seq<Option<Float>>,
+    inst: KernelInst,
+) -> bool {
+    transfer_pred(
+        match inst {
+            KernelInst::SelpF32 { pred, .. } => address::predicate_value(addr, pred),
+            _ => None,
+        },
+        before,
+        after,
+        inst,
+    )
+}
+
+pub(in crate::scalar) open spec fn pred_of(preds: Seq<Option<bool>>, inst: KernelInst) -> Option<
+    bool,
+> {
+    match inst {
+        KernelInst::SelpF32 { pred, .. } => if pred.id < preds.len() {
+            preds[pred.id as int]
+        } else {
+            None
+        },
+        _ => None,
+    }
+}
+
+fn sym_read(bank: &Vec<Option<SymFloat>>, reg: RegF32) -> (out: Option<SymFloat>)
+    ensures
+        out is Some ==> reg.id < bank@.len() && bank@[reg.id as int] == out,
+{
+    if (reg.id as usize) < bank.len() {
+        bank[reg.id as usize]
+    } else {
+        None
+    }
+}
+
+fn sym_operand(bank: &Vec<Option<SymFloat>>, src: &F32Operand) -> (out: Option<SymFloat>)
+    ensures
+        out is Some ==> forall|t: u32| #[trigger]
+            copied(sym_bank(bank@, t), *src, out->Some_0.at(t)),
+{
+    match src {
+        F32Operand::Reg { reg } => sym_read(bank, *reg),
+        F32Operand::Bits { bits } => sym_immediate(*bits),
+        F32Operand::Rounded { .. } => None,
+    }
+}
+
+/// Symbolic F32 transfer over all grid threads `t` simultaneously.
+pub(in crate::scalar) fn sym_step(
+    preds: &Vec<Option<bool>>,
+    bank: &mut Vec<Option<SymFloat>>,
+    inst: &KernelInst,
+) -> (ok: bool)
+    ensures
+        ok ==> forall|t: u32| #[trigger]
+            transfer_pred(
+                pred_of(preds@, *inst),
+                sym_bank(old(bank)@, t),
+                sym_bank(final(bank)@, t),
+                *inst,
+            ),
+        !ok ==> final(bank)@ == old(bank)@,
+{
+    match inst {
+        KernelInst::MovF32 { dst_f, src_f32 } => {
+            let Some(f) = sym_operand(bank, src_f32) else { return false };
+            if dst_f.id as usize >= bank.len() {
+                return false;
+            }
+            let ghost before = bank@;
+            bank.set(dst_f.id as usize, Some(f));
+            proof {
+                assert forall|t: u32| #[trigger]
+                    transfer_pred(
+                        pred_of(preds@, *inst),
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                    ) by {
+                    assert(sym_bank(bank@, t) =~= sym_bank(before, t).update(
+                        dst_f.id as int,
+                        Some(f.at(t)),
+                    ));
+                    assert(copied(sym_bank(before, t), *src_f32, f.at(t)));
+                }
+            }
+            true
+        },
+        KernelInst::SelpF32 { dst_f, a_f32, b_f, pred } => {
+            if (pred.id as usize) >= preds.len() || dst_f.id as usize >= bank.len() {
+                return false;
+            }
+            let Some(bit) = preds[pred.id as usize] else { return false };
+            let Some(a) = sym_operand(bank, a_f32) else { return false };
+            let Some(b) = sym_read(bank, *b_f) else { return false };
+            let f = if bit {
+                a
+            } else {
+                b
+            };
+            let ghost before = bank@;
+            bank.set(dst_f.id as usize, Some(f));
+            proof {
+                assert forall|t: u32| #[trigger]
+                    transfer_pred(
+                        pred_of(preds@, *inst),
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                    ) by {
+                    assert(sym_bank(bank@, t) =~= sym_bank(before, t).update(
+                        dst_f.id as int,
+                        Some(f.at(t)),
+                    ));
+                    assert(copied(sym_bank(before, t), *a_f32, a.at(t)));
+                    if let F32Operand::Reg { reg } = *a_f32 {
+                        assert(initialized(sym_bank(before, t), reg));
+                    }
+                    assert(initialized(sym_bank(before, t), *b_f));
+                }
+            }
+            true
+        },
+        KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => {
+            let Some(a) = sym_read(bank, *lhs_f) else { return false };
+            let Some(b) = sym_read(bank, *rhs_f) else { return false };
+            let Some(f) = maximum::evaluate_sym(a, b) else { return false };
+            if dst_f.id as usize >= bank.len() {
+                return false;
+            }
+            let ghost before = bank@;
+            bank.set(dst_f.id as usize, Some(f));
+            proof {
+                assert forall|t: u32| #[trigger]
+                    transfer_pred(
+                        pred_of(preds@, *inst),
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                    ) by {
+                    assert(sym_bank(bank@, t) =~= sym_bank(before, t).update(
+                        dst_f.id as int,
+                        Some(f.at(t)),
+                    ));
+                    assert(maximum::correct(a.at(t), b.at(t), f.at(t)));
+                }
+            }
+            true
+        },
+        KernelInst::Ex2ApproxF32 { dst_f, src_f, ftz: true }
+        | KernelInst::RcpApproxFtzF32 { dst_f, src_f } => {
+            let Some(a) = sym_read(bank, *src_f) else { return false };
+            let Some(f) = sym_sfu(a, matches!(inst, KernelInst::RcpApproxFtzF32 { .. })) else {
+                return false;
+            };
+            if dst_f.id as usize >= bank.len() {
+                return false;
+            }
+            let ghost before = bank@;
+            bank.set(dst_f.id as usize, Some(f));
+            proof {
+                assert forall|t: u32| #[trigger]
+                    transfer_pred(
+                        pred_of(preds@, *inst),
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                    ) by {
+                    assert(sym_bank(bank@, t) =~= sym_bank(before, t).update(
+                        dst_f.id as int,
+                        Some(f.at(t)),
+                    ));
+                    assert(constant_sfu::correct(a.at(t), f.at(t), *inst is RcpApproxFtzF32));
+                }
+            }
+            true
+        },
+        KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => {
+            let Some(a) = sym_read(bank, *a_f) else { return false };
+            let Some(b) = sym_read(bank, *b_f) else { return false };
+            let Some(c) = sym_read(bank, *c_f) else { return false };
+            let Some(r) = sym_fma(a, b, c) else { return false };
+            if dst_f.id as usize >= bank.len() {
+                return false;
+            }
+            let ghost before = bank@;
+            bank.set(dst_f.id as usize, Some(r));
+            proof {
+                assert forall|t: u32| #[trigger]
+                    transfer_pred(
+                        pred_of(preds@, *inst),
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                    ) by {
+                    assert(sym_bank(bank@, t) =~= sym_bank(before, t).update(
+                        dst_f.id as int,
+                        Some(r.at(t)),
+                    ));
+                    rounded::lemma_transfer_intro(
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                        a.at(t),
+                        b.at(t),
+                        c.at(t),
+                        r.at(t),
+                    );
+                }
+            }
+            true
+        },
+        KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 } => {
+            let Some(a) = sym_read(bank, *lhs_f) else { return false };
+            let Some(b) = sym_immediate(0x3f800000) else { return false };
+            let Some(c) = sym_operand(bank, rhs_f32) else { return false };
+            let Some(r) = sym_fma(a, b, c) else { return false };
+            if dst_f.id as usize >= bank.len() {
+                return false;
+            }
+            let ghost before = bank@;
+            bank.set(dst_f.id as usize, Some(r));
+            proof {
+                assert forall|t: u32| #[trigger]
+                    transfer_pred(
+                        pred_of(preds@, *inst),
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                    ) by {
+                    assert(sym_bank(bank@, t) =~= sym_bank(before, t).update(
+                        dst_f.id as int,
+                        Some(r.at(t)),
+                    ));
+                    rounded::lemma_transfer_intro(
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                        a.at(t),
+                        b.at(t),
+                        c.at(t),
+                        r.at(t),
+                    );
+                }
+            }
+            true
+        },
+        KernelInst::SubRnF32 { dst_f, lhs_f, rhs_f } => {
+            let Some(a) = sym_read(bank, *rhs_f) else { return false };
+            let Some(b) = sym_immediate(0xbf800000) else { return false };
+            let Some(c) = sym_read(bank, *lhs_f) else { return false };
+            let Some(r) = sym_fma(a, b, c) else { return false };
+            if dst_f.id as usize >= bank.len() {
+                return false;
+            }
+            let ghost before = bank@;
+            bank.set(dst_f.id as usize, Some(r));
+            proof {
+                assert forall|t: u32| #[trigger]
+                    transfer_pred(
+                        pred_of(preds@, *inst),
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                    ) by {
+                    assert(sym_bank(bank@, t) =~= sym_bank(before, t).update(
+                        dst_f.id as int,
+                        Some(r.at(t)),
+                    ));
+                    rounded::lemma_transfer_intro(
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                        a.at(t),
+                        b.at(t),
+                        c.at(t),
+                        r.at(t),
+                    );
+                }
+            }
+            true
+        },
+        KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => {
+            let Some(a) = sym_read(bank, *lhs_f) else { return false };
+            let Some(b) = sym_operand(bank, rhs_f32) else { return false };
+            let Some(c) = sym_immediate(0x80000000) else { return false };
+            let Some(r) = sym_fma(a, b, c) else { return false };
+            if dst_f.id as usize >= bank.len() {
+                return false;
+            }
+            let ghost before = bank@;
+            bank.set(dst_f.id as usize, Some(r));
+            proof {
+                assert forall|t: u32| #[trigger]
+                    transfer_pred(
+                        pred_of(preds@, *inst),
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                    ) by {
+                    assert(sym_bank(bank@, t) =~= sym_bank(before, t).update(
+                        dst_f.id as int,
+                        Some(r.at(t)),
+                    ));
+                    rounded::lemma_transfer_intro(
+                        sym_bank(before, t),
+                        sym_bank(bank@, t),
+                        *inst,
+                        a.at(t),
+                        b.at(t),
+                        c.at(t),
+                        r.at(t),
+                    );
+                }
+            }
+            true
+        },
+        _ => false,
     }
 }
 
@@ -325,9 +666,9 @@ pub fn step(addr: &address::AddrBank, bank: &mut Vec<Option<Float>>, inst: &Kern
     put(bank, dst, f)
 }
 
-pub proof fn lemma_next(
+pub(in crate::scalar) proof fn lemma_next_pred(
     s: &OpSpec,
-    addr: &address::AddrBank,
+    pred_val: Option<bool>,
     before: Seq<Option<Float>>,
     after: Seq<Option<Float>>,
     inst: KernelInst,
@@ -340,8 +681,13 @@ pub proof fn lemma_next(
 )
     requires
         represented(before, old_at(s, inp), pre, v),
-        address::represented(s, addr, ctx, pre),
-        transfer(addr, before, after, inst),
+        transfer_pred(pred_val, before, after, inst),
+        match inst {
+            KernelInst::SelpF32 { pred, .. } => pred_val is Some && spec_current_p(pre, pred) == Ok(
+                pred_val->Some_0,
+            ),
+            _ => true,
+        },
         pre.pc < lines.len(),
         lines[pre.pc as int] == (FlatPtxLine::Inst { inst }),
     ensures
@@ -364,12 +710,11 @@ pub proof fn lemma_next(
             (dst_f, spec_read_f32_operand(src_f32, pre.f)->Ok_0)
         },
         KernelInst::SelpF32 { dst_f, a_f32, b_f, pred } => {
-            address::lemma_predicate(s, addr, ctx, pre, pred);
             lemma_read(before, old_at(s, inp), pre, v, b_f, before[b_f.id as int]->Some_0);
             if let F32Operand::Reg { reg } = a_f32 {
                 lemma_read(before, old_at(s, inp), pre, v, reg, before[reg.id as int]->Some_0);
             }
-            if address::predicate_value(addr, pred)->Some_0 {
+            if pred_val->Some_0 {
                 lemma_operand(
                     before,
                     old_at(s, inp),
@@ -429,6 +774,49 @@ pub proof fn lemma_next(
     let post = spec_step(lines, ctx, pre)->Next_0;
     let u = ideal_step(lines, ctx, pre, v)->Some_0;
     lemma_put(before, old_at(s, inp), pre, v, post, u, dst, after[dst.id as int]->Some_0, word);
+}
+
+pub proof fn lemma_next(
+    s: &OpSpec,
+    addr: &address::AddrBank,
+    before: Seq<Option<Float>>,
+    after: Seq<Option<Float>>,
+    inst: KernelInst,
+    inp: &InputState,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    v: IdealValues,
+    lines: Seq<FlatPtxLine>,
+    index: nat,
+)
+    requires
+        represented(before, old_at(s, inp), pre, v),
+        address::represented(s, addr, ctx, pre),
+        transfer(addr, before, after, inst),
+        pre.pc < lines.len(),
+        lines[pre.pc as int] == (FlatPtxLine::Inst { inst }),
+    ensures
+        spec_step(lines, ctx, pre) is Next,
+        spec_step_mem_event(lines, ctx, pre, index) == None,
+        ideal_step(lines, ctx, pre, v) is Some,
+        ({
+            let post = spec_step(lines, ctx, pre)->Next_0;
+            let u = ideal_step(lines, ctx, pre, v)->Some_0;
+            &&& represented(after, old_at(s, inp), post, u)
+            &&& post.pc == pre.pc + 1
+            &&& post.h == pre.h
+            &&& post.r == pre.r && post.rd == pre.rd && post.p == pre.p && post.mem == pre.mem
+            &&& u.words == v.words
+        }),
+{
+    let pred_val = match inst {
+        KernelInst::SelpF32 { pred, .. } => {
+            address::lemma_predicate(s, addr, ctx, pre, pred);
+            address::predicate_value(addr, pred)
+        },
+        _ => None,
+    };
+    lemma_next_pred(s, pred_val, before, after, inst, inp, ctx, pre, v, lines, index);
 }
 
 } // verus!

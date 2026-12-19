@@ -34,6 +34,7 @@ pub(super) mod issue_memory;
 pub(super) mod issued;
 pub(super) mod matrix;
 pub(super) mod monitor;
+pub(in crate::scalar) mod normalized;
 pub(super) mod numerical;
 pub(super) mod operand_rows;
 pub(super) mod packet;

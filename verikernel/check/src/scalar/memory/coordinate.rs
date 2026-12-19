@@ -1,7 +1,10 @@
 //! One F32 transfer for all coordinates. Address provenance is separate:
 //! the caller resolves the operand to `buffer[t]` for each thread `t`.
+use crate::scalar::float::packed;
+use crate::scalar::float::symbolic::*;
 use crate::scalar::image::coordinate::*;
 use verikernel_model::ir::KernelInst;
+use verikernel_model::launch::TargetArch;
 use verimath_check::graph::domain::*;
 use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::{expr, semantics, Access, Extent, OpSpec, Storage};
@@ -196,6 +199,331 @@ pub proof fn lemma_change(
             assert(bank(before, t)[i] == Some(x));
             assert(writes(u, t) =~= cells.push(c));
             assert(values(u, t) =~= values(w, t).push(x));
+        },
+        _ => {},
+    }
+}
+
+pub open spec fn sym_cast_ok(src: SymFloat, dst: SymFloat) -> bool {
+    forall|t: u32| #[trigger] packed::cast_correct(TargetArch::Sm90, src.at(t), dst.at(t))
+}
+
+/// Symbolic F32/BF16 global transfer across the entire grid for thread-affine cells.
+pub open spec fn sym_transfer(
+    s: &OpSpec,
+    n: u64,
+    before: Seq<Option<SymFloat>>,
+    w: Seq<SymStore>,
+    after: Seq<Option<SymFloat>>,
+    u: Seq<SymStore>,
+    inst: KernelInst,
+    cell: SymCell,
+) -> bool
+    recommends
+        static_vectors(s),
+{
+    let b = cell.buffer as int;
+    &&& b < s.domain.buffers@.len()
+    &&& cell.in_bounds(n, vector_len(s, b))
+    &&& forall|j: int| 0 <= j < w.len() ==> (#[trigger] w[j]).target != cell.buffer
+    &&& match inst {
+        KernelInst::LdGlobalF32 { dst_f, .. } | KernelInst::LdGlobalBf16ToF32 { dst_f, .. } => {
+            let i = dst_f.id as int;
+            let d = if inst is LdGlobalF32 {
+                Storage::F32
+            } else {
+                Storage::Bf16
+            };
+            &&& expr::buffer_dtype_at(s, b) == d
+            &&& expr::access_at(s, b) == Some(Access::In)
+            &&& i < before.len() && i < after.len()
+            &&& after[i] is Some
+            &&& after == before.update(i, after[i])
+            &&& u == w
+            &&& forall|t: u32|
+                (t as nat) < n ==> {
+                    let c = #[trigger] cell.at(t);
+                    crate::scalar::image::value(
+                        s.domain.buffers@,
+                        sym_writes(w, t),
+                        sym_values(w, t),
+                        c,
+                        after[i]->Some_0.at(t),
+                    )
+                }
+        },
+        KernelInst::StGlobalF32 { val_f, .. } => {
+            let i = val_f.id as int;
+            &&& cell.scale == 1 && cell.bias == 0
+            &&& expr::buffer_dtype_at(s, b) == Storage::F32
+            &&& expr::access_at(s, b) == Some(Access::Out)
+            &&& !semantics::null_slot_protected_at(s, b)
+            &&& n <= vector_len(s, b)
+            &&& i < before.len() && before[i] is Some
+            &&& after == before
+            &&& u.len() == w.len() + 1
+            &&& u == w.push(u[w.len() as int])
+            &&& u[w.len() as int].target == cell.buffer
+            &&& u[w.len() as int].value == before[i]->Some_0
+        },
+        KernelInst::StGlobalF32AsBf16 { val_f, .. } => {
+            let i = val_f.id as int;
+            &&& cell.scale == 1 && cell.bias == 0
+            &&& expr::buffer_dtype_at(s, b) == Storage::Bf16
+            &&& expr::access_at(s, b) == Some(Access::Out)
+            &&& !semantics::null_slot_protected_at(s, b)
+            &&& n <= vector_len(s, b)
+            &&& i < before.len() && before[i] is Some
+            &&& after == before
+            &&& u.len() == w.len() + 1
+            &&& u == w.push(u[w.len() as int])
+            &&& u[w.len() as int].target == cell.buffer
+            &&& sym_cast_ok(before[i]->Some_0, u[w.len() as int].value)
+        },
+        _ => false,
+    }
+}
+
+fn sym_permitted(s: &OpSpec, n: u64, cell: SymCell, d: Storage, write: bool) -> (ok: bool)
+    ensures
+        ok ==> cell.buffer < s.domain.buffers@.len(),
+        ok && static_vectors(s) && 1 <= n <= 4294967296 ==> {
+            let b = cell.buffer as int;
+            &&& b < s.domain.buffers@.len()
+            &&& expr::buffer_dtype_at(s, b) == d
+            &&& cell.in_bounds(n, vector_len(s, b))
+            &&& if write {
+                cell.scale == 1 && cell.bias == 0 && n <= vector_len(s, b) && expr::access_at(s, b)
+                    == Some(Access::Out) && !semantics::null_slot_protected_at(s, b)
+            } else {
+                expr::access_at(s, b) == Some(Access::In)
+            }
+        },
+{
+    if n == 0 || n > 4294967296u64 {
+        return false;
+    }
+    let b = cell.buffer as usize;
+    if b >= s.domain.buffers.len() || b >= s.effects.access.len() {
+        return false;
+    }
+    let decl = &s.domain.buffers[b];
+    let same_dtype =
+        matches!((d, decl.dtype), (Storage::F32, Storage::F32) | (Storage::Bf16, Storage::Bf16));
+    if !same_dtype || decl.shape.len() != 1 {
+        return false;
+    }
+    let Extent::Const { val: len } = decl.shape[0] else { return false };
+    let Some(last) = (n - 1).checked_mul(cell.scale as u64) else { return false };
+    let Some(max_idx) = last.checked_add(cell.bias as u64) else { return false };
+    if max_idx >= len || max_idx > u32::MAX as u64 {
+        return false;
+    }
+    proof {
+        vstd::arithmetic::mul::lemma_mul_is_commutative((n - 1) as int, cell.scale as int);
+    }
+    if write {
+        cell.scale == 1 && cell.bias == 0 && n <= len && matches!(s.effects.access[b], Access::Out)
+            && b < s.effects.null_slot_protected.len() && !s.effects.null_slot_protected[b]
+    } else {
+        matches!(s.effects.access[b], Access::In)
+    }
+}
+
+fn sym_untouched(stores: &Vec<SymStore>, buffer: u32) -> (ok: bool)
+    ensures
+        ok ==> forall|j: int| 0 <= j < stores@.len() ==> (#[trigger] stores@[j]).target != buffer,
+{
+    let mut i = 0;
+    while i < stores.len()
+        invariant
+            i <= stores.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] stores@[j]).target != buffer,
+        decreases stores.len() - i,
+    {
+        if stores[i].target == buffer {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Symbolic F32/BF16 global load or store transfer across all coordinates `t < n`.
+pub fn sym_step(
+    s: &OpSpec,
+    n: u64,
+    regs: &mut Vec<Option<SymFloat>>,
+    stores: &mut Vec<SymStore>,
+    inst: &KernelInst,
+    cell: SymCell,
+) -> (ok: bool)
+    ensures
+        ok && static_vectors(s) && 1 <= n <= 4294967296 ==> sym_transfer(
+            s,
+            n,
+            old(regs)@,
+            old(stores)@,
+            final(regs)@,
+            final(stores)@,
+            *inst,
+            cell,
+        ),
+        !ok ==> final(regs)@ == old(regs)@ && final(stores)@ == old(stores)@,
+{
+    let (i, d, write) = match inst {
+        KernelInst::LdGlobalF32 { dst_f, .. } => (dst_f.id as usize, Storage::F32, false),
+        KernelInst::LdGlobalBf16ToF32 { dst_f, .. } => (dst_f.id as usize, Storage::Bf16, false),
+        KernelInst::StGlobalF32 { val_f, .. } => (val_f.id as usize, Storage::F32, true),
+        KernelInst::StGlobalF32AsBf16 { val_f, .. } => (val_f.id as usize, Storage::Bf16, true),
+        _ => return false,
+    };
+    if n == 0 || n > 4294967296u64 || i >= regs.len() || !sym_permitted(s, n, cell, d, write)
+        || !sym_untouched(stores, cell.buffer) {
+        return false;
+    }
+    if write {
+        let Some(v) = regs[i] else { return false };
+        let stored_val = if matches!(d, Storage::Bf16) {
+            let Some(casted) = sym_cast_bf16(TargetArch::Sm90, v) else { return false };
+            casted
+        } else {
+            v
+        };
+        stores.push(SymStore { target: cell.buffer, value: stored_val });
+    } else {
+        let range = s.domain.buffers[cell.buffer as usize].value_range;
+        let loaded = sym_input(cell, range);
+        proof {
+            assert forall|t: u32| (t as nat) < n implies {
+                let c = #[trigger] cell.at(t);
+                crate::scalar::image::value(
+                    s.domain.buffers@,
+                    sym_writes(stores@, t),
+                    sym_values(stores@, t),
+                    c,
+                    loaded.at(t),
+                )
+            } by {
+                let c = cell.at(t);
+                assert forall|j: int|
+                    0 <= j < sym_writes(stores@, t).len() implies #[trigger] sym_writes(
+                    stores@,
+                    t,
+                )[j] != c by {
+                    assert(stores@[j].target != cell.buffer);
+                }
+                assert(!sym_writes(stores@, t).contains(c));
+                lemma_sym_input_value(
+                    s,
+                    sym_writes(stores@, t),
+                    sym_values(stores@, t),
+                    cell,
+                    t,
+                    loaded,
+                );
+            }
+        }
+        regs.set(i, Some(loaded));
+    }
+    true
+}
+
+/// Project a symbolic F32/BF16 transfer to `memory::change` at coordinate `t`.
+pub proof fn lemma_sym_change(
+    s: &OpSpec,
+    n: u64,
+    before: Seq<Option<SymFloat>>,
+    w: Seq<SymStore>,
+    after: Seq<Option<SymFloat>>,
+    u: Seq<SymStore>,
+    inst: KernelInst,
+    cell: SymCell,
+    t: u32,
+)
+    requires
+        static_vectors(s),
+        (t as nat) < n <= 4294967296,
+        sym_transfer(s, n, before, w, after, u, inst, cell),
+    ensures
+        inst is LdGlobalF32 || inst is LdGlobalBf16ToF32 || inst is StGlobalF32
+            || inst is StGlobalF32AsBf16,
+        super::change(
+            s,
+            sym_bank(before, t),
+            sym_writes(w, t),
+            sym_values(w, t),
+            sym_bank(after, t),
+            sym_writes(u, t),
+            sym_values(u, t),
+            inst,
+            cell.at(t),
+        ),
+{
+    hide(crate::scalar::image::value);
+    hide(packed::cast_correct);
+    let c = cell.at(t);
+    let cells = sym_writes(w, t);
+    assert forall|j: int| 0 <= j < cells.len() implies #[trigger] cells[j] != c by {
+        assert(w[j].target != cell.buffer);
+    }
+    assert(!cells.contains(c));
+    assert(cell.at(t).index < vector_len(s, cell.buffer as int)) by {
+        vstd::arithmetic::mul::lemma_mul_inequality(0, t as int, cell.scale as int);
+        vstd::arithmetic::mul::lemma_mul_inequality(t as int, (n - 1) as int, cell.scale as int);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(t as int, cell.scale as int);
+        vstd::arithmetic::mul::lemma_mul_is_commutative((n - 1) as int, cell.scale as int);
+    }
+    match inst {
+        KernelInst::LdGlobalF32 { dst_f, .. } | KernelInst::LdGlobalBf16ToF32 { dst_f, .. } => {
+            let i = dst_f.id as int;
+            assert(crate::scalar::coverage::declared(s, c));
+            assert(crate::scalar::coverage::recorded(s, cells, c, false, cells));
+            assert((t as nat) < n);
+            assert(crate::scalar::image::value(
+                s.domain.buffers@,
+                sym_writes(w, t),
+                sym_values(w, t),
+                cell.at(t),
+                after[i]->Some_0.at(t),
+            ));
+            assert(sym_bank(after, t)[i] == Some(after[i]->Some_0.at(t)));
+            assert(sym_bank(after, t) =~= sym_bank(before, t).update(
+                i,
+                Some(after[i]->Some_0.at(t)),
+            ));
+        },
+        KernelInst::StGlobalF32 { val_f, .. } => {
+            let i = val_f.id as int;
+            let stored = u[w.len() as int].value.at(t);
+            assert(cell.scale == 1 && cell.bias == 0);
+            assert(1int * t as int + 0 == t as int);
+            assert(c == Cell { buffer: cell.buffer, index: t });
+            assert(crate::scalar::coverage::declared(s, c));
+            assert(crate::scalar::coverage::recorded(s, cells, c, true, cells.push(c)));
+            assert(sym_bank(before, t)[i] == Some(before[i]->Some_0.at(t)));
+            assert(sym_writes(u, t) =~= cells.push(c));
+            assert(sym_values(u, t) =~= sym_values(w, t).push(stored));
+            assert(sym_values(u, t)[w.len() as int] == stored);
+        },
+        KernelInst::StGlobalF32AsBf16 { val_f, .. } => {
+            let i = val_f.id as int;
+            let stored = u[w.len() as int].value.at(t);
+            assert(cell.scale == 1 && cell.bias == 0);
+            assert(1int * t as int + 0 == t as int);
+            assert(c == Cell { buffer: cell.buffer, index: t });
+            assert(crate::scalar::coverage::declared(s, c));
+            assert(crate::scalar::coverage::recorded(s, cells, c, true, cells.push(c)));
+            assert(sym_bank(before, t)[i] == Some(before[i]->Some_0.at(t)));
+            assert(sym_writes(u, t) =~= cells.push(c));
+            assert(sym_values(u, t) =~= sym_values(w, t).push(stored));
+            assert(sym_values(u, t)[w.len() as int] == stored);
+            assert(sym_cast_ok(before[i]->Some_0, u[w.len() as int].value));
+            assert(packed::cast_correct(
+                TargetArch::Sm90,
+                before[i]->Some_0.at(t),
+                u[w.len() as int].value.at(t),
+            ));
         },
         _ => {},
     }

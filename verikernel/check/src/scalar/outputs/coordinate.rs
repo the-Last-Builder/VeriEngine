@@ -2,7 +2,8 @@
 //! image is store-major in the proof only; execution never walks the grid.
 use super::*;
 use crate::scalar::assembly;
-use image::coordinate::{self as grid, Store};
+use crate::scalar::guidance::Guide;
+use image::coordinate::{self as grid, Store, SymStore};
 use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;
 
@@ -348,6 +349,351 @@ pub fn check(s: &OpSpec, slots: &Vec<Option<usize>>, stores: &Vec<Store>, n: u64
             lemma_unique(stores@, n);
             assert forall|steps: nat| #[trigger] assembled(s, stores@, n, steps) by {
                 lemma_pairs(stores@, n, steps);
+            }
+        }
+    }
+    true
+}
+
+pub closed spec fn sym_cells(stores: Seq<SymStore>, n: u64) -> Seq<Cell> {
+    Seq::new(
+        stores.len() * n as nat,
+        |i: int| grid::sym_writes(stores, (i % n as int) as u32)[i / n as int],
+    )
+}
+
+pub closed spec fn sym_floats(stores: Seq<SymStore>, n: u64) -> Seq<Float> {
+    Seq::new(
+        stores.len() * n as nat,
+        |i: int| grid::sym_values(stores, (i % n as int) as u32)[i / n as int],
+    )
+}
+
+/// Instantiate symbolic outputs at the step count proved by the physical replay.
+pub open spec fn assembled_sym(s: &OpSpec, stores: Seq<SymStore>, n: u64, steps: nat) -> bool {
+    let w = sym_cells(stores, n);
+    let f = sym_floats(stores, n);
+    &&& assembly::image_pairs(grid::sym_runs(stores, n, steps), w, f)
+    &&& w.no_duplicates()
+    &&& covered(s, w)
+    &&& verified(s, w, f)
+}
+
+proof fn lemma_sym_position(stores: Seq<SymStore>, n: u64, j: int, t: int)
+    requires
+        0 <= j < stores.len(),
+        0 <= t < n <= 4294967296,
+    ensures
+        ({
+            let i = j * n as int + t;
+            &&& 0 <= i < sym_cells(stores, n).len() == sym_floats(stores, n).len()
+            &&& sym_cells(stores, n)[i] == Cell { buffer: stores[j].target, index: t as u32 }
+            &&& sym_floats(stores, n)[i] == stores[j].value.at(t as u32)
+        }),
+{
+    let d = n as int;
+    let i = j * d + t;
+    lemma_mul_inequality(0, j, d);
+    lemma_mul_inequality(j + 1, stores.len() as int, d);
+    lemma_mul_is_distributive_add_other_way(d, j, 1);
+    lemma_mul_is_commutative(d, j);
+    lemma_fundamental_div_mod_converse(i, d, j, t);
+    assert(sym_cells(stores, n)[i] == grid::sym_writes(stores, t as u32)[j]);
+    assert(sym_floats(stores, n)[i] == grid::sym_values(stores, t as u32)[j]);
+}
+
+proof fn lemma_sym_split(stores: Seq<SymStore>, n: u64, i: int)
+    requires
+        1 <= n <= 4294967296,
+        0 <= i < sym_cells(stores, n).len(),
+    ensures
+        ({
+            let j = i / n as int;
+            let t = i % n as int;
+            &&& 0 <= j < stores.len()
+            &&& 0 <= t < n
+            &&& i == j * n as int + t
+            &&& sym_cells(stores, n)[i] == Cell { buffer: stores[j].target, index: t as u32 }
+            &&& sym_floats(stores, n)[i] == stores[j].value.at(t as u32)
+        }),
+{
+    let d = n as int;
+    let j = i / d;
+    lemma_fundamental_div_mod(i, d);
+    lemma_mod_bound(i, d);
+    lemma_mul_is_commutative(d, j);
+    if j >= stores.len() {
+        lemma_mul_inequality(stores.len() as int, j, d);
+    }
+    lemma_sym_position(stores, n, j, i % d);
+}
+
+spec fn sym_distinct(stores: Seq<SymStore>, end: int) -> bool {
+    forall|j: int, k: int|
+        0 <= j < k < end ==> (#[trigger] stores[j]).target != (#[trigger] stores[k]).target
+}
+
+proof fn lemma_sym_unique(stores: Seq<SymStore>, n: u64)
+    requires
+        1 <= n <= 4294967296,
+        sym_distinct(stores, stores.len() as int),
+    ensures
+        sym_cells(stores, n).no_duplicates(),
+{
+    let w = sym_cells(stores, n);
+    assert forall|i: int, k: int|
+        0 <= i < w.len() && 0 <= k < w.len() && i != k implies #[trigger] w[i]
+        != #[trigger] w[k] by {
+        lemma_sym_split(stores, n, i);
+        lemma_sym_split(stores, n, k);
+        if w[i] == w[k] {
+            assert(i % n as int == k % n as int);
+            assert(i / n as int == k / n as int);
+        }
+    }
+}
+
+proof fn lemma_sym_pairs(stores: Seq<SymStore>, n: u64, steps: nat)
+    requires
+        1 <= n <= 4294967296,
+    ensures
+        assembly::image_pairs(
+            grid::sym_runs(stores, n, steps),
+            sym_cells(stores, n),
+            sym_floats(stores, n),
+        ),
+{
+    let rs = grid::sym_runs(stores, n, steps);
+    let w = sym_cells(stores, n);
+    let f = sym_floats(stores, n);
+    assert forall|t: int, u: int, c: Cell|
+        0 <= t < u < rs.len() && (#[trigger] rs[t].writes.contains(c)) implies !(
+    #[trigger] rs[u].writes.contains(c)) by {
+        let j = choose|j: int| 0 <= j < rs[t].writes.len() && #[trigger] rs[t].writes[j] == c;
+        assert(rs[t].writes[j].index == t);
+        if rs[u].writes.contains(c) {
+            let k = choose|k: int| 0 <= k < rs[u].writes.len() && #[trigger] rs[u].writes[k] == c;
+            assert(rs[u].writes[k].index == u);
+        }
+    }
+    assert forall|i: int| 0 <= i < w.len() implies assembly::image_supplied(
+        rs,
+        #[trigger] w[i],
+        f[i],
+    ) by {
+        lemma_sym_split(stores, n, i);
+        let t = i % n as int;
+        let j = i / n as int;
+        assert(rs[t] == grid::sym_thread(stores, t as u32, steps));
+        assert(rs[t].writes[j] == w[i] && rs[t].values[j] == f[i]);
+    }
+    assert forall|c: Cell| #[trigger]
+        w.contains(c) <==> exists|t: int|
+            0 <= t < rs.len() && #[trigger] rs[t].writes.contains(c) by {
+        if w.contains(c) {
+            let i = choose|i: int| 0 <= i < w.len() && #[trigger] w[i] == c;
+            lemma_sym_split(stores, n, i);
+            let t = i % n as int;
+            assert(rs[t].writes[i / n as int] == c);
+            assert(rs[t].writes.contains(c));
+        } else {
+            assert forall|t: int| 0 <= t < rs.len() implies !(#[trigger] rs[t].writes.contains(
+                c,
+            )) by {
+                if rs[t].writes.contains(c) {
+                    let j = choose|j: int|
+                        0 <= j < rs[t].writes.len() && #[trigger] rs[t].writes[j] == c;
+                    lemma_sym_position(stores, n, j, t);
+                    assert(w[j * n as int + t] == c);
+                }
+            }
+        }
+    }
+}
+
+spec fn sym_matched(s: &OpSpec, stores: Seq<SymStore>, n: u64, i: int) -> bool {
+    let o = s.math.outputs@[i];
+    exists|j: int|
+        0 <= j < stores.len() && (#[trigger] stores[j]).target == o.target
+            && compare::coordinate::verified_sym(s, o.target, o.body, stores[j].value, n)
+}
+
+proof fn lemma_sym_output(s: &OpSpec, stores: Seq<SymStore>, n: u64, i: int, c: Cell)
+    requires
+        0 <= i < s.math.outputs@.len(),
+        sym_matched(s, stores, n, i),
+        c.buffer == s.math.outputs@[i].target,
+        c.index < vector_len(s, c.buffer as int),
+    ensures
+        sym_cells(stores, n).contains(c),
+        checked(s, Some((sym_cells(stores, n), sym_floats(stores, n))), c, s.math.outputs@[i].body),
+{
+    let o = s.math.outputs@[i];
+    let j = choose|j: int|
+        0 <= j < stores.len() && (#[trigger] stores[j]).target == o.target
+            && compare::coordinate::verified_sym(s, o.target, o.body, stores[j].value, n);
+    let x = stores[j].value.at(c.index);
+    let w = sym_cells(stores, n);
+    let f = sym_floats(stores, n);
+    let k = j * n as int + c.index as int;
+    lemma_sym_position(stores, n, j, c.index as int);
+    assert(w[k] == c && f[k] == x);
+    assert(w.contains(c));
+    assert(image::value(s.domain.buffers@, w, f, c, x));
+    compare::coordinate::lemma_proved_sym(s, o.target, o.body, stores[j].value, n, c.index);
+    assert(compared(s, w, f, c, o.body));
+}
+
+proof fn lemma_sym_complete(s: &OpSpec, slots: Seq<Option<usize>>, stores: Seq<SymStore>, n: u64)
+    requires
+        indexed(s, slots),
+        numerics_well_formed(s),
+        static_vectors(s),
+        forall|i: int| 0 <= i < s.math.outputs@.len() ==> #[trigger] sym_matched(s, stores, n, i),
+    ensures
+        spec_valid(s),
+        verified(s, sym_cells(stores, n), sym_floats(stores, n)),
+        covered(s, sym_cells(stores, n)),
+{
+    hide(spec_valid);
+    hide(checked);
+    let w = sym_cells(stores, n);
+    let data = Some((w, sym_floats(stores, n)));
+    assert forall|i: int| 0 <= i < s.math.outputs@.len() implies {
+        let o = #[trigger] s.math.outputs@[i];
+        &&& o.target < s.domain.buffers@.len()
+        &&& forall|c: Cell|
+            c.buffer == o.target && c.index < vector_len(s, o.target as int) ==> #[trigger] checked(
+                s,
+                data,
+                c,
+                o.body,
+            )
+    } by {
+        let o = s.math.outputs@[i];
+        assert forall|c: Cell|
+            c.buffer == o.target && c.index < vector_len(
+                s,
+                o.target as int,
+            ) implies #[trigger] checked(s, data, c, o.body) by {
+            lemma_sym_output(s, stores, n, i, c);
+        }
+    }
+    lemma_valid(s, slots, data);
+    assert forall|c: Cell| required(s, c) implies #[trigger] w.contains(c) by {
+        let b = c.buffer as int;
+        assert(out_or_inout_at(s, b));
+        assert(slots[b] is Some);
+        let i = slots[b]->Some_0;
+        assert(s.math.outputs@[i as int].target == b);
+        lemma_sym_output(s, stores, n, i as int, c);
+    }
+}
+
+fn find_sym(stores: &Vec<SymStore>, end: usize, target: u32) -> (idx: Option<usize>)
+    requires
+        end <= stores.len(),
+    ensures
+        match idx {
+            Some(j) => j < end && stores@[j as int].target == target,
+            None => forall|j: int| 0 <= j < end ==> (#[trigger] stores@[j]).target != target,
+        },
+{
+    let mut j = 0;
+    while j < end
+        invariant
+            j <= end <= stores.len(),
+            forall|k: int| 0 <= k < j ==> (#[trigger] stores@[k]).target != target,
+        decreases end - j,
+    {
+        if stores[j].target == target {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn check_sym_stores(s: &OpSpec, slots: &Vec<Option<usize>>, stores: &Vec<SymStore>) -> (ok: bool)
+    ensures
+        ok ==> sym_distinct(stores@, stores.len() as int),
+{
+    let mut j = 0;
+    while j < stores.len()
+        invariant
+            j <= stores.len(),
+            sym_distinct(stores@, j as int),
+        decreases stores.len() - j,
+    {
+        let store = stores[j];
+        let b = store.target as usize;
+        if b >= slots.len() || b >= s.effects.access.len() || b
+            >= s.effects.null_slot_protected.len() || !matches!(s.effects.access[b], Access::Out)
+            || s.effects.null_slot_protected[b] || find_sym(stores, j, store.target).is_some() {
+            return false;
+        }
+        let Some(i) = slots[b] else { return false };
+        if i >= s.math.outputs.len() || s.math.outputs[i].target != store.target {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Check a symbolic family of F32/BF16/loop stores against every output definition in O(1) wrt `n`.
+pub(in crate::scalar) fn check_sym(
+    guide: &mut Guide,
+    s: &OpSpec,
+    slots: &Vec<Option<usize>>,
+    stores: &Vec<SymStore>,
+    n: u64,
+) -> (ok: bool)
+    ensures
+        old(guide).sound(s) ==> final(guide).sound(s),
+        ok && indexed(s, slots@) && numerics_well_formed(s) && static_vectors(s) ==> {
+            &&& spec_valid(s)
+            &&& forall|steps: nat| #[trigger] assembled_sym(s, stores@, n, steps)
+        },
+{
+    if n == 0 || n > 4294967296u64 || stores.is_empty() || stores.len() != s.math.outputs.len()
+        || slots.len() != s.domain.buffers.len() || !check_sym_stores(s, slots, stores) {
+        return false;
+    }
+    let mut i = 0;
+    while i < s.math.outputs.len()
+        invariant
+            i <= s.math.outputs.len(),
+            1 <= n <= 4294967296,
+            old(guide).sound(s) ==> guide.sound(s),
+            sym_distinct(stores@, stores.len() as int),
+            indexed(s, slots@) && numerics_well_formed(s) && static_vectors(s) ==> forall|k: int|
+                0 <= k < i ==> #[trigger] sym_matched(s, stores@, n, k),
+        decreases s.math.outputs.len() - i,
+    {
+        let o = &s.math.outputs[i];
+        let b = o.target as usize;
+        if b >= slots.len() || !matches!(slots[b], Some(k) if k == i) {
+            return false;
+        }
+        let Some(j) = find_sym(stores, stores.len(), o.target) else { return false };
+        let _ = guide.record_scoped_hint(s, o.body);
+        if !compare::coordinate::check_sym(s, o.target, o.body, stores[j].value, n) {
+            return false;
+        }
+        proof {
+            if indexed(s, slots@) && numerics_well_formed(s) && static_vectors(s) {
+                assert(sym_matched(s, stores@, n, i as int));
+            }
+        }
+        i += 1;
+    }
+    proof {
+        if indexed(s, slots@) && numerics_well_formed(s) && static_vectors(s) {
+            lemma_sym_complete(s, slots@, stores@, n);
+            lemma_sym_unique(stores@, n);
+            assert forall|steps: nat| #[trigger] assembled_sym(s, stores@, n, steps) by {
+                lemma_sym_pairs(stores@, n, steps);
             }
         }
     }

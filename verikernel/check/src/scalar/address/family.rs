@@ -2,6 +2,7 @@
 //! affine; an ABI pointer retains its identity until the actual thread is known.
 use super::coordinate::Index;
 use super::*;
+use crate::scalar::float::symbolic::SymCell;
 use verikernel_model::geometry::*;
 
 verus! {
@@ -32,7 +33,8 @@ impl Address {
             None => 0 <= n < 18446744073709551616,
             Some(b) => {
                 &&& b < s.domain.buffers@.len()
-                &&& buffer_dtype_at(s, b as int) == Storage::F32
+                &&& (buffer_dtype_at(s, b as int) == Storage::F32 || buffer_dtype_at(s, b as int)
+                    == Storage::Bf16)
                 &&& 0 <= n < span(s, b)
             },
         }
@@ -51,14 +53,53 @@ pub closed spec fn represented(
     &&& bank.rd@.len() == pre.rd.len()
     &&& forall|i: int|
         0 <= i < bank.r@.len() ==> match #[trigger] bank.r@[i] {
-            None => pre.r[i] == None,
+            None => true,
             Some(x) => 0 <= x.eval(ctx.coords) < 4294967296 && pre.r[i] == Some(x.eval(ctx.coords)),
         }
     &&& forall|i: int|
         0 <= i < bank.rd@.len() ==> match #[trigger] bank.rd@[i] {
-            None => pre.rd[i] == None,
+            None => true,
             Some(w) => w.fits(s, ctx.coords) && pre.rd[i] == Some(w.eval(ctx)),
         }
+}
+
+pub closed spec fn r_len(bank: &Bank) -> nat {
+    bank.r@.len()
+}
+
+pub closed spec fn rd_len(bank: &Bank) -> nat {
+    bank.rd@.len()
+}
+
+pub fn rd_count(bank: &Bank) -> (n: usize)
+    ensures
+        n == rd_len(bank),
+{
+    bank.rd.len()
+}
+
+pub proof fn lemma_lengths(s: &OpSpec, bank: &Bank, ctx: ThreadContext, pre: ThreadState)
+    requires
+        represented(s, bank, ctx, pre),
+    ensures
+        pre.r.len() == r_len(bank),
+        pre.rd.len() == rd_len(bank),
+{
+}
+
+pub proof fn lemma_resolved_sym_dtype(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    bank: &Bank,
+    reg: Reg64,
+    d: Storage,
+    cell: SymCell,
+)
+    requires
+        resolved_sym(s, l, bank, reg, d, cell),
+    ensures
+        buffer_dtype_at(s, cell.buffer as int) == d,
+{
 }
 
 pub closed spec fn blank(bank: &Bank, r: u32, rd: u32) -> bool {
@@ -211,7 +252,7 @@ fn wide_result(s: &OpSpec, bank: &Bank, inst: &KernelInst) -> (out: Option<(Reg6
         out is Some ==> {
             let (dst, w) = out->Some_0;
             &&& (*inst is LoadParamU64 || *inst is CvtU64U32 || *inst is MulWideU32
-                || *inst is AddU64)
+                || *inst is AddU64 || *inst is AddU64Imm)
             &&& forall|v: IdealValues, pre: ThreadState| #[trigger]
                 ideal_transfer(*inst, pre, v) == Some(v)
             &&& forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
@@ -225,6 +266,7 @@ fn wide_result(s: &OpSpec, bank: &Bank, inst: &KernelInst) -> (out: Option<(Reg6
                 }
         },
 {
+    let ghost mut mul_rhs: Option<(Index, u32)> = None;
     let (dst, base, offset) = match inst {
         KernelInst::LoadParamU64 { dst_rd, param_id } => {
             if *param_id as usize >= s.domain.buffers.len() {
@@ -233,21 +275,59 @@ fn wide_result(s: &OpSpec, bank: &Bank, inst: &KernelInst) -> (out: Option<(Reg6
             (*dst_rd, Some(*param_id), Index::constant(0))
         },
         KernelInst::CvtU64U32 { dst_rd, src_r } => (*dst_rd, None, register(bank, *src_r)?),
-        KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32: U32Operand::Imm { val } } => {
-            (*dst_rd, None, register(bank, *lhs_r)?.scale(*val)?)
+        KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
+            let rhs_idx = operand(bank, *rhs_u32)?;
+            let k = rhs_idx.constant_value()?;
+            let lhs_idx = register(bank, *lhs_r)?;
+            let prod = lhs_idx.scale(k)?;
+            proof {
+                mul_rhs = Some((rhs_idx, k));
+            }
+            (*dst_rd, None, prod)
         },
         KernelInst::AddU64 { dst_rd, lhs_rd, rhs_rd } => {
             let a = address(bank, *lhs_rd)?;
             let b = address(bank, *rhs_rd)?;
             let id = match (a.base, b.base) {
-                (Some(id), None) | (None, Some(id)) => id,
-                _ => return None,
+                (Some(id), None) | (None, Some(id)) => Some(id),
+                (None, None) => None,
+                (Some(_), Some(_)) => return None,
             };
-            (*dst_rd, Some(id), a.offset.add(&b.offset)?)
+            (*dst_rd, id, a.offset.add(&b.offset)?)
+        },
+        KernelInst::AddU64Imm { dst_rd, lhs_rd, imm64 } => {
+            let a = address(bank, *lhs_rd)?;
+            let c = Index::constant_u64(*imm64);
+            let off = a.offset.add(&c)?;
+            (*dst_rd, a.base, off)
         },
         _ => return None,
     };
-    Some((dst, Address { base, offset }))
+    let w = Address { base, offset };
+    proof {
+        assert forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
+            represented(s, bank, ctx, pre) && bases(s, ctx) implies {
+            let n = w.eval(ctx);
+            spec_wrap64(n) == n ==> spec_exec_inst(*inst, ctx, pre) == spec_commit_rd(
+                pre,
+                dst,
+                Ok(n),
+            )
+        } by {
+            match *inst {
+                KernelInst::MulWideU32 { lhs_r, rhs_u32, .. } => {
+                    let (rhs_idx, k) = mul_rhs->Some_0;
+                    assert(rhs_idx.eval(ctx.coords) == k as int);
+                },
+                KernelInst::AddU64Imm { lhs_rd, imm64, .. } => {
+                    let a = bank.rd@[lhs_rd.id as int]->Some_0;
+                    assert(w.eval(ctx) == a.eval(ctx) + imm64 as int);
+                },
+                _ => {},
+            }
+        }
+    }
+    Some((dst, w))
 }
 
 spec fn active(l: &CoreLaunch, c: ThreadCoords) -> bool {
@@ -280,11 +360,16 @@ fn bounded(s: &OpSpec, l: &CoreLaunch, w: &Address) -> (ok: bool)
         return false;
     }
     let decl = &s.domain.buffers[b as usize];
-    if !matches!(decl.dtype, Storage::F32) || decl.shape.len() != 1 {
+    let elem_bytes: u64 = match decl.dtype {
+        Storage::F32 => 4,
+        Storage::Bf16 => 2,
+        _ => return false,
+    };
+    if decl.shape.len() != 1 {
         return false;
     }
     let Extent::Const { val } = decl.shape[0] else { return false };
-    val <= 4294967296 && within(l, &w.offset, 4 * val)
+    val <= 4294967296 && within(l, &w.offset, elem_bytes * val)
 }
 
 pub closed spec fn transfer(
@@ -423,6 +508,8 @@ pub proof fn lemma_next(
 
 pub closed spec fn resolved(s: &OpSpec, l: &CoreLaunch, bank: &Bank, reg: Reg64, b: u32) -> bool {
     &&& reg.id < bank.rd@.len()
+    &&& b < s.domain.buffers@.len()
+    &&& buffer_dtype_at(s, b as int) == Storage::F32
     &&& match bank.rd@[reg.id as int] {
         None => false,
         Some(w) => {
@@ -451,6 +538,10 @@ pub fn buffer(s: &OpSpec, l: &CoreLaunch, bank: &Bank, reg: Reg64) -> (res: Opti
 {
     let w = address(bank, reg)?;
     let b = w.base?;
+    if b as usize >= s.domain.buffers.len()
+        || !matches!(s.domain.buffers[b as usize].dtype, Storage::F32) {
+        return None;
+    }
     if !w.offset.linear(l, 4) || !bounded(s, l, &w) {
         return None;
     }
@@ -459,6 +550,261 @@ pub fn buffer(s: &OpSpec, l: &CoreLaunch, bank: &Bank, reg: Reg64) -> (res: Opti
         #[trigger] thread_coords(l, t),
     ) by {}
     Some(b)
+}
+
+/// Resolution of a 64-bit register to an affine F32 or BF16 cell `buf[scale * t + bias]`.
+pub closed spec fn resolved_sym(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    bank: &Bank,
+    reg: Reg64,
+    d: Storage,
+    cell: SymCell,
+) -> bool {
+    &&& (d == Storage::F32 || d == Storage::Bf16)
+    &&& reg.id < bank.rd@.len()
+    &&& cell.buffer < s.domain.buffers@.len()
+    &&& buffer_dtype_at(s, cell.buffer as int) == d
+    &&& match bank.rd@[reg.id as int] {
+        None => false,
+        Some(w) => {
+            &&& w.base == Some(cell.buffer)
+            &&& forall|t: nat|
+                t < grid_threads(l) ==> {
+                    let c = #[trigger] thread_coords(l, t);
+                    let idx = cell.scale as int * t as int + cell.bias as int;
+                    &&& w.fits(s, c)
+                    &&& 0 <= idx < vector_len(s, cell.buffer as int)
+                    &&& idx <= u32::MAX
+                    &&& w.offset.eval(c) == idx * element::width(d)
+                }
+        },
+    }
+}
+
+/// Resolve a 64-bit pointer register to a thread-affine F32 or BF16 `SymCell`.
+pub fn resolve_sym(s: &OpSpec, l: &CoreLaunch, bank: &Bank, reg: Reg64, d: Storage) -> (res: Option<
+    SymCell,
+>)
+    ensures
+        static_vectors(s) && grid_geometry(l) && res is Some ==> resolved_sym(
+            s,
+            l,
+            bank,
+            reg,
+            d,
+            res->Some_0,
+        ),
+{
+    let elem_bytes: u64 = match d {
+        Storage::F32 => 4,
+        Storage::Bf16 => 2,
+        _ => return None,
+    };
+    let w = address(bank, reg)?;
+    let b = w.base?;
+    if b as usize >= s.domain.buffers.len() {
+        return None;
+    }
+    let decl = &s.domain.buffers[b as usize];
+    let same_dtype =
+        matches!((d, decl.dtype), (Storage::F32, Storage::F32) | (Storage::Bf16, Storage::Bf16));
+    if !same_dtype || decl.shape.len() != 1 {
+        return None;
+    }
+    let Extent::Const { val: len } = decl.shape[0] else { return None };
+    if !bounded(s, l, &w) {
+        return None;
+    }
+    let (scale, bias) = w.offset.affine_elements(l, elem_bytes, len)?;
+    let out = SymCell { buffer: b, scale, bias };
+    proof {
+        if static_vectors(s) && grid_geometry(l) {
+            assert(vector_buffer(&s.domain.buffers@[b as int]));
+            assert(vector_len(s, b as int) == len);
+            assert(element::width(d) == elem_bytes as int) by {
+                match d {
+                    Storage::F32 | Storage::Bf16 => {},
+                    _ => {},
+                }
+            }
+            assert forall|t: nat| t < grid_threads(l) implies {
+                let c = #[trigger] thread_coords(l, t);
+                let idx = out.scale as int * t as int + out.bias as int;
+                &&& w.fits(s, c)
+                &&& 0 <= idx < vector_len(s, out.buffer as int)
+                &&& idx <= u32::MAX
+                &&& w.offset.eval(c) == idx * element::width(d)
+            } by {
+                assert(active(l, thread_coords(l, t)));
+                vstd::arithmetic::mul::lemma_mul_inequality(0, t as int, scale as int);
+                vstd::arithmetic::mul::lemma_mul_inequality(
+                    t as int,
+                    grid_threads(l) - 1,
+                    scale as int,
+                );
+                vstd::arithmetic::mul::lemma_mul_is_commutative(t as int, scale as int);
+                vstd::arithmetic::mul::lemma_mul_is_commutative(grid_threads(l) - 1, scale as int);
+            }
+            assert(resolved_sym(s, l, bank, reg, d, out));
+        }
+    }
+    Some(out)
+}
+
+pub proof fn lemma_sym_cell(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    bank: &Bank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    reg: Reg64,
+    d: Storage,
+    cell: SymCell,
+    t: u32,
+)
+    requires
+        resolved_sym(s, l, bank, reg, d, cell),
+        static_vectors(s),
+        grid_geometry(l),
+        (t as nat) < grid_threads(l),
+        ctx.coords == thread_coords(l, t as nat),
+        represented(s, bank, ctx, pre),
+    ensures
+        cell.buffer < s.domain.buffers@.len(),
+        cell.at(t).index < vector_len(s, cell.buffer as int),
+        buffer_dtype_at(s, cell.buffer as int) == d,
+        spec_current_rd(pre, reg) == Ok(
+            element::at(s, ctx, cell.buffer, seq![cell.at(t).index as int]),
+        ),
+{
+    let w = bank.rd@[reg.id as int]->Some_0;
+    assert(w.fits(s, ctx.coords));
+    let idx = cell.scale as int * t as int + cell.bias as int;
+    assert(0 <= idx <= u32::MAX);
+    assert(cell.at(t).index as int == idx);
+    assert(w.offset.eval(ctx.coords) == idx * element::width(d));
+    assert(vector_buffer(&s.domain.buffers@[cell.buffer as int]));
+}
+
+/// Resolution of a 32-bit register to a thread-uniform constant.
+pub closed spec fn resolved_const_u32(bank: &Bank, reg: Reg32, val: u32) -> bool {
+    &&& reg.id < bank.r@.len()
+    &&& match bank.r@[reg.id as int] {
+        Some(x) => forall|c: ThreadCoords| #[trigger] x.eval(c) == val as int,
+        None => false,
+    }
+}
+
+pub fn const_u32(bank: &Bank, reg: Reg32) -> (out: Option<u32>)
+    ensures
+        out is Some ==> resolved_const_u32(bank, reg, out->Some_0),
+{
+    register(bank, reg)?.constant_value()
+}
+
+pub closed spec fn r_updated_const(before: &Bank, after: &Bank, reg: Reg32, val: u32) -> bool {
+    &&& reg.id < before.r@.len()
+    &&& after.rd@ == before.rd@
+    &&& after.r@ == before.r@.update(
+        reg.id as int,
+        Some(Index { cta: 0, tid: 0, bias: val as u64 }),
+    )
+}
+
+pub closed spec fn rd_cleared(before: &Bank, after: &Bank, reg: Reg64) -> bool {
+    &&& reg.id < before.rd@.len()
+    &&& after.r@ == before.r@
+    &&& after.rd@ == before.rd@.update(reg.id as int, None)
+}
+
+pub fn set_const_u32(bank: &mut Bank, reg: Reg32, val: u32) -> (ok: bool)
+    ensures
+        ok ==> r_updated_const(old(bank), final(bank), reg, val),
+        ok ==> resolved_const_u32(final(bank), reg, val),
+        !ok ==> *final(bank) == *old(bank),
+{
+    if reg.id as usize >= bank.r.len() {
+        return false;
+    }
+    let c = Index { cta: 0, tid: 0, bias: val as u64 };
+    proof {
+        assert forall|coords: ThreadCoords| #[trigger] c.eval(coords) == val as int by {
+            vstd::arithmetic::mul::lemma_mul_basics(coords.cta_x as int);
+            vstd::arithmetic::mul::lemma_mul_basics(coords.tid_x as int);
+        }
+    }
+    bank.r.set(reg.id as usize, Some(c));
+    true
+}
+
+pub fn clear_rd(bank: &mut Bank, reg: Reg64) -> (ok: bool)
+    ensures
+        ok ==> rd_cleared(old(bank), final(bank), reg),
+        !ok ==> *final(bank) == *old(bank),
+{
+    if reg.id as usize >= bank.rd.len() {
+        return false;
+    }
+    bank.rd.set(reg.id as usize, None);
+    true
+}
+
+pub proof fn lemma_const_u32(
+    s: &OpSpec,
+    bank: &Bank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    reg: Reg32,
+    val: u32,
+)
+    requires
+        represented(s, bank, ctx, pre),
+        resolved_const_u32(bank, reg, val),
+    ensures
+        reg.id < pre.r.len(),
+        pre.r[reg.id as int] == Some(val as int),
+{
+}
+
+pub proof fn lemma_set_const_u32_state(
+    s: &OpSpec,
+    before: &Bank,
+    after: &Bank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    post: ThreadState,
+    reg: Reg32,
+    val: u32,
+)
+    requires
+        represented(s, before, ctx, pre),
+        r_updated_const(before, after, reg, val),
+        post.r == pre.r.update(reg.id as int, Some(val as int)),
+        post.rd == pre.rd,
+    ensures
+        represented(s, after, ctx, post),
+{
+}
+
+pub proof fn lemma_clear_rd_state(
+    s: &OpSpec,
+    before: &Bank,
+    after: &Bank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    post: ThreadState,
+    reg: Reg64,
+)
+    requires
+        represented(s, before, ctx, pre),
+        rd_cleared(before, after, reg),
+        post.r == pre.r,
+        post.rd.len() == pre.rd.len(),
+        forall|i: int| 0 <= i < pre.rd.len() && i != reg.id as int ==> post.rd[i] == pre.rd[i],
+    ensures
+        represented(s, after, ctx, post),
+{
 }
 
 pub proof fn lemma_cell(

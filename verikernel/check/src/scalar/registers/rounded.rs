@@ -6,7 +6,9 @@ use F32Operand::{Bits, Reg};
 
 verus! {
 
-spec fn arguments(inst: KernelInst) -> Option<(F32Operand, F32Operand, F32Operand)> {
+pub(super) open spec fn arguments(inst: KernelInst) -> Option<
+    (F32Operand, F32Operand, F32Operand),
+> {
     match inst {
         KernelInst::FmaRnF32 { a_f, b_f, c_f, .. } => Some(
             (Reg { reg: a_f }, Reg { reg: b_f }, Reg { reg: c_f }),
@@ -25,7 +27,7 @@ spec fn arguments(inst: KernelInst) -> Option<(F32Operand, F32Operand, F32Operan
     }
 }
 
-spec fn evaluated(
+pub(super) open spec fn evaluated(
     before: Seq<Option<Float>>,
     inst: KernelInst,
     a: Float,
@@ -51,6 +53,33 @@ pub(super) closed spec fn transfer(
     &&& writes(before, after, dst->Some_0)
     &&& exists|a: Float, b: Float, c: Float| #[trigger]
         evaluated(before, inst, a, b, c, after[dst->Some_0.id as int]->Some_0)
+}
+
+pub(super) proof fn lemma_transfer_intro(
+    before: Seq<Option<Float>>,
+    after: Seq<Option<Float>>,
+    inst: KernelInst,
+    a: Float,
+    b: Float,
+    c: Float,
+    r: Float,
+)
+    requires
+        spec_scalar_dst(inst) is Some,
+        writes(before, after, spec_scalar_dst(inst)->Some_0),
+        after[spec_scalar_dst(inst)->Some_0.id as int] == Some(r),
+        evaluated(before, inst, a, b, c, r),
+    ensures
+        transfer(before, after, inst),
+{
+    assert(evaluated(
+        before,
+        inst,
+        a,
+        b,
+        c,
+        after[spec_scalar_dst(inst)->Some_0.id as int]->Some_0,
+    ));
 }
 
 pub(super) fn step(bank: &mut Vec<Option<Float>>, inst: &KernelInst) -> (ok: bool)

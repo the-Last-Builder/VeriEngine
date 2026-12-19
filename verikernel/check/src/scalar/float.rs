@@ -15,6 +15,7 @@ use vstd::prelude::*;
 mod cell;
 pub mod packed;
 pub(super) mod sfu;
+pub mod symbolic;
 
 verus! {
 
@@ -173,6 +174,7 @@ pub open spec fn in_range(r: Option<CoreValueRange>, x: real) -> bool {
 // A failed endpoint magnitude loses precision, never a possible input word.
 fn envelope(range: Option<CoreValueRange>) -> (v: CoreDy)
     ensures
+        0real <= real_dy(v),
         forall|bits: int| #[trigger]
             Storage::F32.finite(bits) && in_range(range, Storage::F32.decode(bits)) ==> abs(
                 Storage::F32.decode(bits),
@@ -180,11 +182,13 @@ fn envelope(range: Option<CoreValueRange>) -> (v: CoreDy)
 {
     let full = power_of_two(128);
     proof {
+        assert(Storage::F32.finite(0)) by (compute);
         assert forall|bits: int| #[trigger] Storage::F32.finite(bits) implies abs(
             Storage::F32.decode(bits),
         ) <= real_dy(full) by {
             lemma_f32_range(bits);
         }
+        assert(abs(Storage::F32.decode(0)) <= real_dy(full));
     }
     if let Some(r) = range {
         if let (Some(a), Some(b)) = (magnitude(r.lo), magnitude(r.hi)) {
@@ -612,7 +616,7 @@ pub fn fma(a: Float, b: Float, c: Float) -> (out: Option<Float>)
 }
 
 // Widening preserves the value, but only every 65536th F32 code is reachable.
-proof fn lemma_bf16_range(bits: int)
+pub(in crate::scalar) proof fn lemma_bf16_range(bits: int)
     requires
         Storage::Bf16.finite(bits),
     ensures
