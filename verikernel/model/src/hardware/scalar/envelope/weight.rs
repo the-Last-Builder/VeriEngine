@@ -6,6 +6,7 @@ use crate::ir::*;
 use crate::operational::{scalar as op, *};
 
 mod controls;
+pub mod precision;
 
 verus! {
 
