@@ -27,10 +27,14 @@ use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
 pub mod binding;
+mod bridge;
+pub mod general;
 pub mod grid;
 pub mod grouped;
 pub mod guards;
 pub mod schedule;
+
+pub use bridge::*;
 
 verus! {
 
@@ -326,9 +330,18 @@ pub open spec fn kernel_execution(
     exists|n: nat| kernel_return(s, p, inp, ctx, mem, n)
 }
 
-/// Physical realizability is an obligation, not a restriction on legal mathematical inputs.
-/// Independently quantify over *all* pointer bindings, initial memory images and streams.
-pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
+/// True when a submission uses the static 1D pointer-only ABI with zero symbolic
+/// dimensions, zero scalar declarations, zero tensor maps, and zero dynamic shared memory.
+pub open spec fn static_abi_launch(s: &OpSpec, l: &CoreLaunch) -> bool {
+    &&& s.domain.dims@.len() == 0
+    &&& s.domain.scalars@.len() == 0
+    &&& l.tensor_maps@.len() == 0
+    &&& l.dynamic_smem_bytes == 0
+}
+
+/// Static 1D pointer-only structural prelude (everything except the execution
+/// quantifier shared at the top level of `kernel_satisfies_spec`).
+pub open spec fn static_kernel_prelude(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
     // A physical realization is owed for every legal input. Start afresh for
     // execution: an arbitrary binding is not restricted to those witnesses.
     &&& spec_valid(s)
@@ -339,6 +352,60 @@ pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLa
     &&& forall|inp: InputState|
         input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
             cells::binding(s, &inp, l.params@, base, mem)
+}
+
+/// Static 1D pointer-only satisfaction relation preserved identically when
+/// `static_abi_launch(s, l)` holds.
+pub open spec fn static_kernel_satisfies_spec(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+) -> bool {
+    &&& static_kernel_prelude(s, p, l)
+    &&& if needs_cta(kernel_lines(p)) {
+        forall|
+            inp: InputState,
+            base: ThreadContext,
+            mem: Map<int, int>,
+            choices: spec_fn(nat, nat) -> int,
+            e: grid::cta::Environment,
+        | #[trigger]
+            cells::binding(s, &inp, l.params@, base, mem) && #[trigger] grid::cta::configured(l, e)
+                ==> grid::cta::execution(
+                s,
+                p,
+                l,
+                &inp,
+                #[trigger] grid_contexts(l, base, choices),
+                mem,
+                e,
+            )
+    } else {
+        forall|
+            inp: InputState,
+            base: ThreadContext,
+            mem: Map<int, int>,
+            choices: spec_fn(nat, nat) -> int,
+        | #[trigger]
+            cells::binding(s, &inp, l.params@, base, mem) ==> grid::grid_execution(
+                s,
+                p,
+                &inp,
+                #[trigger] grid_contexts(l, base, choices),
+                mem,
+            )
+    }
+}
+
+/// Physical realizability is an obligation, not a restriction on legal mathematical inputs.
+/// Independently quantify over *all* pointer bindings, initial memory images and streams.
+///
+/// When `static_abi_launch(s, l)` holds, this reduces identically to
+/// `static_kernel_satisfies_spec(s, p, l)`. Otherwise it dispatches to
+/// `general::kernel_satisfies_spec(s, p, l)`.
+pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
+    &&& (static_kernel_prelude(s, p, l) || (!static_abi_launch(s, l)
+        && general::kernel_satisfies_spec(s, p, l)))
     &&& if needs_cta(kernel_lines(p)) {
         forall|
             inp: InputState,
@@ -389,37 +456,63 @@ pub proof fn lemma_kernel_realization(
     ensures
         ({
             let (base, mem, ns, after) = witness;
-            &&& cells::binding(s, inp, l.params@, base, mem)
-            &&& grid::executed(s, p, l, inp, grid_contexts(l, base, choices), mem, ns, after)
+            &&& static_abi_launch(s, l) ==> cells::binding(s, inp, l.params@, base, mem)
+            &&& !static_abi_launch(s, l) ==> general::binding(s, l, inp, base, mem)
+            &&& grid::executed(
+                s,
+                p,
+                l,
+                inp,
+                general::grid_contexts(l, inp, base, choices),
+                mem,
+                ns,
+                after,
+            )
+            &&& (static_abi_launch(s, l) || s.domain.dims@.len() == 0) ==> grid::executed(
+                s,
+                p,
+                l,
+                inp,
+                grid_contexts(l, base, choices),
+                mem,
+                ns,
+                after,
+            )
         }),
 {
     hide(input_valid);
     hide(cells::binding);
     hide(grid::grid_return);
-    let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
-        cells::binding(s, inp, l.params@, base, mem);
-    let contexts = grid_contexts(l, base, choices);
-    if needs_cta(kernel_lines(p)) {
-        let e = grid::cta::lemma_environment(l);
-        let (blocks, ns, after, ends, words) = grid::lemma_block_return(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            e,
-        );
-        (base, mem, ns, after)
-    } else if !grid::warp_service(p, contexts) {
-        let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
-            grid::grid_return(s, p, inp, contexts, mem, ns, after);
-        (base, mem, ns, after)
+    hide(general::kernel_satisfies_spec);
+    if static_abi_launch(s, l) {
+        let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
+            cells::binding(s, inp, l.params@, base, mem);
+        let contexts = grid_contexts(l, base, choices);
+        bridge::lemma_static_general_contexts_eq(l, inp, base, choices);
+        if needs_cta(kernel_lines(p)) {
+            let e = grid::cta::lemma_environment(l);
+            let (blocks, ns, after, ends, words) = grid::lemma_block_return(
+                s,
+                p,
+                l,
+                inp,
+                base,
+                mem,
+                choices,
+                e,
+            );
+            (base, mem, ns, after)
+        } else if !grid::warp_service(p, contexts) {
+            let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
+                grid::grid_return(s, p, inp, contexts, mem, ns, after);
+            (base, mem, ns, after)
+        } else {
+            let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
+                grid::joint::returned(s, p, inp, contexts, mem, ns, after);
+            (base, mem, ns, after)
+        }
     } else {
-        let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
-            grid::joint::returned(s, p, inp, contexts, mem, ns, after);
-        (base, mem, ns, after)
+        bridge::lemma_general_realization(s, p, l, inp, choices)
     }
 }
 
@@ -668,7 +761,7 @@ pub proof fn lemma_kernel_progress(
 }
 
 /// The domain has a legal input. Every joint stream has a finite run, and
-/// on a unit launch the same fact holds for the original thread relation.
+/// on a static unit launch the same fact holds for the original thread relation.
 pub proof fn lemma_kernel_nonvacuous(
     s: &OpSpec,
     p: &KernelProgram,
@@ -687,19 +780,25 @@ pub proof fn lemma_kernel_nonvacuous(
         |
             {
                 &&& input_valid(s, &inp)
-                &&& cells::binding(s, &inp, l.params@, base, mem)
+                &&& (static_abi_launch(s, l) ==> cells::binding(s, &inp, l.params@, base, mem))
+                &&& (!static_abi_launch(s, l) ==> general::binding(s, l, &inp, base, mem))
                 &&& #[trigger] grid::executed(
                     s,
                     p,
                     l,
                     &inp,
-                    grid_contexts(l, base, choices),
+                    general::grid_contexts(l, &inp, base, choices),
                     mem,
                     ns,
                     after,
                 )
             },
-        unit_launch(l) ==> (exists|inp: InputState, ctx: ThreadContext, mem: Map<int, int>, n: nat|
+        unit_launch(l) && static_abi_launch(s, l) ==> (exists|
+            inp: InputState,
+            ctx: ThreadContext,
+            mem: Map<int, int>,
+            n: nat,
+        |
             {
                 &&& input_valid(s, &inp)
                 &&& kernel_binding(s, l, &inp, ctx, mem)
@@ -712,7 +811,7 @@ pub proof fn lemma_kernel_nonvacuous(
     let inp = choose|inp: InputState| domain_assumptions(s, &inp) && constraints_hold(s, &inp);
     assert(input_valid(s, &inp));
     lemma_kernel_realization(s, p, l, &inp, choices);
-    if unit_launch(l) {
+    if unit_launch(l) && static_abi_launch(s, l) {
         grid::lemma_unit_satisfaction(s, p, l);
         let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
             kernel_binding(s, l, &inp, ctx, mem);
@@ -733,11 +832,10 @@ pub proof fn lemma_unsupported_line_excluded(
     requires
         0 <= i < kernel_lines(p).len(),
         kernel_lines(p)[i] == (FlatPtxLine::Inst { inst }),
-        !spec_grid_inst(inst),
+        !general::spec_general_inst(inst),
     ensures
         !kernel_satisfies_spec(s, p, l),
 {
-    hide(spec_grid_inst);
     hide(kernel_lines);
 }
 
@@ -768,43 +866,58 @@ pub proof fn lemma_empty_body_misses_store(
     hide(f32_cell);
     hide(cells::accesses_allowed);
     hide(protected_location);
+    hide(general::kernel_satisfies_spec);
     if kernel_satisfies_spec(s, p, l) {
-        let choices = |_: nat, _: nat| 0int;
-        let (base, mem, ns, after) = lemma_kernel_realization(s, p, l, inp, choices);
-        let contexts = grid_contexts(l, base, choices);
-        let init = spec_initial_state_for_program(p, mem);
-        let lines = kernel_lines(p);
-        assert(!has_joint_site(lines));
-        let traces = isolated_traces(lines, contexts, init, ns);
-        let events = grid_events(traces);
-        let k = choose|k: int|
-            0 <= k < events.len() && #[trigger] events[k].is_write && cells::event_at(
-                s,
-                inp,
-                contexts[0],
-                events[k],
-                b,
-                pos,
+        if static_abi_launch(s, l) {
+            let choices = |_: nat, _: nat| 0int;
+            let (base, mem, ns, after) = lemma_kernel_realization(s, p, l, inp, choices);
+            let contexts = grid_contexts(l, base, choices);
+            let init = spec_initial_state_for_program(p, mem);
+            let lines = kernel_lines(p);
+            assert(!has_joint_site(lines));
+            let traces = isolated_traces(lines, contexts, init, ns);
+            let events = grid_events(traces);
+            let k = choose|k: int|
+                0 <= k < events.len() && #[trigger] events[k].is_write && cells::event_at(
+                    s,
+                    inp,
+                    contexts[0],
+                    events[k],
+                    b,
+                    pos,
+                );
+            lemma_grid_origin(traces, k);
+            let (t, i) = grid_origin(traces, k);
+            let ctx = contexts[t];
+            assert(lines[0] == FlatPtxLine::Ret);
+            assert(spec_trace_ends(lines, ctx, init, 0, StepOutcome::Terminated(init)));
+            lemma_trace_ends_events_adequate_unique(
+                lines,
+                ctx,
+                init,
+                0,
+                StepOutcome::Terminated(init),
             );
-        lemma_grid_origin(traces, k);
-        let (t, i) = grid_origin(traces, k);
-        let ctx = contexts[t];
-        assert(lines[0] == FlatPtxLine::Ret);
-        assert(spec_trace_ends(lines, ctx, init, 0, StepOutcome::Terminated(init)));
-        lemma_trace_ends_events_adequate_unique(lines, ctx, init, 0, StepOutcome::Terminated(init));
-        let n = ns[t as nat as int];
-        let end = StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n));
-        lemma_trace_ends_events_adequate_unique(lines, ctx, init, n, end);
-        lemma_trace_events_unique(
-            lines,
-            ctx,
-            init,
-            0,
-            n,
-            spec_collect_trace_events(lines, ctx, init, 0),
-            traces[t],
-        );
-        assert(traces[t].len() == 0);
+            let n = ns[t as nat as int];
+            let end = StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n));
+            lemma_trace_ends_events_adequate_unique(lines, ctx, init, n, end);
+            lemma_trace_events_unique(
+                lines,
+                ctx,
+                init,
+                0,
+                n,
+                spec_collect_trace_events(lines, ctx, init, 0),
+                traces[t],
+            );
+            assert(traces[t].len() == 0);
+        } else {
+            reveal(unshared_abi_valid);
+            assert(!needs_cta(kernel_lines(p))) by {
+                assert(kernel_lines(p) =~= seq![FlatPtxLine::Ret]);
+            }
+            bridge::lemma_general_empty_body_misses_store(s, p, l, inp, b, pos);
+        }
     }
 }
 
@@ -1283,18 +1396,26 @@ proof fn lemma_constant_store_unit(
     hide(cells::store_coverage);
     hide(cells::accesses_allowed);
     hide(run_obligations);
+    hide(general::kernel_satisfies_spec);
+    assert(!has_joint_site(kernel_lines(p))) by {
+        reveal(identity_test_lines);
+        assert forall|i: int| 0 <= i < kernel_lines(p).len() implies match #[trigger] kernel_lines(
+            p,
+        )[i] {
+            FlatPtxLine::Inst { inst } => !(inst is ShflSyncBflyF32) && !cta_instruction(inst),
+            _ => true,
+        } by {
+            assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);
+        }
+    }
+    if !static_abi_launch(s, l) {
+        reveal(unshared_abi_valid);
+        reveal(general::kernel_satisfies_spec);
+        reveal(cells::binding);
+        lemma_general_disjoint_from_static_binding(s, p, l, inp, base, mem);
+    }
     lemma_grid_threads(l);
     if grid_threads(l) > 1 {
-        assert(!has_joint_site(kernel_lines(p))) by {
-            reveal(identity_test_lines);
-            assert forall|i: int|
-                0 <= i < kernel_lines(p).len() implies match #[trigger] kernel_lines(p)[i] {
-                FlatPtxLine::Inst { inst } => !(inst is ShflSyncBflyF32) && !cta_instruction(inst),
-                _ => true,
-            } by {
-                assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);
-            }
-        }
         let choices = |_: nat, _: nat| 0int;
         let contexts = grid_contexts(l, base, choices);
         let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|

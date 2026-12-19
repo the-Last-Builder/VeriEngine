@@ -25,6 +25,203 @@ pub open spec fn align16(n: nat) -> nat {
     ((n + 15) / 16) * 16
 }
 
+pub open spec fn elem_kind_bytes(kind: SharedElemKind) -> nat {
+    match kind {
+        SharedElemKind::B8 => 1,
+        SharedElemKind::B64 => 8,
+        SharedElemKind::F32 => 4,
+        SharedElemKind::U32 => 4,
+    }
+}
+
+pub open spec fn align_valid(align_bytes: u32) -> bool {
+    align_bytes == 16 || align_bytes == 32 || align_bytes == 64 || align_bytes == 128 || align_bytes
+        == 256 || align_bytes == 512 || align_bytes == 1024
+}
+
+pub open spec fn align_up(n: nat, align: nat) -> nat
+    recommends
+        align > 0,
+{
+    if align == 0 {
+        n
+    } else {
+        ((((n + align - 1) as int) / (align as int)) * (align as int)) as nat
+    }
+}
+
+/// Byte extent of one declared shared region. An `.extern .shared` arena
+/// uses the launch's runtime `dynamic_smem_bytes` extent.
+pub open spec fn region_bytes(l: &CoreLaunch, d: CoreSharedDecl) -> nat {
+    if d.is_extern {
+        l.dynamic_smem_bytes as nat
+    } else {
+        (d.elem_bytes as nat) * (d.count as nat)
+    }
+}
+
+/// Aligned byte footprint of static (non-extern) shared declarations in order.
+pub open spec fn static_declared_bytes(ds: Seq<CoreSharedDecl>, n: nat) -> nat
+    decreases n,
+{
+    if n == 0 || n > ds.len() {
+        0
+    } else {
+        let prev = static_declared_bytes(ds, (n - 1) as nat);
+        let d = ds[n - 1];
+        if d.is_extern {
+            prev
+        } else {
+            align_up(prev, d.align_bytes as nat) + (d.elem_bytes as nat) * (d.count as nat)
+        }
+    }
+}
+
+/// Combined aligned footprint of all static and extern shared declarations in order.
+pub open spec fn declared_total_bytes(l: &CoreLaunch, n: nat) -> nat
+    decreases n,
+{
+    let ds = l.shared_regions@;
+    if n == 0 || n > ds.len() {
+        0
+    } else {
+        let d = ds[n - 1];
+        align_up(declared_total_bytes(l, (n - 1) as nat), d.align_bytes as nat) + region_bytes(l, d)
+    }
+}
+
+/// Shared-memory launch contract supporting static regions alongside an optional
+/// `.extern .shared` dynamic arena within `l.max_smem_limit <= hw.caps.max_smem_bytes`.
+#[verifier::opaque]
+pub open spec fn general_shared(l: &CoreLaunch) -> bool {
+    let ds = l.shared_regions@;
+    &&& (l.static_smem_bytes as nat) + (l.dynamic_smem_bytes as nat) <= (l.max_smem_limit as nat)
+    &&& l.max_smem_limit <= spec_hw_profile(l.target_arch).caps.max_smem_bytes
+    &&& l.static_smem_bytes as nat == static_declared_bytes(ds, ds.len())
+    &&& declared_total_bytes(l, ds.len()) <= (l.max_smem_limit as nat)
+    &&& forall|i: int|
+        0 <= i < ds.len() ==> {
+            let d = #[trigger] ds[i];
+            &&& align_valid(d.align_bytes)
+            &&& d.elem_bytes as nat == elem_kind_bytes(d.elem_kind)
+            &&& if d.is_extern {
+                d.elem_kind == SharedElemKind::B8 && d.count == 0 && l.dynamic_smem_bytes > 0
+            } else {
+                d.count > 0
+            }
+            &&& kernel_symbol(d.name@) && d.name@ != l.entry_name@
+            &&& forall|k: int|
+                0 <= k < l.params@.len() ==> (#[trigger] l.params@[k]).name@ != d.name@
+        }
+    &&& forall|i: int, j: int|
+        #![trigger ds[i], ds[j]]
+        0 <= i < j < ds.len() ==> {
+            &&& ds[i].region_id != ds[j].region_id
+            &&& ds[i].name@ != ds[j].name@
+            &&& !(ds[i].is_extern && ds[j].is_extern)
+        }
+}
+
+pub open spec fn general_fits(l: &CoreLaunch, p: Placement) -> bool {
+    let ds = l.shared_regions@;
+    let o = p.offsets;
+    &&& o.len() == ds.len() && p.origin % 16 == 0
+    &&& forall|i: int|
+        0 <= i < ds.len() ==> {
+            let a = #[trigger] o[i];
+            let bytes = region_bytes(l, ds[i]);
+            &&& ((p.origin as int) + (a as int)) % (ds[i].align_bytes as int) == 0
+            &&& a + bytes <= l.max_smem_limit
+            &&& p.origin + a + bytes <= 4294967296
+        }
+    &&& forall|i: int, j: int|
+        #![trigger o[i], o[j]]
+        0 <= i < j < ds.len() ==> o[i] + region_bytes(l, ds[i]) <= o[j] || o[j] + region_bytes(
+            l,
+            ds[j],
+        ) <= o[i]
+}
+
+pub open spec fn general_admissible(l: &CoreLaunch, p: Placement) -> bool {
+    general_shared(l) && general_fits(l, p)
+}
+
+pub open spec fn general_binding(l: &CoreLaunch, p: Placement, id: u32) -> Option<SharedRange> {
+    let ds = l.shared_regions@;
+    if general_admissible(l, p) && (exists|i: int| names(ds, id, i)) {
+        let i = choose|i: int| names(ds, id, i);
+        Some(SharedRange { base: (p.origin + p.offsets[i]) as u32, bytes: region_bytes(l, ds[i]) })
+    } else {
+        None
+    }
+}
+
+proof fn general_prefix_bound(l: &CoreLaunch, i: nat, n: nat)
+    requires
+        general_shared(l),
+        i < n <= l.shared_regions@.len(),
+    ensures
+        align_up(declared_total_bytes(l, i), l.shared_regions@[i as int].align_bytes as nat)
+            + region_bytes(l, l.shared_regions@[i as int]) <= declared_total_bytes(l, n),
+    decreases n,
+{
+    reveal(general_shared);
+    let prev = declared_total_bytes(l, (n - 1) as nat);
+    let align = l.shared_regions@[n - 1].align_bytes as nat;
+    assert(align > 0);
+    assert(align_up(prev, align) >= prev) by {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(
+            (prev + align - 1) as int,
+            align as int,
+        );
+        vstd::arithmetic::div_mod::lemma_mod_bound((prev + align - 1) as int, align as int);
+    }
+    if i + 1 < n {
+        general_prefix_bound(l, i, (n - 1) as nat);
+    }
+}
+
+/// Constructive origin-zero placement proving that `general_shared(l)` admits
+/// at least one disjoint, properly aligned static + dynamic shared layout.
+pub proof fn lemma_general_placement(l: &CoreLaunch) -> (p: Placement)
+    requires
+        general_shared(l),
+    ensures
+        general_admissible(l, p),
+        p.origin == 0,
+{
+    reveal(general_shared);
+    let ds = l.shared_regions@;
+    let o = Seq::new(
+        ds.len(),
+        |i: int| align_up(declared_total_bytes(l, i as nat), ds[i].align_bytes as nat),
+    );
+    assert forall|i: int| 0 <= i < ds.len() implies {
+        let a = #[trigger] o[i];
+        let bytes = region_bytes(l, ds[i]);
+        &&& a % (ds[i].align_bytes as nat) == 0
+        &&& a + bytes <= l.max_smem_limit
+        &&& a + bytes <= 4294967296
+    } by {
+        let align = ds[i].align_bytes as nat;
+        let q = ((declared_total_bytes(l, i as nat) + align - 1) as int) / (align as int);
+        vstd::arithmetic::div_mod::lemma_mod_multiples_basic(q, align as int);
+        general_prefix_bound(l, i as nat, ds.len());
+    }
+    assert forall|i: int, j: int| #![trigger o[i], o[j]] 0 <= i < j < ds.len() implies o[i]
+        + region_bytes(l, ds[i]) <= o[j] by {
+        general_prefix_bound(l, i as nat, j as nat);
+        let prev = declared_total_bytes(l, j as nat);
+        let align = ds[j].align_bytes as nat;
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(
+            (prev + align - 1) as int,
+            align as int,
+        );
+        vstd::arithmetic::div_mod::lemma_mod_bound((prev + align - 1) as int, align as int);
+    }
+    Placement { origin: 0, offsets: o }
+}
+
 /// End of the first `n` declarations, without trailing padding. All additions
 /// (including alignment) precede comparison to the launch's bounded quantities.
 pub open spec fn declared_bytes(bytes: Seq<nat>, n: nat) -> nat

@@ -227,7 +227,9 @@ pub open spec fn executed(
     ns: Seq<nat>,
     after: Map<int, int>,
 ) -> bool {
-    if needs_cta(kernel_lines(p)) {
+    if !static_abi_launch(s, l) {
+        contexts.len() > 0 && general::observed(s, p, l, inp, contexts[0], mem, ns, after)
+    } else if needs_cta(kernel_lines(p)) {
         exists|
             e: cta::Environment,
             blocks: Seq<cta::Return>,
@@ -255,6 +257,77 @@ pub open spec fn executed(
     }
 }
 
+proof fn lemma_rank1_observation_eq(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    after: Map<int, int>,
+    traces: Seq<Seq<MemoryEvent>>,
+    acc_dtype: Storage,
+)
+    requires
+        forall|bid: int|
+            0 <= bid < s.domain.buffers@.len() ==> (#[trigger] s.domain.buffers@[bid]).shape@.len()
+                == 1,
+    ensures
+        general::observation(s, inp, ctx, after, traces, acc_dtype) == cells::image::observation(
+            s,
+            inp,
+            ctx,
+            after,
+            traces,
+            acc_dtype,
+        ),
+{
+    let g = general::observation(s, inp, ctx, after, traces, acc_dtype);
+    let c = cells::image::observation(s, inp, ctx, after, traces, acc_dtype);
+    let flat = grid_events(traces);
+    assert(g.bits =~= c.bits) by {
+        assert forall|b: u32, p: Shape| #[trigger] (g.bits)(b, p) == (c.bits)(b, p) by {
+            if b < s.domain.buffers@.len() {
+                let sh = buffer_shape(s, inp, b as int);
+                assert(sh.len() == 1);
+                assert(general::cell(s, inp, b, p) <==> f32_cell(s, inp, b, p));
+                if general::cell(s, inp, b, p) {
+                    reveal_with_fuel(offset, 2);
+                    reveal_with_fuel(size, 2);
+                    assert(sh.skip(1).len() == 0);
+                    assert(size(sh.skip(1)) == 1);
+                    assert(offset(sh.skip(1), p.skip(1)) == 0);
+                    assert(offset(sh, p) == p[0]);
+                    assert(general::cell_address(s, inp, ctx, b, p) == element::at(s, ctx, b, p));
+                }
+            }
+        }
+    }
+    assert(g.writes =~= c.writes) by {
+        assert forall|b: u32, p: Shape| #[trigger] (g.writes)(b, p) == (c.writes)(b, p) by {
+            if b < s.domain.buffers@.len() {
+                let sh = buffer_shape(s, inp, b as int);
+                assert(sh.len() == 1);
+                assert(general::cell(s, inp, b, p) <==> f32_cell(s, inp, b, p));
+                if general::cell(s, inp, b, p) {
+                    reveal_with_fuel(offset, 2);
+                    reveal_with_fuel(size, 2);
+                    assert(sh.skip(1).len() == 0);
+                    assert(size(sh.skip(1)) == 1);
+                    assert(offset(sh.skip(1), p.skip(1)) == 0);
+                    assert(offset(sh, p) == p[0]);
+                    assert(general::cell_address(s, inp, ctx, b, p) == element::at(s, ctx, b, p));
+                }
+            }
+            assert(general::write_indices(s, inp, ctx, flat, b, p) =~= cells::write_indices(
+                s,
+                inp,
+                ctx,
+                flat,
+                b,
+                p,
+            ));
+        }
+    }
+}
+
 /// Every service domain compares the actual observed physical result.
 pub proof fn lemma_observation(
     s: &OpSpec,
@@ -271,23 +344,53 @@ pub proof fn lemma_observation(
     ensures
         contexts.len() > 0,
         grid_completion(mem, after, events),
-        run_obligations(
+        (static_abi_launch(s, l) || forall|bid: int|
+            0 <= bid < s.domain.buffers@.len() ==> (#[trigger] s.domain.buffers@[bid]).shape@.len()
+                == 1) ==> run_obligations(
             s,
             inp,
             &cells::image::observation(s, inp, contexts[0], after, events, Storage::F32),
+        ),
+        !static_abi_launch(s, l) ==> run_obligations(
+            s,
+            inp,
+            &general::observation(s, inp, contexts[0], after, events, Storage::F32),
         ),
 {
     hide(run_obligations);
     hide(grid_completion);
     hide(cells::accesses_allowed);
     hide(cells::store_coverage);
+    hide(general::accesses_allowed);
+    hide(general::store_coverage);
     hide(joint::merged_words);
     hide(ideal_image_matches);
     hide(cta::returned);
     hide(crate::warp::rounds::returned);
     hide(isolated_returns);
     hide(kernel_lines);
-    if needs_cta(kernel_lines(p)) {
+    if !static_abi_launch(s, l) {
+        reveal(general::observed);
+        let events = choose|events: Seq<Seq<MemoryEvent>>|
+            {
+                &&& #[trigger] grid_completion(mem, after, events)
+                &&& general::accesses_allowed(s, inp, contexts[0], grid_events(events))
+                &&& general::store_coverage(s, inp, contexts[0], grid_events(events))
+                &&& run_obligations(
+                    s,
+                    inp,
+                    &general::observation(s, inp, contexts[0], after, events, Storage::F32),
+                )
+                &&& (p.body@.len() == 0 ==> events.len() == ns.len() && forall|t: int|
+                    0 <= t < events.len() ==> (#[trigger] events[t]).len() == 0)
+            };
+        if forall|bid: int|
+            0 <= bid < s.domain.buffers@.len() ==> (#[trigger] s.domain.buffers@[bid]).shape@.len()
+                == 1 {
+            lemma_rank1_observation_eq(s, inp, contexts[0], after, events, Storage::F32);
+        }
+        events
+    } else if needs_cta(kernel_lines(p)) {
         let (e, blocks, ends, words) = choose|
             e: cta::Environment,
             blocks: Seq<cta::Return>,
@@ -460,11 +563,13 @@ pub proof fn lemma_unit_grid_realization(s: &OpSpec, l: &CoreLaunch)
     }
 }
 
-/// At unit geometry the entire contract, including realizability and the
-/// universal execution quantifier, is equivalent to the one-thread formula.
+/// At unit geometry on a static ABI launch, the entire contract, including
+/// realizability and the universal execution quantifier, is equivalent to the
+/// one-thread formula.
 pub proof fn lemma_unit_satisfaction(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
     requires
         unit_launch(l),
+        static_abi_launch(s, l),
     ensures
         kernel_satisfies_spec(s, p, l) <==> ({
             &&& spec_valid(s)
