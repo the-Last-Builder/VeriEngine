@@ -90,7 +90,7 @@ pub open spec fn permitted(g: Projection, c: Cursor, a: Action) -> bool {
     c.exit is None && a is Service ==> enabled(reached(g, c.visit.history)->Some_0, a->Service_0)
 }
 
-proof fn lemma_signals(g: Projection, v: Visit)
+pub proof fn lemma_signals(g: Projection, v: Visit)
     requires
         positioned(g, v),
     ensures

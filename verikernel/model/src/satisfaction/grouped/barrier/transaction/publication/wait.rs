@@ -16,6 +16,7 @@ use phase::credit::{
 
 pub(crate) mod controls;
 pub mod convergence;
+pub mod replay;
 
 verus! {
 
