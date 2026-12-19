@@ -3,6 +3,7 @@
 use super::*;
 use envelope::weight as select;
 
+pub mod argument;
 mod controls;
 pub mod error;
 pub mod predicate;
