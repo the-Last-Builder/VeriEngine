@@ -1,6 +1,8 @@
 //! Establish both updates' inputs at FMA entry, without executing either update.
 use super::*;
 
+pub mod prefix;
+
 verus! {
 
 /// Instruction and destination checks only. The registers may be uninitialized
