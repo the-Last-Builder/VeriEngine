@@ -7,6 +7,7 @@ use crate::ir::FlatPtxLine;
 use crate::operational::*;
 
 mod controls;
+ pub mod drift;
 
 verus! {
 
