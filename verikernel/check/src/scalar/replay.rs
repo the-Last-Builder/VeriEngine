@@ -290,6 +290,9 @@ impl State {
             },
             KernelInst::MovF32 { .. }
             | KernelInst::SelpF32 { .. }
+            | KernelInst::AddRnF32 { .. }
+            | KernelInst::SubRnF32 { .. }
+            | KernelInst::MulRnF32 { .. }
             | KernelInst::FmaRnF32 { .. } => {
                 if !registers::step(&self.addr, &mut self.bank, inst) {
                     return Err(Stop::Float { pc });

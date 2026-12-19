@@ -8,6 +8,8 @@
 //! for the other branch and `lemma_binary_nonfinite` for excluded inputs.
 use super::*;
 
+pub mod fused;
+
 verus! {
 
 // Transfer the guards expressed on real decodes to the rationals used by
