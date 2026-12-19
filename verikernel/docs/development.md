@@ -65,6 +65,10 @@ The handlers belong to the caller. `None` instead of `Some(...)` runs without hi
 
 The [causal grouped-query references](../../verimath/api/tests/attention/mod.rs) define softmax over the inclusive prefix with exact real weights. For example, `s384_kv2::freeze()` exposes Q, K, V and the output as contiguous head-major buffers. Four query heads share two KV heads; each adjacent pair of query heads uses one KV head. The two folds read the same weight producer. These are math inputs, not verified attention implementations.
 
+The [two-pass author](../scripts/consumer/causal.rs) uses the same frozen functions for lengths 128 and 384 and for one and two KV heads. Each CTA interleaves the query head into the low two bits of its index. The first sweep finds the masked maximum from a finite `-16` seed. The second recomputes the scores, reads V even for masked keys and uses the same F32 weight in both accumulators. The final store narrows to BF16. The consumer compares runs with and without a suggestion. It changes grouping, V, the diagonal mask, dot length or key coverage without changing the spec or launch.
+
+`--assemble` checks the target and spill diagnostics for the 16 causal candidates. Their **unverified** PTX comes from structural encoding, not a passing verdict. An unsupported exponential can stop preparation before any hint or semantic check of the 72 negative variants. Do not count those stops as refutations.
+
 For a one-dimensional launch use `Launch { entry, target, grid: [2, 1, 1], block: [33, 1, 1] }`. Read `CtaIdX` and `TidX` into register definitions. The consumer checks a 66-element vector using `cta * 33 + tid` on all four tags. Changing only the stride to 32 yields two stores at index 32; changing only the extent to 67 leaves index 66 unwritten. A stride of 34 instead stops at an out-of-range address on thread 65. The successful copy uses zero algebraic tolerance, not a claim that real zero preserves the sign bit of a loaded word.
 
 Use `k.while_lt_u32(iv, limit, step, (words, floats), body)` with a positive step. Pass `([], [])` for no carries. The body receives fresh definitions for the induction variable and the carried values and must return current definitions of the same registers, in order. Read the returned exit definitions, not stale pre-loop handles. In the [consumer](../scripts/consumer/main.rs), a 16-thread tile processes 17 words by guarding both memory operations. A bound of 16 on that guard misses the last word. A bound of 18 instead attempts an unsupported address. For an observation after a loop, name a defining instruction outside the body, not a loop boundary.
@@ -118,6 +122,10 @@ Use `k.hint(d[0]).represents(op.math().y, [0])` for a top-level destination that
 `ring_submission` fills slot zero before the loop. Each iteration issues from one slot while filling the other, then waits and synchronizes before swapping roles. The loop advances by 32 along K; the drain consumes the two final panels. The same six-panel schedule runs with F32 or BF16 global tensors. Only global addressing and conversions change; shared descriptors always refer to BF16 halves. A reused descriptor is not evidence that the new contents have been published. Check the [ordering diagnostics](architecture.md#warpgroup-ordering) at the reached instruction, not just the final bytes.
 
 `RingCase::WaitBeforeB` uses the same `product96` and the same launch. All four warps prepare A for the other slot before `wgmma_wait_group(0)`. Only then does the first warp prepare B. Omitting the reuse wait leaves the checker at `Pending`. The split assembly check additionally rejects `C7520` and requires a zero stack frame. Compare the two schedules separately: the original may assemble with serialization.
+
+### Transfer assembly controls
+
+The [single-warp transfer author](../scripts/consumer/transfer.rs) aligns the tile within its reserved bytes, elects one issuer for a 512-byte copy and waits before reading the BF16 panel. The other two schedules omit the wait or register a different byte count. `--assemble` keeps these 12 **unverified** artifacts separate from the checked products. Do not execute them. Assembling a transfer says nothing about its byte debt, visibility or progress.
 
 ## Formatting and generated API
 
