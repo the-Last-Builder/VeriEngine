@@ -299,7 +299,7 @@ impl<T: Copy> Bank<T> {
     }
 
     fn result<'k>(&mut self, body: &Body, site: u32, reg: Reg<'k, T>) -> Def<'k, T> {
-        let statement = (body.scope == 0).then(|| (body.stmts.len() - 1) as u32);
+        let statement = body.last_statement();
         let write = Write {
             scope: body.scope,
             site,
@@ -329,6 +329,13 @@ struct Body {
     next: u32,
     depth: u32,
     uses_bf16_scratch: bool,
+}
+
+impl Body {
+    // Called after committing the defining instruction or structured statement.
+    fn last_statement(&self) -> Option<u32> {
+        (self.scope == 0).then(|| (self.stmts.len() - 1) as u32)
+    }
 }
 
 fn append(body: &mut Body, inst: KernelInst) -> Result<u32> {
@@ -447,8 +454,8 @@ impl<'k> Kernel<'k> {
         Ok((program, self.launch, self.observations))
     }
 
-    /// Only top-level instruction results have observation ordinals. Suggesting
-    /// a relation for a nested result or a loop boundary fails finalization
+    /// Observe a top-level instruction result or a returned F32 loop carry.
+    /// Observing a loop head, body definition or nested exit fails finalization
     /// with `NestedObservation`, not the enclosing control-flow operation.
     pub fn hint(&mut self, result: Def<'k, RegF32>) -> Hint<'_, 'k> {
         Hint {
@@ -606,8 +613,9 @@ impl<'k> Kernel<'k> {
         for word in &mut words {
             *word = self.r.bind(word.reg, exit, outer, None);
         }
+        let statement = self.body.last_statement();
         for float in &mut floats {
-            *float = self.f.bind(float.reg, exit, outer, None);
+            *float = self.f.bind(float.reg, exit, outer, statement);
         }
         Ok((iv, (words, floats)))
     }

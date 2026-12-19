@@ -8,7 +8,8 @@ verus! {
 
 /// The ideal F32 result immediately after a defining statement represents
 /// a mathematical element at the given rank-one coordinate. A statement
-/// position is not a label or the current contents of a register at exit.
+/// position names the top-level definition. On a loop it names a declared
+/// carry after the loop, including a zero-trip exit, not a body definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Represents {
     pub statement: u32,
