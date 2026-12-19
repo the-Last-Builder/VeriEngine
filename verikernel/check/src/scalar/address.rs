@@ -15,9 +15,10 @@ use vstd::prelude::*;
 
 mod bits;
 pub mod coordinate;
-pub mod descriptor;
-mod encoding;
-pub mod shared;
+ pub mod descriptor;
+ mod encoding;
+ pub mod family;
+ pub mod shared;
 
 verus! {
 
