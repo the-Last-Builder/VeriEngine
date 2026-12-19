@@ -149,7 +149,7 @@ proof fn lemma_view(
             rounding::binary::fused::lemma_results(arch, i, k);
             match rhs_f32 {
                 Reg { .. } => {},
-                Bits { .. } => {},
+                Bits { .. } | F32Operand::Rounded { .. } => {},
             }
         },
         KernelInst::SubRnF32 { .. } => {
@@ -171,7 +171,7 @@ proof fn lemma_view(
             rounding::binary::fused::lemma_results(arch, i, j);
             match rhs_f32 {
                 Reg { .. } => {},
-                Bits { .. } => {},
+                Bits { .. } | F32Operand::Rounded { .. } => {},
             }
         },
         _ => {},

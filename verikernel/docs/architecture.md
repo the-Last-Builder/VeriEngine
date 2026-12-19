@@ -51,6 +51,8 @@ The [typed grid example](../dsl/tests/grid.rs) constructs one-dimensional indice
 
 [`shfl_bfly_f32`](development.md#full-warp-exchange) takes an initialized F32 definition, a destination and a five-bit immediate. Its outputs are new physical definitions, including for an in-place exchange. Use typed shifts and masks to project lane coordinates. The [synchronous block path](development.md#synchronous-blocks) takes packed definitions and shared handles directly, without text bindings.
 
+A raw `u32` F32 immediate means the decoded word. For a rounded source, use `Source::Rounded { value: Constant::InvSqrt { n: 128 }, bits: 0x3db504f3 }` or `Constant::InvLog { n: 2 }` with `0x3fb8aa3b`, as in the [two score passes](../scripts/consumer/causal.rs). This is program data, not a hint: the physical instruction emits the same immediate, but the ideal calculation uses the specified real value before rounding. The [operand checker](../check/src/operands.rs) must prove nearest-even rounding, including in untaken arms. A missing proof is inconclusive, not an input restriction. The affine replay cannot replace that value by the decoded word.
+
 The DSL also builds [paired BF16 loads and stores and explicit FTZ arithmetic](../dsl/tests/scalar.rs) and [tensor-map transfers](../dsl/tests/transfer.rs). A tensor map binds to a buffer and rank; `ld_param_tensor_map` produces a register definition, not an interchangeable address. `tma_load_g2s` names a completion barrier. `tma_store_s2g` uses bulk groups. Building or freezing these instructions does not imply that `verify` can certify their execution.
 
 ## Scalar verdict
@@ -106,7 +108,7 @@ Each version 1 object has a distinct tag and little-endian fields. A reader acce
 | Object | Operations | Preserved identity |
 |---|---|---|
 | [`S`](../format/src/operator.rs) | `freeze_spec`, `read_spec` | Domains, node order, both result ordinals, output definitions, exact dyadic representations, policies and effects. Extent paths permit 64 nested constructors. |
-| [`P`](../format/src/program.rs) | `freeze_program`, `read_program` | Register banks, ordered statements, sites, branch and loop structure, annotations, typed operands, qualifiers and immediate bits. Uses the lowering limit of 64 control levels. |
+| [`P`](../format/src/program.rs) | `freeze_program`, `read_program` | Register banks, ordered statements, sites, branch and loop structure, annotations, typed operands, qualifiers, immediate bits and declared constant sources. Uses the lowering limit of 64 control levels. |
 | [`L`](../format/src/launch.rs) | `freeze_launch`, `read_launch` | Target, names as raw bytes, parameter order, geometry, resource limits and tensor axes. |
 
 Structural identity does not imply semantic validity. For instance, an out-of-range node reference can be frozen and read unchanged. A consumer must still check the graph and bind the *approved* specification to the actual program and launch.

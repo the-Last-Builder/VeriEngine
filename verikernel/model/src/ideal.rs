@@ -1,5 +1,5 @@
-//! Exact values along the concrete thread's data flow. Only arithmetic creates
-//! new exact values. There is no ideal control flow, address calculation
+//! Exact values along the concrete thread's data flow. Arithmetic and
+//! rounded constants introduce new mathematical values. There is no ideal control flow, address calculation
 //! or event stream.
 //!
 //! Ask what the fetched instructions would compute without F32 arithmetic
@@ -89,6 +89,7 @@ pub open spec fn operand_override(v: IdealValues, src: F32Operand) -> Option<Cut
     match src {
         F32Operand::Reg { reg } => v.regs.get(reg.id),
         F32Operand::Bits { .. } => None,
+        F32Operand::Rounded { value, .. } => Some(value.exact()),
     }
 }
 
@@ -172,13 +173,16 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             _ => None,
         },
         // Arithmetic *consumes* values, unlike raw transport. Decode a
-        // finite immediate directly, but follow a register's override across
-        // earlier rounding steps. No rounding is applied to the result here.
+        // finite raw word directly. Follow overrides across rounded
+        // constant and register sources. No rounding is applied to the result here.
         KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 }
         | KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => {
             let rhs = match rhs_f32 {
                 F32Operand::Reg { reg } => ideal_reg(pre, v, reg),
-                F32Operand::Bits { bits } => ideal_f32(bits as int, None),
+                F32Operand::Bits { bits } | F32Operand::Rounded { bits, .. } => ideal_f32(
+                    bits as int,
+                    operand_override(v, rhs_f32),
+                ),
             };
             match (ideal_reg(pre, v, lhs_f), rhs) {
                 (Some(a), Some(b)) => {
@@ -354,7 +358,7 @@ pub open spec fn ideal_image_matches(
         }
 }
 
-/// Exclude floating arithmetic on every line, including untaken arms.
+/// Exclude floating arithmetic and rounded constants, even in untaken arms.
 /// Integer address calculations, predicates and F32 bit transfers can remain.
 pub open spec fn transport_lines(lines: Seq<FlatPtxLine>) -> bool {
     forall|i: int|

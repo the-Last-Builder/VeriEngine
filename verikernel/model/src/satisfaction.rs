@@ -1168,6 +1168,10 @@ proof fn lemma_identity_test_values(
     }
     assert(inside(buffer_shape(s, inp, 1), pos));
     lemma_identity_test_budget(word, result);
+    verimath_model::analysis::limits::lemma_point_order(
+        Storage::F32.decode(result),
+        Storage::F32.decode(word),
+    );
     assert(output_value_ok(s, inp, ex, 1, pos, body));
     assert forall|q: Shape| inside(seq![1int], q) implies q == pos by {
         assert(q[0] == 0);

@@ -36,6 +36,25 @@ spec fn operands(bit: bool) -> ThreadState {
 
 // addend is a register ID, not an immediate: 2 supplies the half-ulp
 // increment, 3 removes it. Both versions overwrite their first operand.
+/// The same emitted word has a different source meaning. Loading raw bits
+/// discards a previous exact value; a rounded operand records its own.
+proof fn constant_source(value: Constant, bits: u32, v: IdealValues)
+    ensures
+        ({
+            let p = operands(true);
+            let d = RegF32 { id: 0 };
+            let raw = F32Operand::Bits { bits };
+            let rounded = F32Operand::Rounded { value, bits };
+            let copy = KernelInst::MovF32 { dst_f: d, src_f32: raw };
+            let mov = KernelInst::MovF32 { dst_f: d, src_f32: rounded };
+            &&& spec_read_f32_operand(raw, p.f) == spec_read_f32_operand(rounded, p.f)
+            &&& spec_transport_inst(copy) && !spec_transport_inst(mov) && spec_supported_inst(mov)
+            &&& ideal_transfer(copy, p, v) == Some(write_ideal_reg(v, d, None))
+            &&& ideal_transfer(mov, p, v) == Some(write_ideal_reg(v, d, Some(value.exact())))
+        }),
+{
+}
+
 spec fn fma(addend: u32) -> KernelInst {
     KernelInst::FmaRnF32 {
         dst_f: RegF32 { id: 0 },

@@ -574,7 +574,7 @@ pub open spec fn spec_read_f32_operand(op: F32Operand, f: Seq<Option<int>>) -> R
 > {
     match op {
         F32Operand::Reg { reg } => spec_read_opt_int(f, reg.id, RegisterBank::F32),
-        F32Operand::Bits { bits } => Ok(bits as int),
+        F32Operand::Bits { bits } | F32Operand::Rounded { bits, .. } => Ok(bits as int),
     }
 }
 
@@ -956,14 +956,15 @@ pub open spec fn spec_commit_p(
 // Transport refers to F32 data flow, not an absence of computation: integer
 // address arithmetic and comparisons can still change which word gets copied.
 // ideal::transport_lines checks this restriction across the entire flat body.
-/// Instructions without floating-point arithmetic or narrowing.
+/// Instructions without floating-point arithmetic, rounding a constant, or narrowing.
 pub open spec fn spec_transport_inst(inst: KernelInst) -> bool {
     match inst {
+        KernelInst::MovF32 { src_f32: src, .. } | KernelInst::SelpF32 { a_f32: src, .. } => !(
+        src is Rounded),
         KernelInst::LoadParamU32 { .. }
         | KernelInst::LoadParamU64 { .. }
         | KernelInst::ReadSpecial { .. }
         | KernelInst::MovU32 { .. }
-        | KernelInst::MovF32 { .. }
         | KernelInst::AddU32 { .. }
         | KernelInst::SubU32 { .. }
         | KernelInst::MulLoU32 { .. }
@@ -974,7 +975,6 @@ pub open spec fn spec_transport_inst(inst: KernelInst) -> bool {
         | KernelInst::AndB32 { .. }
         | KernelInst::XorB32 { .. }
         | KernelInst::SelpU32 { .. }
-        | KernelInst::SelpF32 { .. }
         | KernelInst::CvtU64U32 { .. }
         | KernelInst::AddU64 { .. }
         | KernelInst::AddU64Imm { .. }
@@ -989,8 +989,9 @@ pub open spec fn spec_transport_inst(inst: KernelInst) -> bool {
 
 /// All register, scalar and memory operations implemented by `spec_exec_inst`.
 pub open spec fn spec_supported_inst(inst: KernelInst) -> bool {
-    spec_transport_inst(inst) || scalar::spec_scalar_dst(inst) is Some || inst is LdGlobalBf16ToF32
-        || inst is StGlobalF32AsBf16
+    spec_transport_inst(inst) || inst is MovF32 || inst is SelpF32 || scalar::spec_scalar_dst(
+        inst,
+    ) is Some || inst is LdGlobalBf16ToF32 || inst is StGlobalF32AsBf16
 }
 
 /// Executes one supported instruction without changing `pc`. Every unsupported variant
@@ -2353,7 +2354,7 @@ proof fn lemma_read_f32_operand_bounded(op: F32Operand, f: Seq<Option<int>>)
         F32Operand::Reg { reg } => {
             lemma_read_opt_int_bounded(f, reg.id, RegisterBank::F32, 4294967296);
         },
-        F32Operand::Bits { bits } => {
+        F32Operand::Bits { bits } | F32Operand::Rounded { bits, .. } => {
             assert(0 <= bits as int && (bits as int) < 4294967296);
         },
     }

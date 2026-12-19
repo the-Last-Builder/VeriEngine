@@ -243,6 +243,14 @@ pub open spec fn f32_operand(v: F32Operand, t: Seq<u8>) -> Seq<u8> {
     match v {
         F32Operand::Reg { reg } => tag(0, word(reg.id, t)),
         F32Operand::Bits { bits } => tag(1, word(bits, t)),
+        F32Operand::Rounded { value: Constant::InvSqrt { n }, bits } => tag(
+            2,
+            word(n, word(bits, t)),
+        ),
+        F32Operand::Rounded { value: Constant::InvLog { n }, bits } => tag(
+            3,
+            word(n, word(bits, t)),
+        ),
     }
 }
 
@@ -258,6 +266,15 @@ pub(super) fn put_f32_operand(out: &mut Vec<u8>, v: F32Operand, Ghost(t): Ghost<
         },
         F32Operand::Bits { bits } => {
             put_tag(out, 1, Ghost(word(bits, t)))?;
+            put_word(out, bits, Ghost(t))
+        },
+        F32Operand::Rounded { value, bits } => {
+            let (tag, n) = match value {
+                Constant::InvSqrt { n } => (2u8, n),
+                Constant::InvLog { n } => (3u8, n),
+            };
+            put_tag(out, tag, Ghost(word(n, word(bits, t))))?;
+            put_word(out, n, Ghost(word(bits, t)))?;
             put_word(out, bits, Ghost(t))
         },
     }
@@ -277,6 +294,16 @@ pub(super) fn get_f32_operand(s: &[u8]) -> (r: Result<(F32Operand, &[u8]), WireE
         1 => {
             let (bits, s) = get_word(s)?;
             Ok((F32Operand::Bits { bits }, s))
+        },
+        2 | 3 => {
+            let (n, s) = get_word(s)?;
+            let (bits, s) = get_word(s)?;
+            let value = if b == 2 {
+                Constant::InvSqrt { n }
+            } else {
+                Constant::InvLog { n }
+            };
+            Ok((F32Operand::Rounded { value, bits }, s))
         },
         _ => Err(WireError::InvalidTag),
     }

@@ -6,7 +6,8 @@ use std::mem;
 use std::sync::Arc;
 use verikernel_format::emit::{MAX_STMT_DEPTH, wgmma_bf16_shape};
 use verikernel_model::ir::{
-    F32Operand, KernelInst, KernelProgram, KernelStmt, Reg16, U32Operand, WGMMA_MAX_PENDING,
+    Constant, F32Operand, KernelInst, KernelProgram, KernelStmt, Reg16, U32Operand,
+    WGMMA_MAX_PENDING,
 };
 use verikernel_model::launch::{CoreLaunch, CoreSharedDecl, SharedElemKind};
 use verimath::{Location, Port, Real, Reference};
@@ -72,18 +73,24 @@ pub enum WgmmaAcc<'k, const D: usize> {
 
 /// A register value or an immediate word in the instruction's actual bank.
 #[derive(Clone, Copy)]
-pub enum Source<'k, T> {
+pub enum Source<'k, T, C = std::convert::Infallible> {
     Def(Def<'k, T>),
     Bits(u32),
+    /// The F32 word is part of the executable instruction. Its exact source
+    /// is checked during operand validation, not inferred from the word.
+    Rounded {
+        value: C,
+        bits: u32,
+    },
 }
 
-impl<'k, T> From<Def<'k, T>> for Source<'k, T> {
+impl<'k, T, C> From<Def<'k, T>> for Source<'k, T, C> {
     fn from(value: Def<'k, T>) -> Self {
         Self::Def(value)
     }
 }
 
-impl<T> From<u32> for Source<'_, T> {
+impl<T, C> From<u32> for Source<'_, T, C> {
     fn from(bits: u32) -> Self {
         Self::Bits(bits)
     }
@@ -643,9 +650,10 @@ impl<'k> Kernel<'k> {
             },
         })
     }
-    fn single(&self, src: Source<'k, RegF32>) -> Result<F32Operand> {
+    fn single(&self, src: Source<'k, RegF32, Constant>) -> Result<F32Operand> {
         Ok(match src {
             Source::Bits(bits) => F32Operand::Bits { bits },
+            Source::Rounded { value, bits } => F32Operand::Rounded { value, bits },
             Source::Def(val) => F32Operand::Reg {
                 reg: RegF32 {
                     id: self.f.current(val)?,
@@ -1081,7 +1089,7 @@ impl<'k> Kernel<'k> {
     pub fn mov_f32(
         &mut self,
         dst: Reg<'k, RegF32>,
-        src: impl Into<Source<'k, RegF32>>,
+        src: impl Into<Source<'k, RegF32, Constant>>,
     ) -> Result<Def<'k, RegF32>> {
         let src_f32 = self.single(src.into())?;
         self.f.define(
@@ -1098,7 +1106,7 @@ impl<'k> Kernel<'k> {
     pub fn selp_f32(
         &mut self,
         dst: Reg<'k, RegF32>,
-        when_true: impl Into<Source<'k, RegF32>>,
+        when_true: impl Into<Source<'k, RegF32, Constant>>,
         when_false: Def<'k, RegF32>,
         condition: Def<'k, Pred>,
     ) -> Result<Def<'k, RegF32>> {
@@ -1519,7 +1527,7 @@ impl<'k> Kernel<'k> {
         &mut self,
         dst: Reg<'k, RegF32>,
         a: Def<'k, RegF32>,
-        b: impl Into<Source<'k, RegF32>>,
+        b: impl Into<Source<'k, RegF32, Constant>>,
     ) -> Result<Def<'k, RegF32>> {
         let lhs_f = RegF32 {
             id: self.f.current(a)?,
@@ -1561,7 +1569,7 @@ impl<'k> Kernel<'k> {
         &mut self,
         dst: Reg<'k, RegF32>,
         a: Def<'k, RegF32>,
-        b: impl Into<Source<'k, RegF32>>,
+        b: impl Into<Source<'k, RegF32, Constant>>,
     ) -> Result<Def<'k, RegF32>> {
         let lhs_f = RegF32 {
             id: self.f.current(a)?,

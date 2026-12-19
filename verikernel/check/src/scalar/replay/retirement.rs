@@ -255,7 +255,7 @@ fn float(src: F32Operand) -> (k: u64)
 {
     match src {
         F32Operand::Reg { reg } => f(reg),
-        F32Operand::Bits { .. } => 0,
+        F32Operand::Bits { .. } | F32Operand::Rounded { .. } => 0,
     }
 }
 

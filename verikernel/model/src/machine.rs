@@ -13,6 +13,7 @@ use crate::hardware::*;
 use crate::ir::*;
 use crate::launch::*;
 use std::sync::Arc;
+use verimath_model::{analysis::Cut, rounding::interval::completed};
 use vstd::prelude::*;
 
 verus! {
@@ -50,10 +51,45 @@ pub open spec fn spec_u32_op_regs_ok(op: U32Operand, p: &KernelProgram) -> bool 
     }
 }
 
+impl Constant {
+    pub open spec fn exact(self) -> Cut {
+        match self {
+            Constant::InvSqrt { n } => Cut::point(n as real).sqrt().reciprocal(),
+            Constant::InvLog { n } => Cut::point(n as real).log().reciprocal(),
+        }
+    }
+
+    /// A word is not evidence for its source. Even on an untaken path, check
+    /// the domain and the actual nearest-even encoding of that exact value.
+    pub open spec fn rounds_to(self, bits: u32) -> bool {
+        let x = self.exact();
+        &&& match self {
+            Constant::InvSqrt { n } => n > 0,
+            Constant::InvLog { n } => n > 1,
+        }
+        &&& x.wf() && x.above(0real)
+        &&& completed::nearest_defined(x) && completed::castable(x)
+        &&& completed::nearest(x) == bits as int
+    }
+}
+
+pub open spec fn constant_valid(inst: KernelInst) -> bool {
+    match inst {
+        KernelInst::MovF32 { src_f32: op, .. }
+        | KernelInst::SelpF32 { a_f32: op, .. }
+        | KernelInst::MulRnF32 { rhs_f32: op, .. }
+        | KernelInst::AddRnF32 { rhs_f32: op, .. } => match op {
+            F32Operand::Rounded { value, bits } => value.rounds_to(bits),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
 pub open spec fn spec_f32_op_regs_ok(op: F32Operand, p: &KernelProgram) -> bool {
     match op {
         F32Operand::Reg { reg } => reg.id < p.reg_f_count,
-        F32Operand::Bits { .. } => true,
+        F32Operand::Bits { .. } | F32Operand::Rounded { .. } => true,
     }
 }
 
@@ -91,7 +127,8 @@ pub open spec fn spec_inst_regs_and_arch_ok(
     p: &KernelProgram,
     hw: HwNumericProfile,
 ) -> bool {
-    match inst {
+    &&& constant_valid(inst)
+    &&& match inst {
         KernelInst::LoadParamU32 { dst_r, .. }
         | KernelInst::ReadSpecial { dst_r, .. }
         | KernelInst::SmemBase { dst_r, .. } => dst_r.id < p.reg_r_count,
