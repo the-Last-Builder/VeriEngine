@@ -20,6 +20,7 @@ use vstd::prelude::*;
 pub mod banks;
 mod controls;
 pub mod frame;
+pub mod proxy;
 
 verus! {
 
