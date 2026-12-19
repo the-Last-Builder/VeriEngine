@@ -48,7 +48,11 @@ impl Definition {
     }
 }
 
-proof fn range(e: weighted::Environment, row: indexed::Row, d: int)
+pub(in crate::hardware::scalar::residual::accumulation::pairing) proof fn range(
+    e: weighted::Environment,
+    row: indexed::Row,
+    d: int,
+)
     requires
         input_valid(&e.op, &e.input),
         declared(e, row),
