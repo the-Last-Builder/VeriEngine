@@ -4,6 +4,8 @@
 use super::super::super::barrier::warpgroup;
 use super::*;
 
+pub mod views;
+
 verus! {
 
 pub ghost struct Trace {
