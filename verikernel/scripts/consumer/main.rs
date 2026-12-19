@@ -137,15 +137,16 @@ fn decisions() {
                 assert_eq!(guided.emit(), plain.emit());
                 assert_eq!(work.reused, 2);
                 let text = std::str::from_utf8(guided.emit()).unwrap();
-                match schedule {
-                    Shift::Fused => assert!(text.contains("fma.rn.f32")),
-                    Shift::Add => assert!(text.contains("add.rn.f32")),
-                    Shift::Subtract => assert!(text.contains("sub.rn.f32")),
-                    Shift::Split => {
-                        let (_, sum) = text.split_once("mul.rn.f32").unwrap();
-                        assert!(sum.contains("add.rn.f32") && !text.contains("fma.rn.f32"));
-                    }
-                }
+                let expected: &[&str] = match schedule {
+                    Shift::Fused => &["fma.rn.f32"],
+                    Shift::Add => &["add.rn.f32"],
+                    Shift::Subtract => &["sub.rn.f32"],
+                    Shift::Split => &["mul.rn.f32", "add.rn.f32"],
+                };
+                let ops = text
+                    .split_ascii_whitespace()
+                    .filter(|word| word.ends_with(".rn.f32"));
+                assert!(ops.eq(expected.iter().copied()));
                 let bad = candidate(true, 0, budget(-24));
                 let (s, p, l) = bad.frames();
                 assert_eq!(s, a.frames().0);
