@@ -192,6 +192,60 @@ proof fn continuity(
     }
 }
 
+/// Project the credit for `pay` from the actual producer rounds, before
+/// extending the joined warp's history with any completion fragments.
+proof fn issued_credit(
+    g: Projection,
+    pre: Fetch,
+    d: Arm,
+    q: Request,
+    first: Round,
+    next: Round,
+    start: Cut,
+)
+    requires
+        issued(g, pre, d, q, first, next, start),
+    ensures
+        ({
+            let a = load(pre, d);
+            let h = seq![a.step(), step(a)];
+            let x = next.ledger;
+            &&& a.request(g) == Some(q) && start.history == h && reached(g, h) == Some(x)
+            &&& x.phase == (phase::Phase { pending: 0, debt: q.bytes(), ..g.initial })
+            &&& x.loads.len() == 1 && x.loads[0].due == set_int_range(0, q.bytes())
+            &&& credit::outstanding(x.loads) == q.bytes()
+        }),
+{
+    hide(dispatch::apply);
+    hide(producer::produce);
+    hide(spec_with_pc);
+    hide(load);
+    hide(Fetch::request);
+    hide(Fetch::step);
+    hide(step);
+    hide(Request::bytes);
+    hide(set_int_range);
+    hide(credit::outstanding);
+    hide(complete);
+    hide(reached);
+}
+
+proof fn waiting_funded(g: Projection, start: Cut)
+    requires
+        start.ready(g),
+    ensures
+        funded(g, start.history),
+{
+    hide(funded);
+    hide(reached);
+    hide(Cut::visit);
+    hide(reuse::Visit::waiting);
+    hide(dispatch::coherent);
+    hide(barrier::eligible);
+    hide(warp::warp_ready);
+    hide(rounds::full);
+}
+
 proof fn service_cut(g: Projection, pre: Fetch, d: Arm, q: Request, n: int) -> (out: (
     Round,
     Round,
@@ -223,21 +277,23 @@ proof fn service_cut(g: Projection, pre: Fetch, d: Arm, q: Request, n: int) -> (
 {
     hide(guard);
     hide(operands);
-    hide(dispatch::apply);
-    hide(producer::produce);
+    hide(issued);
+    hide(Cut::ready);
+    hide(Cut::test);
+    hide(load);
     hide(Fetch::request);
-    hide(Arm::next);
+    hide(Fetch::step);
+    hide(step);
+    hide(fragment);
+    hide(Request::bytes);
+    hide(set_int_range);
     hide(credit::outstanding);
     hide(complete);
     hide(reached);
     hide(funded);
-    hide(phase::poll);
-    hide(reuse::Visit::waiting);
-    hide(dispatch::coherent);
-    hide(barrier::eligible);
-    hide(warp::warp_ready);
-    hide(rounds::full);
     let (first, next, start) = lemma_waiting(g, pre, d, q);
+    issued_credit(g, pre, d, q, first, next, start);
+    waiting_funded(g, start);
     let a = load(pre, d);
     pay(g, a, q, n, next.ledger);
     let h = split(g, a, q, n);
