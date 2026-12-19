@@ -18,6 +18,8 @@ use verimath_model::opspec::value::*;
 use verimath_model::opspec::*;
 use vstd::prelude::*;
 
+pub mod coordinate;
+
 verus! {
 
 /// A failed comparison locates an obligation, not a counterexample input.
