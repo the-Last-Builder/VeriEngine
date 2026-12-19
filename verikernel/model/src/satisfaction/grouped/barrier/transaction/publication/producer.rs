@@ -369,6 +369,7 @@ pub proof fn lemma_first(
     hide(preserves);
     hide(placement::admissible);
     hide(resolve_target);
+    reveal(available);
     let l = &d.launch;
     let p = d.placement;
     let b = w.cta;

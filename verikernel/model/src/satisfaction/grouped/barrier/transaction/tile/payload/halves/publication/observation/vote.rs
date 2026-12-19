@@ -85,6 +85,7 @@ proof fn lemma_fresh(g: Projection, a: Fetch, q: Request)
     hide(shared_log::separated);
     hide(run::steps);
     hide(barrier::fixed);
+    reveal(init_log::available);
     operation::lemma_issue(g, a, q);
     let p = a.publication;
     let z = run::empty(p.after);

@@ -89,7 +89,6 @@ proof fn pay(g: Projection, a: Fetch, q: Request, n: int, x: Ledger)
         }),
 {
     hide(Fetch::request);
-    hide(publication::available);
     hide(tile::request);
     hide(Request::supported);
     hide(history::paid);
@@ -175,6 +174,7 @@ proof fn continuity(
     hide(publication::preserves);
     hide(barrier::fixed);
     hide(shared_log::clear);
+    reveal(publication::available);
     let a = load(pre, d);
     let z = a.live;
     let y = w.live;

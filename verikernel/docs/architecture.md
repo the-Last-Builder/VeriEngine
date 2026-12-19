@@ -190,6 +190,8 @@ The [warp control](../model/src/satisfaction/grouped/barrier/transaction/operati
 
 The [elected branch](../model/src/satisfaction/grouped/barrier/transaction/operation/arrival/elected.rs) starts at a guard after proxy publication. Non-issuers park at the join while the elected lane loads a box and registers its byte count. The lanes reconverge at the wait with **all** bytes still due. Every positive poll is then premature.
 
+For BF16, [split byte service](../model/src/satisfaction/grouped/barrier/transaction/operation/arrival/elected/service.rs) connects that issue to the next successful wait. For any interior split, it accounts for the first fragment and the exact remainder, preserves the original issue key and derives a unanimous positive observation. This path requires a valid prior log, readable input binding and a protected byte history. It does not prove that service is scheduled.
+
 At a fully paid cut, a [unanimous observation](../model/src/satisfaction/grouped/barrier/transaction/tile/payload/halves/publication/observation.rs) determines the release state and the record inserted under the original issue key. Given input binding, continuous history, an undisturbed byte interval and an actual dispatch suffix, the [shared reader](../model/src/satisfaction/grouped/barrier/transaction/tile/payload/halves/publication/observation/handoff.rs) identifies the latest write in the next CTA epoch. A copied pair yields its original bits and decoded value; a zero fill has no global source. Neither equal bits nor a successful wait replaces the release.
 
 ## Conditional grid results
