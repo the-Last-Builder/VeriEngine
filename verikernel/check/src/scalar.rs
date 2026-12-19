@@ -2248,6 +2248,14 @@ mod tests {
             Err(LowerError::UnsupportedOpcode { site_id: 101 })
         );
         assert_eq!(
+            check(Ex2ApproxF32 {
+                dst_f: F,
+                src_f: F,
+                ftz: false
+            }),
+            Err(LowerError::UnsupportedOpcode { site_id: 101 })
+        );
+        assert_eq!(
             check(LoadParamU32 {
                 dst_r: R,
                 param_id: 1
