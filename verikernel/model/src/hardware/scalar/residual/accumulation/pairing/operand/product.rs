@@ -8,6 +8,7 @@ use live::trace;
 use verimath_model::opspec::expr::inner_product::indexed;
 
 mod controls;
+pub mod ideal;
 pub mod input;
 pub mod maximum;
 pub mod scale;
