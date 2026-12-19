@@ -2,6 +2,7 @@
 //! cell still denotes the original input, even after stores to other cells.
 use super::coverage::*;
 use super::float::*;
+use crate::model_proofs::effects::store::*;
 use verikernel_model::effects::element::*;
 use verikernel_model::effects::store::*;
 use verikernel_model::effects::*;
@@ -156,7 +157,15 @@ pub proof fn lemma_empty(
     ) by {
         let p = seq![c.index as int];
         lemma_vector_index(s, inp, c.buffer as int, c.index as int);
-        ownership::lemma_cell_bounds(s, inp, params, ctx, initial, c.buffer, p);
+        crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+            s,
+            inp,
+            params,
+            ctx,
+            initial,
+            c.buffer,
+            p,
+        );
         let d = buffer_dtype_at(s, c.buffer as int);
         let a = at(s, ctx, c.buffer, p);
         let bits = old_bits(inp, c.buffer as int, p);

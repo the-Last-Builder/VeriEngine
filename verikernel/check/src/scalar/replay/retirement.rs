@@ -1,5 +1,6 @@
 //! Feed one accepted instruction per dynamic warpgroup event. Keep tickets
 //! with their issuing stream; a ticket denotes a batch, not an issue identity.
+use crate::model_proofs::warp_retirement::retirement::*;
 use verikernel_format::emit::wgmma_bf16_shape;
 use verikernel_model::ir::*;
 use verikernel_model::warp::retirement::*;

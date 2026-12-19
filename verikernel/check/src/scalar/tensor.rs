@@ -2,6 +2,7 @@
 //! contraction order; this transfer does not select lanes or unpack fragments.
 use super::float::packed::*;
 use super::float::*;
+use crate::model_proofs::hardware_tensor::feasibility::*;
 use verikernel_model::hardware::tensor::{feasibility::*, *};
 use verikernel_model::launch::TargetArch;
 use verimath_check::numerics::affine::{self, Affine, Cell};

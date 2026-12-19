@@ -1,6 +1,7 @@
 //! One fetch stream for a full physical warp. Each round advances all lanes
 //! from one reached snapshot or stops without claiming a joint execution.
 use super::*;
+use crate::model_proofs::warp::shuffle::*;
 use verikernel_model::launch::placement::*;
 use verikernel_model::satisfaction::grid::joint;
 use verikernel_model::warp::{
@@ -187,11 +188,11 @@ proof fn lemma_begin(k: &Prepared, g: int, lanes: Seq<State>)
         0,
         0,
     ) by {
-        joint::lemma_members(l, base, choices, g);
+        crate::model_proofs::satisfaction_grid::joint::lemma_members(l, base, choices, g);
         let contexts = joint::members(grid_contexts(l, base, choices), g);
         let init = spec_initial_state_for_program(&k.program, mem);
         let w = rounds::start(init);
-        rounds::lemma_zero(k.module.lines@, contexts, init);
+        crate::model_proofs::warp_rounds::rounds::lemma_zero(k.module.lines@, contexts, init);
         assert forall|i: int| #![trigger lanes[i]] 0 <= i < 32 implies {
             &&& w.threads[i].pc == 0
             &&& lanes[i].represents(s, &inp, contexts[i], w.threads[i], w.ideals[i], w.traces[i])
@@ -481,7 +482,13 @@ proof fn lemma_advance_group(
         let post = match lines[pc as int] {
             FlatPtxLine::Inst { inst } if inst is ShflSyncBflyF32 => {
                 lemma_grid_initial_state(s, &k.program, l, &inp, base, mem);
-                rounds::memory::lemma_prefix_memory(lines, contexts, init, n, pre);
+                crate::model_proofs::warp_rounds::memory::lemma_prefix_memory(
+                    lines,
+                    contexts,
+                    init,
+                    n,
+                    pre,
+                );
                 lemma_collective(k, g, a, b, pc, dest, inst, &inp, contexts, pre, false)
             },
             _ => {
@@ -506,7 +513,7 @@ proof fn lemma_advance_group(
                 lemma_ordinary(k, g, a, b, pc, dest, n, &inp, contexts, mem, pre, None)
             },
         };
-        rounds::lemma_next(lines, contexts, init, n, pre, post);
+        crate::model_proofs::warp_rounds::rounds::lemma_next(lines, contexts, init, n, pre, post);
     }
 }
 
@@ -794,7 +801,12 @@ pub(super) fn initialize(k: &Prepared, g: u64) -> (out: Result<
         return Err(Stop::Control { pc: 0 });
     }
     proof {
-        joint::lemma_members(l, arbitrary(), |_: nat, _: nat| 0int, g as int);
+        crate::model_proofs::satisfaction_grid::joint::lemma_members(
+            l,
+            arbitrary(),
+            |_: nat, _: nat| 0int,
+            g as int,
+        );
     }
     let mut coords = [unit_coords();32];
     let mut lanes = Vec::<State>::with_capacity(32);

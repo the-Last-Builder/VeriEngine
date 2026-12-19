@@ -2,6 +2,10 @@
 //! The proof starts with uninitialized register banks and the caller's actual byte map.
 use crate::access::{self, AccessQuery, AccessSite};
 use crate::bind_ptx;
+use crate::model_proofs::address::*;
+use crate::model_proofs::effects::core::*;
+use crate::model_proofs::operational::core::*;
+use crate::model_proofs::satisfaction::core::*;
 use verikernel_format::emit::*;
 use verikernel_model::address::*;
 use verikernel_model::effects::*;

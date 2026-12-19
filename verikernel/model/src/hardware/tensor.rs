@@ -15,8 +15,6 @@ use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
 use vstd::arithmetic::power2::*;
 
-pub mod feasibility;
-
 verus! {
 
 /// Exact dyadic form of the independent finite BF16/F32 storage decoding.
@@ -45,98 +43,6 @@ pub open spec fn mma_dy(t: Storage, bits: int) -> CoreDy {
             exp
         }) - 127 - t.fraction_bits()) as i64,
     }
-}
-
-pub proof fn lemma_mma_decode(t: Storage, bits: int)
-    requires
-        t == Storage::Bf16 || t == Storage::F32,
-        t.finite(bits),
-    ensures
-        real_dy(mma_dy(t, bits)) == t.decode(bits),
-{
-    reveal(vstd::arithmetic::power::pow);
-    if t == Storage::Bf16 {
-        assert(Storage::Bf16.sign_bit() == 32768 && pow2(7) == 128) by (compute_only);
-    } else {
-        assert(Storage::F32.sign_bit() == 2147483648 && pow2(23) == 8388608) by (compute_only);
-    }
-    let d = mma_dy(t, bits);
-    lemma_dy_scale(d);
-    assert(real_dy(d) == d.m as real * two(d.e as int));
-    let f = t.fraction_bits();
-    let unit = pow2(f) as int;
-    let mag = bits % t.sign_bit();
-    let exp = mag / unit;
-    let e = (if exp == 0 {
-        1int
-    } else {
-        exp
-    }) - 127;
-    lemma_two_shift(e - f, f);
-    let fraction = mag % unit;
-    // The eight exponent bits have field 255 reserved for nonfinite
-    // values. Establish field bounds independently of real arithmetic.
-    let sign = t.sign_bit();
-    assert(0 < unit <= 8388608 && sign == 256 * unit && mag < 255 * unit);
-    vstd::arithmetic::div_mod::lemma_mod_bound(bits, sign);
-    vstd::arithmetic::div_mod::lemma_mod_bound(mag, unit);
-    assert(0 <= exp <= 254) by (nonlinear_arith)
-        requires
-            exp == mag / unit,
-            0 < unit,
-            0 <= mag < 255 * unit,
-    ;
-    let m = fraction + if exp == 0 {
-        0int
-    } else {
-        unit
-    };
-    // Check that the bounded fields retain the mathematical integers.
-    // For these finite formats |m| < 2^24, and e before shifting ranges
-    // from -126 to 127. Subtracting at most 23 fits easily in i64.
-    assert(d.e == e - f && d.m == if bits >= t.sign_bit() {
-        -m
-    } else {
-        m
-    });
-    assert(sign / (2 * unit) == 128) by (nonlinear_arith)
-        requires
-            unit > 0,
-            sign == 256 * unit,
-    ;
-    let s = if exp == 0 {
-        fraction as real / unit as real
-    } else {
-        1real + fraction as real / unit as real
-    };
-    let low = two(e - f);
-    let high = two(e);
-    assert(m as real * low == s * high) by (nonlinear_arith)
-        requires
-            unit > 0,
-            high == unit as real * low,
-            m == fraction + if exp == 0 {
-                0int
-            } else {
-                unit
-            },
-            s == if exp == 0 {
-                fraction as real / unit as real
-            } else {
-                1real + fraction as real / unit as real
-            },
-    ;
-    if bits >= t.sign_bit() {
-        assert(d.m as real * low == -(m as real * low)) by (nonlinear_arith)
-            requires
-                d.m == -m,
-        ;
-    }
-    assert(t.decode(bits) == if bits >= t.sign_bit() {
-        -(s * two(e))
-    } else {
-        s * two(e)
-    });
 }
 
 /// A row of A and a column of B in ascending contraction order, plus the old F32 C word.
@@ -182,46 +88,6 @@ pub open spec fn bf16_range(v: Seq<u16>, n: nat) -> Option<CoreValueRange>
             }
         }
     }
-}
-
-#[verifier::nonlinear]
-proof fn dy_order(a: CoreDy, b: CoreDy)
-    ensures
-        rat_lt(dy_to_rat(a), dy_to_rat(b)) == (real_dy(a) < real_dy(b)),
-{
-    reveal(rat_lt);
-    verimath_model::lemma_dy_to_rat_def(a);
-    verimath_model::lemma_dy_to_rat_def(b);
-}
-
-/// Every participating bit pattern is finite and lies in the interval used for alignment.
-pub proof fn lemma_bf16_range(v: Seq<u16>, n: nat, i: int)
-    requires
-        0 <= i < n <= v.len(),
-        bf16_range(v, n) is Some,
-    ensures
-        Storage::Bf16.finite(v[i] as int),
-        ({
-            let r = bf16_range(v, n)->Some_0;
-            let x = Storage::Bf16.decode(v[i] as int);
-            real_dy(r.lo) <= x <= real_dy(r.hi)
-        }),
-    decreases n,
-{
-    let d = mma_dy(Storage::Bf16, v[n - 1] as int);
-    // Success for n > 1 requires success for the shorter prefix. Its bounds
-    // only widen. Recurse for an old index; for the new last index, the two
-    // endpoint comparisons already place d inside. dy_order translates those
-    // rational comparisons to the real order used by the postcondition.
-    if n > 1 {
-        let r = bf16_range(v, (n - 1) as nat)->Some_0;
-        dy_order(d, r.lo);
-        dy_order(r.hi, d);
-        if i < n - 1 {
-            lemma_bf16_range(v, (n - 1) as nat, i);
-        }
-    }
-    lemma_mma_decode(Storage::Bf16, v[i] as int);
 }
 
 impl Bf16Dot {
@@ -291,16 +157,60 @@ impl Bf16Dot {
     }
 }
 
-// Both zero words give the same dyadic. Unlike `rn_cell`, the dot
-// enclosure cannot distinguish their signs. Equivalence does not require
-// that either zero is actually allowed for this dot.
-proof fn lemma_signed_zero(dot: Bf16Dot, arch: TargetArch)
-    ensures
-        dot.permits(arch, 0) == dot.permits(arch, 0x80000000),
-{
-    reveal(vstd::arithmetic::power::pow);
-    assert(Storage::F32.finite(0) && Storage::F32.finite(0x80000000)) by (compute_only);
-    assert(mma_dy(Storage::F32, 0) == mma_dy(Storage::F32, 0x80000000)) by (compute);
+} // verus!
+/// Nonemptiness of one BF16 MMA cell and the error guarantee for every permitted word.
+/// Nearest-even supplies an existence witness, not a restriction on the device result.
+pub mod feasibility {
+    use super::*;
+    use verimath_model::rounding::*;
+
+    verus! {
+
+impl Bf16Dot {
+    /// Independent real reference on the decoded operands. `Number::times` multiplies
+    /// magnitudes, and `plus` adds them without cancellation, including the old C.
+    pub open spec fn decoded(self, n: nat) -> Number
+        recommends
+            n <= self.a.len(),
+            n <= self.b.len(),
+    {
+        exact(Storage::F32.decode(self.c as int)).plus(
+            sum(
+                n,
+                |k: int|
+                    exact(Storage::Bf16.decode(self.a[k] as int)).times(
+                        exact(Storage::Bf16.decode(self.b[k] as int)),
+                    ),
+            ),
+        )
+    }
+
+    /// The radius used in both the headroom check and the output comparison.
+    pub open spec fn radius(self, arch: TargetArch) -> SpecRat
+        recommends
+            self.a.len() == 16 && self.b.len() == 16,
+            bf16_range(self.a, 16) is Some,
+            bf16_range(self.b, 16) is Some,
+    {
+        let p = spec_hw_profile(arch);
+        let a = bf16_range(self.a, 16)->Some_0;
+        let b = bf16_range(self.b, 16)->Some_0;
+        rat_add(
+            rat_mul(dy_to_rat(p.mma_bf16_step_rel), self.sums(16).1),
+            rat_add(dy_to_rat(p.mma_bf16_step_abs), spec_bf16_subnormal_anchor_bound(p, a, b)),
+        )
+    }
+
+    /// Exactly the input-side guards of `permits`. Neither a candidate output
+    /// nor a rounding-mode or accumulation-order assumption is needed.
+    pub open spec fn has_headroom(self, arch: TargetArch) -> bool {
+        &&& self.a.len() == 16 && self.b.len() == 16
+        &&& Storage::F32.finite(self.c as int)
+        &&& bf16_range(self.a, 16) is Some
+        &&& bf16_range(self.b, 16) is Some
+        &&& spec_hw_f32_finite(spec_hw_profile(arch), rat_add(self.sums(16).1, self.radius(arch)))
+    }
 }
 
 } // verus!
+}

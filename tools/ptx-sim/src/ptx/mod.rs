@@ -66,17 +66,17 @@ mod tests {
 
     #[test]
     fn parse_ptx_runs_generated_hopper_and_blackwell_stores() {
-        use verikernel_dsl::KernelBuilder;
+        use verikernel::{Launch, TargetArch, build_unverified};
 
-        for mut kb in [
-            KernelBuilder::new_sm90a("store"),
-            KernelBuilder::new("store"),
-        ] {
-            let out = kb.param_ptr("out");
-            let value = kb.const_f32(-1.0);
-            kb.st_global_f32(out, value);
-            let (ptx, _) = kb.finish();
-            let module = parse_ptx(&ptx).expect("generated PTX");
+        for target in [TargetArch::Sm90a, TargetArch::Sm120a] {
+            let preview = build_unverified(Launch::scalar("store", target), |k| {
+                let (out_r, val_r) = (k.rd()?, k.f32()?);
+                let out = k.param_u64(out_r, "out")?;
+                let value = k.mov_f32(val_r, (-1.0f32).to_bits())?;
+                k.st_global_f32(out, value)
+            })
+            .expect("build store kernel");
+            let module = parse_ptx(preview.ptx_text()).expect("generated PTX");
             let mut cfg = SimConfig {
                 block: [1, 1, 1],
                 ..Default::default()

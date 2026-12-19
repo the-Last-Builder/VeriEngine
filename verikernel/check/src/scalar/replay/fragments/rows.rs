@@ -1,5 +1,6 @@
 //! Check one relative row per provider lane before resolving the warp against
 //! a placement. The provider order is physical lane order, not address order.
+use crate::model_proofs::launch_placement::placement::*;
 use crate::scalar::address::{self, shared, AddrBank};
 use verikernel_model::ir::Reg32;
 use verikernel_model::launch::{placement::*, CoreLaunch};
@@ -149,7 +150,7 @@ pub proof fn lemma_layout(
     } by {
         assert(projected(l, p, pre.threads[i], addr, rows[i]));
     }
-    matrix::lemma_resolves(l, p, pre, addr, id, r);
+    crate::model_proofs::launch_placement::matrix::lemma_resolves(l, p, pre, addr, id, r);
     if store {
         assert forall|i: int, j: int|
             #![trigger actual[i], actual[j]]

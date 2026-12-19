@@ -1,7 +1,8 @@
 //! Canonical PTX IR, execution semantics, structural lowering and PTX 8.7 byte syntax.
 //!
-//! Start with the claim under review. A `spec fn` defines what must hold; a
-//! `proof fn` establishes its `ensures` only under its `requires`. Neither runs PTX.
+//! Purely declarative specifications (`spec fn` and data types only; zero proofs).
+//! Encoding/lowering lemmas live in `verikernel_format::encoding_lemmas`; semantics,
+//! hardware, and satisfaction proofs live in `verikernel_check::spec_laws`. Neither runs PTX.
 //!
 //! For byte correspondence, follow `ir::KernelProgram` and the separate `CoreLaunch`
 //! through `machine::spec_lower_body` and `machine::spec_ast_refines_program`.

@@ -4,9 +4,12 @@ mod copy;
 mod fma;
 mod shared;
 
+use crate::model_proofs::effects::core::*;
+use crate::model_proofs::global_effects::core::*;
+use crate::model_proofs::operational::core::*;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
-use verikernel_model::global_effects::{isolated_traces, lemma_singleton_completion};
+use verikernel_model::global_effects::isolated_traces;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreParamDecl, CoreParamKind};
 use verikernel_model::operational::*;
@@ -81,7 +84,14 @@ proof fn lemma_unit_words(
     lemma_singleton_completion(s, inp, lines, ctx, init, n, Storage::F32);
     let traces = isolated_traces(lines, seq![ctx], init, seq![n]);
     let after = spec_trace_state_after(lines, ctx, init, n).mem;
-    cells::words::lemma_observation(s, inp, ctx, after, traces, Storage::F32);
+    crate::model_proofs::effects_ownership::words::lemma_observation(
+        s,
+        inp,
+        ctx,
+        after,
+        traces,
+        Storage::F32,
+    );
 }
 
 proof fn lemma_singleton_accesses(

@@ -9,6 +9,10 @@ use super::{
     image, outputs,
     replay::{self, Run},
 };
+use crate::model_proofs::geometry::core::*;
+use crate::model_proofs::global_effects::core::*;
+use crate::model_proofs::ideal::grid::*;
+use crate::model_proofs::satisfaction_grid::grid::*;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;

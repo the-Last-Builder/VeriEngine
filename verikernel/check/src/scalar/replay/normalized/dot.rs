@@ -3,6 +3,8 @@
 use super::geometry::*;
 use super::spec::*;
 use super::steps::*;
+use crate::model_proofs::hardware::scalar::*;
+use crate::model_proofs::hardware_inner_product::inner_product::*;
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::element;
 use verikernel_model::effects::element::ownership as cells;
@@ -13,7 +15,7 @@ use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CmpOp, CoreLaunch, TargetArch};
 use verikernel_model::machine::*;
-use verikernel_model::operational::{prefix::*, scalar::*, *};
+use verikernel_model::operational::{scalar::*, *};
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::domain::*;
 use verimath_model::analysis::{addition, ring, *};
@@ -618,10 +620,23 @@ pub(super) proof fn lemma_canonical_score(
     assert(w.history(l.target_arch, 0, 128, h0));
     let h = dot_history(inp, ms, l.target_arch, r, j);
     assert(w.history(l.target_arch, 0, 128, h));
-    let y0 = scale::lemma_scale(l.target_arch, w, xs, 0, h);
+    let y0 = crate::model_proofs::hardware_inner_product::scale::lemma_scale(
+        l.target_arch,
+        w,
+        xs,
+        0,
+        h,
+    );
     let y = canonical_score(inp, ms, l.target_arch, r, j);
     assert(y == y0);
-    hw_ip::lemma_prefix(l.target_arch, w, xs, 0, 128, h);
+    crate::model_proofs::hardware_inner_product::inner_product::lemma_prefix(
+        l.target_arch,
+        w,
+        xs,
+        0,
+        128,
+        h,
+    );
 }
 
 /// Isolated cell & address facts for one inner dot iteration `(j, d)`.
@@ -699,10 +714,42 @@ proof fn lemma_inner_dot_cell_facts(
     lemma_vector_index(s, inp, ms.k_buf as int, r.key(j) * 128);
     lemma_vector_range(s, inp, ms.q_buf as int, qi);
     lemma_vector_range(s, inp, ms.k_buf as int, ki);
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.q_buf, seq![qi]);
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.k_buf, seq![ki]);
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.q_buf, seq![r.query() * 128]);
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.k_buf, seq![r.key(j) * 128]);
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.q_buf,
+        seq![qi],
+    );
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.k_buf,
+        seq![ki],
+    );
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.q_buf,
+        seq![r.query() * 128],
+    );
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.k_buf,
+        seq![r.key(j) * 128],
+    );
     assert(verikernel_model::effects::f32_cell(s, inp, ms.q_buf, seq![qi]));
     assert(verikernel_model::effects::f32_cell(s, inp, ms.k_buf, seq![ki]));
     assert(verimath_model::opspec::expr::readable_buffer(s, ms.q_buf as int));
@@ -1069,7 +1116,14 @@ proof fn lemma_inner_dot_fma_latch(
     assert(w.history(l.target_arch, 0, d, h_pre)) by {
         lemma_history_take(w, l.target_arch, 0, 128, h, d);
     }
-    hw_ip::lemma_prefix(l.target_arch, w, xs, 0, d, h_pre);
+    crate::model_proofs::hardware_inner_product::inner_product::lemma_prefix(
+        l.target_arch,
+        w,
+        xs,
+        0,
+        d,
+        h_pre,
+    );
     let next_w = lemma_next(l.target_arch, w, xs, 0, d, h[d]);
     assert(h[d + 1] == next_w) by {
         lemma_history_step(w, l.target_arch, 0, 128, h, d);
@@ -1088,7 +1142,7 @@ proof fn lemma_inner_dot_fma_latch(
                 xa,
                 xb,
             ));
-            broadcast use ScalarResult::lemma_from_codes;
+            broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
 
         }
     }
@@ -1621,7 +1675,15 @@ pub(super) proof fn lemma_dot_block(
         lemma_domains(r, j, 0);
         lemma_vector_shape(s, inp, ms.k_buf as int);
         lemma_vector_index(s, inp, ms.k_buf as int, r.key(j) * 128);
-        cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.k_buf, seq![r.key(j) * 128]);
+        crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+            s,
+            inp,
+            l.params@,
+            ctx,
+            mem,
+            ms.k_buf,
+            seq![r.key(j) * 128],
+        );
     }
 
     // 5 setup steps

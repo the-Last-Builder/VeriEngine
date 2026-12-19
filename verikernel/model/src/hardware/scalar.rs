@@ -18,11 +18,7 @@ use verimath_model::opspec::Storage;
 use verimath_model::rounding::*;
 use vstd::arithmetic::power2::*;
 
-pub mod envelope;
-pub mod ex2;
-pub mod inner_product;
-pub mod packed;
-pub mod rounding;
+pub use super::scalar_envelope as envelope;
 
 verus! {
 
@@ -48,14 +44,6 @@ impl ScalarResult {
 
     pub open spec fn allows(self, bits: int) -> bool {
         self matches Self::Finite(codes) && codes.contains(bits)
-    }
-
-    // When enabled by `broadcast use`, the trigger rewrites a membership
-    // question back to the filter, including when that filter accepts nothing.
-    pub broadcast proof fn lemma_from_codes(codes: Set<int>, y: int)
-        ensures
-            #[trigger] Self::from_codes(codes).allows(y) == codes.contains(y),
-    {
     }
 }
 
@@ -213,83 +201,6 @@ pub open spec fn cvt_f32_bf16(arch: TargetArch, a: int) -> ScalarResult {
     }
 }
 
-/// Appending the fraction bits leaves both the exponent and the fractional
-/// value unchanged, including when the exponent field is zero.
-pub proof fn lemma_widen_value(half: int) -> (wide: int)
-    requires
-        Storage::Bf16.finite(half),
-    ensures
-        wide == half * 65536,
-        Storage::F32.finite(wide),
-        (wide >= Storage::F32.sign_bit()) == (half >= Storage::Bf16.sign_bit()),
-        Storage::F32.decode(wide) == Storage::Bf16.decode(half),
-{
-    let wide = half * 65536;
-    reveal(vstd::arithmetic::power::pow);
-    assert({
-        let b = Storage::Bf16;
-        &&& b.sign_bit() == 32768 && pow2(b.bits()) == 65536
-        &&& pow2(b.fraction_bits()) == 128 && pow2(Storage::F32.fraction_bits()) == 8388608
-    }) by (compute);
-    lemma_layout(wide);
-    let m = half % 32768;
-    assert(wide % 0x80000000 == m * 65536);
-    assert((m * 65536) / 8388608 == m / 128);
-    assert((m * 65536) % 8388608 == (m % 128) * 65536);
-    assert(((m % 128) * 65536) as real / 8388608real == (m % 128) as real / 128real);
-    let b = Storage::Bf16;
-    let t = Storage::F32;
-    let u = pow2(b.fraction_bits()) as int;
-    let k = pow2(t.fraction_bits()) as int;
-    let n = wide % t.sign_bit();
-    assert((wide >= t.sign_bit()) == (half >= b.sign_bit()));
-    assert(t.sign_bit() / (2 * k) == b.sign_bit() / (2 * u) == 128);
-    assert(n / k == m / u);
-    assert((n % k) as real / k as real == (m % u) as real / u as real);
-    wide
-}
-
-/// Every target admits exactly this word, including the sign of zero.
-pub proof fn lemma_widen(arch: TargetArch, half: int) -> (wide: int)
-    requires
-        Storage::Bf16.finite(half),
-    ensures
-        cvt_f32_bf16(arch, half).allows(wide),
-        forall|other: int| #[trigger] cvt_f32_bf16(arch, half).allows(other) ==> other == wide,
-        wide == half * 65536,
-        Storage::F32.finite(wide),
-        (wide >= Storage::F32.sign_bit()) == (half >= Storage::Bf16.sign_bit()),
-        Storage::F32.decode(wide) == Storage::Bf16.decode(half),
-{
-    let wide = lemma_widen_value(half);
-    // max(x, x) certifies membership of x itself in the target's finite range.
-    rounding::lemma_max_singleton(arch, wide, wide);
-    wide
-}
-
-proof fn widening_boundaries(arch: TargetArch)
-    ensures
-        cvt_f32_bf16(arch, 0x8000).allows(0x80000000),
-        !cvt_f32_bf16(arch, 0x8000).allows(0),
-        cvt_f32_bf16(arch, 1).allows(0x10000),
-        !cvt_f32_bf16(arch, 1).allows(0),
-        cvt_f32_bf16(arch, 0x7f7f).allows(0x7f7f0000),
-        cvt_f32_bf16(arch, 0x7f80) is Unsupported,
-        cvt_f32_bf16(arch, 0xffff) is Unsupported,
-        cvt_f32_bf16(arch, 0x10000) is Unsupported,
-        cvt_f32_bf16(arch, -1) is Unsupported,
-{
-    reveal(vstd::arithmetic::power::pow);
-    assert({
-        let b = Storage::Bf16;
-        &&& b.finite(0x8000) && b.finite(1) && b.finite(0x7f7f)
-        &&& !b.finite(0x7f80) && !b.finite(0xffff) && !b.finite(0x10000) && !b.finite(-1)
-    }) by (compute);
-    lemma_widen(arch, 0x8000);
-    lemma_widen(arch, 1);
-    lemma_widen(arch, 0x7f7f);
-}
-
 /// `cvt.rn.bf16x2.f32` packs the first source into the high half.
 /// Check the halves independently, not as one F32 number. Unsupported on
 /// either side takes precedence over a known overflow on the other side.
@@ -379,216 +290,263 @@ pub open spec fn ex2_approx_ftz_f32(arch: TargetArch, a: int) -> ScalarResult {
     }
 }
 
-// This direction unpacks the filter for a given allowed y. It does not prove
-// that such a y exists. `rounding::lemma_fma_singleton` supplies that step
-// and uniqueness under the finite-input and castable-sum hypotheses.
-pub proof fn lemma_fma_target_bound(arch: TargetArch, a: int, b: int, c: int, y: int)
-    requires
-        fma_rn_f32(arch, a, b, c).allows(y),
-    ensures
-        spec_hw_profile(arch).target_arch == arch,
-        Storage::F32.finite(y),
-        spec_hw_f32_round_axiom(
-            binary_value(Storage::F32, y),
-            rat_add(
-                rat_mul(binary_value(Storage::F32, a), binary_value(Storage::F32, b)),
-                binary_value(Storage::F32, c),
-            ),
-            spec_hw_profile(arch).f32_fma_rel,
-            spec_hw_profile(arch).f32_subnormal_abs,
-        ),
-{
-    match arch {
-        TargetArch::Sm90 | TargetArch::Sm90a => {},
-        TargetArch::Sm120 | TargetArch::Sm120a => {},
-    }
+} // verus!
+/// Completed interpretation of the target's ex2 error bound. Only the ideal
+/// needs completion: the operand, output, floor and coefficients are rational.
+pub mod ex2 {
+    use super::*;
+    use verimath_model::analysis::{self, addition, exponential, limits, positive, ring, root};
+
+    verus! {
+
+pub open spec fn exp2(x: Cut) -> Cut {
+    x.mul(Cut::point(2real).log()).exp()
 }
 
-/// Halfway above 1 rounds down to even. In contrast, (1+2^-23)(1-2^-23)-1 is -2^-46
-/// with one rounding, but +0 with a separately rounded multiply and subtract.
-proof fn rounding_and_contraction()
-    ensures
-        add_rn_f32(TargetArch::Sm90, 0x3f800000, 0x33800000).allows(0x3f800000),
-        !add_rn_f32(TargetArch::Sm90, 0x3f800000, 0x33800000).allows(0x3f800001),
-        mul_rn_f32(TargetArch::Sm120a, 0x3f800001, 0x3f7ffffe).allows(0x3f800000),
-        !mul_rn_f32(TargetArch::Sm120a, 0x3f800001, 0x3f7ffffe).allows(0x3f7fffff),
-        mul_rn_f32(TargetArch::Sm120a, 0x80000001, 0x3f000000).allows(0x80000000),
-        !mul_rn_f32(TargetArch::Sm120a, 0x80000001, 0x3f000000).allows(0),
-        sub_rn_f32(TargetArch::Sm120a, 0x3f800000, 0x3f800000).allows(0),
-        !sub_rn_f32(TargetArch::Sm120a, 0x3f800000, 0x3f800000).allows(0x80000000),
-        fma_rn_f32(TargetArch::Sm120a, 0x3f800001, 0x3f7ffffe, 0xbf800000).allows(0xa8800000),
-        !fma_rn_f32(TargetArch::Sm120a, 0x3f800001, 0x3f7ffffe, 0xbf800000).allows(0),
-        !fma_rn_f32(TargetArch::Sm120a, 0x3f800001, 0x3f7ffffe, 0xbf800000).allows(0xa8800001),
-{
-    reveal(vstd::arithmetic::power::pow);
-    reveal(dy_int_to_rat);
-    reveal(dy_to_rat);
-    reveal(rat_mul);
-    reveal(rat_add);
-    reveal(rat_sub);
-    reveal(rat_abs);
-    reveal(rat_le);
-    reveal(rat_lt);
-    assert({
-        let t = Storage::F32;
-        // The reveals above let Verus compute the exact rational comparisons
-        // on concrete words. Range membership and lemma_from_codes below then
-        // lift those checks to allows, without enumerating 2^32 candidates.
-        let p = spec_hw_profile(TargetArch::Sm90);
-        let q = spec_hw_profile(TargetArch::Sm120a);
-        let one = binary_value(t, 0x3f800000);
-        let neg = binary_value(t, 0xbf800000);
-        let sum = rat_add(one, binary_value(t, 0x33800000));
-        let prod = rat_mul(binary_value(t, 0x3f800001), binary_value(t, 0x3f7ffffe));
-        // -2^-149 times one half is midway between -0 and the first negative
-        // subnormal. Even selects zero; the negative exact value excludes +0.
-        let tiny = rat_mul(binary_value(t, 0x80000001), binary_value(t, 0x3f000000));
-        let diff = rat_add(one, neg);
-        let fused = rat_add(prod, neg);
-        &&& t.finite(0x3f800000) && t.finite(0x33800000) && t.finite(0xbf800000)
-        &&& t.finite(0x3f800001) && t.finite(0x3f7ffffe) && t.sign_bit() == 0x80000000
-        &&& t.castable(sum.num as real / sum.den as real)
-        &&& rn_cell(t, 0x3f800000, sum, false) && !rn_cell(t, 0x3f800001, sum, false)
-        &&& spec_hw_f32_round_axiom(one, sum, p.f32_add_rel, p.f32_subnormal_abs)
-        &&& t.castable(prod.num as real / prod.den as real) && rn_cell(t, 0x3f800000, prod, false)
-        &&& !rn_cell(t, 0x3f7fffff, prod, false)
-        &&& spec_hw_f32_round_axiom(one, prod, q.f32_mul_rel, q.f32_subnormal_abs)
-        &&& t.finite(0x80000001) && t.finite(0x3f000000) && t.castable(
-            tiny.num as real / tiny.den as real,
-        )
-        &&& rn_cell(t, 0x80000000, tiny, true) && !rn_cell(t, 0, tiny, true)
-        &&& spec_hw_f32_round_axiom(
-            binary_value(t, 0x80000000),
-            tiny,
-            q.f32_mul_rel,
-            q.f32_subnormal_abs,
-        )
-        &&& t.castable(diff.num as real / diff.den as real)
-        &&& rn_cell(t, 0, diff, false) && !rn_cell(t, 0x80000000, diff, false)
-        &&& spec_hw_f32_round_axiom(binary_value(t, 0), diff, q.f32_add_rel, q.f32_subnormal_abs)
-        &&& t.castable(fused.num as real / fused.den as real)
-        &&& rn_cell(t, 0xa8800000, fused, false) && !rn_cell(t, 0, fused, false)
-        &&& !rn_cell(t, 0xa8800001, fused, false)
-        &&& spec_hw_f32_round_axiom(
-            binary_value(t, 0xa8800000),
-            fused,
-            q.f32_fma_rel,
-            q.f32_subnormal_abs,
-        )
-    }) by (compute);
-    vstd::set_lib::lemma_int_range(0, 0x100000000);
-    broadcast use ScalarResult::lemma_from_codes;
-
+pub open spec fn ideal(x: SpecRat) -> Cut {
+    exp2(Cut::point(rat_real(x)))
 }
 
-// 0x3f808000 as F32 is 1 + 2^-8, a BF16 tie rounding to 0x3f80. Packing
-// that result above BF16 -0 gives the same hex digits as the first source
-// but now they encode two components. Swapping those halves must fail.
-proof fn signed_zero_and_conversion()
-    ensures
-        max_f32(TargetArch::Sm90a, 0x80000000, 0).allows(0),
-        !max_f32(TargetArch::Sm90a, 0x80000000, 0).allows(0x80000000),
-        cvt_rn_bf16_f32(TargetArch::Sm90a, 0x3f808000).allows(0x3f80),
-        !cvt_rn_bf16_f32(TargetArch::Sm90a, 0x3f808000).allows(0x3f81),
-        cvt_rn_bf16_f32(TargetArch::Sm90a, 0x80000000).allows(0x8000),
-        !cvt_rn_bf16_f32(TargetArch::Sm90a, 0x80000000).allows(0),
-        cvt_rn_bf16x2_f32(TargetArch::Sm90a, 0x3f808000, 0x80000000).allows(0x3f808000),
-        !cvt_rn_bf16x2_f32(TargetArch::Sm90a, 0x3f808000, 0x80000000).allows(0x80003f80),
-        cvt_f32_bf16(TargetArch::Sm90a, 1).allows(0x10000),
-        cvt_rn_bf16_f32(TargetArch::Sm90a, 0x7f7fffff) is Exceptional,
-        cvt_rn_bf16_f32(TargetArch::Sm90a, 0x7f800000) is Unsupported,
-{
-    reveal(vstd::arithmetic::power::pow);
-    reveal(dy_int_to_rat);
-    reveal(dy_to_rat);
-    reveal(rat_mul);
-    reveal(rat_add);
-    reveal(rat_sub);
-    reveal(rat_abs);
-    reveal(rat_le);
-    reveal(rat_lt);
-    assert({
-        let t = Storage::F32;
-        let u = Storage::Bf16;
-        let p = spec_hw_profile(TargetArch::Sm90a);
-        let neg = binary_value(t, 0x80000000);
-        let tie = binary_value(t, 0x3f808000);
-        let high = binary_value(t, 0x7f7fffff);
-        &&& t.sign_bit() == 0x80000000 && t.finite(0x80000000) && t.finite(0)
-        &&& spec_hw_f32_finite(p, binary_value(t, 0))
-        &&& u.finite(1) && spec_hw_f32_finite(p, binary_value(t, 0x10000))
-        &&& t.finite(0x3f808000) && u.castable(tie.num as real / tie.den as real)
-        &&& rn_cell(u, 0x3f80, tie, false) && !rn_cell(u, 0x3f81, tie, false)
-        &&& !rn_cell(u, 0x8000, tie, false) && !rn_cell(u, 0, neg, true)
-        &&& spec_hw_bf16_cast_axiom(p, tie, binary_value(u, 0x3f80))
-        &&& u.castable(neg.num as real / neg.den as real) && rn_cell(u, 0x8000, neg, true)
-        &&& spec_hw_bf16_cast_axiom(p, neg, binary_value(u, 0x8000))
-        &&& t.finite(0x7f7fffff) && !u.castable(high.num as real / high.den as real)
-        &&& !t.finite(0x7f800000)
-    }) by (compute);
-    vstd::set_lib::lemma_int_range(0, 0x10000);
-    vstd::set_lib::lemma_int_range(0, 0x100000000);
-    broadcast use ScalarResult::lemma_from_codes;
-
-    assert(cvt_rn_bf16_f32(TargetArch::Sm90a, 0x3f808000).allows(0x3f80));
-    assert(cvt_rn_bf16_f32(TargetArch::Sm90a, 0x80000000).allows(0x8000));
-}
-
-// For 1/3 the Sm120 envelope admits the two indicated neighbors, not every
-// nearby code. For the reciprocal of max finite, zero passes but a subnormal
-// approximation fails the output-class test regardless of numerical closeness.
-pub(crate) proof fn sfu_enclosures()
-    ensures
-        rcp_approx_ftz_f32(TargetArch::Sm120, 0x40400000).allows(0x3eaaaaaa),
-        rcp_approx_ftz_f32(TargetArch::Sm120, 0x40400000).allows(0x3eaaaaab),
-        !rcp_approx_ftz_f32(TargetArch::Sm120, 0x40400000).allows(0x3eaaaaad),
-        rcp_approx_ftz_f32(TargetArch::Sm120, 0x7f7fffff).allows(0),
-        !rcp_approx_ftz_f32(TargetArch::Sm120, 0x7f7fffff).allows(0x00200000),
-        rcp_approx_ftz_f32(TargetArch::Sm120, 1) is Exceptional,
-        rcp_approx_ftz_f32(TargetArch::Sm120, 0xbf800000) is Unsupported,
-        ex2_approx_ftz_f32(TargetArch::Sm120, 0x80000001).allows(0x3f800000),
-        !ex2_approx_ftz_f32(TargetArch::Sm120, 0x80000001).allows(0x3f800001),
-        ex2_approx_ftz_f32(TargetArch::Sm120, 0x3f800000).allows(0x40000000),
-        ex2_approx_ftz_f32(TargetArch::Sm120, 0x3f000000).allows(0x3fb504f3),
-        !ex2_approx_ftz_f32(TargetArch::Sm120, 0x3f000000).allows(0x3f800000),
-        ex2_approx_ftz_f32(TargetArch::Sm120, 0x7f800000) is Unsupported,
-        ex2_approx_ftz_f32(TargetArch::Sm120, 0x43000000) is Unsupported,
-{
-    reveal(vstd::arithmetic::power::pow);
-    reveal(dy_int_to_rat);
-    reveal(dy_to_rat);
-    reveal(rat_mul);
-    reveal(rat_add);
-    reveal(rat_sub);
-    reveal(rat_abs);
-    reveal(rat_le);
-    reveal(rat_lt);
-    assert({
-        let t = Storage::F32;
-        let p = spec_hw_profile(TargetArch::Sm120);
-        let three = binary_value(t, 0x40400000);
-        let one = binary_value(t, 0x3f800000);
-        let half = binary_value(t, 0x3f000000);
-        let high = binary_value(t, 0x43000000);
-        &&& t.sign_bit() == 0x80000000 && t.finite(1) && t.finite(0xbf800000)
-        &&& t.finite(0x40400000) && t.finite(0x7f7fffff)
-        &&& spec_hw_rcp_ftz_axiom(p, three, binary_value(t, 0x3eaaaaaa))
-        &&& spec_hw_rcp_ftz_axiom(p, three, binary_value(t, 0x3eaaaaab))
-        &&& !spec_hw_rcp_ftz_axiom(p, three, binary_value(t, 0x3eaaaaad))
-        &&& spec_hw_rcp_ftz_axiom(p, binary_value(t, 0x7f7fffff), binary_value(t, 0))
-        &&& t.finite(0x80000001) && t.finite(0x3f800000)
-        &&& one.num / (one.den as int) == 1 && one.num % (one.den as int) == 0
-        &&& rat_zero().num % (rat_zero().den as int) == 0
-        &&& rat_zero().num / (rat_zero().den as int) == 0
-        &&& half.num % (half.den as int) != 0 && !t.finite(0x7f800000)
-        &&& high.num / (high.den as int) == 128
-        &&& spec_hw_ex2_ftz_axiom(p, rat_zero(), dy_int_to_rat(1, 0), one)
-        &&& spec_hw_ex2_ftz_axiom(p, one, dy_int_to_rat(1, 1), binary_value(t, 0x40000000))
-    }) by (compute);
-    vstd::set_lib::lemma_int_range(0x00800000, 0x7f800000);
-    broadcast use ScalarResult::lemma_from_codes;
-
-    ex2::lemma_halves();
+/// Split |y - z| <= rel*z + abs into two closed inequalities. The scale
+/// remains z itself, not its magnitude, just as in the rational predicate.
+pub open spec fn enclosure(p: HwNumericProfile, x: SpecRat, z: Cut, y: SpecRat) -> bool {
+    let r = real_dy(p.ex2_approx_rel);
+    let a = real_dy(p.ex2_approx_abs);
+    &&& z.wf()
+    &&& rat_wf(y)
+    &&& rat_le(rat_zero(), y)
+    &&& (rat_le(rat_zero(), x) ==> rat_le(
+        rat_sub(rat_one(), rat_add(dy_to_rat(p.ex2_approx_rel), dy_to_rat(p.ex2_approx_abs))),
+        y,
+    ))
+    &&& z.mul(Cut::point(1real - r)).le(Cut::point(rat_real(y) + a))
+    &&& Cut::point(rat_real(y) - a).le(z.mul(Cut::point(1real + r)))
 }
 
 } // verus!
+}
+
+/// Ordered F32 FMA prefixes against independent exact factors. Operand indices
+/// are absolute; accumulator history starts at offset zero with the seed word.
+pub mod inner_product {
+    use super::*;
+    use verimath_model::opspec::expr::inner_product::Factors;
+
+    verus! {
+
+pub ghost struct Operands {
+    pub left: spec_fn(int) -> int,
+    pub right: spec_fn(int) -> int,
+}
+
+impl Operands {
+    pub open spec fn paired(self, xs: Factors, i: int) -> bool {
+        let t = Storage::F32;
+        &&& t.finite((self.left)(i)) && t.finite((self.right)(i))
+        &&& t.decode((self.left)(i)) == (xs.left)(i)
+        &&& t.decode((self.right)(i)) == (xs.right)(i)
+        &&& abs((xs.left)(i)) <= 1real && abs((xs.right)(i)) <= 1real
+    }
+
+    pub open spec fn bounded(self, xs: Factors, lo: int, end: int) -> bool {
+        &&& lo <= end <= lo + 128
+        &&& forall|i: int| lo <= i < end ==> #[trigger] self.paired(xs, i)
+    }
+
+    pub open spec fn step(self, arch: TargetArch, i: int, acc: int) -> ScalarResult {
+        fma_rn_f32(arch, (self.left)(i), (self.right)(i), acc)
+    }
+
+    /// Only instruction membership, with no numerical invariant imposed.
+    pub open spec fn history(self, arch: TargetArch, lo: int, end: int, h: Seq<int>) -> bool
+        decreases h.len(),
+    {
+        &&& lo <= end && h.len() == end - lo + 1
+        &&& if end == lo {
+            h[0] == 0
+        } else {
+            &&& self.history(arch, lo, end - 1, h.drop_last())
+            &&& self.step(arch, end - 1, h[h.len() - 2]).allows(h.last())
+        }
+    }
+}
+
+pub open spec fn accurate(xs: Factors, lo: int, end: int, acc: int) -> bool {
+    let n = (end - lo) as real;
+    let x = xs.prefix(lo, end).x;
+    &&& Storage::F32.finite(acc)
+    &&& abs(x) <= n
+    &&& abs(Storage::F32.decode(acc) - x) <= n / 100000real
+}
+
+} // verus!
+    /// Full-width score: the coefficient used by PTX is a word, but the
+/// coefficient in the reference product is the exact completed real.
+pub mod scale {
+        use super::*;
+        use verimath_model::analysis::{self, addition, limits, ring, Cut};
+        use verimath_model::rounding::interval::completed;
+
+        verus! {
+
+pub open spec fn ideal(x: real) -> Cut {
+    Cut::point(x).mul(Cut::point(128real).sqrt().reciprocal())
+}
+
+pub open spec fn scaled(x: real, y: int) -> bool {
+    let v = Storage::F32.decode(y);
+    &&& Storage::F32.finite(y)
+    &&& -12real < v < 12real
+    &&& ideal(x).wf()
+    &&& ideal(x).above(v - 1real / 4096real)
+    &&& ideal(x).below(v + 1real / 4096real)
+}
+
+} // verus!
+    }
+}
+
+/// Packed RN conversion. The hardware filter is unchanged; existence requires
+/// proving that the cell winner also passes the selected target's error test.
+pub mod packed {
+    use super::*;
+    use crate::ideal::*;
+    use crate::ir::*;
+    use crate::operational::*;
+    use crate::warp::rounds::*;
+    use crate::warp::*;
+    use verimath_model::analysis::Cut;
+    use vstd::arithmetic::power2::*;
+
+    verus! {
+
+pub open spec fn castable(a: int) -> bool {
+    Storage::F32.finite(a) && Storage::Bf16.castable(Storage::F32.decode(a))
+}
+
+pub open spec fn rounded(arch: TargetArch, a: int, b: int) -> bool {
+    let x = binary_value(Storage::F32, a);
+    &&& castable(a)
+    &&& Storage::Bf16.finite(b)
+    &&& rn_cell(Storage::Bf16, b, x, a >= Storage::F32.sign_bit())
+    &&& spec_hw_bf16_cast_axiom(spec_hw_profile(arch), x, binary_value(Storage::Bf16, b))
+}
+
+pub open spec fn source(s: ThreadState, r: RegF32) -> bool {
+    spec_current_f(s, r) matches Ok(a) && castable(a)
+}
+
+/// Input conditions for one already converged visit. PCs and participants
+/// describe the snapshot; neither establishes that the visit was reached.
+pub open spec fn ready(
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    pre: WarpState,
+    shadows: Seq<Map<(u32, int), Cut>>,
+    dst: Reg32,
+    hi: RegF32,
+    lo: RegF32,
+) -> bool {
+    &&& full(pre) && participants(contexts) && shadows.len() == 32
+    &&& warp_ready(lines, pre.threads)
+    &&& lines[pre.threads[0].pc as int] == (FlatPtxLine::Inst {
+        inst: KernelInst::CvtRnBf16x2F32 { dst_r: dst, hi_f: hi, lo_f: lo },
+    })
+    &&& forall|l: int|
+        0 <= l < 32 ==> {
+            let s = #[trigger] pre.threads[l];
+            &&& dst.id < s.r.len()
+            &&& source(s, hi) && source(s, lo)
+        }
+}
+
+pub open spec fn response(
+    ctx: ThreadContext,
+    s: ThreadState,
+    hi: RegF32,
+    lo: RegF32,
+) -> ScalarResult
+    recommends
+        spec_current_f(s, hi) is Ok,
+        spec_current_f(s, lo) is Ok,
+{
+    cvt_rn_bf16x2_f32(ctx.target_arch, spec_current_f(s, hi)->Ok_0, spec_current_f(s, lo)->Ok_0)
+}
+
+pub open spec fn write(s: ThreadState, dst: Reg32, word: int) -> ThreadState
+    recommends
+        dst.id < s.r.len(),
+{
+    spec_with_pc(spec_set_r(s, dst.id, word), s.pc + 1)
+}
+
+pub open spec fn project(
+    s: ThreadState,
+    v: IdealValues,
+    before: Map<(u32, int), Cut>,
+    dst: Reg32,
+    hi: RegF32,
+    lo: RegF32,
+) -> Map<(u32, int), Cut>
+    recommends
+        source(s, hi),
+        source(s, lo),
+{
+    before.insert((dst.id, 0int), ideal_reg(s, v, lo)->Some_0).insert(
+        (dst.id, 1int),
+        ideal_reg(s, v, hi)->Some_0,
+    )
+}
+
+/// Packed conversion is not an F32 arithmetic stream consumer
+/// (`operational::scalar::spec_scalar_dst` is None). Range over all allowed
+/// words independently per lane without consuming or replacing any request.
+pub open spec fn step(
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    pre: WarpState,
+    shadows: Seq<Map<(u32, int), Cut>>,
+    dst: Reg32,
+    hi: RegF32,
+    lo: RegF32,
+    post: WarpState,
+    after: Seq<Map<(u32, int), Cut>>,
+) -> bool {
+    &&& ready(lines, contexts, pre, shadows, dst, hi, lo)
+    &&& full(post) && after.len() == 32
+    &&& post.traces == pre.traces && post.ideals == pre.ideals
+    &&& forall|l: int|
+        0 <= l < 32 ==> {
+            let s = pre.threads[l];
+            let t = #[trigger] post.threads[l];
+            &&& spec_current_r(t, dst) matches Ok(word) && {
+                &&& response(contexts[l], s, hi, lo).allows(word)
+                &&& t == write(s, dst, word)
+            }
+            &&& after[l] == project(s, pre.ideals[l], shadows[l], dst, hi, lo)
+        }
+}
+
+} // verus!
+}
+
+/// F32 rounding and selection under the target's numerical profile.
+///
+/// `lemma_fma_singleton` uses the finite grid in `verimath_model::rounding`
+/// to find a unique nearest-even word. `lemma_rn_cell_fma_bound` shows that the
+/// word also passes the selected profile's error filter under the castability
+/// guard. `binary` reuses that bound; `lemma_max_singleton` proves selection.
+pub mod rounding {
+    use super::*;
+    use vstd::arithmetic::power2::*;
+
+    verus! {
+
+/// Exact fused value before any rounding or overflow check.
+pub open spec fn fma_exact(a: int, b: int, c: int) -> SpecRat {
+    let t = Storage::F32;
+    rat_add(rat_mul(binary_value(t, a), binary_value(t, b)), binary_value(t, c))
+}
+
+} // verus!
+}

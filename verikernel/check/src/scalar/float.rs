@@ -1,6 +1,7 @@
 //! Algebraic sums and products with bounds on the realization and its error.
 //! Arithmetic failure or an insufficient rounding certificate is inconclusive.
 use super::rounding::*;
+use crate::model_proofs::hardware::scalar::*;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::launch::TargetArch;
 use verimath_check::numerics::affine::{self, Affine, Cell};
@@ -69,7 +70,7 @@ pub proof fn lemma_widen(
         models(v, at, wide, ideal),
         forall|y: int| #[trigger] cvt_f32_bf16(arch, bits).allows(y) ==> y == wide,
 {
-    verikernel_model::hardware::scalar::lemma_widen(arch, bits)
+    crate::model_proofs::hardware::scalar::lemma_widen(arch, bits)
 }
 
 /// Only a successful cast certificate supplies a narrowing guarantee.

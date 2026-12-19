@@ -145,7 +145,17 @@ proof fn lemma_member(
     let post = y.xs[h].group.warp;
     let contexts = joint::members(b.contexts, h);
     let inp = &x.inp;
-    packet::frame::lemma_frame(&k.launch, x.place, b, x.requests, z, g, y, h, 0);
+    crate::model_proofs::satisfaction_realization::packet_frame::lemma_frame(
+        &k.launch,
+        x.place,
+        b,
+        x.requests,
+        z,
+        g,
+        y,
+        h,
+        0,
+    );
     assert forall|i: int|
         #![trigger d.lanes@[i]]
         #![trigger post.threads[i]]
@@ -159,7 +169,17 @@ proof fn lemma_member(
         &&& lane.represents(&k.contract, inp, contexts[i], t, post.ideals[i], post.traces[i])
         &&& address::placed(&k.contract, &k.launch, x.place, &lane.addr, contexts[i], t)
     } by {
-        packet::frame::lemma_frame(&k.launch, x.place, b, x.requests, z, g, y, h, i);
+        crate::model_proofs::satisfaction_realization::packet_frame::lemma_frame(
+            &k.launch,
+            x.place,
+            b,
+            x.requests,
+            z,
+            g,
+            y,
+            h,
+            i,
+        );
         reveal(State::represents);
         let lane = a.lanes@[i];
         let s = pre.threads[i];
@@ -191,7 +211,17 @@ proof fn lemma_member(
                 )
         } by {
             let row = bank[i]@;
-            packet::frame::lemma_frame(&k.launch, x.place, b, x.requests, z, g, y, h, i);
+            crate::model_proofs::satisfaction_realization::packet_frame::lemma_frame(
+                &k.launch,
+                x.place,
+                b,
+                x.requests,
+                z,
+                g,
+                y,
+                h,
+                i,
+            );
             assert(post.threads[i].r == pre.threads[i].r);
             assert forall|id: u32|
                 id < row.len() && (#[trigger] row[id as int]) is Some implies values::pair(
@@ -266,11 +296,44 @@ pub(super) proof fn lemma_step(
     hide(Invocation::block);
     let b = x.block(k, c);
     let l = &k.launch;
-    packet::lemma_control(l, x.place, b, x.requests, z, g);
+    crate::model_proofs::satisfaction_realization::packet::lemma_control(
+        l,
+        x.place,
+        b,
+        x.requests,
+        z,
+        g,
+    );
     let y = packet::control(b, z, g);
-    packet::frame::lemma_selection(l, x.place, b, x.requests, z, g, y);
-    packet::frame::lemma_event(l, x.place, b, x.requests, z, g, y);
-    packet::frame::lemma_frame(l, x.place, b, x.requests, z, g, y, g, 0);
+    crate::model_proofs::satisfaction_realization::packet_frame::lemma_selection(
+        l,
+        x.place,
+        b,
+        x.requests,
+        z,
+        g,
+        y,
+    );
+    crate::model_proofs::satisfaction_realization::packet_frame::lemma_event(
+        l,
+        x.place,
+        b,
+        x.requests,
+        z,
+        g,
+        y,
+    );
+    crate::model_proofs::satisfaction_realization::packet_frame::lemma_frame(
+        l,
+        x.place,
+        b,
+        x.requests,
+        z,
+        g,
+        y,
+        g,
+        0,
+    );
     let n = dst.len();
     let next = ws.take(g) + dst + ws.skip(g + n);
     assert(next.len() == ws.len());
@@ -295,7 +358,17 @@ pub(super) proof fn lemma_step(
             y.views[h],
         )
     } by {
-        packet::frame::lemma_frame(l, x.place, b, x.requests, z, g, y, h, 0);
+        crate::model_proofs::satisfaction_realization::packet_frame::lemma_frame(
+            l,
+            x.place,
+            b,
+            x.requests,
+            z,
+            g,
+            y,
+            h,
+            0,
+        );
         if g <= h < g + n {
             assert(next[h] == dst[h - g]);
             assert(src@[h - g] == ws[h]);

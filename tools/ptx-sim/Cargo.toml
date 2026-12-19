@@ -8,7 +8,7 @@ description = "Pure-CPU Hopper and Blackwell PTX simulator and numerical codecs.
 verikernel-model.workspace = true
 
 [dev-dependencies]
-verikernel-dsl.workspace = true
+verikernel.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true

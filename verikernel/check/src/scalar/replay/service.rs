@@ -1,6 +1,7 @@
 //! Extend the reached service history one selection at a time. Only work
 //! consults a request; retirement consumes neither an issue nor a round.
 use super::epochs;
+use crate::model_proofs::satisfaction_realization::realization::*;
 use verikernel_model::launch::{placement, CoreLaunch};
 use verikernel_model::satisfaction::{
     grid::joint,
@@ -116,7 +117,7 @@ proof fn lemma_commit(
     hide(service);
     hide(fixed);
     hide(placement::admissible);
-    dispatch::lemma_ordinary(l, p, b, q, z, g, t);
+    crate::model_proofs::satisfaction_realization::dispatch::lemma_ordinary(l, p, b, q, z, g, t);
     lemma_select(l, p, b, q, s, g);
     assert forall|i: Issue| #[trigger] t.seen.dom().contains(i) implies 0 <= i.0 < t.xs.len() && i.1
         < t.xs[i.0].group.round by {
@@ -191,8 +192,28 @@ pub(super) proof fn lemma_work(
     let x = z.xs[g];
     let v = MatrixValues { packed: z.views[g], shared: ideals(z.seen, k) };
     let want = q((g, x.group.round));
-    work::lemma_effect(l, p, b, g, x, bits(z.seen, k), v, want, y);
-    work::frame::lemma_frame(l, p, b, g, x, bits(z.seen, k), v, want, y);
+    crate::model_proofs::satisfaction_grouped::work::lemma_effect(
+        l,
+        p,
+        b,
+        g,
+        x,
+        bits(z.seen, k),
+        v,
+        want,
+        y,
+    );
+    crate::model_proofs::satisfaction_grouped::work_frame::lemma_frame(
+        l,
+        p,
+        b,
+        g,
+        x,
+        bits(z.seen, k),
+        v,
+        want,
+        y,
+    );
     let t = service(l, p, b, q, z, g)->Some_0;
     lemma_commit(b, l, p, q, s, g, z, t);
     epochs::lemma_preserved(b, z.xs, k, front, end, t.xs);
@@ -283,7 +304,7 @@ pub(super) proof fn lemma_regular(
     hide(grouped::advances);
     hide(words::advance);
     epochs::lemma_peer(b, z.xs, k, front, end, g);
-    barrier::lemma_work(b, g, z.xs[g], w);
+    crate::model_proofs::satisfaction_grouped::barrier::lemma_work(b, g, z.xs[g], w);
     let t = lemma_local(b, l, p, q, s, g, z);
     epochs::lemma_preserved(b, z.xs, k, front, end, t.xs);
     t
@@ -326,7 +347,7 @@ pub(super) proof fn lemma_arrive(
     hide(step);
     lemma_selected(b, k, g, end, z);
     let w = z.xs[g].group.warp;
-    barrier::lemma_arrival(b, g, z.xs[g]);
+    crate::model_proofs::satisfaction_grouped::barrier::lemma_arrival(b, g, z.xs[g]);
     let t = lemma_local(b, l, p, q, s, g, z);
     assert(words::advance(b.lines, w, z.views[g]) =~= z.views[g]);
     assert(t.views =~= z.views);
@@ -372,7 +393,7 @@ pub(super) proof fn lemma_retire(
     hide(step);
     hide(grouped::terminal);
     lemma_selected(b, k, g, end, z);
-    barrier::lemma_ret(b, g, z.xs[g]);
+    crate::model_proofs::satisfaction_grouped::barrier::lemma_ret(b, g, z.xs[g]);
     let t = lemma_local(b, l, p, q, s, g, z);
     epochs::lemma_retire(b, z.xs, k, g, end, t.xs[g]);
     t

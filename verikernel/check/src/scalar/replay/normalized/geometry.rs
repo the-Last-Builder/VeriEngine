@@ -2,6 +2,7 @@
 //! (`grid_x = heads * time`, `block_x = width`) to `grouped::Row`.
 //! Proves bitwise indexing identities (`and.b32`, `shr.u32`), buffer bounds,
 //! and strict bijectivity (write disjointness + full output coverage).
+use crate::model_proofs::geometry::core::*;
 use verikernel_model::geometry::*;
 use verikernel_model::launch::{CoreLaunch, DimExpr};
 use verikernel_model::operational::*;

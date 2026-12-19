@@ -71,7 +71,10 @@ pub use instructions::{
     Source, SourceBank, TensorDescriptor, TensorMap, WgmmaAcc,
 };
 pub use verikernel_format::hint::{Hints, Represents};
-use verikernel_format::{WireError, freeze_launch, freeze_program, freeze_spec};
+pub use verikernel_format::{EmitError, WireError};
+use verikernel_format::{
+    encode_ptx, freeze_launch, freeze_program, freeze_spec, read_launch, read_program,
+};
 pub use verikernel_model::ir::{Constant, Pred, Reg32, Reg64, RegF32, SpecialReg};
 pub use verikernel_model::launch::{CmpOp, DimExpr, SwizzleKind, TargetArch};
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind};
@@ -80,44 +83,96 @@ use verimath::{Frozen, OpSpec, Storage, definition::Function};
 /// Construction errors are local to the author. They are not counterexamples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    /// Register bank, shared-memory, nesting, or index capacity exceeded.
     Capacity,
+    /// Operand or register referenced outside its active lexical scope.
     OutOfScope,
+    /// Loop induction step must be strictly positive.
     ZeroStep,
+    /// Warp shuffle butterfly lane offset must be in `0..32`.
     InvalidShuffleOffset(u32),
+    /// Hopper WGMMA instruction requires `TargetArch::Sm90a`.
     UnsupportedWgmmaTarget(TargetArch),
+    /// `setmaxnreg` requires `TargetArch::Sm90a` or `TargetArch::Sm120a`.
     UnsupportedSetMaxNRegTarget(TargetArch),
+    /// WGMMA accumulator slot count must be a multiple of 4 in `4..=128`.
     InvalidWgmmaSlots(usize),
+    /// WGMMA pending group bound must be in `0..=7`.
     InvalidWgmmaPending(u32),
+    /// Register budget must be a multiple of 8 in the architecture range.
     InvalidMaxNReg(u32),
+    /// Launch grid expression contains a zero divisor.
     InvalidGridExpr,
+    /// Shared-memory alignment must be a power of two in `16..=1024`.
     InvalidSharedAlignment(u32),
+    /// Only one `.extern .shared` arena may be declared per kernel.
     DuplicateExternShared,
+    /// Multi-slot `mbarrier` ring requires at least two pipeline stages.
     InvalidRingStages(u32),
+    /// WGMMA shared descriptors do not support `SwizzleKind::Pad16B`.
     UnsupportedWgmmaSwizzle(SwizzleKind),
+    /// WGMMA descriptor byte delta must be a multiple of 16 bytes.
     UnalignedDescriptorOffset(u32),
+    /// Swizzled shared-memory row stride violates alignment requirements.
     InvalidSwizzleStride(u32),
+    /// Multi-output instruction named the same destination register twice.
     DuplicateDestination,
+    /// Shared-memory declarations are allowed only at top-level kernel scope.
     NestedSharedDeclaration,
+    /// Tensor-map declarations are allowed only at top-level kernel scope.
     NestedTensorMapDeclaration,
+    /// Standalone parameter declarations are allowed only at top-level kernel scope.
+    NestedParamDeclaration,
+    /// Tensor-map rank, box dimensions, or element strides are out of range.
     InvalidTensorMapShape,
+    /// Static shared barrier region is smaller than 8 bytes.
     ShortBarrierRegion,
+    /// Barrier expected arrival count must be in `1..(1 << 20)`.
     InvalidArrivalCount(u32),
+    /// Barrier transaction byte count must be below `1 << 20`.
     InvalidTransactionSize(u32),
+    /// Immediate barrier parity must be `0` or `1`.
     InvalidParity(u32),
+    /// Bulk async wait group bound must be in `0..=7`.
     InvalidBulkPending(u32),
+    /// Shared-memory region or slice size must be nonzero.
     EmptySharedRegion,
+    /// Loop carry registers are aliased, invalid, or mismatched at backedge.
     InvalidLoopState,
+    /// Branch-carried state registers are aliased or mismatched at arm exit.
+    InvalidBranchState,
+    /// Attempted to overwrite a register declared outside the current loop.
     LoopInvariant,
+    /// Observation hint targeted a nested or non-top-level definition.
     NestedObservation,
+    /// Scalar parameter binding or dtype is unsupported by the contract ABI.
     ScalarParameters,
+    /// Standalone named parameter called inside an `OpSpec`-bound kernel.
+    OpBoundAbi,
+    /// Parameter name is not a valid unique PTX identifier.
+    InvalidParamName,
+    /// Pointer parameter storage must be F32 or BF16.
     UnsupportedPointerStorage(Storage),
+    /// Operator math-interface projection failed.
     Projection(verimath::Error),
-    Superseded { definition: u32, replacement: u32 },
+    /// Read of a register definition that was overwritten by a later write.
+    Superseded {
+        /// Site index of the stale definition.
+        definition: u32,
+        /// Site index of the overwriting definition.
+        replacement: u32,
+    },
+    /// Failed to encode or decode the frozen operator specification frame.
     Contract(WireError),
+    /// Failed to encode or decode the frozen kernel program frame.
     Program(WireError),
+    /// Failed to encode or decode the frozen launch metadata frame.
     Launch(WireError),
+    /// Failed to lower or encode canonical PTX bytes.
+    Emit(EmitError),
 }
 
+/// Result alias using the local construction [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn arch_max_smem_bytes(target: TargetArch) -> u32 {
@@ -130,13 +185,18 @@ pub(crate) fn arch_max_smem_bytes(target: TargetArch) -> u32 {
 /// The entry name is an external symbol, never a buffer or formula lookup key.
 #[derive(Clone, Copy, Debug)]
 pub struct Launch<'a> {
+    /// PTX `.visible .entry` symbol name.
     pub entry: &'a str,
+    /// Target Hopper or Blackwell architecture.
     pub target: TargetArch,
+    /// Static 3D CTA grid dimensions.
     pub grid: [u64; 3],
+    /// Static 3D CTA thread-block dimensions.
     pub block: [u32; 3],
 }
 
 impl<'a> Launch<'a> {
+    /// Construct a single-CTA, single-thread launch configuration.
     pub fn scalar(entry: &'a str, target: TargetArch) -> Self {
         Self {
             entry,
@@ -146,14 +206,17 @@ impl<'a> Launch<'a> {
         }
     }
 
+    /// Promote to a [`LaunchConfig`] with symbolic grid expressions.
     pub fn with_symbolic_grid(self, grid: [DimExpr; 3]) -> LaunchConfig<'a> {
         LaunchConfig::from(self).with_grid(grid)
     }
 
+    /// Promote to a [`LaunchConfig`] with a dynamic shared-memory reservation.
     pub fn with_dynamic_smem(self, bytes: u32) -> LaunchConfig<'a> {
         LaunchConfig::from(self).with_dynamic_smem(bytes)
     }
 
+    /// Promote to a [`LaunchConfig`] with an explicit `.maxnreg` bound.
     pub fn with_maxnreg(self, regs: u32) -> LaunchConfig<'a> {
         LaunchConfig::from(self).with_maxnreg(regs)
     }
@@ -163,15 +226,22 @@ impl<'a> Launch<'a> {
 /// dynamic shared-memory reservations (`> 48 KiB`), and `.maxnreg` bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaunchConfig<'a> {
+    /// PTX `.visible .entry` symbol name.
     pub entry: &'a str,
+    /// Target Hopper or Blackwell architecture.
     pub target: TargetArch,
+    /// Symbolic or constant 3D CTA grid dimensions.
     pub grid: [DimExpr; 3],
+    /// Static 3D CTA thread-block dimensions.
     pub block: [u32; 3],
+    /// Dynamic shared-memory reservation in bytes.
     pub dynamic_smem_bytes: u32,
+    /// Optional `.maxnreg` per-thread register cap.
     pub maxnreg: Option<u32>,
 }
 
 impl<'a> LaunchConfig<'a> {
+    /// Construct a launch configuration with zero dynamic shared memory and no `.maxnreg`.
     pub fn new(entry: &'a str, target: TargetArch, grid: [DimExpr; 3], block: [u32; 3]) -> Self {
         Self {
             entry,
@@ -183,22 +253,25 @@ impl<'a> LaunchConfig<'a> {
         }
     }
 
+    /// Replace the 3D grid expressions.
     pub fn with_grid(mut self, grid: [DimExpr; 3]) -> Self {
         self.grid = grid;
         self
     }
 
+    /// Set the dynamic shared-memory reservation in bytes.
     pub fn with_dynamic_smem(mut self, bytes: u32) -> Self {
         self.dynamic_smem_bytes = bytes;
         self
     }
 
+    /// Set the `.maxnreg` per-thread register cap.
     pub fn with_maxnreg(mut self, regs: u32) -> Self {
         self.maxnreg = Some(regs);
         self
     }
 
-    fn bind(self, s: &OpSpec) -> Result<(CoreLaunch, u32)> {
+    fn validate(&self) -> Result<()> {
         for expr in self.grid {
             if matches!(
                 expr,
@@ -215,6 +288,28 @@ impl<'a> LaunchConfig<'a> {
         if self.dynamic_smem_bytes > arch_max_smem_bytes(self.target) {
             return Err(Error::Capacity);
         }
+        Ok(())
+    }
+
+    fn unbound(self) -> Result<CoreLaunch> {
+        self.validate()?;
+        Ok(CoreLaunch {
+            entry_name: self.entry.as_bytes().to_vec(),
+            target_arch: self.target,
+            grid: self.grid,
+            block: self.block,
+            static_smem_bytes: 0,
+            dynamic_smem_bytes: self.dynamic_smem_bytes,
+            max_smem_limit: self.dynamic_smem_bytes,
+            maxnreg: self.maxnreg,
+            params: vec![],
+            tensor_maps: vec![],
+            shared_regions: vec![],
+        })
+    }
+
+    fn bind(self, s: &OpSpec) -> Result<(CoreLaunch, u32)> {
+        self.validate()?;
         let buf_count = u32::try_from(s.domain.buffers.len()).map_err(|_| Error::Capacity)?;
         let total_params = s
             .domain
@@ -292,6 +387,30 @@ fn parameter(entry: &[u8], param_id: u32, kind: CoreParamKind) -> CoreParamDecl 
     }
 }
 
+pub(crate) fn is_valid_ptx_symbol(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let first = name[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !name[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+    {
+        return false;
+    }
+    if name.len() >= 3
+        && name[0] == b'L'
+        && name[1] == b'_'
+        && (name == b"L_DONE" || name[2..].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    true
+}
+
 /// An immutable submission. No process identity or handle escapes the builder.
 pub struct Submission {
     contract: Vec<u8>,
@@ -306,6 +425,7 @@ impl Submission {
         (&self.contract, &self.program, &self.launch)
     }
 
+    /// Untrusted observation hints attached during authoring.
     pub fn hints(&self) -> Hints<'_> {
         Hints {
             contract: &self.contract,
@@ -313,6 +433,45 @@ impl Submission {
             launch: &self.launch,
             observations: &self.observations,
         }
+    }
+
+    /// Lower and encode the submission's canonical PTX preview bytes.
+    /// Preview bytes are unverified and must not bypass formal verification.
+    pub fn ptx_bytes(&self) -> Result<Vec<u8>> {
+        let launch = read_launch(&self.launch).map_err(Error::Launch)?;
+        let program = read_program(&self.program).map_err(Error::Program)?;
+        encode_ptx(&launch, &program).map_err(Error::Emit)
+    }
+}
+
+/// Unverified canonical PTX preview emitted from a standalone kernel opening.
+/// Preview bytes carry no verification proof and cannot bypass formal checking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxPreview {
+    ptx: String,
+    static_smem_bytes: u32,
+    dynamic_smem_bytes: u32,
+}
+
+impl PtxPreview {
+    /// Canonical PTX bytes emitted by the verified structural encoder.
+    pub fn ptx_bytes(&self) -> &[u8] {
+        self.ptx.as_bytes()
+    }
+
+    /// Canonical PTX text emitted by the verified structural encoder.
+    pub fn ptx_text(&self) -> &str {
+        &self.ptx
+    }
+
+    /// Total static `.shared` footprint in bytes, including inter-array padding.
+    pub fn static_smem_bytes(&self) -> u32 {
+        self.static_smem_bytes
+    }
+
+    /// Dynamic `.extern .shared` reservation in bytes.
+    pub fn dynamic_smem_bytes(&self) -> u32 {
+        self.dynamic_smem_bytes
     }
 }
 
@@ -326,7 +485,7 @@ pub fn build<'a, F: Function>(
     let (bound, scalar_param_base) = launch.into().bind(op.data())?;
     let (program, bound, observations) = op
         .with(|ports| {
-            let mut k = Kernel::new(bound, scalar_param_base);
+            let mut k = Kernel::new(bound, scalar_param_base, true);
             author(&mut k, ports)?;
             k.finish()
         })
@@ -336,6 +495,25 @@ pub fn build<'a, F: Function>(
         program: freeze_program(&program).map_err(Error::Program)?,
         launch: freeze_launch(&bound).map_err(Error::Launch)?,
         observations,
+    })
+}
+
+/// Author a standalone typed PTX kernel without a frozen operator contract,
+/// lowering directly to canonical PTX preview bytes for simulation or assembly.
+pub fn build_unverified<'a>(
+    launch: impl Into<LaunchConfig<'a>>,
+    author: impl for<'k> FnOnce(&mut Kernel<'k>) -> Result<()>,
+) -> Result<PtxPreview> {
+    let bound = launch.into().unbound()?;
+    let mut k = Kernel::new(bound, 0, false);
+    author(&mut k)?;
+    let (program, bound, _) = k.finish()?;
+    let bytes = encode_ptx(&bound, &program).map_err(Error::Emit)?;
+    let ptx = String::from_utf8(bytes).map_err(|_| Error::Emit(EmitError::InvalidSymbolName))?;
+    Ok(PtxPreview {
+        ptx,
+        static_smem_bytes: bound.static_smem_bytes,
+        dynamic_smem_bytes: bound.dynamic_smem_bytes,
     })
 }
 

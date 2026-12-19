@@ -103,7 +103,12 @@ pub(in crate::scalar) fn collect(guide: &mut Guide, k: &Prepared) -> (out: Resul
         decreases k.threads - 32 * g,
     {
         proof {
-            joint::lemma_members(&k.launch, arbitrary(), |_: nat, _: nat| 0int, g as int);
+            crate::model_proofs::satisfaction_grid::joint::lemma_members(
+                &k.launch,
+                arbitrary(),
+                |_: nat, _: nat| 0int,
+                g as int,
+            );
         }
         let batch = match group::replay(guide, k, g, remaining / 32) {
             Ok(r) => r,

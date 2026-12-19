@@ -28,7 +28,42 @@ fi
 build_args=()
 FORWARD_PID=""
 PROXY_PORT_FILE=""
+ACTIVE_CIDDIR=""
+ACTIVE_CIDFILE=""
+ACTIVE_PODMAN_PID=""
+
+stop_active_container() {
+  local cid=""
+  if [[ -n "$ACTIVE_CIDFILE" && -s "$ACTIVE_CIDFILE" ]]; then
+    cid="$(<"$ACTIVE_CIDFILE")"
+  elif [[ -n "$ACTIVE_PODMAN_PID" ]] && kill -0 "$ACTIVE_PODMAN_PID" 2>/dev/null; then
+    kill -TERM "$ACTIVE_PODMAN_PID" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      if [[ -n "$ACTIVE_CIDFILE" && -s "$ACTIVE_CIDFILE" ]]; then
+        cid="$(<"$ACTIVE_CIDFILE")"
+        break
+      fi
+      kill -0 "$ACTIVE_PODMAN_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+  fi
+  if [[ -n "$cid" ]]; then
+    podman stop -t 2 "$cid" >/dev/null 2>&1 || podman kill "$cid" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$ACTIVE_PODMAN_PID" ]]; then
+    kill -TERM "$ACTIVE_PODMAN_PID" 2>/dev/null || true
+    wait "$ACTIVE_PODMAN_PID" 2>/dev/null || true
+    ACTIVE_PODMAN_PID=""
+  fi
+  if [[ -n "$ACTIVE_CIDDIR" ]]; then
+    rm -rf "$ACTIVE_CIDDIR" 2>/dev/null || true
+    ACTIVE_CIDDIR=""
+  fi
+  ACTIVE_CIDFILE=""
+}
+
 cleanup_forward() {
+  stop_active_container
   if [[ -n "$FORWARD_PID" ]]; then
     kill "$FORWARD_PID" 2>/dev/null || true
     wait "$FORWARD_PID" 2>/dev/null || true
@@ -40,6 +75,28 @@ cleanup_forward() {
   fi
 }
 trap cleanup_forward EXIT
+trap 'trap "" TERM INT HUP; cleanup_forward; exit 143' TERM
+trap 'trap "" TERM INT HUP; cleanup_forward; exit 130' INT
+trap 'trap "" TERM INT HUP; cleanup_forward; exit 129' HUP
+
+run_podman_managed() {
+  local tty_flag="$1"; shift
+  if [[ -n "$tty_flag" ]]; then
+    podman run --rm --init $tty_flag "$@"
+    return $?
+  fi
+  ACTIVE_CIDDIR="$(mktemp -d "${TMPDIR:-/tmp}/veriengine-cid.XXXXXX")"
+  ACTIVE_CIDFILE="$ACTIVE_CIDDIR/cid"
+  podman run --rm --init --cidfile "$ACTIVE_CIDFILE" "$@" <&0 &
+  ACTIVE_PODMAN_PID=$!
+  local rc=0
+  wait "$ACTIVE_PODMAN_PID" || rc=$?
+  ACTIVE_PODMAN_PID=""
+  rm -rf "$ACTIVE_CIDDIR" 2>/dev/null || true
+  ACTIVE_CIDDIR=""
+  ACTIVE_CIDFILE=""
+  return "$rc"
+}
 
 RELAY_PROXY_URL=""
 start_loopback_proxy_relay() {
@@ -227,7 +284,7 @@ run_cpu() {
   # CPU mode intentionally has no GPU devices, no host IPC, and no seccomp relaxation.
   # Bypass /opt/nvidia/nvidia_entrypoint.sh (which only prints the NGC banner and
   # missing-GPU warning) while preserving all image ENV and PATH settings.
-  podman run --rm $tty_flag \
+  run_podman_managed "$tty_flag" \
     --entrypoint "" \
     --security-opt=label=disable \
     "${mounts[@]}" \
@@ -256,7 +313,7 @@ run_gpu() {
   fi
   # GPU mode is explicit: no --privileged; host IPC/seccomp relaxation are scoped
   # to CUDA/benchmark commands only because some CUDA/NCCL workloads require them.
-  podman run --rm $tty_flag \
+  run_podman_managed "$tty_flag" \
     --ipc=host \
     "${dev_args[@]}" \
     --ulimit memlock=-1 \
@@ -286,7 +343,7 @@ run_hw() {
   if declare -p VERIENGINE_EXTRA_PODMAN_ARGS >/dev/null 2>&1; then
     extra=("${VERIENGINE_EXTRA_PODMAN_ARGS[@]}")
   fi
-  podman run --rm $tty_flag \
+  run_podman_managed "$tty_flag" \
     --net=host \
     --ipc=host \
     "${dev_args[@]}" \

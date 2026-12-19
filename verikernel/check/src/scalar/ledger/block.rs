@@ -1,5 +1,6 @@
 //! Each contiguous CTA slice retains its own physical service witness.
 use super::*;
+use crate::model_proofs::geometry::core::*;
 
 verus! {
 

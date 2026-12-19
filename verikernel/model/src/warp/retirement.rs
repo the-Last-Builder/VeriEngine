@@ -4,8 +4,6 @@
 use crate::ir::*;
 use vstd::prelude::*;
 
-pub mod proxy;
-
 verus! {
 
 pub open spec fn issue(op: KernelInst) -> bool {
@@ -63,83 +61,6 @@ pub open spec fn guaranteed(h: Seq<KernelInst>, i: int) -> bool {
 /// One-based ordinal of the next commit as of the issue, even if still open.
 pub open spec fn ticket(h: Seq<KernelInst>, i: int) -> nat {
     commits(h.take(i)) + 1
-}
-
-pub proof fn lemma_push(h: Seq<KernelInst>, op: KernelInst)
-    ensures
-        commits(h.push(op)) == commits(h) + if op is WgmmaCommitGroup {
-            1nat
-        } else {
-            0nat
-        },
-        h.push(op).take(h.len() as int) == h,
-{
-    assert(h.push(op).drop_last() =~= h);
-    assert(h.push(op).take(h.len() as int) =~= h);
-}
-
-/// The entire open batch shares the ordinal of the next commit. Once
-/// committed, the interval counts its group and all younger groups.
-pub proof fn lemma_group(h: Seq<KernelInst>, i: int)
-    requires
-        issued(h, i),
-    ensures
-        commits(h) + 1 == ticket(h, i) + commits(h.subrange(i + 1, h.len() as int)),
-        open_issue(h, i) <==> ticket(h, i) == commits(h) + 1,
-    decreases h.len(),
-{
-    let p = h.drop_last();
-    let tail = h.subrange(i + 1, h.len() as int);
-    if i == h.len() - 1 {
-        assert(h.take(i) =~= p);
-        assert(tail.len() == 0);
-        assert(h.last() == h[i]);
-    } else {
-        assert(p[i] == h[i]);
-        lemma_group(p, i);
-        assert(p.take(i) =~= h.take(i));
-        assert(tail.drop_last() =~= p.subrange(i + 1, p.len() as int));
-        assert(tail.last() == h.last());
-    }
-}
-
-/// Past wait witnesses cannot change as the group history grows.
-pub proof fn lemma_extend(h: Seq<KernelInst>, i: int, op: KernelInst)
-    requires
-        issued(h, i),
-        valid_wait(op),
-    ensures
-        issued(h.push(op), i),
-        ticket(h.push(op), i) == ticket(h, i),
-        guaranteed(h.push(op), i) <==> guaranteed(h, i) || match op {
-            KernelInst::WgmmaWaitGroup { max_pending } => ticket(h, i) + max_pending <= commits(h),
-            _ => false,
-        },
-{
-    let next = h.push(op);
-    let end = h.len() as int;
-    assert(next.take(i) =~= h.take(i));
-    assert forall|w: int| i < w < end implies (#[trigger] covers(next, i, w) <==> covers(
-        h,
-        i,
-        w,
-    )) by {
-        assert(next.subrange(i + 1, w) =~= h.subrange(i + 1, w));
-    }
-    assert(guaranteed(next, i) <==> guaranteed(h, i) || covers(next, i, end)) by {
-        if guaranteed(next, i) {
-            let w = choose|w: int| covers(next, i, w);
-            if w < end {
-                assert(covers(h, i, w));
-            }
-        }
-        if guaranteed(h, i) {
-            let w = choose|w: int| covers(h, i, w);
-            assert(covers(next, i, w));
-        }
-    }
-    assert(next.subrange(i + 1, end) =~= h.subrange(i + 1, end));
-    lemma_group(h, i);
 }
 
 // PTX ISA 9.7.17.7, wgmma.fence and wgmma.wait_group. The two banks
@@ -379,22 +300,171 @@ pub open spec fn register_order(h: Seq<KernelInst>) -> bool {
     forall|j: int| 0 <= j < h.len() ==> ordered_next(h.take(j), #[trigger] h[j])
 }
 
-pub proof fn lemma_register_order(h: Seq<KernelInst>, op: KernelInst)
-    requires
-        register_order(h),
-        ordered_next(h, op),
-    ensures
-        register_order(h.push(op)),
-{
-    let p = h.push(op);
-    assert forall|j: int| 0 <= j < p.len() implies ordered_next(p.take(j), #[trigger] p[j]) by {
-        if j < h.len() {
-            assert(p.take(j) =~= h.take(j));
-            assert(p[j] == h[j]);
-        } else {
-            assert(p.take(j) =~= h);
-        }
+} // verus!
+/// One resolved 16-byte row of one CTA. Index the full executed instruction
+/// stream of each warp, not just its memory operations. The physical round
+/// also counts control steps, so it need not equal the instruction index.
+pub mod proxy {
+    use super::*;
+    use crate::satisfaction::grouped::barrier;
+
+    verus! {
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Site {
+    pub warp: usize,
+    pub round: usize,
+    pub pc: usize,
+    pub generation: usize,
+    pub index: usize,
+}
+
+/// The consumer supplies the actual aligned row starts attempted at each
+/// instruction, before any test of initialization, success or data values.
+pub ghost struct History {
+    pub ops: Seq<KernelInst>,
+    pub sites: Seq<Site>,
+    pub rows: Seq<Set<u32>>,
+}
+
+pub open spec fn at(h: History, s: Site) -> bool {
+    &&& s.index < h.ops.len() && s.index < h.sites.len()
+    &&& h.sites[s.index as int] == s
+}
+
+pub open spec fn op(hs: Seq<History>, s: Site) -> KernelInst {
+    hs[s.warp as int].ops[s.index as int]
+}
+
+pub open spec fn attempted(hs: Seq<History>, a: u32, s: Site) -> bool {
+    &&& s.warp < hs.len() && at(hs[s.warp as int], s)
+    &&& s.index < hs[s.warp as int].rows.len()
+    &&& hs[s.warp as int].rows[s.index as int].contains(a)
+}
+
+pub open spec fn arrival(h: History, b: Site) -> bool {
+    at(h, b) && h.ops[b.index as int] is BarSync
+}
+
+pub open spec fn joined(h: History, g: int, k: usize, pc: usize) -> bool {
+    exists|b: Site| #[trigger] arrival(h, b) && b.warp == g && b.generation == k && b.pc == pc
+}
+
+pub open spec fn rendezvous(hs: Seq<History>, k: usize, pc: usize) -> bool {
+    &&& 1 <= hs.len() <= 32
+    &&& forall|g: int| 0 <= g < hs.len() ==> joined(#[trigger] hs[g], g, k, pc)
+}
+
+pub open spec fn before(s: Site, t: Site) -> bool {
+    s.warp == t.warp && s.generation == t.generation && s.index < t.index && s.round < t.round
+}
+
+pub open spec fn published(hs: Seq<History>, w: Site) -> bool {
+    exists|f: Site, b: Site|
+        #![trigger at(hs[w.warp as int], f), arrival(hs[w.warp as int], b)]
+        before(w, f) && before(f, b) && at(hs[w.warp as int], f) && op(
+            hs,
+            f,
+        ) is FenceProxyAsyncSharedCta && arrival(hs[w.warp as int], b) && rendezvous(
+            hs,
+            w.generation,
+            b.pc,
+        )
+}
+
+/// The witnessing wait must be in the issuing stream, no later than this
+/// generation's arrival. BarSync itself cannot witness `guaranteed`.
+pub open spec fn finished(hs: Seq<History>, r: Site) -> bool {
+    exists|b: Site| #[trigger]
+        arrival(hs[r.warp as int], b) && before(r, b) && rendezvous(hs, r.generation, b.pc)
+            && guaranteed(hs[r.warp as int].ops.take(b.index + 1), r.index as int)
+}
+
+pub open spec fn writes(hs: Seq<History>, s: Site) -> bool {
+    op(hs, s) is StMatrixX4B16
+}
+
+/// Select by physical order first; an older published writer cannot rescue
+/// a more recent unproxied store, even if both write identical bytes.
+pub open spec fn latest(hs: Seq<History>, past: Seq<Site>, w: Site) -> bool {
+    &&& writes(hs, w)
+    &&& exists|i: int|
+        0 <= i < past.len() && #[trigger] past[i] == w && forall|j: int|
+            i < j < past.len() ==> !writes(hs, #[trigger] past[j])
+}
+
+pub open spec fn source(hs: Seq<History>, past: Seq<Site>, r: Site, w: Site) -> bool {
+    &&& latest(hs, past, w) && w.generation < r.generation
+    &&& issue(op(hs, r)) ==> published(hs, w)
+}
+
+pub open spec fn ordered(hs: Seq<History>, past: Seq<Site>, s: Site) -> bool {
+    if writes(hs, s) {
+        forall|j: int|
+            0 <= j < past.len() ==> {
+                let p = #[trigger] past[j];
+                &&& p.generation < s.generation
+                &&& issue(op(hs, p)) ==> finished(hs, p)
+            }
+    } else {
+        &&& op(hs, s) is LdMatrixX4B16 || issue(op(hs, s))
+        &&& exists|w: Site| #[trigger] source(hs, past, s, w)
+        &&& forall|j: int|
+            0 <= j < past.len() && writes(hs, #[trigger] past[j]) ==> past[j].generation
+                < s.generation
     }
 }
 
+/// `events` is the projection of the attempted history onto this row in
+/// service order, not a list of successful loads. A consumer must prove
+/// completeness of that projection and the address and barrier facts.
+pub open spec fn safe(hs: Seq<History>, a: u32, events: Seq<Site>) -> bool {
+    &&& a % 16 == 0
+    &&& forall|i: int|
+        0 <= i < events.len() ==> {
+            let s = #[trigger] events[i];
+            &&& attempted(hs, a, s) && ordered(hs, events.take(i), s)
+        }
+}
+
 } // verus!
+    /// Row visibility over physical attempts, independent of any replay order.
+pub mod visibility {
+        use super::*;
+
+        verus! {
+
+/// Select the last store before the reader's generation without filtering
+/// by publication. Even an identical overwrite displaces an older store.
+pub open spec fn last_writer(hs: Seq<History>, a: u32, r: Site, w: Site) -> bool {
+    &&& attempted(hs, a, w) && writes(hs, w) && w.generation < r.generation
+    &&& forall|t: Site| #[trigger]
+        attempted(hs, a, t) && writes(hs, t) && t.generation < r.generation && t != w
+            ==> t.generation < w.generation
+}
+
+pub open spec fn visible(hs: Seq<History>, a: u32, s: Site) -> bool {
+    &&& attempted(hs, a, s)
+    &&& forall|t: Site| #[trigger]
+        attempted(hs, a, t) && t != s && (writes(hs, s) || writes(hs, t)) ==> t.generation
+            != s.generation
+    &&& if writes(hs, s) {
+        forall|r: Site| #[trigger]
+            attempted(hs, a, r) && r.generation < s.generation && issue(op(hs, r)) ==> finished(
+                hs,
+                r,
+            )
+    } else {
+        &&& op(hs, s) is LdMatrixX4B16 || issue(op(hs, s))
+        &&& exists|w: Site| #[trigger]
+            last_writer(hs, a, s, w) && (issue(op(hs, s)) ==> published(hs, w))
+    }
+}
+
+pub open spec fn ordered_rows(hs: Seq<History>) -> bool {
+    forall|a: u32, s: Site| #[trigger] attempted(hs, a, s) ==> a % 16 == 0 && visible(hs, a, s)
+}
+
+} // verus!
+    }
+}

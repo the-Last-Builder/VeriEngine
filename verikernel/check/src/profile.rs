@@ -1,4 +1,5 @@
 //! Executable construction of the sealed per-architecture hardware numerical profile.
+use crate::model_proofs::hardware::core::*;
 use verikernel_model::hardware::*;
 use verikernel_model::launch::TargetArch;
 use verimath_model::CoreDy;

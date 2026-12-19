@@ -167,7 +167,7 @@ fn load_registers(f: &Fragments, warps: &[Warp], row: usize, x: &mut [Float; 16]
         };
         x[k] = pair[src.half];
         proof {
-            layout::lemma_a_slot(row as int, k as int);
+            crate::model_proofs::fragments::warpgroup::lemma_a_slot(row as int, k as int);
             assert(register_at(warps, f.sources()->Some_0, row as int, k as int, x@[k as int]));
         }
         k += 1;

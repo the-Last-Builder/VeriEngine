@@ -2,18 +2,14 @@
 //! the selected warp's current snapshot, including its own lane-local bytes.
 //! `access` justifies those views separately; this is not a shared-memory
 //! scheduler or a claim that hardware services a particular warp.
-use super::grid::joint::{self, *};
+pub(crate) use super::grid::joint::{self, *};
 use super::*;
 use crate::dispatch::*;
 use crate::warp::rounds::{self, WarpState};
 
-pub mod access;
-pub mod barrier;
-pub mod progress;
-pub mod publication;
-pub mod realization;
-pub mod visibility;
-pub mod work;
+pub use super::grouped_barrier as barrier;
+pub use super::grouped_realization as realization;
+pub use super::grouped_work as work;
 
 verus! {
 
@@ -135,84 +131,6 @@ pub open spec fn aligned(
     &&& x.round == n ==> x.warp == end
 }
 
-/// Restrict a longer reached path to the next transition. Prefix uniqueness
-/// identifies its source with the selected warp, including all 32 ideals.
-proof fn lemma_successor(
-    lines: Seq<FlatPtxLine>,
-    c: Seq<ThreadContext>,
-    init: ThreadState,
-    x: Group,
-    m: nat,
-    end: WarpState,
-)
-    requires
-        rounds::prefix(lines, c, init, x.round, x.warp),
-        rounds::prefix(lines, c, init, m, end),
-        x.round < m,
-    ensures
-        exists|post: WarpState| advances(lines, c, x, post),
-    decreases m,
-{
-    hide(rounds::ordinary);
-    hide(rounds::collective);
-    let k = (m - 1) as nat;
-    let prev = rounds::lemma_last(lines, c, init, k, end);
-    if k == x.round {
-        rounds::lemma_prefix_unique(lines, c, init, k, x.warp, prev);
-        assert(advances(lines, c, x, end));
-    } else {
-        lemma_successor(lines, c, init, x, k, prev);
-    }
-}
-
-pub proof fn lemma_attempt(
-    lines: Seq<FlatPtxLine>,
-    c: Seq<ThreadContext>,
-    init: ThreadState,
-    n: nat,
-    end: WarpState,
-    x: Group,
-)
-    requires
-        rounds::returned(lines, c, init, n, end),
-        aligned(lines, c, init, n, end, x),
-        x.status is Ready,
-    ensures
-        ({
-            let y = attempt(lines, c, x);
-            &&& aligned(lines, c, init, n, end, y)
-            &&& if x.round < n {
-                &&& y.status is Ready && y.round == x.round + 1
-                &&& advances(lines, c, x, y.warp)
-                &&& forall|post: WarpState| #[trigger]
-                    advances(lines, c, x, post) ==> post == y.warp
-            } else {
-                &&& terminal(lines, c, x.warp)
-                &&& y == (Group { status: Status::Retired, ..x })
-            }
-        }),
-{
-    hide(spec_step);
-    hide(rounds::ordinary);
-    hide(rounds::collective);
-    if x.round < n {
-        if terminal(lines, c, x.warp) {
-            rounds::lemma_exit(lines, c, init, x.round, x.warp, 0, n, end);
-        }
-        lemma_successor(lines, c, init, x, n, end);
-        let y = attempt(lines, c, x);
-        rounds::lemma_next(lines, c, init, x.round, x.warp, y.warp);
-        if y.round == n {
-            rounds::lemma_prefix_unique(lines, c, init, n, y.warp, end);
-        }
-        assert forall|post: WarpState| #[trigger] advances(lines, c, x, post) implies post
-            == y.warp by {
-            rounds::lemma_next(lines, c, init, x.round, x.warp, post);
-            rounds::lemma_prefix_unique(lines, c, init, y.round, y.warp, post);
-        }
-    }
-}
-
 pub open spec fn spent(groups: Seq<Group>, count: nat) -> nat
     recommends
         count <= groups.len(),
@@ -230,235 +148,268 @@ pub open spec fn spent(groups: Seq<Group>, count: nat) -> nat
     }
 }
 
-proof fn lemma_charge(groups: Seq<Group>, g: int, y: Group, count: nat)
-    requires
-        eligible(groups, g),
-        count <= groups.len(),
-        (y.status is Ready && y.round == groups[g].round + 1) || (y.status is Retired && y.round
-            == groups[g].round),
-    ensures
-        spent(groups.update(g, y), count) == spent(groups, count) + if g < count {
-            1nat
-        } else {
-            0nat
-        },
-    decreases count,
+} // verus!
+/// The service machine keeps lane-local images. Exclude raw conflicts from
+/// actual fetches before using any visibility condition on a refreshed view.
+pub mod access {
+    use super::*;
+    use crate::footprint::*;
+    use crate::hazards::*;
+    use crate::visibility::*;
+    use crate::warp::shuffle::*;
+
+    verus! {
+
+pub open spec fn lane(groups: Seq<Group>, t: int) -> ThreadState
+    recommends
+        0 <= t < 32 * groups.len(),
 {
-    if count > 0 {
-        lemma_charge(groups, g, y, (count - 1) as nat);
-    }
+    groups[t / 32].warp.threads[t % 32]
 }
 
-proof fn lemma_start(groups: Seq<Group>, count: nat)
-    requires
-        count <= groups.len(),
-        forall|g: int|
-            0 <= g < groups.len() ==> (#[trigger] groups[g]).round == 0
-                && groups[g].status is Ready,
-    ensures
-        spent(groups, count) == 0,
-    decreases count,
-{
-    if count > 0 {
-        lemma_start(groups, (count - 1) as nat);
-    }
-}
-
-proof fn lemma_cost(groups: Seq<Group>, ns: Seq<nat>)
-    requires
-        ns.len() <= groups.len(),
-        forall|g: int|
-            0 <= g < ns.len() ==> {
-                let x = #[trigger] groups[g];
-                &&& x.round <= ns[g]
-                &&& x.status is Retired ==> x.round == ns[g]
-            },
-    ensures
-        spent(groups, ns.len()) <= spec_service_bound(ns),
-        (spent(groups, ns.len()) == spec_service_bound(ns)) <==> (forall|g: int|
-            0 <= g < ns.len() ==> (#[trigger] groups[g]).status is Retired),
-    decreases ns.len(),
-{
-    if ns.len() > 0 {
-        lemma_cost(groups, ns.drop_last());
-        let i = ns.len() - 1;
-        assert(groups[i].round <= ns[i]);
-    }
-}
-
-/// Induction on the actual interleaving. Missing groups retain the common
-/// start, and only a selected warp can change. Equality charges every Ret.
-pub proof fn lemma_services(
+/// For every ready lane this identifies the fetch by *address evaluation*,
+/// not by assuming that its bytes were visible or that it could commit.
+pub open spec fn covered(
     lines: Seq<FlatPtxLine>,
-    contexts: Seq<ThreadContext>,
-    init: ThreadState,
-    ns: Seq<nat>,
+    groups: Seq<Group>,
     ends: Seq<WarpState>,
-    schedule: Seq<int>,
-)
-    requires
-        joint::family(lines, contexts, init, ns, ends),
-        admissible(lines, contexts, init, schedule),
-    ensures
-        ({
-            let groups = run(lines, contexts, init, schedule);
-            &&& groups.len() == ends.len()
-            &&& forall|g: int|
-                0 <= g < groups.len() ==> aligned(
-                    lines,
-                    members(contexts, g),
-                    init,
-                    ns[g],
-                    ends[g],
-                    #[trigger] groups[g],
+    t: int,
+) -> bool {
+    let s = lane(groups, t);
+    let i = joint::traces(snapshots(groups))[t].len() as int;
+    let all = joint::traces(ends);
+    &&& s.pc < lines.len()
+    &&& spec_fetched_access(lines[s.pc as int]) matches Some((rd, write, width)) ==> {
+        let e = all[t][i];
+        &&& occurrence(all, t, i)
+        &&& spec_current_rd(s, rd) == Ok(e.addr)
+        &&& e.width == width && e.is_write == write
+        &&& forall|u: int, a: int|
+            t != u && e.addr <= a < e.addr + e.width ==> !(#[trigger] thread_writes_byte(all, u, a))
+    }
+}
+
+/// Visibility in the local model: a load reads its initial bytes or the
+/// latest covering own stores, and no other lane can write those bytes.
+pub open spec fn visible(
+    lines: Seq<FlatPtxLine>,
+    init: ThreadState,
+    groups: Seq<Group>,
+    ends: Seq<WarpState>,
+) -> bool {
+    forall|t: int|
+        0 <= t < groups.len() * 32 && eligible(groups, t / 32) ==> {
+            let s = #[trigger] lane(groups, t);
+            &&& covered(lines, groups, ends, t)
+            &&& spec_attempted_load(lines, s) matches Some((addr, width)) ==> forall|a: int|
+                addr <= a < addr + width ==> #[trigger] trace_byte_effect(
+                    init.mem,
+                    s.mem,
+                    joint::traces(snapshots(groups))[t],
+                    a,
                 )
-            &&& spent(groups, groups.len()) == schedule.len()
-            &&& schedule.len() <= spec_service_bound(ns)
-            &&& finished(groups) == (schedule.len() == spec_service_bound(ns))
-            &&& finished(groups) ==> snapshots(groups) == ends
-            &&& !finished(groups) ==> exists|g: int| eligible(groups, g)
-        }),
-    decreases schedule.len(),
-{
-    hide(attempt);
-    hide(rounds::ordinary);
-    hide(rounds::collective);
-    hide(spec_step);
-    hide(spent);
-    hide(spec_service_bound);
-    let groups = run(lines, contexts, init, schedule);
-    if schedule.len() == 0 {
-        assert(groups.len() == ends.len());
-        assert forall|g: int| 0 <= g < groups.len() implies aligned(
-            lines,
-            members(contexts, g),
-            init,
-            ns[g],
-            ends[g],
-            #[trigger] groups[g],
-        ) by {
-            let c = members(contexts, g);
-            assert(rounds::returned(lines, c, init, ns[g], ends[g]));
-            rounds::lemma_zero(lines, c, init);
-            if ns[g] == 0 {
-                rounds::lemma_prefix_unique(lines, c, init, 0, groups[g].warp, ends[g]);
-            }
         }
-        lemma_start(groups, groups.len());
-    } else {
-        let prior = schedule.drop_last();
-        let before = run(lines, contexts, init, prior);
-        let g = schedule.last();
-        lemma_services(lines, contexts, init, ns, ends, prior);
-        let c = members(contexts, g);
-        lemma_attempt(lines, c, init, ns[g], ends[g], before[g]);
-        lemma_charge(before, g, attempt(lines, c, before[g]), before.len());
-        assert forall|i: int| 0 <= i < groups.len() implies aligned(
-            lines,
-            members(contexts, i),
-            init,
-            ns[i],
-            ends[i],
-            #[trigger] groups[i],
-        ) by {
-            if i != g {
-                assert(groups[i] == before[i]);
-            }
-        }
-    }
-    lemma_cost(groups, ns);
-    if finished(groups) {
-        assert(snapshots(groups) =~= ends);
-    } else {
-        let g = choose|g: int| 0 <= g < groups.len() && !(#[trigger] groups[g].status is Retired);
-        assert(eligible(groups, g));
-    }
-}
-
-// Two active warps at Ret. Missing service is not completion, nor may a
-// second terminal fetch substitute for service of the missing warp.
-proof fn terminal_control(base: ThreadContext, state: ThreadState) {
-    hide(spec_exec_inst);
-    let contexts = Seq::new(
-        64,
-        |t: int|
-            ThreadContext {
-                coords: ThreadCoords {
-                    tid_x: t as u32,
-                    lane_id: (t % 32) as u32,
-                    ..single_thread_coords()
-                },
-                ..base
-            },
-    );
-    let init = ThreadState { pc: 0, ..state };
-    let lines = seq![FlatPtxLine::Ret];
-    let ns = seq![0nat, 0nat];
-    let w = rounds::start(init);
-    let ends = seq![w, w];
-    assert forall|g: int| 0 <= g < 2 implies rounds::returned(
-        lines,
-        members(contexts, g),
-        init,
-        ns[g],
-        #[trigger] ends[g],
-    ) by {
-        let c = members(contexts, g);
-        assert(rounds::participants(c));
-        rounds::lemma_zero(lines, c, init);
-    }
-    assert(joint::family(lines, contexts, init, ns, ends));
-    let empty = Seq::<int>::empty();
-    progress::lemma_extend(lines, contexts, init, ns, ends, empty, 1);
-    let partial = empty.push(1);
-    let groups = run(lines, contexts, init, partial);
-    assert(!finished(groups)) by {
-        assert(eligible(groups, 0));
-    }
-    assert(!admissible(lines, contexts, init, partial.push(1))) by {
-        assert(partial.push(1).drop_last() =~= partial);
-    }
-    progress::lemma_extend(lines, contexts, init, ns, ends, partial, 0);
-    assert(finished(run(lines, contexts, init, partial.push(0))));
-}
-
-// Admission looks only at the selected pre-state. An out-of-bounds fetch
-// can therefore be recorded, but cannot count as a completed return.
-proof fn fault_control(contexts: Seq<ThreadContext>, init: ThreadState)
-    requires
-        contexts.len() == 32,
-{
-    hide(spec_exec_inst);
-    hide(ideal_step);
-    hide(spec_step_mem_event);
-    hide(rounds::participants);
-    hide(crate::warp::shuffle::ideal_shuffle_step);
-    let lines = Seq::<FlatPtxLine>::empty();
-    let empty = Seq::<int>::empty();
-    let log = empty.push(0);
-    let before = run(lines, contexts, init, empty);
-    assert(log.drop_last() =~= empty);
-    assert(log.last() == 0);
-    assert(eligible(before, 0));
-    assert(admissible(lines, contexts, init, empty));
-    assert(admissible(lines, contexts, init, log));
-    let c = members(contexts, 0);
-    assert(c.len() == 32);
-    let x = before[0];
-    assert(x.warp == rounds::start(init));
-    assert(spec_step(lines, c[0], x.warp.threads[0]) is Faulted);
-    assert(!terminal(lines, c, x.warp));
-    assert(crate::warp::shuffle::shuffle_step(lines, x.warp.threads) is None);
-    assert forall|post: WarpState| !(#[trigger] advances(lines, c, x, post)) by {
-        if rounds::ordinary(lines, c, x.round, x.warp, post) {
-            assert(spec_step(lines, c[0], x.warp.threads[0]) is Next);
-        }
-    }
-    assert(attempt(lines, c, x).status is Fault);
-    let groups = run(lines, contexts, init, log);
-    assert(groups[0] == attempt(lines, c, x));
-    assert(!finished(groups));
-    assert(!eligible(groups, 0));
 }
 
 } // verus!
+}
+
+/// A service-count bound is not a time bound. Stuttering is unrestricted
+/// except for eventual aggregate service while at least one warp is ready.
+pub mod progress {
+    use super::*;
+    use verimath_model::analysis::Cut;
+
+    verus! {
+
+/// Observations extend one service log. There is no requirement to service
+/// each warp fairly or even to take a step at the next observation. A fault
+/// would not itself request more service; exclusion is proved independently.
+pub open spec fn serviced(
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    init: ThreadState,
+    history: spec_fn(nat) -> Seq<int>,
+) -> bool {
+    &&& forall|i: nat| admissible(lines, contexts, init, #[trigger] history(i))
+    &&& forall|i: nat, j: nat|
+        i < j ==> {
+            &&& (#[trigger] history(i)).len() <= (#[trigger] history(j)).len()
+            &&& history(j).take(history(i).len() as int) == history(i)
+        }
+    &&& forall|i: nat, g: int| #[trigger]
+        eligible(run(lines, contexts, init, history(i)), g) ==> exists|j: nat|
+            j > i && (#[trigger] history(j)).len() > history(i).len()
+}
+
+} // verus!
+}
+
+/// Visibility of synchronous x4 transfers across full-CTA barrier releases.
+/// A key is (physical warp ordinal, committed round), never a static PC.
+/// The scheduler supplies the generation from that warp's arrival history.
+/// No writes are initially visible. Concurrent claims are checked from the
+/// fetched addresses, before inspecting initialization or loaded values.
+pub mod publication {
+    use crate::ir::*;
+    use crate::operational::*;
+    use crate::warp::matrix::*;
+    use crate::warp::rounds::WarpState;
+    use verimath_model::analysis::Cut;
+    use vstd::prelude::*;
+
+    verus! {
+
+pub type Issue = (int, nat);
+
+pub ghost struct Access {
+    pub generation: nat,
+    pub reads: Set<int>,
+    pub writes: Map<int, (u16, Cut)>,
+}
+
+/// A single attempted half anywhere in the row is enough. Compare byte
+/// addresses before narrowing; the last aligned row ends at 2^32.
+pub open spec fn row_starts(e: Option<Access>) -> Set<u32> {
+    match e {
+        None => Set::empty(),
+        Some(t) => {
+            let touched = t.reads.union(t.writes.dom());
+            Set::range(0u32, u32::MAX).filter(
+                |a: u32|
+                    a % 16 == 0 && exists|v: int| #[trigger]
+                        touched.contains(v) && a as int <= v < a as int + 16,
+            )
+        },
+    }
+}
+
+/// Addresses are independent of data availability. Even a faulting load
+/// cannot hide an overlap by failing the initialization check first.
+pub open spec fn footprint_at(inst: KernelInst, pre: WarpState) -> (Set<int>, Set<int>) {
+    match inst {
+        KernelInst::LdMatrixX4B16 { addr_r, .. } => (footprint(rows(pre, addr_r)), Set::empty()),
+        KernelInst::StMatrixX4B16 { addr_r, .. } => (Set::empty(), footprint(rows(pre, addr_r))),
+        _ => (Set::empty(), Set::empty()),
+    }
+}
+
+pub open spec fn record(generation: nat, t: Transfer, exact: Map<int, Cut>) -> Access {
+    Access {
+        generation,
+        reads: t.reads,
+        writes: Map::new(t.writes, |a: int| (t.shared[a], exact[a])),
+    }
+}
+
+/// Half starts are even byte addresses. Disallow unordered reuse even by
+/// one warp: a later instruction is not by itself a shared-memory fence.
+pub open spec fn compatible(r: Set<int>, w: Set<int>, other: Access) -> bool {
+    &&& forall|a: int| #[trigger]
+        w.contains(a) ==> !other.reads.contains(a) && !other.writes.dom().contains(a)
+    &&& forall|a: int| #[trigger] r.contains(a) ==> !other.writes.dom().contains(a)
+}
+
+pub open spec fn separated(events: Map<Issue, Access>) -> bool {
+    forall|i: Issue, j: Issue|
+        #![trigger events[i],events[j]]
+        i != j && events.dom().contains(i) && events.dom().contains(j) && events[i].generation
+            == events[j].generation ==> compatible(
+            events[i].reads,
+            events[i].writes.dom(),
+            events[j],
+        )
+}
+
+/// Check a new attempted footprint against every earlier issue in this
+/// generation, including outstanding readers. This test needs no read value.
+pub open spec fn clear(events: Map<Issue, Access>, k: nat, r: Set<int>, w: Set<int>) -> bool {
+    forall|i: Issue|
+        events.dom().contains(i) && (#[trigger] events[i]).generation == k ==> compatible(
+            r,
+            w,
+            events[i],
+        )
+}
+
+pub open spec fn writer(events: Map<Issue, Access>, i: Issue, k: nat, a: int) -> bool {
+    events.dom().contains(i) && events[i].generation == k && events[i].writes.dom().contains(a)
+}
+
+/// Apply exactly one generation per release. An unwritten half retains
+/// its producer, even across an arbitrary number of empty generations.
+pub open spec fn source(events: Map<Issue, Access>, k: nat, a: int) -> Option<Issue>
+    decreases k,
+{
+    if k == 0 {
+        None
+    } else if exists|i: Issue| #[trigger] writer(events, i, (k - 1) as nat, a) {
+        Some(choose|i: Issue| #[trigger] writer(events, i, (k - 1) as nat, a))
+    } else {
+        source(events, (k - 1) as nat, a)
+    }
+}
+
+pub open spec fn latest(events: Map<Issue, Access>, k: nat, a: int, i: Issue) -> bool {
+    &&& events.dom().contains(i) && events[i].writes.dom().contains(a)
+    &&& events[i].generation < k
+    &&& forall|j: Issue|
+        events.dom().contains(j) && (#[trigger] events[j]).writes.dom().contains(a)
+            && events[j].generation < k && j != i ==> events[j].generation < events[i].generation
+}
+
+pub open spec fn earlier(xs: Map<Issue, Access>, ys: Map<Issue, Access>, k: nat) -> bool {
+    forall|i: Issue|
+        xs.dom().contains(i) && (#[trigger] xs[i]).generation < k ==> ys.get(i) == Some(xs[i])
+}
+
+pub open spec fn bits(events: Map<Issue, Access>, k: nat) -> Map<int, u16> {
+    Map::new(
+        Set::range(0, 4294967296).filter(|a: int| source(events, k, a) is Some),
+        |a: int| events[source(events, k, a)->Some_0].writes[a].0,
+    )
+}
+
+pub open spec fn ideals(events: Map<Issue, Access>, k: nat) -> Map<int, Cut> {
+    Map::new(bits(events, k).dom(), |a: int| events[source(events, k, a)->Some_0].writes[a].1)
+}
+
+} // verus!
+}
+
+/// What a serviced warp can actually see. A reference family may describe
+/// future writes, but no half read at a legal frontier can depend on one.
+/// The dynamic producer must have committed before its own matching arrival.
+pub mod visibility {
+    use super::barrier::service::*;
+    use super::barrier::*;
+    use super::publication::*;
+    use vstd::prelude::*;
+
+    verus! {
+
+/// Indexing condition only. The instruction that contributed each record
+/// and the physical and ideal values it wrote are checked by dispatch.
+pub open spec fn indexed(b: Cta, paths: Seq<Seq<Local>>, events: Map<Issue, Access>) -> bool {
+    &&& separated(events)
+    &&& forall|i: Issue|
+        events.dom().contains(i) ==> {
+            let (g, n) = i;
+            let x = paths[g][n as int];
+            &&& 0 <= g < paths.len() && n + 1 < paths[g].len()
+            &&& at_work(b, g, x)
+            &&& (#[trigger] events[i]).generation == x.visits.len()
+        }
+}
+
+/// A retiring service does not add an issue. Neither does an eligible but
+/// not yet selected warp, even when another warp has reached the same PC.
+pub open spec fn committed(events: Map<Issue, Access>, xs: Seq<Local>) -> Map<Issue, Access> {
+    Map::new(
+        events.dom().filter(|i: Issue| 0 <= i.0 < xs.len() && i.1 < xs[i.0].group.round),
+        |i: Issue| events[i],
+    )
+}
+
+} // verus!
+}

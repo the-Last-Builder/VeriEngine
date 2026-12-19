@@ -1,6 +1,8 @@
 //! Close the independent execution contract on the same image, not just
 //! the cells or access sites that happened to be easy to match.
 use super::{coverage, disagreement, image, outputs, replay::Run, spacing};
+use crate::model_proofs::satisfaction::binding::*;
+use crate::model_proofs::satisfaction::core::*;
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
@@ -109,7 +111,7 @@ pub proof fn lemma_satisfied(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, r: &
         kernel_binding(s, l, &inp, ctx, mem) implies kernel_execution(s, p, &inp, ctx, mem) by {
         lemma_execution(s, p, l, r, &inp, ctx, mem);
     }
-    verikernel_model::satisfaction::grid::lemma_unit_satisfaction(s, p, l);
+    crate::model_proofs::satisfaction_grid::grid::lemma_unit_satisfaction(s, p, l);
 }
 
 /// The store witnesses use the valid zero input. Unit witnesses include the

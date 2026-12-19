@@ -1,4 +1,6 @@
 //! Finite F32 words and nearest-rounding bounds from a trial word or a magnitude.
+use crate::model_proofs::hardware_rounding::rounding::*;
+use crate::model_proofs::hardware_tensor::tensor::*;
 use verikernel_model::hardware::scalar::rounding::*;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::hardware::tensor::*;

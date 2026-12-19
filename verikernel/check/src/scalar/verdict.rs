@@ -7,7 +7,9 @@ use super::{
     coverage, disagreement, outputs, prepare, replay, spacing, LowerError, PrepareError, Prepared,
 };
 use crate::advice;
+use crate::model_proofs::geometry::core::*;
 use crate::operands::{OperandError, OperandIssue};
+use verikernel_format::encoding_lemmas::*;
 use verikernel_format::hint::{Guidance, Hints};
 use verikernel_format::{emit::EmitError, launch::*, operator::*, program::*, WireError};
 use verikernel_model::effects::element::ownership as cells;

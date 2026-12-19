@@ -415,6 +415,8 @@ pub(super) proof fn lemma_vector_copy_outputs(
     ensures
         outputs_numeric_satisfied(s, inp, exec),
 {
+    hide(eval_expr);
+    hide(output_value_ok);
     lemma_copy_shape(s, count, inp);
     assert forall|p: Shape| #[trigger] inside(seq![count as int], p) implies output_value_ok(
         s,
@@ -426,6 +428,22 @@ pub(super) proof fn lemma_vector_copy_outputs(
     ) by {
         lemma_vector_copy_read(s, count, inp, p);
         lemma_copy_value_ok(s, count, inp, exec, p);
+    }
+    assert forall|oi: int| #![trigger s.math.outputs@[oi]] 0 <= oi < s.math.outputs@.len() implies {
+        let o = s.math.outputs@[oi];
+        0 <= o.target < s.domain.buffers@.len() && forall|p: Shape| #[trigger]
+            inside(buffer_shape(s, inp, o.target as int), p) ==> output_value_ok(
+                s,
+                inp,
+                exec,
+                o.target as int,
+                p,
+                &o.body,
+            )
+    } by {
+        assert(oi == 0);
+        assert(s.math.outputs@[0].target == 1);
+        assert(buffer_shape(s, inp, 1) == seq![count as int]);
     }
 }
 

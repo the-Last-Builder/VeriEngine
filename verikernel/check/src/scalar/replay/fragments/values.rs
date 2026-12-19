@@ -93,7 +93,7 @@ pub proof fn lemma_source(
     assert(pair(w.threads[l], views[l], id, a, at));
     assert(a[h] == x);
     let word = w.threads[l].r[id as int]->Some_0 as u32;
-    warp::lemma_word(w.threads[l].r, id as int, word);
+    crate::model_proofs::warp::core::lemma_word(w.threads[l].r, id as int, word);
     word
 }
 
@@ -184,7 +184,18 @@ pub proof fn lemma_cast(
     let b = spec_current_f(s, rl)->Ok_0;
     let vh = ideal_reg(s, w.ideals[l], rh)->Some_0;
     let vl = ideal_reg(s, w.ideals[l], rl)->Some_0;
-    let word = hw::lemma_lane(lines, c, w, v, dst, rh, rl, post, after, l);
+    let word = crate::model_proofs::hardware_packed::lemma_lane(
+        lines,
+        c,
+        w,
+        v,
+        dst,
+        rh,
+        rl,
+        post,
+        after,
+        l,
+    );
     lemma_packed(c[l].target_arch, hi, lo, x[1], x[0], at, a, b, vh, vl);
     assert(hw::response(c[l], s, rh, rl).allows(word));
     assert forall|h: int| 0 <= h < 2 implies bf16_models(

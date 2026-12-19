@@ -2,6 +2,7 @@
 //! binds the four consecutive warps to the same dynamic group. No shared
 //! contents, visibility, participation or completion are inferred here.
 use super::*;
+use crate::model_proofs::warp_descriptor::operands::*;
 use address::descriptor;
 use banks::Warp;
 use fragments::shared::{addresses::*, Key};

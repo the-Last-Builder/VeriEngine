@@ -1,6 +1,6 @@
 use super::{
     CmpOp, Error, Pred, Reg32, Reg64, RegF32, Represents, Result, SpecialReg, Storage, SwizzleKind,
-    TargetArch, arch_max_smem_bytes,
+    TargetArch, arch_max_smem_bytes, is_valid_ptx_symbol,
 };
 use std::marker::PhantomData;
 use std::mem;
@@ -10,7 +10,9 @@ use verikernel_model::ir::{
     Constant, F32Operand, KernelInst, KernelProgram, KernelStmt, Reg16, U32Operand,
     WGMMA_MAX_PENDING,
 };
-use verikernel_model::launch::{CoreLaunch, CoreParamKind, CoreSharedDecl, SharedElemKind};
+use verikernel_model::launch::{
+    CoreLaunch, CoreParamDecl, CoreParamKind, CoreSharedDecl, SharedElemKind,
+};
 use verimath::{Int, Location, Port, Real, Reference};
 
 mod pipeline;
@@ -55,6 +57,7 @@ pub struct Def<'k, T> {
 }
 
 impl<'k, T> Def<'k, T> {
+    /// Underlying virtual register slot targeted by this definition.
     pub fn reg(self) -> Reg<'k, T> {
         self.reg
     }
@@ -76,6 +79,7 @@ pub enum WgmmaAcc<'k, const D: usize> {
 
 /// The payload of a rounded immediate is fixed by its instruction bank.
 pub trait SourceBank {
+    /// Compile-time rounded constant representation valid for this bank.
     type Constant: Copy;
 }
 
@@ -97,12 +101,16 @@ impl SourceBank for RegF32 {
 /// ```
 #[derive(Clone, Copy)]
 pub enum Source<'k, T: SourceBank> {
+    /// Live register definition in the matching bank.
     Def(Def<'k, T>),
+    /// Raw 32-bit immediate word.
     Bits(u32),
     /// The F32 word is part of the executable instruction. Its exact source
     /// is checked during operand validation, not inferred from the word.
     Rounded {
+        /// Exact symbolic constant rounded into `bits`.
         value: T::Constant,
+        /// IEEE-754 F32 bit pattern emitted in the PTX instruction.
         bits: u32,
     },
 }
@@ -293,6 +301,30 @@ impl<T: Copy> Bank<T> {
         Ok(())
     }
 
+    fn check_branch_state(&self, state: &[Def<'_, T>], body: &Body) -> Result<()> {
+        let mut seen = [0_u64; BANK_CAPACITY / 64];
+        for &def in state {
+            let id = self.current(def)?;
+            self.writable(def.reg, body)?;
+            let word = &mut seen[id as usize / 64];
+            let bit = 1 << (id % 64);
+            if *word & bit != 0 {
+                return Err(Error::InvalidBranchState);
+            }
+            *word |= bit;
+        }
+        Ok(())
+    }
+
+    fn branch_exit(&self, incoming: &[Def<'_, T>], outgoing: &[Def<'_, T>]) -> Result<()> {
+        for (orig, value) in incoming.iter().zip(outgoing) {
+            if self.current(*value)? != orig.reg.id {
+                return Err(Error::InvalidBranchState);
+            }
+        }
+        Ok(())
+    }
+
     fn define<'k>(
         &mut self,
         body: &mut Body,
@@ -405,6 +437,7 @@ pub struct Kernel<'k> {
     owner: Owner<'k>,
     launch: CoreLaunch,
     scalar_param_base: u32,
+    op_bound: bool,
     has_extern_shared: bool,
     extern_align: u32,
     body: Body,
@@ -457,11 +490,12 @@ impl Drop for Guard<'_, '_> {
 }
 
 impl<'k> Kernel<'k> {
-    pub(super) fn new(launch: CoreLaunch, scalar_param_base: u32) -> Self {
+    pub(super) fn new(launch: CoreLaunch, scalar_param_base: u32, op_bound: bool) -> Self {
         Self {
             owner: PhantomData,
             launch,
             scalar_param_base,
+            op_bound,
             has_extern_shared: false,
             extern_align: 16,
             body: Body::default(),
@@ -501,10 +535,12 @@ impl<'k> Kernel<'k> {
         }
     }
 
+    /// Allocate a fresh virtual predicate register in the current scope.
     pub fn pred(&mut self) -> Result<Reg<'k, Pred>> {
         self.p.allocate(&self.body)
     }
 
+    /// Compare two 32-bit unsigned operands with `setp.<op>.u32`.
     pub fn setp_u32(
         &mut self,
         dst: Reg<'k, Pred>,
@@ -591,6 +627,79 @@ impl<'k> Kernel<'k> {
         then_arm: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         self.if_else(cond, then_arm, |_| Ok(()))
+    }
+
+    /// Author a two-arm conditional that carries live U32 and F32 register state
+    /// across the join without inserting copies. Both arms receive the same
+    /// incoming definitions and must return current definitions of those exact
+    /// registers in order. Returned definitions are fresh at the join site.
+    pub fn if_else_state<const U: usize, const F: usize>(
+        &mut self,
+        cond: Def<'k, Pred>,
+        (mut words, mut floats): LoopState<'k, U, F>,
+        then_arm: impl FnOnce(&mut Self, LoopState<'k, U, F>) -> Result<LoopState<'k, U, F>>,
+        else_arm: impl FnOnce(&mut Self, LoopState<'k, U, F>) -> Result<LoopState<'k, U, F>>,
+    ) -> Result<LoopState<'k, U, F>> {
+        let cond = Pred {
+            id: self.p.current(cond)?,
+        };
+        self.r.check_branch_state(&words, &self.body)?;
+        self.f.check_branch_state(&floats, &self.body)?;
+        let mut guard = self.nested(2)?;
+        let site_id = guard.parent.next;
+        for &w in &words {
+            if let Some(slot) = guard.kernel.r.slots[w.reg.id as usize] {
+                guard.kernel.r.changes.push((w.reg.id, slot));
+            }
+        }
+        for &f in &floats {
+            if let Some(slot) = guard.kernel.f.slots[f.reg.id as usize] {
+                guard.kernel.f.changes.push((f.reg.id, slot));
+            }
+        }
+        let (then_w, then_f) = then_arm(guard.kernel, (words, floats))?;
+        guard.kernel.r.branch_exit(&words, &then_w)?;
+        guard.kernel.f.branch_exit(&floats, &then_f)?;
+        let then_body = mem::take(&mut guard.kernel.body.stmts);
+        guard.exit(Exit::Sibling);
+        guard.kernel.body.scope += 1;
+        let (else_w, else_f) = else_arm(guard.kernel, (words, floats))?;
+        guard.kernel.r.branch_exit(&words, &else_w)?;
+        guard.kernel.f.branch_exit(&floats, &else_f)?;
+        let else_body = mem::take(&mut guard.kernel.body.stmts);
+        guard.parent.stmts.push(KernelStmt::If {
+            site_id,
+            cond,
+            then_body,
+            else_body,
+        });
+        guard.committed = true;
+        drop(guard);
+
+        let join = Write {
+            scope: self.body.scope,
+            site: site_id,
+        };
+        let outer = self.body.loop_scope;
+        for word in &mut words {
+            *word = self.r.bind(word.reg, join, outer, None);
+        }
+        let statement = self.body.last_statement();
+        for float in &mut floats {
+            *float = self.f.bind(float.reg, join, outer, statement);
+        }
+        Ok((words, floats))
+    }
+
+    /// Author a single-arm conditional that carries live U32 and F32 register
+    /// state across the join, preserving incoming definitions when `cond` is false.
+    pub fn if_then_state<const U: usize, const F: usize>(
+        &mut self,
+        cond: Def<'k, Pred>,
+        state: LoopState<'k, U, F>,
+        then_arm: impl FnOnce(&mut Self, LoopState<'k, U, F>) -> Result<LoopState<'k, U, F>>,
+    ) -> Result<LoopState<'k, U, F>> {
+        self.if_else_state(cond, state, then_arm, |_, state| Ok(state))
     }
 
     /// Partition a multi-warpgroup CTA into warpgroup 0 (`producer`) and
@@ -681,14 +790,85 @@ impl<'k> Kernel<'k> {
         Ok((iv, (words, floats)))
     }
 
+    /// Allocate a fresh virtual 32-bit unsigned register in the current scope.
     pub fn r(&mut self) -> Result<Reg<'k, Reg32>> {
         self.r.allocate(&self.body)
     }
+    /// Allocate a fresh virtual 64-bit unsigned register in the current scope.
     pub fn rd(&mut self) -> Result<Reg<'k, Reg64>> {
         self.rd.allocate(&self.body)
     }
+    /// Allocate a fresh virtual 32-bit floating-point register in the current scope.
     pub fn f32(&mut self) -> Result<Reg<'k, RegF32>> {
         self.f.allocate(&self.body)
+    }
+
+    fn symbol_in_use(&self, bytes: &[u8]) -> bool {
+        self.launch.entry_name == bytes
+            || self.launch.params.iter().any(|p| p.name == bytes)
+            || self.launch.shared_regions.iter().any(|s| s.name == bytes)
+    }
+
+    pub(super) fn check_standalone_param_name(&self, name: &str) -> Result<Vec<u8>> {
+        let bytes = name.as_bytes();
+        if !is_valid_ptx_symbol(bytes) || self.symbol_in_use(bytes) {
+            return Err(Error::InvalidParamName);
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// Declare and load a named 64-bit pointer parameter in a standalone
+    /// `build_unverified` kernel opening. Rejected in `OpSpec`-bound `build`.
+    pub fn param_u64(&mut self, dst: Reg<'k, Reg64>, name: &str) -> Result<Def<'k, Reg64>> {
+        if self.op_bound {
+            return Err(Error::OpBoundAbi);
+        }
+        if self.body.scope != 0 {
+            return Err(Error::NestedParamDeclaration);
+        }
+        let sym = self.check_standalone_param_name(name)?;
+        self.rd.writable(dst, &self.body)?;
+        let param_id = u32::try_from(self.launch.params.len()).map_err(|_| Error::Capacity)?;
+        self.launch.params.push(CoreParamDecl {
+            param_id,
+            name: sym,
+            kind: CoreParamKind::Ptr { buf_id: param_id },
+        });
+        self.rd.define(
+            &mut self.body,
+            dst,
+            KernelInst::LoadParamU64 {
+                dst_rd: Reg64 { id: dst.id },
+                param_id,
+            },
+        )
+    }
+
+    /// Declare and load a named 32-bit unsigned scalar parameter in a standalone
+    /// kernel opening. Rejected in `OpSpec`-bound `build`.
+    pub fn param_u32(&mut self, dst: Reg<'k, Reg32>, name: &str) -> Result<Def<'k, Reg32>> {
+        if self.op_bound {
+            return Err(Error::OpBoundAbi);
+        }
+        if self.body.scope != 0 {
+            return Err(Error::NestedParamDeclaration);
+        }
+        let sym = self.check_standalone_param_name(name)?;
+        self.r.writable(dst, &self.body)?;
+        let param_id = u32::try_from(self.launch.params.len()).map_err(|_| Error::Capacity)?;
+        self.launch.params.push(CoreParamDecl {
+            param_id,
+            name: sym,
+            kind: CoreParamKind::ScalarDim { dim_id: param_id },
+        });
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::LoadParamU32 {
+                dst_r: Reg32 { id: dst.id },
+                param_id,
+            },
+        )
     }
 
     fn word_reg(&self, src: Def<'k, Reg32>) -> Result<Reg32> {
@@ -803,6 +983,7 @@ impl<'k> Kernel<'k> {
         )
     }
 
+    /// Read a PTX special register such as thread or CTA coordinates.
     pub fn read_special(&mut self, dst: Reg<'k, Reg32>, reg: SpecialReg) -> Result<Def<'k, Reg32>> {
         self.r.define(
             &mut self.body,
@@ -813,6 +994,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Copy or materialize a 32-bit unsigned value (`mov.u32`).
     pub fn mov_u32(
         &mut self,
         dst: Reg<'k, Reg32>,
@@ -828,6 +1010,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Unsigned 32-bit wrapping addition (`add.u32`).
     pub fn add_u32(
         &mut self,
         dst: Reg<'k, Reg32>,
@@ -846,6 +1029,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Unsigned 32-bit wrapping subtraction (`sub.u32`).
     pub fn sub_u32(
         &mut self,
         dst: Reg<'k, Reg32>,
@@ -864,6 +1048,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Low 32 bits of unsigned 32-bit multiplication (`mul.lo.u32`).
     pub fn mul_lo_u32(
         &mut self,
         dst: Reg<'k, Reg32>,
@@ -882,6 +1067,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Low 32 bits of unsigned multiply-add (`mad.lo.u32`).
     pub fn mad_lo_u32(
         &mut self,
         dst: Reg<'k, Reg32>,
@@ -1119,6 +1305,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Widening unsigned 32x32 to 64-bit multiplication (`mul.wide.u32`).
     pub fn mul_wide_u32(
         &mut self,
         dst: Reg<'k, Reg64>,
@@ -1137,6 +1324,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Unsigned 64-bit register addition (`add.u64`).
     pub fn add_u64(
         &mut self,
         dst: Reg<'k, Reg64>,
@@ -1159,6 +1347,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Unsigned 64-bit addition with a 64-bit immediate (`add.u64`).
     pub fn add_u64_imm(
         &mut self,
         dst: Reg<'k, Reg64>,
@@ -1178,6 +1367,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Load a 32-bit floating-point word from global memory (`ld.global.f32`).
     pub fn ld_global_f32(
         &mut self,
         dst: Reg<'k, RegF32>,
@@ -1195,6 +1385,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Store a 32-bit floating-point word to global memory (`st.global.f32`).
     pub fn st_global_f32(&mut self, addr: Def<'k, Reg64>, value: Def<'k, RegF32>) -> Result<()> {
         let addr_rd = Reg64 {
             id: self.rd.current(addr)?,
@@ -1265,6 +1456,7 @@ impl<'k> Kernel<'k> {
         self.body.uses_bf16_scratch = true;
         Ok(())
     }
+    /// Copy or materialize a 32-bit floating-point value (`mov.f32`).
     pub fn mov_f32(
         &mut self,
         dst: Reg<'k, RegF32>,
@@ -1383,12 +1575,12 @@ impl<'k> Kernel<'k> {
             .ok_or(Error::Capacity)?;
         let max_limit =
             self.combined_smem_limit(end, self.launch.dynamic_smem_bytes, self.extern_align)?;
-        let launch = &mut self.launch;
-        let id = launch.shared_regions.len() as u32;
+        let id = self.launch.shared_regions.len() as u32;
         let mut name = format!("smem_{id}");
-        if name.as_bytes() == launch.entry_name {
+        while self.symbol_in_use(name.as_bytes()) {
             name.push('_');
         }
+        let launch = &mut self.launch;
         launch.shared_regions.push(CoreSharedDecl {
             region_id: id,
             name: name.into_bytes(),
@@ -1432,12 +1624,12 @@ impl<'k> Kernel<'k> {
         };
         let max_limit =
             self.combined_smem_limit(self.launch.static_smem_bytes, dynamic_bytes, align_bytes)?;
-        let launch = &mut self.launch;
-        let id = launch.shared_regions.len() as u32;
+        let id = self.launch.shared_regions.len() as u32;
         let mut name = format!("smem_{id}");
-        if name.as_bytes() == launch.entry_name {
+        while self.symbol_in_use(name.as_bytes()) {
             name.push('_');
         }
+        let launch = &mut self.launch;
         launch.shared_regions.push(CoreSharedDecl {
             region_id: id,
             name: name.into_bytes(),
@@ -1904,6 +2096,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Fused multiply-add rounded to nearest-even (`fma.rn.f32`).
     pub fn fma_rn_f32(
         &mut self,
         dst: Reg<'k, RegF32>,
@@ -1931,6 +2124,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Floating-point addition rounded to nearest-even (`add.rn.f32`).
     pub fn add_rn_f32(
         &mut self,
         dst: Reg<'k, RegF32>,
@@ -1951,6 +2145,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Floating-point subtraction rounded to nearest-even (`sub.rn.f32`).
     pub fn sub_rn_f32(
         &mut self,
         dst: Reg<'k, RegF32>,
@@ -1973,6 +2168,7 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Floating-point multiplication rounded to nearest-even (`mul.rn.f32`).
     pub fn mul_rn_f32(
         &mut self,
         dst: Reg<'k, RegF32>,

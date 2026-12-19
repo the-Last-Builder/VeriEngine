@@ -6,13 +6,13 @@
 mod sota_dsl;
 
 use sota_dsl::{
-    accumulator_id, advance_ring_slot, assemble_without_spills, bf16_bytes, bf16_map,
-    emitted_instructions, init_ring_mbarriers, mma_base, offset, output_values,
+    accumulator_id, assemble_without_spills, bf16_bytes, bf16_map, emitted_instructions, mma_base,
+    offset, output_values, try_array,
 };
 use std::collections::BTreeMap;
-use verikernel_dsl::{
-    ExternSmemArena, KernelBuilder, Mbarrier, MmaAcc, Reg32, RegF32, SmemAlign, SmemRegion,
-    SwizzleLayout,
+use verikernel::{
+    CmpOp, Def, Kernel, Launch, MbarrierRing, Reg32, RegF32, Result, SharedB8, SpecialReg,
+    SwizzleKind, TargetArch, WgmmaAcc, build_unverified,
 };
 use verikernel_sim::ptx::{Operand, PtxInst, parse_ptx};
 use verikernel_sim::sim::{SimConfig, simulate_grid_with_tensor_maps};
@@ -47,61 +47,91 @@ struct Gemm {
     smem_bytes: usize,
 }
 
-struct Cta {
+struct Cta<'k> {
     control: Control,
-    lane: Reg32,
-    wg: Reg32,
-    warp_in_group: Reg32,
-    a: Reg32,
-    b: Reg32,
-    full: Reg32,
-    empty: Reg32,
-    slots: u32,
-    k_dim: Reg32,
+    lane: Def<'k, Reg32>,
+    wg: Def<'k, Reg32>,
+    warp_in_group: Def<'k, Reg32>,
+    a: Def<'k, Reg32>,
+    b: Def<'k, Reg32>,
+    ring: MbarrierRing<'k>,
+    k_dim: Def<'k, Reg32>,
 }
 
-impl Cta {
-    // One producer waits for an empty slot; the two consumer groups collectively
-    // retire it only after their last read. Both roles toggle parity on wrap.
-    fn for_each_k(
-        &self,
-        kb: &mut KernelBuilder,
-        producer: bool,
-        issue: impl FnOnce(&mut KernelBuilder, Reg32, Reg32, &Mbarrier),
-    ) {
-        let k = kb.const_u32(0);
-        let slot = kb.const_u32(0);
-        let parity = kb.const_u32(u32::from(producer));
-        let step = if self.control == Control::SkipSecondTile {
+impl<'k> Cta<'k> {
+    fn k_step(&self) -> u32 {
+        if self.control == Control::SkipSecondTile {
             128
         } else {
             64
-        };
-        kb.while_lt_u32_step(k, self.k_dim, step, |kb, k| {
-            let off = kb.shl_b32_imm(slot, 3);
-            let full = Mbarrier::from_addr(kb.add_u32(self.full, off));
-            let empty = Mbarrier::from_addr(kb.add_u32(self.empty, off));
-            let wait = if producer { &empty } else { &full };
-            wait.wait_parity_reg(kb, parity);
-            issue(kb, k, slot, &full);
-            if !producer {
-                empty.arrive_cta(kb);
-            }
-            advance_ring_slot(kb, slot, parity, self.slots);
-        });
+        }
+    }
+
+    fn for_each_k_producer(
+        &self,
+        k: &mut Kernel<'k>,
+        issue: impl FnOnce(
+            &mut Kernel<'k>,
+            Def<'k, Reg32>,
+            Def<'k, Reg32>,
+            Def<'k, Reg32>,
+        ) -> Result<()>,
+    ) -> Result<()> {
+        let k_r = k.r()?;
+        let k0 = k.mov_u32(k_r, 0)?;
+        let _ = self.ring.producer_loop(
+            k,
+            k0,
+            self.k_dim,
+            self.k_step(),
+            [],
+            |k, iv, slot, full, []| {
+                issue(k, iv, slot, full)?;
+                Ok([])
+            },
+        )?;
+        Ok(())
+    }
+
+    fn for_each_k_consumer<const F: usize>(
+        &self,
+        k: &mut Kernel<'k>,
+        acc: [Def<'k, RegF32>; F],
+        issue: impl FnOnce(
+            &mut Kernel<'k>,
+            Def<'k, Reg32>,
+            Def<'k, Reg32>,
+            [Def<'k, RegF32>; F],
+        ) -> Result<[Def<'k, RegF32>; F]>,
+    ) -> Result<[Def<'k, RegF32>; F]> {
+        let k_r = k.r()?;
+        let k0 = k.mov_u32(k_r, 0)?;
+        let (_, acc) = self.ring.consumer_loop(
+            k,
+            k0,
+            self.k_dim,
+            self.k_step(),
+            acc,
+            |k, iv, slot, empty, acc| {
+                let acc = issue(k, iv, slot, acc)?;
+                k.mbarrier_arrive(empty)?;
+                Ok(acc)
+            },
+        )?;
+        Ok(acc)
     }
 }
 
 // Each strip stores two adjacent m16n8 accumulator tuples. Packing order can
 // change independently of the order of the four source registers at stmatrix.
-fn store_strips(
+fn store_strips<'k>(
     control: Control,
-    kb: &mut KernelBuilder,
+    k: &mut Kernel<'k>,
     schedule: Schedule,
-    base: Reg32,
-    swizzle: Reg32,
-    values: &[RegF32; 32],
-) {
+    base: Def<'k, Reg32>,
+    swizzle: Def<'k, Reg32>,
+    values: &[Def<'k, RegF32>; 32],
+) -> Result<()> {
     let mut pending = None;
     for strip in 0..4 {
         let reverse = schedule == Schedule::ReversePacking
@@ -112,37 +142,42 @@ fn store_strips(
             let lo = strip * 8 + 2 * pair;
             let swap = control == Control::SwapAccumulators && strip == 0 && pair == 0;
             let [hi, lo] = if swap { [lo, lo + 1] } else { [lo + 1, lo] };
-            packed[pair] = kb.cvt_rn_bf16x2_f32(values[hi], values[lo]);
+            let dst = k.r()?;
+            packed[pair] = k.cvt_rn_bf16x2_f32(dst, values[hi], values[lo])?;
         }
         if let Some((addr, regs)) = pending.take() {
-            kb.stmatrix_x4_b16(addr, regs, false);
+            k.stmatrix_x4_b16(addr, regs, false)?;
         }
-        let unswizzled = offset(kb, base, strip as u32 * 32);
-        let addr = kb.xor_b32(unswizzled, swizzle);
+        let unswizzled = offset(k, base, strip as u32 * 32)?;
+        let addr_r = k.r()?;
+        let addr = k.xor_b32(addr_r, unswizzled, swizzle)?;
         if schedule == Schedule::PipelinedPacking && strip < 3 {
             pending = Some((addr, packed));
         } else {
-            kb.stmatrix_x4_b16(addr, packed, false);
+            k.stmatrix_x4_b16(addr, packed, false)?;
         }
     }
+    Ok(())
 }
 
-fn mma_subtile(
-    kb: &mut KernelBuilder,
+fn mma_subtile<'k>(
+    k: &mut Kernel<'k>,
     schedule: Schedule,
     sub: u32,
     control: Control,
-    a: (Reg32, Reg32),
-    b: (Reg32, Reg32),
-    acc: &mut [MmaAcc; 32],
-) {
-    let load = |kb: &mut KernelBuilder, (base, swizzle), row: usize| {
-        let ptr = offset(kb, base, row as u32 * 2048 + sub * 32);
-        let addr = kb.xor_b32(ptr, swizzle);
-        kb.ldmatrix_x4_b16(addr)
+    a: (Def<'k, Reg32>, Def<'k, Reg32>),
+    b: (Def<'k, Reg32>, Def<'k, Reg32>),
+    acc: &mut [Def<'k, RegF32>; 128],
+) -> Result<()> {
+    let load = |k: &mut Kernel<'k>, (base, swizzle), row: usize| -> Result<[Def<'k, Reg32>; 4]> {
+        let ptr = offset(k, base, row as u32 * 2048 + sub * 32)?;
+        let addr_r = k.r()?;
+        let addr = k.xor_b32(addr_r, ptr, swizzle)?;
+        let dst = try_array(|_| k.r())?;
+        k.ldmatrix_x4_b16(dst, addr, false)
     };
-    let lhs: [_; 4] = std::array::from_fn(|row| load(kb, a, row));
-    let mut rhs = load(kb, b, 0);
+    let lhs: [_; 4] = try_array(|row| load(k, a, row))?;
+    let mut rhs = load(k, b, 0)?;
     let column_first = matches!(schedule, Schedule::ColumnMajor | Schedule::Serpentine);
     let prefetch = if matches!(schedule, Schedule::LatePrefetch | Schedule::Serpentine) {
         4
@@ -153,7 +188,7 @@ fn mma_subtile(
         let mut next = None;
         for issue in 0..8 {
             if issue == prefetch && pair < 3 {
-                next = Some(load(kb, b, pair + 1));
+                next = Some(load(k, b, pair + 1)?);
             }
             let (row, col) = if column_first {
                 (issue % 4, issue / 4)
@@ -164,103 +199,175 @@ fn mma_subtile(
             if control == Control::SwapBFragments && (sub, pair, issue) == (0, 0, 0) {
                 frag.swap(0, 1);
             }
-            acc[row * 8 + pair * 2 + col].mma_bf16(kb, lhs[row], frag);
+            let base_idx = (row * 8 + pair * 2 + col) * 4;
+            let cur = [
+                acc[base_idx],
+                acc[base_idx + 1],
+                acc[base_idx + 2],
+                acc[base_idx + 3],
+            ];
+            let updated = k.mma_sync_bf16_m16n8k16(cur.map(Def::reg), lhs[row], frag, cur)?;
+            acc[base_idx..base_idx + 4].copy_from_slice(&updated);
         }
         if let Some(next) = next {
             rhs = next;
         }
     }
+    Ok(())
 }
 
-fn blackwell(
-    kb: &mut KernelBuilder,
-    cta: &Cta,
+fn blackwell<'k>(
+    k: &mut Kernel<'k>,
+    cta: &Cta<'k>,
     schedule: Schedule,
     subtiles: [u32; 4],
-    producer: impl FnOnce(&mut KernelBuilder),
-) {
-    let group = kb.shr_u32_imm(cta.wg, 1);
-    let half = kb.shr_u32_imm(cta.warp_in_group, 1);
-    let warp_n = kb.and_b32_imm(cta.warp_in_group, 1);
-    let warp_m = kb.mad_lo_u32_imm(group, 2, half);
-    let mut acc = std::array::from_fn(|_| MmaAcc::zero(kb));
-    let producing = kb.setp_eq_u32_imm(cta.wg, 0);
-    kb.if_else(producing, producer, |kb| {
-        let low16 = kb.and_b32_imm(cta.lane, 15);
-        let low8 = kb.and_b32_imm(cta.lane, 7);
-        let bit4 = kb.shr_u32_imm(cta.lane, 4);
-        let quad = kb.shr_u32_imm(cta.lane, 3);
-        let bit3 = kb.and_b32_imm(quad, 1);
-        let a_col = kb.shl_b32_imm(bit4, 4);
-        let b_col = kb.shl_b32_imm(bit3, 4);
-        let b_lane = kb.mad_lo_u32_imm(bit4, 8, low8);
-        let lane_address = |kb: &mut KernelBuilder, warp, row, col, lane| {
-            let row = kb.mad_lo_u32_imm(warp, 64, row);
-            let bytes = kb.mul_lo_u32_imm(row, 128);
-            let addr = kb.add_u32(bytes, col);
-            let bits = kb.and_b32_imm(lane, 7);
-            (addr, kb.shl_b32_imm(bits, 4))
-        };
-        let (a_lane_off, a_swizzle) = lane_address(kb, warp_m, low16, a_col, low16);
-        let (b_lane_off, b_swizzle) = lane_address(kb, warp_n, b_lane, b_col, low8);
-        cta.for_each_k(kb, false, |kb, _, slot, _| {
-            let a_off = kb.shl_b32_imm(slot, 15);
-            let b_off = kb.shl_b32_imm(slot, 14);
-            let a = kb.add_u32(cta.a, a_off);
-            let b = kb.add_u32(cta.b, b_off);
-            let a = (kb.add_u32(a, a_lane_off), a_swizzle);
-            let b = (kb.add_u32(b, b_lane_off), b_swizzle);
-            for sub in subtiles {
-                mma_subtile(kb, schedule, sub, cta.control, a, b, &mut acc);
-            }
-        });
-    });
+    producer: impl FnOnce(&mut Kernel<'k>) -> Result<()>,
+) -> Result<()> {
+    let (group_r, half_r, warp_n_r, warp_m_r) = (k.r()?, k.r()?, k.r()?, k.r()?);
+    let group = k.shr_u32(group_r, cta.wg, 1)?;
+    let half = k.shr_u32(half_r, cta.warp_in_group, 1)?;
+    let warp_n = k.and_b32(warp_n_r, cta.warp_in_group, 1)?;
+    let warp_m = k.mad_lo_u32(warp_m_r, group, 2, half)?;
+    let acc: [Def<'k, RegF32>; 128] = try_array(|_| {
+        let r = k.f32()?;
+        k.mov_f32(r, 0.0f32.to_bits())
+    })?;
+    let prod_p = k.pred()?;
+    let producing = k.setp_u32(prod_p, CmpOp::Eq, cta.wg, 0)?;
+    let ([], acc) = k.if_else_state(
+        producing,
+        ([], acc),
+        |k, ([], acc)| {
+            producer(k)?;
+            Ok(([], acc))
+        },
+        |k, ([], acc)| {
+            let (l16_r, l8_r, b4_r, q_r, b3_r, ac_r, bc_r, bl_r) = (
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+            );
+            let low16 = k.and_b32(l16_r, cta.lane, 15)?;
+            let low8 = k.and_b32(l8_r, cta.lane, 7)?;
+            let bit4 = k.shr_u32(b4_r, cta.lane, 4)?;
+            let quad = k.shr_u32(q_r, cta.lane, 3)?;
+            let bit3 = k.and_b32(b3_r, quad, 1)?;
+            let a_col = k.shl_b32(ac_r, bit4, 4)?;
+            let b_col = k.shl_b32(bc_r, bit3, 4)?;
+            let b_lane = k.mad_lo_u32(bl_r, bit4, 8, low8)?;
+            let lane_address = |k: &mut Kernel<'k>,
+                                warp: Def<'k, Reg32>,
+                                row: Def<'k, Reg32>,
+                                col: Def<'k, Reg32>,
+                                lane: Def<'k, Reg32>|
+             -> Result<(Def<'k, Reg32>, Def<'k, Reg32>)> {
+                let (r1, r2, r3, r4, r5) = (k.r()?, k.r()?, k.r()?, k.r()?, k.r()?);
+                let row = k.mad_lo_u32(r1, warp, 64, row)?;
+                let bytes = k.mul_lo_u32(r2, row, 128)?;
+                let addr = k.add_u32(r3, bytes, col)?;
+                let bits = k.and_b32(r4, lane, 7)?;
+                let swz = k.shl_b32(r5, bits, 4)?;
+                Ok((addr, swz))
+            };
+            let (a_lane_off, a_swizzle) = lane_address(k, warp_m, low16, a_col, low16)?;
+            let (b_lane_off, b_swizzle) = lane_address(k, warp_n, b_lane, b_col, low8)?;
+            let acc = cta.for_each_k_consumer(k, acc, |k, _, slot, mut acc| {
+                let (ao_r, bo_r, a1_r, b1_r, a2_r, b2_r) =
+                    (k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?);
+                let a_off = k.shl_b32(ao_r, slot, 15)?;
+                let b_off = k.shl_b32(bo_r, slot, 14)?;
+                let a = k.add_u32(a1_r, cta.a, a_off)?;
+                let b = k.add_u32(b1_r, cta.b, b_off)?;
+                let a = (k.add_u32(a2_r, a, a_lane_off)?, a_swizzle);
+                let b = (k.add_u32(b2_r, b, b_lane_off)?, b_swizzle);
+                for sub in subtiles {
+                    mma_subtile(k, schedule, sub, cta.control, a, b, &mut acc)?;
+                }
+                Ok(acc)
+            })?;
+            Ok(([], acc))
+        },
+    )?;
 
     // Reuse the A slab only after every consumer has finished the reduction.
-    kb.bar_sync();
-    let consuming = kb.setp_ne_u32_imm(cta.wg, 0);
-    kb.if_then(consuming, |kb| {
-        let tile = kb.mad_lo_u32_imm(group, 4, cta.warp_in_group);
-        let low = kb.and_b32_imm(cta.lane, 7);
-        let quad = kb.shr_u32_imm(cta.lane, 3);
-        let row = kb.and_b32_imm(quad, 1);
-        let col = kb.shr_u32_imm(quad, 1);
-        let row = kb.mad_lo_u32_imm(row, 8, low);
-        let col_bytes = kb.mul_lo_u32_imm(col, 16);
-        let first = kb.mad_lo_u32_imm(tile, 64, row);
-        for (i, tiles) in acc.as_chunks::<8>().0.iter().enumerate() {
-            let row = offset(kb, first, i as u32 * 16);
-            let row_bytes = kb.mul_lo_u32_imm(row, 128);
-            let off = kb.add_u32(row_bytes, col_bytes);
-            let base = kb.add_u32(cta.a, off);
-            let bits = kb.and_b32_imm(row, 7);
-            let swizzle = kb.shl_b32_imm(bits, 4);
-            let values = std::array::from_fn(|j| tiles[j / 4].regs()[j % 4]);
-            store_strips(cta.control, kb, schedule, base, swizzle, &values);
+    k.bar_sync()?;
+    let cons_p = k.pred()?;
+    let consuming = k.setp_u32(cons_p, CmpOp::Ne, cta.wg, 0)?;
+    k.if_then(consuming, |k| {
+        let (t_r, low_r, q_r, r1_r, c_r, r2_r, cb_r, f_r) = (
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+        );
+        let tile = k.mad_lo_u32(t_r, group, 4, cta.warp_in_group)?;
+        let low = k.and_b32(low_r, cta.lane, 7)?;
+        let quad = k.shr_u32(q_r, cta.lane, 3)?;
+        let row = k.and_b32(r1_r, quad, 1)?;
+        let col = k.shr_u32(c_r, quad, 1)?;
+        let row = k.mad_lo_u32(r2_r, row, 8, low)?;
+        let col_bytes = k.mul_lo_u32(cb_r, col, 16)?;
+        let first = k.mad_lo_u32(f_r, tile, 64, row)?;
+        for (i, values) in acc.as_chunks::<32>().0.iter().enumerate() {
+            let row = offset(k, first, i as u32 * 16)?;
+            let (rb_r, off_r, base_r, bits_r, swz_r) = (k.r()?, k.r()?, k.r()?, k.r()?, k.r()?);
+            let row_bytes = k.mul_lo_u32(rb_r, row, 128)?;
+            let off = k.add_u32(off_r, row_bytes, col_bytes)?;
+            let base = k.add_u32(base_r, cta.a, off)?;
+            let bits = k.and_b32(bits_r, row, 7)?;
+            let swizzle = k.shl_b32(swz_r, bits, 4)?;
+            store_strips(cta.control, k, schedule, base, swizzle, values)?;
         }
-    });
+        Ok(())
+    })
 }
 
-fn hopper_consumer(
-    kb: &mut KernelBuilder,
-    cta: &Cta,
+fn hopper_consumer<'k>(
+    k: &mut Kernel<'k>,
+    cta: &Cta<'k>,
     schedule: Schedule,
     subtiles: [u32; 4],
     a_offset: u32,
-    output: &SmemRegion,
-) {
-    kb.setmaxnreg_inc(88);
-    let values = std::array::from_fn(|_| kb.const_f32(0.0));
-    cta.for_each_k(kb, false, |kb, _, slot, _| {
-        let a_off = kb.shl_b32_imm(slot, 14);
-        let b_off = kb.shl_b32_imm(slot, 13);
-        let early_b = (schedule == Schedule::ScheduledGemm).then(|| kb.add_u32(cta.b, b_off));
-        let top = kb.add_u32(cta.a, a_off);
-        let a = offset(kb, top, a_offset);
-        let b = early_b.unwrap_or_else(|| kb.add_u32(cta.b, b_off));
-        let da = kb.gmma_smem_desc(a, SwizzleLayout::Xor128B);
-        let db = kb.gmma_smem_desc(b, SwizzleLayout::Xor128B);
-        kb.wgmma_fence();
+    output: SharedB8<'k>,
+) -> Result<()> {
+    k.setmaxnreg_inc(88)?;
+    let values: [Def<'k, RegF32>; 32] = try_array(|_| {
+        let r = k.f32()?;
+        k.mov_f32(r, 0.0f32.to_bits())
+    })?;
+    let values = cta.for_each_k_consumer(k, values, |k, _, slot, mut values| {
+        let (ao_r, bo_r) = (k.r()?, k.r()?);
+        let a_off = k.shl_b32(ao_r, slot, 14)?;
+        let b_off = k.shl_b32(bo_r, slot, 13)?;
+        let early_b = if schedule == Schedule::ScheduledGemm {
+            let b_r = k.r()?;
+            Some(k.add_u32(b_r, cta.b, b_off)?)
+        } else {
+            None
+        };
+        let top_r = k.r()?;
+        let top = k.add_u32(top_r, cta.a, a_off)?;
+        let a = offset(k, top, a_offset)?;
+        let b = match early_b {
+            Some(b) => b,
+            None => {
+                let b_r = k.r()?;
+                k.add_u32(b_r, cta.b, b_off)?
+            }
+        };
+        let (da_r, db_r) = (k.rd()?, k.rd()?);
+        let da = k.gmma_smem_desc(da_r, a, SwizzleKind::Xor128B)?;
+        let db = k.gmma_smem_desc(db_r, b, SwizzleKind::Xor128B)?;
+        k.wgmma_fence()?;
         for sub in subtiles {
             // Hopper uses shared descriptors: exchange the first two B slices.
             let b_sub = if cta.control == Control::SwapBFragments && sub < 2 {
@@ -268,36 +375,54 @@ fn hopper_consumer(
             } else {
                 sub
             };
-            let a = if sub == 0 {
+            let a_desc = if sub == 0 {
                 da
             } else {
-                kb.gmma_desc_add_byte_offset(da, sub * 32)
+                let d_r = k.rd()?;
+                k.gmma_desc_add_byte_offset(d_r, da, sub * 32)?
             };
-            let b = if b_sub == 0 {
+            let b_desc = if b_sub == 0 {
                 db
             } else {
-                kb.gmma_desc_add_byte_offset(db, b_sub * 32)
+                let d_r = k.rd()?;
+                k.gmma_desc_add_byte_offset(d_r, db, b_sub * 32)?
             };
-            kb.wgmma_ss_bf16_f32(&values, a, b, true)
-                .expect("m64n64k16");
+            values =
+                k.wgmma_mma_async_ss_bf16(WgmmaAcc::InPlace(values), a_desc, b_desc, false, false)?;
         }
-        kb.wgmma_commit_group();
-        kb.wgmma_wait_group(0);
-    });
-    let base = kb.smem_base(output);
-    let low = kb.and_b32_imm(cta.lane, 7);
-    let quad = kb.shr_u32_imm(cta.lane, 3);
-    let row = kb.and_b32_imm(quad, 1);
-    let col = kb.shr_u32_imm(quad, 1);
-    let row = kb.mad_lo_u32_imm(row, 8, low);
-    let row = kb.mad_lo_u32_imm(cta.warp_in_group, 16, row);
-    let row_bytes = kb.mul_lo_u32_imm(row, 128);
-    let col_bytes = kb.mul_lo_u32_imm(col, 16);
-    let off = kb.add_u32(row_bytes, col_bytes);
-    let base = kb.add_u32(base, off);
-    let bits = kb.and_b32_imm(row, 7);
-    let swizzle = kb.shl_b32_imm(bits, 4);
-    store_strips(cta.control, kb, schedule, base, swizzle, &values);
+        k.wgmma_commit_group()?;
+        k.wgmma_wait_group(0)?;
+        Ok(values)
+    })?;
+    let (base_r, low_r, q_r, r1_r, c_r, r2_r, r3_r, rb_r, cb_r, off_r, st_r, bits_r, swz_r) = (
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+    );
+    let base = k.smem_base(base_r, output)?;
+    let low = k.and_b32(low_r, cta.lane, 7)?;
+    let quad = k.shr_u32(q_r, cta.lane, 3)?;
+    let row = k.and_b32(r1_r, quad, 1)?;
+    let col = k.shr_u32(c_r, quad, 1)?;
+    let row = k.mad_lo_u32(r2_r, row, 8, low)?;
+    let row = k.mad_lo_u32(r3_r, cta.warp_in_group, 16, row)?;
+    let row_bytes = k.mul_lo_u32(rb_r, row, 128)?;
+    let col_bytes = k.mul_lo_u32(cb_r, col, 16)?;
+    let off = k.add_u32(off_r, row_bytes, col_bytes)?;
+    let base = k.add_u32(st_r, base, off)?;
+    let bits = k.and_b32(bits_r, row, 7)?;
+    let swizzle = k.shl_b32(swz_r, bits, 4)?;
+    store_strips(cta.control, k, schedule, base, swizzle, &values)
 }
 
 fn gemm(schedule: Schedule, subtiles: [u32; 4], control: Control) -> Gemm {
@@ -305,141 +430,176 @@ fn gemm(schedule: Schedule, subtiles: [u32; 4], control: Control) -> Gemm {
         schedule,
         Schedule::Wgmma | Schedule::ScheduledGemm | Schedule::TwoSlotWgmma
     );
-    let mut kb = if hopper {
-        KernelBuilder::new_sm90a("gemm")
+    let target = if hopper {
+        TargetArch::Sm90a
     } else {
-        KernelBuilder::new("gemm")
+        TargetArch::Sm120a
     };
-    let slots = if hopper && schedule != Schedule::TwoSlotWgmma {
-        3
-    } else {
-        2
-    };
-    // Each slot holds two A boxes and one B box, with 64 BF16 elements per row.
     let log_rows = if hopper { 6 } else { 7 };
-    let box_bytes = 128 << log_rows;
-    let align = if hopper {
-        SmemAlign::B128
-    } else {
-        SmemAlign::B1024
-    };
-    let mut arena = ExternSmemArena::declare_aligned(&mut kb, "smem_ab", align);
-    let a = arena.alloc(2 * slots * box_bytes, align);
-    let b = arena.alloc(slots * box_bytes, align);
-    let map_a = kb.param_tensor_map("tmap_a");
-    let map_b = kb.param_tensor_map("tmap_b");
-    let map_c = kb.param_tensor_map("tmap_c");
-    let k_dim = kb.param_u32("k_dim");
-    let outputs = hopper.then(|| {
-        ["s_c0", "s_c2"].map(|name| {
-            kb.declare_shared(name, SmemAlign::B128, "b8", 8192)
-                .expect("GEMM output tile")
-        })
-    });
-    let full = kb
-        .declare_shared("full_mb", SmemAlign::B16, "b64", slots)
-        .expect("full slot barriers");
-    let empty = kb
-        .declare_shared("empty_mb", SmemAlign::B16, "b64", slots)
-        .expect("empty slot barriers");
-    let tid = kb.tid_x();
-    let lane = kb.laneid();
-    let warp = kb.shr_u32_imm(tid, 5);
-    let wg = kb.shr_u32_imm(tid, 7);
-    let warp_in_group = kb.and_b32_imm(warp, 3);
-    let x = kb.ctaid_x();
-    let y = kb.ctaid_y();
-    let n = kb.shl_b32_imm(x, log_rows);
-    let m = kb.shl_b32_imm(y, log_rows + 1);
-    let bottom_m = kb.add_u32_imm(m, 1 << log_rows);
-    let cta = Cta {
-        control,
-        lane,
-        wg,
-        warp_in_group,
-        slots,
-        k_dim,
-        full: kb.smem_base(&full),
-        empty: kb.smem_base(&empty),
-        a: a.addr(&mut kb),
-        b: b.addr(&mut kb),
-    };
-    let leader = kb.setp_eq_u32_imm(tid, 0);
-    kb.if_then(leader, |kb| {
-        init_ring_mbarriers(kb, cta.full, cta.empty, slots);
-        kb.fence_mbarrier_init_release_cluster();
-    });
-    kb.bar_sync();
-    let producer = |kb: &mut KernelBuilder| {
-        if hopper {
-            kb.setmaxnreg_dec(40);
-        }
-        cta.for_each_k(kb, true, |kb, k, slot, full| {
-            kb.if_then(leader, |kb| {
-                let a_off = kb.shl_b32_imm(slot, log_rows + 8);
-                let b_off = kb.shl_b32_imm(slot, log_rows + 7);
-                let top = kb.add_u32(cta.a, a_off);
-                let bottom = kb.add_u32_imm(top, box_bytes);
-                let b = kb.add_u32(cta.b, b_off);
-                full.expect_tx_cta(kb, 3 * box_bytes);
-                // WG0 produces: its zero group index pins all three TMA loads
-                // to K=0 without changing the loop step or barrier ring.
-                let k = if control == Control::RepeatFirstTile {
-                    wg
-                } else {
-                    k
-                };
-                map_a.load_g2s(kb, top, &[k, m], full).expect("upper A box");
-                map_a
-                    .load_g2s(kb, bottom, &[k, bottom_m], full)
-                    .expect("lower A box");
-                map_b.load_g2s(kb, b, &[k, n], full).expect("B box");
-            });
-        });
-    };
-    if let Some([top, bottom]) = &outputs {
-        let producing = kb.setp_eq_u32_imm(wg, 0);
-        kb.if_else(producing, producer, |kb| {
-            let upper = kb.setp_eq_u32_imm(wg, 1);
-            kb.if_else(
-                upper,
-                |kb| hopper_consumer(kb, &cta, schedule, subtiles, 0, top),
-                |kb| hopper_consumer(kb, &cta, schedule, subtiles, box_bytes, bottom),
-            );
-        });
-    } else {
-        blackwell(&mut kb, &cta, schedule, subtiles, producer);
-    }
-    kb.bar_sync();
-    kb.fence_proxy_async_shared_cta();
-    kb.if_then(leader, |kb| {
-        if let Some([top, bottom]) = &outputs {
-            let top = kb.smem_base(top);
-            let bottom = kb.smem_base(bottom);
-            map_c.store_s2g(kb, &[n, m], top).expect("upper C box");
-            map_c
-                .store_s2g(kb, &[n, bottom_m], bottom)
-                .expect("lower C box");
+
+    fn emit_gemm<'k>(
+        k: &mut Kernel<'k>,
+        schedule: Schedule,
+        subtiles: [u32; 4],
+        control: Control,
+    ) -> Result<()> {
+        let hopper = matches!(
+            schedule,
+            Schedule::Wgmma | Schedule::ScheduledGemm | Schedule::TwoSlotWgmma
+        );
+        let slots = if hopper && schedule != Schedule::TwoSlotWgmma {
+            3
         } else {
-            let right_n = kb.add_u32_imm(n, 64);
-            for band in 0..4 {
-                let row = offset(kb, m, band * 64);
-                let left = offset(kb, cta.a, band * 16384);
-                let right = kb.add_u32_imm(cta.a, band * 16384 + 8192);
-                map_c.store_s2g(kb, &[n, row], left).expect("left C box");
-                map_c
-                    .store_s2g(kb, &[right_n, row], right)
-                    .expect("right C box");
+            2
+        };
+        let log_rows = if hopper { 6 } else { 7 };
+        let box_bytes = 128 << log_rows;
+        let align = if hopper { 128 } else { 1024 };
+        let arena_bytes = 3 * slots * box_bytes;
+        let rows = 1u32 << log_rows;
+        let mut arena = k.shared_arena(arena_bytes, align)?;
+        let a_slice = arena.alloc(2 * slots * box_bytes, align)?;
+        let b_slice = arena.alloc(slots * box_bytes, align)?;
+        let map_a =
+            k.param_tensor_map("tmap_a", [64, rows], [1, 1], SwizzleKind::Xor128B, false)?;
+        let map_b =
+            k.param_tensor_map("tmap_b", [64, rows], [1, 1], SwizzleKind::Xor128B, false)?;
+        let map_c = k.param_tensor_map("tmap_c", [64, 64], [1, 1], SwizzleKind::Xor128B, false)?;
+        let (ma_r, mb_r, mc_r, kdim_r) = (k.rd()?, k.rd()?, k.rd()?, k.r()?);
+        let desc_a = k.ld_param_tensor_map(ma_r, map_a)?;
+        let desc_b = k.ld_param_tensor_map(mb_r, map_b)?;
+        let desc_c = k.ld_param_tensor_map(mc_r, map_c)?;
+        let k_dim = k.param_u32(kdim_r, "k_dim")?;
+        let outputs = if hopper {
+            Some([
+                k.shared_b8_aligned(8192, 128)?,
+                k.shared_b8_aligned(8192, 128)?,
+            ])
+        } else {
+            None
+        };
+        let ring = MbarrierRing::declare(k, slots)?;
+        let (tid_r, lane_r, warp_r, wg_r, wig_r, x_r, y_r, n_r, m_r, bm_r, a_r, b_r) = (
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+        );
+        let tid = k.read_special(tid_r, SpecialReg::TidX)?;
+        let lane = k.read_special(lane_r, SpecialReg::LaneId)?;
+        let warp = k.shr_u32(warp_r, tid, 5)?;
+        let wg = k.shr_u32(wg_r, tid, 7)?;
+        let warp_in_group = k.and_b32(wig_r, warp, 3)?;
+        let x = k.read_special(x_r, SpecialReg::CtaIdX)?;
+        let y = k.read_special(y_r, SpecialReg::CtaIdY)?;
+        let n = k.shl_b32(n_r, x, log_rows)?;
+        let m = k.shl_b32(m_r, y, log_rows + 1)?;
+        let bottom_m = k.add_u32(bm_r, m, 1 << log_rows)?;
+        let cta = Cta {
+            control,
+            lane,
+            wg,
+            warp_in_group,
+            a: a_slice.addr(k, a_r)?,
+            b: b_slice.addr(k, b_r)?,
+            ring,
+            k_dim,
+        };
+        let leader_p = k.pred()?;
+        let leader = k.setp_u32(leader_p, CmpOp::Eq, tid, 0)?;
+        k.if_then(leader, |k| ring.init(k, 1, 256))?;
+        k.bar_sync()?;
+        let producer = |k: &mut Kernel<'k>| -> Result<()> {
+            if hopper {
+                k.setmaxnreg_dec(40)?;
             }
+            cta.for_each_k_producer(k, |k, k_iv, slot, full| {
+                k.if_then(leader, |k| {
+                    let (ao_r, bo_r, top_r, bot_r, b_r) = (k.r()?, k.r()?, k.r()?, k.r()?, k.r()?);
+                    let a_off = k.shl_b32(ao_r, slot, log_rows + 8)?;
+                    let b_off = k.shl_b32(bo_r, slot, log_rows + 7)?;
+                    let top = k.add_u32(top_r, cta.a, a_off)?;
+                    let bottom = k.add_u32(bot_r, top, box_bytes)?;
+                    let b = k.add_u32(b_r, cta.b, b_off)?;
+                    k.mbarrier_arrive_expect_tx(full, 3 * box_bytes)?;
+                    // WG0 produces: its zero group index pins all three TMA loads
+                    // to K=0 without changing the loop step or barrier ring.
+                    let k_coord = if control == Control::RepeatFirstTile {
+                        wg
+                    } else {
+                        k_iv
+                    };
+                    k.tma_load_g2s(top, desc_a, [k_coord, m], full)?;
+                    k.tma_load_g2s(bottom, desc_a, [k_coord, bottom_m], full)?;
+                    k.tma_load_g2s(b, desc_b, [k_coord, n], full)
+                })
+            })
+        };
+        if let Some([top, bottom]) = outputs {
+            let prod_p = k.pred()?;
+            let producing = k.setp_u32(prod_p, CmpOp::Eq, wg, 0)?;
+            k.if_else(producing, producer, |k| {
+                let up_p = k.pred()?;
+                let upper = k.setp_u32(up_p, CmpOp::Eq, wg, 1)?;
+                k.if_else(
+                    upper,
+                    |k| hopper_consumer(k, &cta, schedule, subtiles, 0, top),
+                    |k| hopper_consumer(k, &cta, schedule, subtiles, box_bytes, bottom),
+                )
+            })?;
+        } else {
+            blackwell(k, &cta, schedule, subtiles, producer)?;
         }
-        kb.cp_async_bulk_commit_group();
-        kb.cp_async_bulk_wait_group(0);
-    });
-    let (ptx, static_bytes) = kb.finish();
+        k.bar_sync()?;
+        k.fence_proxy_async_shared_cta()?;
+        k.if_then(leader, |k| {
+            if let Some([top, bottom]) = outputs {
+                let (t_r, b_r) = (k.r()?, k.r()?);
+                let top = k.smem_base(t_r, top)?;
+                let bottom = k.smem_base(b_r, bottom)?;
+                k.tma_store_s2g(desc_c, [n, m], top)?;
+                k.tma_store_s2g(desc_c, [n, bottom_m], bottom)?;
+            } else {
+                let rn_r = k.r()?;
+                let right_n = k.add_u32(rn_r, n, 64)?;
+                for band in 0..4 {
+                    let row = offset(k, m, band * 64)?;
+                    let left = offset(k, cta.a, band * 16384)?;
+                    let right_r = k.r()?;
+                    let right = k.add_u32(right_r, cta.a, band * 16384 + 8192)?;
+                    k.tma_store_s2g(desc_c, [n, row], left)?;
+                    k.tma_store_s2g(desc_c, [right_n, row], right)?;
+                }
+            }
+            k.bulk_commit_group()?;
+            k.bulk_wait_group(0)
+        })
+    }
+
+    let preview = build_unverified(
+        Launch {
+            entry: "gemm",
+            target,
+            grid: [1, 1, 1],
+            block: [384, 1, 1],
+        },
+        |k| emit_gemm(k, schedule, subtiles, control),
+    )
+    .expect("build GEMM kernel");
+
     Gemm {
-        ptx,
+        ptx: preview.ptx_text().to_owned(),
         rows_per_box: 1 << log_rows,
-        smem_bytes: (static_bytes.next_multiple_of(1024) + arena.total_bytes()) as usize,
+        smem_bytes: (preview.static_smem_bytes().next_multiple_of(1024)
+            + preview.dynamic_smem_bytes()) as usize,
     }
 }
 

@@ -1,8 +1,10 @@
 //! Bounded scalar checker. Only `verdict::verify` decides a complete submission.
 use crate::access::same_bytes;
+use crate::model_proofs::geometry::core::*;
 use crate::operands::{validate_program_regs_and_arch, OperandError};
 use crate::profile::hw_profile;
 use verikernel_format::emit::{byte_in_range, lower_and_encode_ptx, EmitError};
+use verikernel_format::encoding_lemmas::*;
 use verikernel_format::{launch::*, operator::*, program::*, WireError};
 use verikernel_model::encoding::*;
 use verikernel_model::geometry::*;

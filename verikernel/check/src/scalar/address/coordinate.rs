@@ -1,5 +1,6 @@
 //! Exact unsigned affine indices over the two varying coordinates of a scalar grid.
 //! Coefficient arithmetic is checked separately from the consumer's register width.
+use crate::model_proofs::geometry::core::*;
 use verikernel_model::geometry::*;
 use verikernel_model::ir::SpecialReg;
 use verikernel_model::launch::{CoreLaunch, DimExpr};

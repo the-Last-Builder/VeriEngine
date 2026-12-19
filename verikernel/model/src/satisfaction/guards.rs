@@ -63,20 +63,4 @@ pub open spec fn guarded_barrier(lines: Seq<FlatPtxLine>) -> bool {
     exists|pc: int| 0 <= pc < lines.len() && #[trigger] controls(lines, pc, Scope::Block)
 }
 
-/// The first aligned instruction after the test suffices even if a nested
-/// region contains many more. The length represents an empty suffix of sites.
-pub proof fn lemma_nearest(lines: Seq<FlatPtxLine>, pc: int, nearest: int, scope: Scope)
-    requires
-        0 <= pc < nearest <= lines.len(),
-        nearest < lines.len() ==> aligned(lines[nearest], scope),
-        forall|i: int| pc < i < nearest ==> !aligned(#[trigger] lines[i], scope),
-    ensures
-        controls(lines, pc, scope) == (nearest < join(lines, pc)),
-{
-    if nearest < join(lines, pc) {
-        assert(lines[pc] is BranchIf);
-        assert(aligned(lines[nearest], scope));
-    }
-}
-
 } // verus!

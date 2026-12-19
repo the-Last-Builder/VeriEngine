@@ -14,7 +14,7 @@
 #     - Full 5-root gate:                  check                      (root: just check verikernel)
 
 verus_sources := "../verimath/model/src ../verimath/check/src model/src format/src check/src"
-rust_packages := "-p verimath -p verimath-macros -p verikernel -p verikernel-dsl -p verikernel-sim -p verikernel-cli"
+rust_packages := "-p verimath -p verimath-macros -p verikernel -p verikernel-sim -p verikernel-cli"
 all_packages := "-p verimath-model -p verimath-check -p verikernel-model -p verikernel-format -p verikernel-check " + rust_packages
 
 default:
@@ -102,21 +102,36 @@ audit: audit-rules
 
 # Verify one of the five verified roots under -V spinoff-all --no-cheating.
 # Reuses unmodified upstream verified roots in ../target/verus-verify while
-# always cleaning the requested root so Cargo never skips re-verification.
+# auto-warming any uncached or modified upstream roots in dependency order
+# with -V spinoff-all, and always cleaning the requested root so Cargo never
+# skips re-verification.
 [positional-arguments]
 verify-pkg pkg:
     #!/usr/bin/env bash
     set -euo pipefail
     case "$1" in
-        verimath-model|verimath-check|verikernel-model|verikernel-format|verikernel-check) ;;
+        verimath-model)    upstream=() ;;
+        verimath-check)    upstream=(verimath-model) ;;
+        verikernel-model)  upstream=(verimath-model) ;;
+        verikernel-format) upstream=(verimath-model verikernel-model) ;;
+        verikernel-check)  upstream=(verimath-model verimath-check verikernel-model verikernel-format) ;;
         *)
             echo "Unknown verified root '$1'. Expected one of: verimath-model verimath-check verikernel-model verikernel-format verikernel-check" >&2
             exit 2
             ;;
     esac
     proof="${VERIKERNEL_VERIFY_TARGET:-../target/verus-verify}"
+    for dep in "${upstream[@]}"; do
+        cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p "$dep" -- -V spinoff-all --no-cheating
+    done
     if [[ -f "$proof/CACHEDIR.TAG" ]]; then
         cargo clean -q --offline --target-dir "$proof" -p "$1"
+    elif [[ -d "$proof/debug" ]]; then
+        pkg_lib="${1//-/_}"
+        rm -rf "$proof/debug/.fingerprint/${1}-"* \
+            "$proof/debug/deps/lib${pkg_lib}-"* \
+            "$proof/debug/deps/${pkg_lib}-"* \
+            "$proof/debug/incremental/${pkg_lib}-"*
     fi
     set -x
     cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p "$1" -- -V spinoff-all --no-cheating
@@ -132,11 +147,11 @@ check-pkg pkg *test_args:
         verikernel-model)  verus_dir="model/src" ;;
         verikernel-format) verus_dir="format/src" ;;
         verikernel-check)  verus_dir="check/src" ;;
-        verimath|verimath-macros|verikernel|verikernel-dsl|verikernel-sim|verikernel-cli)
+        verimath|verimath-macros|verikernel|verikernel-sim|verikernel-cli)
             verus_dir=""
             ;;
         *)
-            echo "Unknown package '$1'. Expected one of: verimath-model verimath-check verikernel-model verikernel-format verikernel-check verimath verimath-macros verikernel verikernel-dsl verikernel-sim verikernel-cli" >&2
+            echo "Unknown package '$1'. Expected one of: verimath-model verimath-check verikernel-model verikernel-format verikernel-check verimath verimath-macros verikernel verikernel-sim verikernel-cli" >&2
             exit 2
             ;;
     esac
@@ -181,7 +196,6 @@ check-affected base="dev/verikernel-ptx":
         "verimath",
         "verimath-macros",
         "verikernel",
-        "verikernel-dsl",
         "verikernel-sim",
         "verikernel-cli",
     )
@@ -192,9 +206,16 @@ check-affected base="dev/verikernel-ptx":
         "verikernel-model": {"verimath-model"},
         "verikernel-format": {"verikernel-model", "verimath-model"},
         "verikernel-check": {"verimath-model", "verimath-check", "verikernel-model", "verikernel-format"},
-        "verikernel-cli": {"verimath-model", "verikernel-model"},
-        "verikernel-dsl": set(),
-        "verikernel-sim": {"verikernel-model", "verikernel-dsl"},
+        "verikernel-cli": {
+            "verimath-model",
+            "verimath-check",
+            "verikernel-model",
+            "verikernel-format",
+            "verikernel-check",
+            "verimath",
+            "verikernel",
+        },
+        "verikernel-sim": {"verikernel-model", "verikernel"},
         "verimath": {"verimath-model", "verimath-macros"},
         "verimath-macros": set(),
         "verikernel": {"verimath", "verikernel-model", "verikernel-format"},
@@ -209,7 +230,6 @@ check-affected base="dev/verikernel-ptx":
         ("verikernel/check/", "verikernel-check"),
         ("verikernel/dsl/", "verikernel"),
         ("verikernel/cli/", "verikernel-cli"),
-        ("tools/ptx-dsl/", "verikernel-dsl"),
         ("tools/ptx-sim/", "verikernel-sim"),
     )
     AUDIT_NEGATIVE_EXACT = {
@@ -279,7 +299,7 @@ check-affected base="dev/verikernel-ptx":
             need_negative = True
         if path.startswith("verikernel/scripts/consumer/"):
             need_consumer_fmt = True
-        if path.startswith(("tools/ptx-sim/", "tools/ptx-dsl/", "verikernel/dsl/")):
+        if path.startswith(("tools/ptx-sim/", "verikernel/dsl/")):
             need_hw = True
         for prefix, pkg in PREFIX_TO_PKG:
             if path.startswith(prefix):
@@ -346,7 +366,7 @@ check-affected base="dev/verikernel-ptx":
         ])
         run(["cargo", "test", "--offline", "--locked", *pkg_flags])
 
-    # 4. Hardware harness only when ptx-sim / ptx-dsl / verikernel/dsl changed.
+    # 4. Hardware harness only when ptx-sim / verikernel/dsl changed.
     if need_hw:
         run(["just", "--justfile", "Justfile", "check-hw-harness"])
 

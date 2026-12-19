@@ -601,3 +601,82 @@ fn runaway_guard_recursion_returns_capacity() {
         Some(Error::Capacity)
     );
 }
+
+#[test]
+fn stateful_branches_join_carries_and_enforce_ssa_invariants() {
+    let sub = guarded(|k, p, x, _| {
+        let f = k.f32()?;
+        let f0 = k.mov_f32(f, 0x3f80_0000)?;
+        let y_r = k.r()?;
+        let y0 = k.mov_u32(y_r, 7)?;
+        let ([x1], [f1]) = k.if_else_state(
+            p,
+            ([x], [f0]),
+            |k, ([x], [f])| {
+                let x = k.add_u32(x.reg(), x, 1)?;
+                let f = k.add_rn_f32(f.reg(), f, 0x4000_0000)?;
+                Ok(([x], [f]))
+            },
+            |k, ([x], [f])| {
+                let x = k.add_u32(x.reg(), x, 2)?;
+                Ok(([x], [f]))
+            },
+        )?;
+        // Pre-branch definitions are superseded by the join site.
+        assert!(matches!(
+            k.mov_u32(x.reg(), x),
+            Err(Error::Superseded { .. })
+        ));
+        assert!(matches!(k.mov_f32(f, f0), Err(Error::Superseded { .. })));
+
+        // Single-arm stateful branch preserves untouched carries and updates written ones.
+        let ([x2], [f2]) = k.if_then_state(p, ([x1], [f1]), |k, ([x], [f])| {
+            let f = k.mul_rn_f32(f.reg(), f, 0x4000_0000)?;
+            Ok(([x], [f]))
+        })?;
+        assert!(matches!(
+            k.mov_u32(x1.reg(), x1),
+            Err(Error::Superseded { .. })
+        ));
+        assert!(matches!(
+            k.mov_f32(f1.reg(), f1),
+            Err(Error::Superseded { .. })
+        ));
+
+        // Duplicate incoming carry rejected.
+        assert_eq!(
+            k.if_else_state(p, ([x2, x2], []), |_, s| Ok(s), |_, s| Ok(s))
+                .unwrap_err(),
+            Error::InvalidBranchState
+        );
+
+        // Returning wrong register from arm rejected with full rollback.
+        assert_eq!(
+            k.if_else_state(p, ([x2], []), |_, _| Ok(([y0], [])), |_, s| Ok(s))
+                .unwrap_err(),
+            Error::InvalidBranchState
+        );
+        // Rollback preserves x2 and f2 live.
+        let x3 = k.add_u32(x2.reg(), x2, y0)?;
+
+        // Nested rollback restores outer branch state even when inner branch did not write it.
+        assert_eq!(
+            k.if_else(
+                p,
+                |k| {
+                    let ([_], [_]) = k.if_then_state(p, ([x3], [f2]), |_, s| Ok(s))?;
+                    Err(Error::Capacity)
+                },
+                |_| Ok(()),
+            ),
+            Err(Error::Capacity)
+        );
+        let _ = k.add_u32(x3.reg(), x3, 1)?;
+        let _ = k.add_rn_f32(f2.reg(), f2, 0x3f80_0000)?;
+        Ok(())
+    })
+    .unwrap();
+    let ptx = String::from_utf8(sub.ptx_bytes().unwrap()).unwrap();
+    assert!(ptx.contains("add.rn.f32"));
+    assert!(ptx.contains("mul.rn.f32"));
+}

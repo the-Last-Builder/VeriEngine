@@ -2,6 +2,13 @@
 //! counts occurrences; it does not select a schedule or a winning writer.
 use super::math::*;
 use super::vector::*;
+use crate::model_proofs::effects::core::*;
+use crate::model_proofs::geometry::core::*;
+use crate::model_proofs::global_effects::core::*;
+use crate::model_proofs::ideal::grid::*;
+use crate::model_proofs::interference::*;
+use crate::model_proofs::operational::core::*;
+use crate::model_proofs::satisfaction_grid::grid::*;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
@@ -292,8 +299,20 @@ pub(super) proof fn lemma_vector_copy_grid_return(
     let init = spec_initial_state_for_program(p, mem);
     let traces = isolated_traces(lines, contexts, init, ns);
     lemma_grid_context_binding(s, l, inp, base, mem, 0, choices, base.scalar_choices);
-    cells::lemma_f32_binding(s, inp, l.params@, base, mem);
-    cells::lemma_f32_binding(s, inp, l.params@, contexts[0], mem);
+    crate::model_proofs::effects_ownership::ownership::lemma_f32_binding(
+        s,
+        inp,
+        l.params@,
+        base,
+        mem,
+    );
+    crate::model_proofs::effects_ownership::ownership::lemma_f32_binding(
+        s,
+        inp,
+        l.params@,
+        contexts[0],
+        mem,
+    );
     assert(cells::words::all(s));
     lemma_vector_copy_valid(s, count);
     assert(vector_copy_buffers(s, inp, l));
@@ -331,7 +350,12 @@ pub(super) proof fn lemma_vector_copy_grid_return(
         assert(vector_copy_trace(s, p, inp, contexts[t], mem, t));
     }
     lemma_vector_occurrences(s, count, l, inp, contexts[0], mem, traces);
-    cells::words::lemma_permissions(s, inp, contexts[0], grid_events(traces));
+    crate::model_proofs::effects_ownership::words::lemma_permissions(
+        s,
+        inp,
+        contexts[0],
+        grid_events(traces),
+    );
     assert forall|t: int| 0 <= t < contexts.len() implies cells::accesses_allowed(
         s,
         inp,
@@ -339,7 +363,12 @@ pub(super) proof fn lemma_vector_copy_grid_return(
         spec_collect_trace_events(lines, contexts[t], init, ns[t]),
     ) by {
         assert(vector_copy_trace(s, p, inp, contexts[t], mem, t));
-        cells::words::lemma_permissions(s, inp, contexts[t], traces[t]);
+        crate::model_proofs::effects_ownership::words::lemma_permissions(
+            s,
+            inp,
+            contexts[t],
+            traces[t],
+        );
     }
     assert forall|after: Map<int, int>| #[trigger] grid_completion(mem, after, traces) implies {
         &&& grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after)
@@ -350,7 +379,14 @@ pub(super) proof fn lemma_vector_copy_grid_return(
         )
     } by {
         lemma_vector_image(s, count, l, inp, contexts[0], mem, traces, after);
-        cells::words::lemma_observation(s, inp, contexts[0], after, traces, Storage::F32);
+        crate::model_proofs::effects_ownership::words::lemma_observation(
+            s,
+            inp,
+            contexts[0],
+            after,
+            traces,
+            Storage::F32,
+        );
         lemma_grid_transport_outputs_match(s, inp, l.params@, lines, contexts, init, ns, after);
     }
     lemma_grid_return_intro(s, p, l, inp, contexts, mem, ns);

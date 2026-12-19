@@ -260,7 +260,13 @@ pub(super) proof fn lemma_step(
                 bank,
                 next,
             );
-            choices::lemma_progress(lines, contexts, pre, views, want);
+            crate::model_proofs::satisfaction_grouped::work_choices::lemma_progress(
+                lines,
+                contexts,
+                pre,
+                views,
+                want,
+            );
             conversion::lemma_step(
                 s,
                 launch,
@@ -294,7 +300,13 @@ pub(super) proof fn lemma_step(
                 out,
             ));
             accumulator::lemma_progress(lines, contexts, pre, views, old_at(s, inp), bank, f, out);
-            choices::lemma_progress(lines, contexts, pre, views, want);
+            crate::model_proofs::satisfaction_grouped::work_choices::lemma_progress(
+                lines,
+                contexts,
+                pre,
+                views,
+                want,
+            );
             accumulator::lemma_round(
                 lines,
                 contexts,
@@ -321,7 +333,7 @@ pub(super) proof fn lemma_step(
         assert(a.pc == pre.threads[0].pc);
         match inst {
             KernelInst::CvtRnBf16x2F32 { dst_r, hi_f, lo_f } => {
-                packed::lemma_lane(
+                crate::model_proofs::hardware_packed::lemma_lane(
                     lines,
                     contexts,
                     pre,
@@ -335,7 +347,15 @@ pub(super) proof fn lemma_step(
                 );
             },
             _ => {
-                product::lemma_frame(lines, contexts, pre, views, post, reply.packed, i);
+                crate::model_proofs::warp::product::lemma_frame(
+                    lines,
+                    contexts,
+                    pre,
+                    views,
+                    post,
+                    reply.packed,
+                    i,
+                );
                 assert(out[i] == after[i].bank@);
                 address::lemma_frame(s, &before[i].addr, contexts[i], a, b);
             },

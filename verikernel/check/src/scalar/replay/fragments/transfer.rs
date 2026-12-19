@@ -1,6 +1,8 @@
 //! Commit a reached x4 transfer. The caller checks all provider addresses on
 //! the pre-instruction warp, before even an aliased load destination changes.
 use super::{exchange, values, x4_load_pair, x4_store_row, Float};
+use crate::model_proofs::warp_matrix::matrix::*;
+use crate::model_proofs::warp_matrix::values::*;
 use crate::scalar::address::{self, shared, AddrBank};
 use crate::scalar::float::packed::*;
 use verikernel_model::fragments::*;

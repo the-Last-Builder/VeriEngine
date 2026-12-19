@@ -314,7 +314,11 @@ pub(super) proof fn lemma_observation(
     lemma_grid_tracking(s, inp, l.params@, contexts, mem, ts, rs, w);
     lemma_complete(s, inp, ctx, events, w);
     lemma_writers(s, inp, contexts, runs, ends, w, f);
-    let (after, words) = joint::memory::lemma_completion(init, ns, ends);
+    let (after, words) = crate::model_proofs::satisfaction_grid::joint_memory::lemma_completion(
+        init,
+        ns,
+        ends,
+    );
     merge::lemma_merged_image(s, inp, l.params@, ctx, init, ns, ends, after, words, w, f);
     outputs::lemma_image(
         s,
@@ -328,7 +332,16 @@ pub(super) proof fn lemma_observation(
         w,
         f,
     );
-    cells::image::lemma_effects(s, inp, l.params@, ctx, mem, after, ts, Storage::F32);
+    crate::model_proofs::effects_ownership::image::lemma_effects(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        after,
+        ts,
+        Storage::F32,
+    );
     assert(s.numerics.min_acc_dtype.is_acc_float());
     match s.numerics.min_acc_dtype {
         Storage::F32 | Storage::F16 | Storage::Bf16 => {},
@@ -379,7 +392,13 @@ pub(super) proof fn lemma_execution(
     let init = spec_initial_state_for_program(p, mem);
     lemma_grid_initial_state(s, p, l, inp, base, mem);
     let (ns, ends) = lemma_endpoints(s, p, l, inp, base, mem, choices, runs);
-    joint::memory::lemma_framed(lines, contexts, init, ns, ends);
+    crate::model_proofs::satisfaction_grid::joint_memory::lemma_framed(
+        lines,
+        contexts,
+        init,
+        ns,
+        ends,
+    );
     let (after, words) = lemma_observation(s, p, l, inp, base, mem, choices, runs, w, f, ns, ends);
     assert(joint::completed(s, p, inp, contexts, mem, ns, after, ends, words));
     assert(joint::returned(s, p, inp, contexts, mem, ns, after));

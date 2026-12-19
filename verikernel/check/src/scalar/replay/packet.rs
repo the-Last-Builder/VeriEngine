@@ -267,7 +267,14 @@ proof fn lemma_ready(
     hide(work_instruction);
     let l = &k.launch;
     let b = x.block(k, c);
-    cta::lemma_launch(l, &k.program, x.base, x.choices, x.mem, c);
+    crate::model_proofs::satisfaction_grid::cta::lemma_launch(
+        l,
+        &k.program,
+        x.base,
+        x.choices,
+        x.mem,
+        c,
+    );
     let pc = src[0].pc;
     let op = k.module.lines@[pc as int]->Inst_inst;
     assert(src[0] == ws[g]);

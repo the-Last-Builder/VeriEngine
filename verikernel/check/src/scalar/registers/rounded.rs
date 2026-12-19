@@ -175,7 +175,7 @@ proof fn lemma_view(
                 requires
                     y == 1real,
             ;
-            rounding::binary::fused::lemma_results(arch, i, k);
+            crate::model_proofs::hardware_rounding::fused::lemma_results(arch, i, k);
             match rhs_f32 {
                 Reg { .. } => {},
                 Bits { .. } | F32Operand::Rounded { .. } => {},
@@ -191,13 +191,13 @@ proof fn lemma_view(
             ;
             verimath_model::analysis::addition::lemma_add_points(x, 0real);
             verimath_model::analysis::addition::lemma_add_points(z, -x);
-            rounding::binary::fused::lemma_results(arch, k, i);
+            crate::model_proofs::hardware_rounding::fused::lemma_results(arch, k, i);
         },
         KernelInst::MulRnF32 { rhs_f32, .. } => {
             assert(Storage::F32.decode(0x80000000) == 0real) by (compute);
             verimath_model::analysis::limits::lemma_point_order(z, 0real);
             assert(z == 0real);
-            rounding::binary::fused::lemma_results(arch, i, j);
+            crate::model_proofs::hardware_rounding::fused::lemma_results(arch, i, j);
             match rhs_f32 {
                 Reg { .. } => {},
                 Bits { .. } | F32Operand::Rounded { .. } => {},
