@@ -2,6 +2,8 @@
 //! applied only after all 128 feature products are accounted for.
 use super::*;
 
+pub mod rows;
+
 verus! {
 
 pub open spec fn multiply(dot: Definition, out: Definition) -> KernelInst {
