@@ -3,6 +3,9 @@
 use super::address::AddrBank;
 use super::float::{self, Float};
 use super::{address, coverage, image, registers};
+use crate::model_proofs::hardware::scalar::*;
+use crate::model_proofs::operational::core::*;
+use crate::model_proofs::operational::scalar::*;
 use verikernel_model::effects::element::ownership;
 use verikernel_model::effects::*;
 use verikernel_model::hardware::scalar::*;
@@ -237,7 +240,7 @@ proof fn lemma_same_cast(arch: TargetArch, a: int, b: int)
         TargetArch::Sm120 | TargetArch::Sm120a => {},
     }
     assert(p.bf16_cast_rel == q.bf16_cast_rel && p.bf16_cast_abs == q.bf16_cast_abs);
-    broadcast use ScalarResult::lemma_from_codes;
+    broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
 
 }
 
@@ -426,7 +429,15 @@ pub proof fn lemma_at(
     let a = element::at(s, ctx, c.buffer, p);
     let old = formula::old_at(s, inp);
     lemma_vector_index(s, inp, c.buffer as int, c.index as int);
-    ownership::lemma_cell_bounds(s, inp, params, ctx, initial, c.buffer, p);
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        params,
+        ctx,
+        initial,
+        c.buffer,
+        p,
+    );
     let post = spec_step(lines, ctx, pre)->Next_0;
     let u = ideal_step(lines, ctx, pre, v)->Some_0;
     let e = spec_step_mem_event(lines, ctx, pre, index)->Some_0;

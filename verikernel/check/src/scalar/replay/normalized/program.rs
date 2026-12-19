@@ -5,6 +5,10 @@ use super::error::*;
 use super::geometry::*;
 use super::spec::*;
 use super::steps::*;
+use crate::model_proofs::hardware::scalar::*;
+use crate::model_proofs::ideal::sfu::*;
+use crate::model_proofs::operational::core::*;
+use crate::model_proofs::operational::prefix::*;
 use crate::scalar::guidance::Guide;
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::element;
@@ -13,12 +17,11 @@ use verikernel_model::geometry::*;
 use verikernel_model::hardware::scalar::envelope::shift::{drift, *};
 use verikernel_model::hardware::scalar::inner_product::scale;
 use verikernel_model::hardware::scalar::*;
-use verikernel_model::ideal::sfu::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CmpOp, CoreLaunch, TargetArch};
 use verikernel_model::machine::*;
-use verikernel_model::operational::{prefix::*, scalar::*, *};
+use verikernel_model::operational::{scalar::*, *};
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::domain::*;
 use verimath_model::analysis::exponential::weighted::*;
@@ -1773,9 +1776,33 @@ proof fn lemma_prologue_facts(
     lemma_vector_index(s, inp, ms.q_buf as int, r.query() * 128);
     lemma_vector_index(s, inp, ms.o_buf as int, r.query() * 128);
     lemma_vector_index(s, inp, ms.o_buf as int, r.output);
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.q_buf, seq![r.query() * 128]);
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.o_buf, seq![r.query() * 128]);
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.o_buf, seq![r.output]);
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.q_buf,
+        seq![r.query() * 128],
+    );
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.o_buf,
+        seq![r.query() * 128],
+    );
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.o_buf,
+        seq![r.output],
+    );
     assert(r.output == r.query() * 128 + r.component());
     assert(ctx.params_u64[ms.q_buf] as int + r.query() * 256 == element::at(
         s,
@@ -2403,8 +2430,8 @@ proof fn lemma_max_f32_comm(arch: TargetArch, a: int, b: int)
     ensures
         max_f32(arch, a, b) == max_f32(arch, b, a),
 {
-    let y1 = rounding::lemma_max_singleton(arch, a, b);
-    let y2 = rounding::lemma_max_singleton(arch, b, a);
+    let y1 = crate::model_proofs::hardware_rounding::rounding::lemma_max_singleton(arch, a, b);
+    let y2 = crate::model_proofs::hardware_rounding::rounding::lemma_max_singleton(arch, b, a);
     if y1 != y2 {
         let sb = Storage::F32.sign_bit();
         verimath_model::rounding::lemma_layout(y1);
@@ -2487,8 +2514,8 @@ proof fn lemma_pass1_facts(
     let active = row_active(ms, r);
     let sh = make_shift(l.target_arch, scores, active);
     lemma_shift_ready(l.target_arch, active, dots, scores);
-    sh.lemma_prefix(k as nat);
-    sh.lemma_prefix((k + 1) as nat);
+    crate::model_proofs::hardware_envelope::shift::lemma_prefix(sh, k as nat);
+    crate::model_proofs::hardware_envelope::shift::lemma_prefix(sh, (k + 1) as nat);
 }
 
 /// One trip (`k -> k + 1`, 1426 steps) of Pass 1.
@@ -3081,14 +3108,30 @@ proof fn lemma_pass2_v_facts(
     let active = row_active(ms, r);
     let sh = make_shift(l.target_arch, scores, active);
     lemma_shift_ready(l.target_arch, active, dots, scores);
-    let _ks = sh.lemma_shift(32real);
+    let _ks = crate::model_proofs::hardware_envelope::shift::lemma_shift(sh, 32real);
     lemma_domains(r, k, 0);
     lemma_vector_shape(s, inp, ms.v_buf as int);
     lemma_vector_index(s, inp, ms.v_buf as int, r.key(k) * 128);
     lemma_vector_index(s, inp, ms.v_buf as int, r.position(k));
     lemma_vector_range(s, inp, ms.v_buf as int, r.position(k));
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.v_buf, seq![r.key(k) * 128]);
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.v_buf, seq![r.position(k)]);
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.v_buf,
+        seq![r.key(k) * 128],
+    );
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.v_buf,
+        seq![r.position(k)],
+    );
     assert(verikernel_model::effects::f32_cell(s, inp, ms.v_buf, seq![r.position(k)]));
     assert(verimath_model::opspec::expr::readable_buffer(s, ms.v_buf as int));
     assert(spec_bytes_initialized(mem, element::at(s, ctx, ms.v_buf, seq![r.position(k)]), 2));
@@ -3957,7 +4000,7 @@ proof fn lemma_pass2_acc_facts(
         lemma_mul_is_commutative(xb.num, xa.num);
         lemma_mul_is_commutative(xb.den as int, xa.den as int);
         assert(verimath_model::number::rat_mul(xb, xa) == verimath_model::number::rat_mul(xa, xb));
-        broadcast use ScalarResult::lemma_from_codes;
+        broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
 
     }
     assert(add_rn_f32(l.target_arch, w_w, mass_w) == add_rn_f32(l.target_arch, mass_w, w_w)) by {
@@ -3966,7 +4009,7 @@ proof fn lemma_pass2_acc_facts(
         reveal(verimath_model::number::rat_add);
         lemma_mul_is_commutative(xb.den as int, xa.den as int);
         assert(verimath_model::number::rat_add(xb, xa) == verimath_model::number::rat_add(xa, xb));
-        broadcast use ScalarResult::lemma_from_codes;
+        broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
 
     }
 }
@@ -4902,7 +4945,15 @@ proof fn lemma_epilogue_facts(
     lemma_normalized(xs, 0, ms.geom.time as int, m_ideal);
     lemma_vector_shape(s, inp, ms.o_buf as int);
     lemma_vector_index(s, inp, ms.o_buf as int, r.output);
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.o_buf, seq![r.output]);
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.o_buf,
+        seq![r.output],
+    );
     assert(verikernel_model::effects::f32_cell(s, inp, ms.o_buf, seq![r.output]));
     assert(!verimath_model::opspec::semantics::protected_location(
         s,
@@ -5061,7 +5112,7 @@ proof fn lemma_epilogue_div(
                 xa,
                 xb,
             ));
-            broadcast use ScalarResult::lemma_from_codes;
+            broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
 
         }
     }
@@ -5126,7 +5177,15 @@ proof fn lemma_epilogue_cell_facts(
     lemma_vector_shape(s, inp, ms.o_buf as int);
     lemma_vector_index(s, inp, ms.o_buf as int, r.output);
     assert(verikernel_model::effects::f32_cell(s, inp, ms.o_buf, seq![r.output]));
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, ms.o_buf, seq![r.output]);
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ms.o_buf,
+        seq![r.output],
+    );
     assert(!verimath_model::opspec::semantics::protected_location(
         s,
         ms.o_buf as int,
@@ -5426,7 +5485,7 @@ proof fn lemma_thread_run_setup(
     let vw = row_v_words(inp, ms, r);
     let sh = make_shift(l.target_arch, scores, active);
     lemma_shift_ready(l.target_arch, active, dots, scores);
-    let k_star = sh.lemma_shift(32real);
+    let k_star = crate::model_proofs::hardware_envelope::shift::lemma_shift(sh, 32real);
     lemma_acc_init(l.target_arch, ms.geom.time, dots, scores, active, vw, k_star);
     lemma_point(Storage::F32.decode(0xc180_0000));
     k_star

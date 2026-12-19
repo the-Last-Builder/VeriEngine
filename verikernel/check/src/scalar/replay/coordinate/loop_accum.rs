@@ -2,6 +2,9 @@
 //! (1-array F32/BF16 sums and 2-array F32/BF16 FMA dot products) across
 //! an entire symbolic thread grid without unrolling.
 use super::*;
+use crate::model_proofs::counted_loop::core::*;
+use crate::model_proofs::hardware::scalar::*;
+use crate::model_proofs::operational::core::*;
 use crate::scalar::float;
 use crate::scalar::float::symbolic::*;
 use crate::scalar::guidance::Guide;
@@ -1206,7 +1209,15 @@ proof fn lemma_load_cell_facts(
     lemma_vector_shape(s, inp, b);
     lemma_vector_index(s, inp, b, idx);
     lemma_vector_range(s, inp, b, idx);
-    cells::lemma_cell_bounds(s, inp, l.params@, ctx, mem, lp.base_cell.buffer, seq![idx]);
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        lp.base_cell.buffer,
+        seq![idx],
+    );
     assert(lp.base_cell.scale as int * t as int + lp.base_cell.bias as int <= u32::MAX) by {
         lemma_mul_inequality(0, iv_val, lp.elem_stride as int);
     }
@@ -1839,7 +1850,11 @@ proof fn lemma_loop_arith_step(
     let res = fma_rn_f32(ctx.target_arch, word_a, word_b, word_acc);
     match info.load_b {
         None => {
-            rounding::binary::fused::lemma_results(ctx.target_arch, word_a, word_acc);
+            crate::model_proofs::hardware_rounding::fused::lemma_results(
+                ctx.target_arch,
+                word_a,
+                word_acc,
+            );
             if !info.commuted_arith {
                 let xa = verimath_model::rounding::binary_value(Storage::F32, word_acc);
                 let xb = verimath_model::rounding::binary_value(Storage::F32, word_a);
@@ -1854,7 +1869,7 @@ proof fn lemma_loop_arith_step(
                     word_a,
                     word_acc,
                 )) by {
-                    broadcast use ScalarResult::lemma_from_codes;
+                    broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
 
                 }
             }
@@ -1874,7 +1889,7 @@ proof fn lemma_loop_arith_step(
                     xb,
                 ));
                 assert(fma_rn_f32(ctx.target_arch, word_b, word_a, word_acc) == res) by {
-                    broadcast use ScalarResult::lemma_from_codes;
+                    broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
 
                 }
             }

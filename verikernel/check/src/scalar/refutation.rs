@@ -1,6 +1,9 @@
 //! Store counterexamples on one legal input, binding and joint choice stream.
 //! The thread order identifies witnesses, not an interleaving of their stores.
 use super::{coverage, events, replay::Run};
+use crate::model_proofs::geometry::core::*;
+use crate::model_proofs::interference::*;
+use crate::model_proofs::operational::core::*;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
@@ -283,7 +286,16 @@ pub proof fn lemma_duplicate(
         lemma_same_return(lines, contexts, init, ns, u, m);
         lemma_same_return(lines, contexts, init, ns, t, n);
         let traces = isolated_traces(lines, contexts, init, ns);
-        cells::image::lemma_store_unique(s, &inp, contexts[0], traces, u as int, i, t as int, j);
+        crate::model_proofs::effects_ownership::image::lemma_store_unique(
+            s,
+            &inp,
+            contexts[0],
+            traces,
+            u as int,
+            i,
+            t as int,
+            j,
+        );
     }
 }
 

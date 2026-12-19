@@ -180,8 +180,8 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
     let bank = warps[thread / 32].lanes@[lane].bank@;
     let reg = f.destinations()[slot];
     let (u, v, c) = lemma_operands(arch, f, warps, a, b, thread, slot, value);
-    layout::lemma_d_coord(f.width(), thread, slot);
-    issue::lemma_term(l, p, x, op, row, col, 0);
+    crate::model_proofs::fragments::warpgroup::lemma_d_coord(f.width(), thread, slot);
+    crate::model_proofs::warp_descriptor::issue::lemma_term(l, p, x, op, row, col, 0);
     if f.accumulates() {
         assert(s.threads[thread] == w.threads[lane]);
         registers::lemma_read(bank, original, w.threads[lane], w.ideals[lane], reg, c);
@@ -200,7 +200,7 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
             affine::eval(u[k].ideal, at) * affine::eval(v[k].ideal, at),
         )
     } by {
-        issue::lemma_term(l, p, x, op, row, col, k);
+        crate::model_proofs::warp_descriptor::issue::lemma_term(l, p, x, op, row, col, k);
         verimath_model::analysis::ring::lemma_mul_points(
             affine::eval(u[k].ideal, at),
             affine::eval(v[k].ideal, at),

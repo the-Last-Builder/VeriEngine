@@ -4,6 +4,7 @@
 use super::super::exchange;
 use super::addresses::*;
 use super::*;
+use crate::model_proofs::satisfaction_grouped::publication::*;
 use crate::scalar::float::packed;
 use verikernel_model::launch::{placement::Placement, CoreLaunch};
 use verikernel_model::satisfaction::grouped::publication::*;

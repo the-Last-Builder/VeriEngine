@@ -1,18 +1,19 @@
-//! Structural correspondence only. The bytes need not implement any operator or be safe to run.
+//! Top-level declarative kernel certification, violation, and byte-refinement specifications.
 //!
-//! Fix the launch, program and proposed bytes first. One and the same flat module
-//! must witness all clauses: a well-scoped lowering and a different module that
-//! happens to print the bytes would not suffice. `=~=` compares sequences by length
-//! and element, so even omitting the final newline fails the byte comparison.
+//! Structural correspondence fixes the launch, program and proposed bytes first. One and the same
+//! flat module must witness all clauses: a well-scoped lowering and a different module that happens
+//! to print the bytes would not suffice. `=~=` compares sequences by length and element, so even
+//! omitting the final newline fails the byte comparison.
 //!
-//! This is not a parser or a uniqueness claim about source programs. Changing
-//! only a statement's `site_id` leaves the lowering and hence the bytes unchanged.
-//! Emission checks such as `spec_program_emittable` in `verikernel_format::emit` are
-//! separate; no declaration or execution check is implicit in this existential.
+//! `certified` and `violated` state the pure model-level kernel truth obligations independently of
+//! any wire encoding or executable verifier. Byte-level wire verification wraps these predicates
+//! with canonical frame decoding in `verikernel-check`.
 use crate::encoding::*;
 use crate::ir::*;
 use crate::launch::*;
 use crate::machine::*;
+use crate::satisfaction::*;
+use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
 verus! {
@@ -39,22 +40,21 @@ pub open spec fn spec_ptx_refines_program(
         }
 }
 
-/// Given a particular lowering and byte equality, use that module as the witness.
-/// The machine lemma supplies uniqueness, resolution and the final return;
-/// it does not establish the byte equality required of the caller.
-pub proof fn lemma_ptx_refines_program(
-    launch: CoreLaunch,
-    prog: KernelProgram,
-    ast: VerifiedPtxModule,
+/// Pure declarative certification predicate: `program` satisfies `spec` under `launch`,
+/// and `ptx_bytes` refines `program` under `launch`.
+pub open spec fn certified(
+    spec: &OpSpec,
+    program: &KernelProgram,
+    launch: &CoreLaunch,
     ptx_bytes: Seq<u8>,
-)
-    requires
-        spec_ast_refines_program(launch, prog, ast),
-        ptx_bytes =~= spec_encode_ptx_module(launch, ast),
-    ensures
-        spec_ptx_refines_program(launch, prog, ptx_bytes),
-{
-    lemma_ast_refines_labels_unique_and_scoped(launch, prog, ast);
+) -> bool {
+    &&& kernel_satisfies_spec(spec, program, launch)
+    &&& spec_ptx_refines_program(*launch, *program, ptx_bytes)
+}
+
+/// Pure declarative refutation predicate: `program` does not satisfy `spec` under `launch`.
+pub open spec fn violated(spec: &OpSpec, program: &KernelProgram, launch: &CoreLaunch) -> bool {
+    !kernel_satisfies_spec(spec, program, launch)
 }
 
 } // verus!

@@ -2,6 +2,10 @@
 use super::coverage::*;
 use super::float::*;
 use super::image;
+use crate::model_proofs::global_effects::core::*;
+use crate::model_proofs::ideal::grid::*;
+use crate::model_proofs::interference::*;
+use crate::model_proofs::visibility::*;
 use verikernel_model::effects::element::*;
 use verikernel_model::effects::*;
 use verikernel_model::global_effects::*;
@@ -114,8 +118,15 @@ proof fn lemma_supplier(
         StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n)),
         n,
     );
-    views::lemma_visible_ideal_replay(lines, ctx, init, n, states, n);
-    let last = views::lemma_local_word_override(lines, ctx, states, n, a, v);
+    crate::model_proofs::ideal::views::lemma_visible_ideal_replay(lines, ctx, init, n, states, n);
+    let last = crate::model_proofs::ideal::views::lemma_local_word_override(
+        lines,
+        ctx,
+        states,
+        n,
+        a,
+        v,
+    );
     assert(last is Some);
     let ts = isolated_traces(lines, contexts, init, ns);
     assert(writes_byte(ts[t][last->Some_0], a));
@@ -186,8 +197,25 @@ pub proof fn lemma_merged_image(
         let (t, j) = choose|t: int, j: int|
             writer_models(old_at(s, inp), lines, contexts, init, ns, t, j, a, d, f[i]);
         lemma_vector_index(s, inp, c.buffer as int, c.index as int);
-        ownership::lemma_cell_bounds(s, inp, params, ctx, init.mem, c.buffer, p);
-        cell::lemma_declared(s, inp, params, ctx, init.mem, ts, c.buffer, p);
+        crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+            s,
+            inp,
+            params,
+            ctx,
+            init.mem,
+            c.buffer,
+            p,
+        );
+        crate::model_proofs::global_effects::cell::lemma_declared(
+            s,
+            inp,
+            params,
+            ctx,
+            init.mem,
+            ts,
+            c.buffer,
+            p,
+        );
         let end = spec_trace_state_after(lines, contexts[t], init, ns[t]);
         let v = ideal_after(lines, contexts[t], init, ns[t])->Some_0;
         assert forall|b: int| a <= b < a + width(d) implies #[trigger] byte_unchanged(
@@ -260,8 +288,25 @@ proof fn lemma_originals(
         let a = at(s, ctx, c.buffer, p);
         let d = buffer_dtype_at(s, c.buffer as int);
         lemma_vector_index(s, inp, c.buffer as int, c.index as int);
-        ownership::lemma_cell_bounds(s, inp, params, ctx, init.mem, c.buffer, p);
-        cell::lemma_declared(s, inp, params, ctx, init.mem, ts, c.buffer, p);
+        crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+            s,
+            inp,
+            params,
+            ctx,
+            init.mem,
+            c.buffer,
+            p,
+        );
+        crate::model_proofs::global_effects::cell::lemma_declared(
+            s,
+            inp,
+            params,
+            ctx,
+            init.mem,
+            ts,
+            c.buffer,
+            p,
+        );
         if exists|t: int| thread_writes_byte(ts, t, a) {
             let t = choose|t: int| thread_writes_byte(ts, t, a);
             let j = choose|j: int| occurrence(ts, t, j) && writes_byte(#[trigger] ts[t][j], a);
@@ -271,7 +316,13 @@ proof fn lemma_originals(
             assert(written(s, inp, ctx, grid_events(ts), c));
             assert(false);
         }
-        cell::lemma_unwritten(init.mem, after, ts, a, width(d));
+        crate::model_proofs::global_effects::cell::lemma_unwritten(
+            init.mem,
+            after,
+            ts,
+            a,
+            width(d),
+        );
         assert(!words.dom().contains(a));
         assert(!Seq::<Cell>::empty().contains(c));
         lemma_merged_value(init, empty_ideal(), state, u, a, d);

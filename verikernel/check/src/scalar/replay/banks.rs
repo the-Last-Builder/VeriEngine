@@ -149,7 +149,7 @@ impl Warp {
         let s = &k.contract;
         let l = &k.launch;
         let prog = &k.program;
-        joint::lemma_members(l, base, choices, g);
+        crate::model_proofs::satisfaction_grid::joint::lemma_members(l, base, choices, g);
         let contexts = joint::members(grid_contexts(l, base, choices), g);
         lemma_grid_initial_state(s, prog, l, inp, base, mem);
         let init = spec_initial_state_for_program(prog, mem);

@@ -1,8 +1,14 @@
 //! O(1) inductive verifier for two-pass shifted-exponential normalized
 //! weighted-sum counted-loop kernels (`max` pass + `ex2`/`fma`/`add` pass +
 //! `rcp`/`mul`/`bf16` epilogue) over a symbolic 1D-CTA x 1D-thread grid.
+use crate::model_proofs::geometry::core::*;
+use crate::model_proofs::global_effects::core::*;
+use crate::model_proofs::ideal::grid::*;
+use crate::model_proofs::interference::*;
+use crate::model_proofs::satisfaction_grid::grid::*;
 use crate::scalar::guidance::Guide;
 use crate::scalar::Prepared;
+use verikernel_format::encoding_lemmas::*;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
@@ -397,7 +403,18 @@ proof fn lemma_conflict_free(
                 cells::permitted_at(s, inp, contexts[0], f, b, pos);
             assert(cells::owns_byte(s, inp, contexts[0], b1, p1, a));
             assert(cells::owns_byte(s, inp, contexts[0], b2, p2, a));
-            cells::lemma_unique_owner(s, inp, l.params@, contexts[0], mem, b1, p1, b2, p2, a);
+            crate::model_proofs::effects_ownership::ownership::lemma_unique_owner(
+                s,
+                inp,
+                l.params@,
+                contexts[0],
+                mem,
+                b1,
+                p1,
+                b2,
+                p2,
+                a,
+            );
             assert(b1 == b2 && p1 == p2);
             // Both events access the same cell; since at least one is a write, the cell's buffer
             // must be `ms.o_buf` (the sole non-`In` buffer), which is not readable.
@@ -488,7 +505,7 @@ proof fn lemma_store_coverage(
         lemma_output_surjective(ms.geom, l, idx);
         let t = ms.geom.thread_of_output(idx) as int;
         let last_i = traces[t].len() - 1;
-        interference::lemma_grid_index(traces, t, last_i);
+        crate::model_proofs::interference::lemma_grid_index(traces, t, last_i);
         let k = grid_index(traces, t, last_i);
         assert(events[k] == traces[t][last_i]);
         assert(events[k].is_write && cells::event_at(s, inp, contexts[0], events[k], b, pos));
@@ -638,8 +655,16 @@ proof fn lemma_after_cell(
     let o_addr = element::at(s, contexts[0], ms.o_buf, seq![r.output]);
     assert(f32_cell(s, inp, ms.o_buf, seq![r.output]));
     assert(!protected_location(s, ms.o_buf as int, seq![r.output]));
-    cells::lemma_cell_bounds(s, inp, l.params@, contexts[0], mem, ms.o_buf, seq![r.output]);
-    let (tw, iw) = cells::image::lemma_writer(
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        l.params@,
+        contexts[0],
+        mem,
+        ms.o_buf,
+        seq![r.output],
+    );
+    let (tw, iw) = crate::model_proofs::effects_ownership::image::lemma_writer(
         s,
         inp,
         l.params@,
@@ -651,7 +676,16 @@ proof fn lemma_after_cell(
         seq![r.output],
     );
     assert(traces[ti].len() > 0);
-    cells::image::lemma_store_unique(s, inp, contexts[0], traces, tw, iw, ti, traces[ti].len() - 1);
+    crate::model_proofs::effects_ownership::image::lemma_store_unique(
+        s,
+        inp,
+        contexts[0],
+        traces,
+        tw,
+        iw,
+        ti,
+        traces[ti].len() - 1,
+    );
     assert(tw == ti && iw == traces[ti].len() - 1);
 
     let end = spec_trace_state_after(lines, contexts[ti], init, ns[ti]);

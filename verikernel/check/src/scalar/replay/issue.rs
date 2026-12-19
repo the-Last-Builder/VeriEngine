@@ -262,7 +262,11 @@ proof fn lemma_issue(
     let end = cur.boundary();
     assert(reached(k, c, ws, before, epoch, front, end, done, x));
     let z = execute(l, p, b, q, done)->Some_0;
-    cta::lemma_extent(l, c, grid_contexts(l, x.base, x.choices));
+    crate::model_proofs::satisfaction_grid::cta::lemma_extent(
+        l,
+        c,
+        grid_contexts(l, x.base, x.choices),
+    );
     assert(b.contexts.len() == 32 * b.warps && b.warps == ws.len());
     let contexts = joint::members(b.contexts, g);
     lemma_context(k, c, x, g);

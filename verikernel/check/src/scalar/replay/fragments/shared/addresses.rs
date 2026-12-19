@@ -1,6 +1,7 @@
 //! A relative key names an entire row or nothing. Distinct keys cannot
 //! collide through relocation, even if the placement permutes regions.
 use super::*;
+use crate::model_proofs::launch_placement::placement::*;
 use verikernel_model::launch::{placement::*, CoreLaunch};
 use verikernel_model::warp::matrix::*;
 

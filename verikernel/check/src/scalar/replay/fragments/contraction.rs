@@ -1,6 +1,8 @@
 //! Project a successful abstract cell onto the old physical banks, then onto
 //! any actual joint write. Input headroom does not depend on a successful step.
 use super::*;
+use crate::model_proofs::fragments::core::*;
+use crate::model_proofs::warp::core::*;
 use crate::scalar::float::{packed::*, *};
 use verikernel_model::hardware::tensor::Bf16Dot;
 use verikernel_model::ideal::*;
@@ -118,7 +120,7 @@ pub proof fn lemma_cell(
             affine::eval(a[k].ideal, at) * affine::eval(b[k].ideal, at),
         )
     } by {
-        product::lemma_term(inst, pre, packed, row, col, k, k);
+        crate::model_proofs::warp::product::lemma_term(inst, pre, packed, row, col, k, k);
         verimath_model::analysis::ring::lemma_mul_points(
             affine::eval(a[k].ideal, at),
             affine::eval(b[k].ideal, at),
@@ -189,11 +191,20 @@ pub proof fn lemma_round(
     hide(ideal_reg);
     hide(product::ideal_dot);
     hide(mma_dot);
-    product::lemma_snapshot(lines, contexts, pre, packed, post, after);
+    crate::model_proofs::warp::product::lemma_snapshot(lines, contexts, pre, packed, post, after);
     let inst = lines[pre.threads[0].pc as int]->Inst_inst;
     let (l, i) = cd_slot(row, col);
     lemma_cell(contexts[l].target_arch, inst, pre, packed, bank, at, row, col, c, out);
-    product::lemma_cell(lines, contexts, pre, packed, post, after, row, col);
+    crate::model_proofs::warp::product::lemma_cell(
+        lines,
+        contexts,
+        pre,
+        packed,
+        post,
+        after,
+        row,
+        col,
+    );
 }
 
 } // verus!

@@ -8,12 +8,13 @@
 //! `tensor::Bf16Dot::permits` instead: the enclosure need not pick a unique F32.
 //! A Verus `spec fn` defines a mathematical object or condition. In particular,
 //! an `axiom` predicate below is a test, not a fact granted about any result.
-//! A `proof fn` establishes its `ensures` from its `requires` within that model.
+//! Proofs over these hardware specifications live in `verikernel_check::spec_laws`.
 //! Neither establishes that a device implements the model.
 //! Executable profile construction and its verified refinement live in `verikernel-check`.
 pub mod blackwell_sm120;
 pub mod hopper_sm90;
 pub mod scalar;
+pub mod scalar_envelope;
 pub mod tensor;
 
 use crate::launch::TargetArch;
@@ -91,23 +92,6 @@ pub open spec fn profile_log2_e(p: HwNumericProfile) -> bool {
     &&& completed::castable(x)
     &&& completed::nearest(x) == p.log2_e_f32_bits as int
     &&& Storage::F32.decode(p.log2_e_f32_bits as int) < value::real_dy(p.log2_e_lo)
-}
-
-pub proof fn lemma_profile_log2_e(arch: TargetArch)
-    ensures
-        profile_log2_e(spec_hw_profile(arch)),
-{
-    logarithm::lemma_inverse_log_dyadics();
-    completed::lemma_inverse_log_nearest();
-    match arch {
-        TargetArch::Sm90 | TargetArch::Sm90a => {},
-        TargetArch::Sm120 | TargetArch::Sm120a => {},
-    }
-    reveal(dy_to_rat);
-    reveal(dy_int_to_rat);
-    reveal(vstd::arithmetic::power::pow);
-    assert(vstd::arithmetic::power2::pow2(95) == 39614081257132168796771975168) by (compute);
-    assert(Storage::F32.decode(0x3fb8aa3b) == 12102203real / 8388608real) by (compute);
 }
 
 /// Magnitude check on a rational, not a test for exact representability. For

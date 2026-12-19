@@ -7,11 +7,6 @@ use crate::ideal::grid::*;
 use crate::interference::*;
 use verimath_model::analysis::Cut;
 
-pub mod cta;
-pub mod joint;
-pub mod observation;
-pub mod prefix;
-
 verus! {
 
 /// `isolated_returns` enforces common parameter maps. Permissions are local,
@@ -49,172 +44,12 @@ pub open spec fn grid_return(
     )
 }
 
-/// Given conflict-free returns, permissions and coverage, derive completion
-/// and effects. Only the ideal and numeric comparisons remain for that image.
-pub proof fn lemma_grid_return_intro(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    contexts: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    ns: Seq<nat>,
-)
-    requires
-        contexts.len() > 0,
-        cells::binding(s, inp, l.params@, contexts[0], mem),
-        ({
-            let lines = kernel_lines(p);
-            let init = spec_initial_state_for_program(p, mem);
-            let traces = isolated_traces(lines, contexts, init, ns);
-            &&& isolated_returns(lines, contexts, init, ns)
-            &&& conflict_free(traces)
-            &&& forall|t: int|
-                0 <= t < contexts.len() ==> cells::accesses_allowed(
-                    s,
-                    inp,
-                    #[trigger] contexts[t],
-                    spec_collect_trace_events(lines, contexts[t], init, ns[t]),
-                )
-            &&& cells::store_coverage(s, inp, contexts[0], grid_events(traces))
-            &&& forall|after: Map<int, int>| #[trigger]
-                grid_completion(mem, after, traces) ==> {
-                    &&& grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after)
-                    &&& outputs_numeric_satisfied(
-                        s,
-                        inp,
-                        &cells::image::observation(
-                            s,
-                            inp,
-                            contexts[0],
-                            after,
-                            traces,
-                            Storage::F32,
-                        ),
-                    )
-                }
-        }),
-    ensures
-        exists|after: Map<int, int>| grid_return(s, p, inp, contexts, mem, ns, after),
-{
-    hide(grid_ideal_outputs_match);
-    hide(grid_completion);
-    hide(outputs_numeric_satisfied);
-    hide(effects_satisfied);
-    let lines = kernel_lines(p);
-    let init = spec_initial_state_for_program(p, mem);
-    let traces = isolated_traces(lines, contexts, init, ns);
-    lemma_initial_state_well_formed(p, mem);
-    lemma_isolated_effects(s, inp, l.params@, lines, contexts, init, ns, Storage::F32);
-    let after = choose|after: Map<int, int>| grid_completion(mem, after, traces);
-    // The binding includes input validity, so F32 meets every legal accumulator minimum.
-    assert(s.numerics.min_acc_dtype.is_acc_float());
-    match s.numerics.min_acc_dtype {
-        Storage::F32 | Storage::F16 | Storage::Bf16 => {},
-        _ => {},
-    }
-    assert(grid_return(s, p, inp, contexts, mem, ns, after));
-}
-
-/// No binding hypothesis: even for an arbitrary context, the only possible
-/// completion of a singleton return is the thread's actual final byte map.
-pub proof fn lemma_singleton_grid_return(
-    s: &OpSpec,
-    p: &KernelProgram,
-    inp: &InputState,
-    ctx: ThreadContext,
-    mem: Map<int, int>,
-    n: nat,
-    after: Map<int, int>,
-)
-    ensures
-        grid_return(s, p, inp, seq![ctx], mem, seq![n], after) <==> {
-            let init = spec_initial_state_for_program(p, mem);
-            &&& kernel_return(s, p, inp, ctx, mem, n)
-            &&& after == spec_trace_state_after(kernel_lines(p), ctx, init, n).mem
-        },
-{
-    hide(spec_trace_ends);
-    hide(ideal_outputs_match);
-    hide(grid_ideal_outputs_match);
-    hide(run_obligations);
-    hide(cells::accesses_allowed);
-    hide(cells::store_coverage);
-    let lines = kernel_lines(p);
-    let init = spec_initial_state_for_program(p, mem);
-    let end = spec_trace_state_after(lines, ctx, init, n);
-    let traces = isolated_traces(lines, seq![ctx], init, seq![n]);
-    if spec_trace_ends(lines, ctx, init, n, StepOutcome::Terminated(end)) {
-        lemma_singleton_completion(s, inp, lines, ctx, init, n, Storage::F32);
-        lemma_singleton_ideal(s, inp, lines, ctx, init, n);
-        if grid_completion(mem, after, traces) {
-            lemma_grid_completion_unique(mem, after, end.mem, traces);
-        }
-    }
-}
-
 /// Select the service domain before any return is chosen. A skipped site
 /// is not permission to mix independent lane lengths with warp rounds.
 /// A singleton still has its original scalar semantics: reaching a
 /// collective faults, even though an untaken branch may contain one.
 pub open spec fn warp_service(p: &KernelProgram, contexts: Seq<ThreadContext>) -> bool {
     contexts.len() > 1 && has_joint_site(kernel_lines(p))
-}
-
-/// A successful witness is available for *each* configured environment, not
-/// only the one used to instantiate the non-vacuity theorem.
-pub proof fn lemma_block_return(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    e: cta::Environment,
-) -> (r: (
-    Seq<cta::Return>,
-    Seq<nat>,
-    Map<int, int>,
-    Seq<crate::warp::rounds::WarpState>,
-    Map<int, Cut>,
-))
-    requires
-        kernel_satisfies_spec(s, p, l),
-        needs_cta(kernel_lines(p)),
-        cells::binding(s, inp, l.params@, base, mem),
-        cta::configured(l, e),
-    ensures
-        cta::completed(
-            s,
-            p,
-            l,
-            inp,
-            grid_contexts(l, base, choices),
-            mem,
-            e,
-            r.0,
-            r.1,
-            r.2,
-            r.3,
-            r.4,
-        ),
-{
-    hide(cta::completed);
-    hide(cells::binding);
-    hide(kernel_program_valid);
-    hide(kernel_abi_valid);
-    hide(spec_valid);
-    let contexts = grid_contexts(l, base, choices);
-    assert(cta::execution(s, p, l, inp, contexts, mem, e));
-    choose|
-        blocks: Seq<cta::Return>,
-        ns: Seq<nat>,
-        after: Map<int, int>,
-        ends: Seq<crate::warp::rounds::WarpState>,
-        words: Map<int, Cut>,
-    | #[trigger]
-        cta::completed(s, p, l, inp, contexts, mem, e, blocks, ns, after, ends, words)
 }
 
 pub open spec fn executed(
@@ -257,171 +92,6 @@ pub open spec fn executed(
     }
 }
 
-proof fn lemma_rank1_observation_eq(
-    s: &OpSpec,
-    inp: &InputState,
-    ctx: ThreadContext,
-    after: Map<int, int>,
-    traces: Seq<Seq<MemoryEvent>>,
-    acc_dtype: Storage,
-)
-    requires
-        forall|bid: int|
-            0 <= bid < s.domain.buffers@.len() ==> (#[trigger] s.domain.buffers@[bid]).shape@.len()
-                == 1,
-    ensures
-        general::observation(s, inp, ctx, after, traces, acc_dtype) == cells::image::observation(
-            s,
-            inp,
-            ctx,
-            after,
-            traces,
-            acc_dtype,
-        ),
-{
-    let g = general::observation(s, inp, ctx, after, traces, acc_dtype);
-    let c = cells::image::observation(s, inp, ctx, after, traces, acc_dtype);
-    let flat = grid_events(traces);
-    assert(g.bits =~= c.bits) by {
-        assert forall|b: u32, p: Shape| #[trigger] (g.bits)(b, p) == (c.bits)(b, p) by {
-            if b < s.domain.buffers@.len() {
-                let sh = buffer_shape(s, inp, b as int);
-                assert(sh.len() == 1);
-                assert(general::cell(s, inp, b, p) <==> f32_cell(s, inp, b, p));
-                if general::cell(s, inp, b, p) {
-                    reveal_with_fuel(offset, 2);
-                    reveal_with_fuel(size, 2);
-                    assert(sh.skip(1).len() == 0);
-                    assert(size(sh.skip(1)) == 1);
-                    assert(offset(sh.skip(1), p.skip(1)) == 0);
-                    assert(offset(sh, p) == p[0]);
-                    assert(general::cell_address(s, inp, ctx, b, p) == element::at(s, ctx, b, p));
-                }
-            }
-        }
-    }
-    assert(g.writes =~= c.writes) by {
-        assert forall|b: u32, p: Shape| #[trigger] (g.writes)(b, p) == (c.writes)(b, p) by {
-            if b < s.domain.buffers@.len() {
-                let sh = buffer_shape(s, inp, b as int);
-                assert(sh.len() == 1);
-                assert(general::cell(s, inp, b, p) <==> f32_cell(s, inp, b, p));
-                if general::cell(s, inp, b, p) {
-                    reveal_with_fuel(offset, 2);
-                    reveal_with_fuel(size, 2);
-                    assert(sh.skip(1).len() == 0);
-                    assert(size(sh.skip(1)) == 1);
-                    assert(offset(sh.skip(1), p.skip(1)) == 0);
-                    assert(offset(sh, p) == p[0]);
-                    assert(general::cell_address(s, inp, ctx, b, p) == element::at(s, ctx, b, p));
-                }
-            }
-            assert(general::write_indices(s, inp, ctx, flat, b, p) =~= cells::write_indices(
-                s,
-                inp,
-                ctx,
-                flat,
-                b,
-                p,
-            ));
-        }
-    }
-}
-
-/// Every service domain compares the actual observed physical result.
-pub proof fn lemma_observation(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    contexts: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    ns: Seq<nat>,
-    after: Map<int, int>,
-) -> (events: Seq<Seq<MemoryEvent>>)
-    requires
-        executed(s, p, l, inp, contexts, mem, ns, after),
-    ensures
-        contexts.len() > 0,
-        grid_completion(mem, after, events),
-        (static_abi_launch(s, l) || forall|bid: int|
-            0 <= bid < s.domain.buffers@.len() ==> (#[trigger] s.domain.buffers@[bid]).shape@.len()
-                == 1) ==> run_obligations(
-            s,
-            inp,
-            &cells::image::observation(s, inp, contexts[0], after, events, Storage::F32),
-        ),
-        !static_abi_launch(s, l) ==> run_obligations(
-            s,
-            inp,
-            &general::observation(s, inp, contexts[0], after, events, Storage::F32),
-        ),
-{
-    hide(run_obligations);
-    hide(grid_completion);
-    hide(cells::accesses_allowed);
-    hide(cells::store_coverage);
-    hide(general::accesses_allowed);
-    hide(general::store_coverage);
-    hide(joint::merged_words);
-    hide(ideal_image_matches);
-    hide(cta::returned);
-    hide(crate::warp::rounds::returned);
-    hide(isolated_returns);
-    hide(kernel_lines);
-    if !static_abi_launch(s, l) {
-        reveal(general::observed);
-        let events = choose|events: Seq<Seq<MemoryEvent>>|
-            {
-                &&& #[trigger] grid_completion(mem, after, events)
-                &&& general::accesses_allowed(s, inp, contexts[0], grid_events(events))
-                &&& general::store_coverage(s, inp, contexts[0], grid_events(events))
-                &&& run_obligations(
-                    s,
-                    inp,
-                    &general::observation(s, inp, contexts[0], after, events, Storage::F32),
-                )
-                &&& (p.body@.len() == 0 ==> events.len() == ns.len() && forall|t: int|
-                    0 <= t < events.len() ==> (#[trigger] events[t]).len() == 0)
-            };
-        if forall|bid: int|
-            0 <= bid < s.domain.buffers@.len() ==> (#[trigger] s.domain.buffers@[bid]).shape@.len()
-                == 1 {
-            lemma_rank1_observation_eq(s, inp, contexts[0], after, events, Storage::F32);
-        }
-        events
-    } else if needs_cta(kernel_lines(p)) {
-        let (e, blocks, ends, words) = choose|
-            e: cta::Environment,
-            blocks: Seq<cta::Return>,
-            ends: Seq<crate::warp::rounds::WarpState>,
-            words: Map<int, Cut>,
-        |
-            cta::configured(l, e) && #[trigger] cta::completed(
-                s,
-                p,
-                l,
-                inp,
-                contexts,
-                mem,
-                e,
-                blocks,
-                ns,
-                after,
-                ends,
-                words,
-            );
-        lemma_grid_threads(l);
-        joint::traces(ends)
-    } else if !warp_service(p, contexts) {
-        isolated_traces(kernel_lines(p), contexts, spec_initial_state_for_program(p, mem), ns)
-    } else {
-        let (ends, words) = choose|ends: Seq<crate::warp::rounds::WarpState>, words: Map<int, Cut>|
-            joint::completed(s, p, inp, contexts, mem, ns, after, ends, words);
-        joint::traces(ends)
-    }
-}
-
 /// The endpoints may depend on the entire joint family, but not on
 /// which output, ideal value or physical effect is being inspected.
 pub open spec fn grid_execution(
@@ -439,167 +109,566 @@ pub open spec fn grid_execution(
     }
 }
 
-/// A singleton's length vector has exactly one entry. Neither the vector
-/// nor the existential completion introduces any additional execution.
-pub proof fn lemma_singleton_grid_execution(
+} // verus!
+/// CTA-local shared state never contributes to another block's launch.
+/// Each block has an independent placement, request stream, and physical
+/// service witness. Only the final global effects are merged across blocks.
+pub mod cta {
+    use super::*;
+    use crate::launch::placement::{self, Placement};
+    use crate::satisfaction::grouped::{
+        self,
+        barrier::{self, service, Cta},
+        realization::{self, dispatch::timeline, Live, Requests},
+    };
+    use crate::warp::rounds::WarpState;
+    use verimath_model::analysis::Cut;
+
+    verus! {
+
+/// Placement is a launch choice, not a successful-execution filter. Requests
+/// need no validation: any preference not offered by the target is ignored.
+pub ghost struct Environment {
+    pub placements: spec_fn(int) -> Placement,
+    pub requests: spec_fn(int) -> Requests,
+}
+
+pub open spec fn configured(l: &CoreLaunch, e: Environment) -> bool {
+    forall|c: int| 0 <= c < grid_ctas(l) ==> placement::admissible(l, #[trigger] (e.placements)(c))
+}
+
+pub open spec fn warps(l: &CoreLaunch) -> int {
+    l.block[0] as int / 32
+}
+
+pub open spec fn members(l: &CoreLaunch, contexts: Seq<ThreadContext>, c: int) -> Seq<ThreadContext>
+    recommends
+        0 <= c < grid_ctas(l),
+        contexts.len() == grid_threads(l),
+{
+    let start = c * l.block[0];
+    contexts.subrange(start, start + l.block[0])
+}
+
+/// Physical service obtains every response from the reached warp, shared
+/// history and target rules. No callback is consulted for a work result.
+pub open spec fn launch(
+    l: &CoreLaunch,
+    p: &KernelProgram,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+) -> Cta {
+    Cta {
+        contexts,
+        lines: kernel_lines(p),
+        init: spec_initial_state_for_program(p, mem),
+        warps: warps(l) as nat,
+        work: |_, _| None,
+    }
+}
+
+/// A completed sequence is a proof witness. `realization::outcome` proves
+/// progress and the same end image for every eligible service history.
+pub ghost struct Return {
+    pub done: Seq<int>,
+    pub end: Live,
+}
+
+pub open spec fn returned(
+    l: &CoreLaunch,
+    p: &KernelProgram,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    place: Placement,
+    q: Requests,
+    r: Return,
+) -> bool {
+    let b = launch(l, p, contexts, mem);
+    &&& realization::execute(l, place, b, q, r.done) == Some(r.end)
+    &&& grouped::finished(service::groups(r.end.xs))
+    &&& r.end.xs.len() == warps(l)
+    &&& needs_monitor(b.lines) ==> timeline::ordered(
+        b,
+        realization::trace(l, place, b, q, r.done)->Some_0,
+    )
+}
+
+pub open spec fn family(
+    l: &CoreLaunch,
+    p: &KernelProgram,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    e: Environment,
+    blocks: Seq<Return>,
+    ns: Seq<nat>,
+    ends: Seq<WarpState>,
+) -> bool {
+    let w = warps(l);
+    &&& grid_geometry(l) && l.block[0] % 32 == 0 && contexts.len() == grid_threads(l)
+    &&& blocks.len() == grid_ctas(l) && 0 < w
+    &&& ends.len() == ns.len() == blocks.len() * w
+    &&& forall|c: int|
+        0 <= c < blocks.len() ==> returned(
+            l,
+            p,
+            members(l, contexts, c),
+            mem,
+            (e.placements)(c),
+            (e.requests)(c),
+            #[trigger] blocks[c],
+        )
+    &&& forall|g: int|
+        0 <= g < ends.len() ==> {
+            let x = blocks[g / w].end.xs[g % w].group;
+            &&& #[trigger] ends[g] == x.warp && ns[g] == x.round
+        }
+}
+
+pub open spec fn completed(
     s: &OpSpec,
     p: &KernelProgram,
+    l: &CoreLaunch,
     inp: &InputState,
-    ctx: ThreadContext,
+    contexts: Seq<ThreadContext>,
     mem: Map<int, int>,
-)
-    ensures
-        kernel_execution(s, p, inp, ctx, mem) <==> grid_execution(s, p, inp, seq![ctx], mem),
-{
-    hide(kernel_return);
-    if kernel_execution(s, p, inp, ctx, mem) {
-        let n = choose|n: nat| kernel_return(s, p, inp, ctx, mem, n);
-        let after = spec_trace_state_after(
-            kernel_lines(p),
-            ctx,
-            spec_initial_state_for_program(p, mem),
-            n,
-        ).mem;
-        lemma_singleton_grid_return(s, p, inp, ctx, mem, n, after);
-    } else if exists|ns: Seq<nat>, after: Map<int, int>|
-        grid_return(s, p, inp, seq![ctx], mem, ns, after) {
-        let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
-            grid_return(s, p, inp, seq![ctx], mem, ns, after);
-        assert(ns =~= seq![ns[0]]);
-        lemma_singleton_grid_return(s, p, inp, ctx, mem, ns[0], after);
-    }
+    e: Environment,
+    blocks: Seq<Return>,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+    ends: Seq<WarpState>,
+    words: Map<int, Cut>,
+) -> bool {
+    &&& family(l, p, contexts, mem, e, blocks, ns, ends)
+    &&& joint::observed(s, p, inp, contexts, mem, after, ends, words)
 }
 
-/// A joint stream supplies the lone thread's stream. Conversely, lift any
-/// original stream by ignoring the thread index, preserving the entire context.
-pub proof fn lemma_unit_grid_execution(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
-    requires
-        grid_geometry(l),
-        grid_threads(l) == 1,
-    ensures
-        (forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-            kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem)) <==> (
-        forall|
-            inp: InputState,
-            base: ThreadContext,
-            mem: Map<int, int>,
-            choices: spec_fn(nat, nat) -> int,
-        | #[trigger]
-            cells::binding(s, &inp, l.params@, base, mem) ==> grid_execution(
-                s,
-                p,
-                &inp,
-                #[trigger] grid_contexts(l, base, choices),
-                mem,
-            )),
-{
-    hide(kernel_execution);
-    hide(grid_execution);
-    hide(cells::binding);
-    if forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-        kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem) {
-        assert forall|
-            inp: InputState,
-            base: ThreadContext,
-            mem: Map<int, int>,
-            choices: spec_fn(nat, nat) -> int,
-        | #[trigger]
-            cells::binding(s, &inp, l.params@, base, mem) implies grid_execution(
-            s,
-            p,
-            &inp,
-            #[trigger] grid_contexts(l, base, choices),
-            mem,
-        ) by {
-            lemma_unit_grid_binding(s, l, &inp, base, mem, choices);
-            let ctx = grid_context(l, base, 0, choices);
-            assert(grid_contexts(l, base, choices) =~= seq![ctx]);
-            lemma_singleton_grid_execution(s, p, &inp, ctx, mem);
-        }
-    } else {
-        let (inp, ctx, mem) = choose|inp: InputState, ctx: ThreadContext, mem: Map<int, int>|
-         #[trigger]
-            kernel_binding(s, l, &inp, ctx, mem) && !kernel_execution(s, p, &inp, ctx, mem);
-        let choices = |_: nat, i: nat| (ctx.scalar_choices)(i);
-        lemma_unit_grid_binding(s, l, &inp, ctx, mem, choices);
-        assert(grid_context(l, ctx, 0, choices) == ctx);
-        assert(grid_contexts(l, ctx, choices) =~= seq![ctx]);
-        lemma_singleton_grid_execution(s, p, &inp, ctx, mem);
-        assert(!grid_execution(s, p, &inp, grid_contexts(l, ctx, choices), mem));
-    }
-}
-
-/// Realizability uses only the shared maps and initial bytes. A fixed stream
-/// suffices here because this clause places no conditions on execution.
-pub proof fn lemma_unit_grid_realization(s: &OpSpec, l: &CoreLaunch)
-    requires
-        grid_geometry(l),
-        grid_threads(l) == 1,
-    ensures
-        (forall|inp: InputState|
-            input_valid(s, &inp) ==> exists|ctx: ThreadContext, mem: Map<int, int>|
-                kernel_binding(s, l, &inp, ctx, mem)) <==> (forall|inp: InputState|
-            input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
-                cells::binding(s, &inp, l.params@, base, mem)),
-{
-    hide(input_valid);
-    hide(cells::binding);
-    assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
-        (exists|ctx: ThreadContext, mem: Map<int, int>| kernel_binding(s, l, &inp, ctx, mem)) <==> (
-        exists|base: ThreadContext, mem: Map<int, int>|
-            cells::binding(s, &inp, l.params@, base, mem))
-    } by {
-        if exists|base: ThreadContext, mem: Map<int, int>|
-            cells::binding(s, &inp, l.params@, base, mem) {
-            let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
-                cells::binding(s, &inp, l.params@, base, mem);
-            lemma_unit_grid_binding(s, l, &inp, base, mem, |_: nat, _: nat| 0int);
-        } else if exists|ctx: ThreadContext, mem: Map<int, int>|
-            kernel_binding(s, l, &inp, ctx, mem) {
-            let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
-                kernel_binding(s, l, &inp, ctx, mem);
-            assert(cells::binding(s, &inp, l.params@, ctx, mem));
-        }
-    }
-}
-
-/// At unit geometry on a static ABI launch, the entire contract, including
-/// realizability and the universal execution quantifier, is equivalent to the
-/// one-thread formula.
-pub proof fn lemma_unit_satisfaction(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
-    requires
-        unit_launch(l),
-        static_abi_launch(s, l),
-    ensures
-        kernel_satisfies_spec(s, p, l) <==> ({
-            &&& spec_valid(s)
-            &&& unit_launch_valid(s, l)
-            &&& kernel_program_valid(p, l)
-            &&& forall|inp: InputState|
-                input_valid(s, &inp) ==> exists|ctx: ThreadContext, mem: Map<int, int>|
-                    kernel_binding(s, l, &inp, ctx, mem)
-            &&& forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-                kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem)
-        }),
-{
-    hide(spec_valid);
-    hide(input_valid);
-    hide(kernel_program_valid);
-    hide(unshared_abi_valid);
-    hide(kernel_binding);
-    hide(cells::binding);
-    hide(grid_execution);
-    hide(kernel_execution);
-    if kernel_program_valid(p, l) {
-        assert(!needs_cta(kernel_lines(p))) by {
-            reveal(kernel_program_valid);
-        }
-    }
-    if unit_launch_valid(s, l) && kernel_program_valid(p, l) {
-        lemma_single_thread_launch(s, p, l);
-        lemma_unit_grid_execution(s, p, l);
-        lemma_unit_grid_realization(s, l);
-    }
+pub open spec fn execution(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    e: Environment,
+) -> bool {
+    exists|
+        blocks: Seq<Return>,
+        ns: Seq<nat>,
+        after: Map<int, int>,
+        ends: Seq<WarpState>,
+        words: Map<int, Cut>,
+    | #[trigger]
+        completed(s, p, l, inp, contexts, mem, e, blocks, ns, after, ends, words)
 }
 
 } // verus!
+    /// A grid observation records one physical service log per CTA. Different
+/// blocks can stutter independently; no block or warp has a fairness premise.
+pub mod progress {
+        use super::*;
+        use crate::satisfaction::grouped::realization::outcome;
+
+        verus! {
+
+pub open spec fn logs(blocks: Seq<Return>) -> Seq<Seq<int>> {
+    Seq::new(blocks.len(), |c: int| blocks[c].done)
+}
+
+/// Each entry charges one physical selection, including Ret.
+pub open spec fn services(s: Seq<Seq<int>>) -> nat
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        0
+    } else {
+        services(s.drop_last()) + s.last().len()
+    }
+}
+
+pub open spec fn run(
+    l: &CoreLaunch,
+    p: &KernelProgram,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    e: Environment,
+    c: int,
+    s: Seq<int>,
+) -> Option<Live> {
+    let b = launch(l, p, members(l, contexts, c), mem);
+    realization::execute(l, (e.placements)(c), b, (e.requests)(c), s)
+}
+
+pub open spec fn reached(
+    l: &CoreLaunch,
+    p: &KernelProgram,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    e: Environment,
+    s: Seq<Seq<int>>,
+) -> bool {
+    &&& s.len() == grid_ctas(l)
+    &&& forall|c: int| 0 <= c < s.len() ==> run(l, p, contexts, mem, e, c, #[trigger] s[c]) is Some
+}
+
+/// Enabledness looks only at the reached physical states, never at a
+/// completed family or at the outcome of the next service.
+pub open spec fn enabled(
+    l: &CoreLaunch,
+    p: &KernelProgram,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    e: Environment,
+    s: Seq<Seq<int>>,
+) -> bool {
+    exists|c: int, g: int|
+        0 <= c < s.len() && #[trigger] barrier::warpgroup::ready(
+            launch(l, p, members(l, contexts, c), mem),
+            run(l, p, contexts, mem, e, c, s[c])->Some_0.xs,
+            g,
+        )
+}
+
+pub open spec fn same_image(
+    l: &CoreLaunch,
+    p: &KernelProgram,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    e: Environment,
+    blocks: Seq<Return>,
+    s: Seq<Seq<int>>,
+) -> bool {
+    &&& s.len() == blocks.len()
+    &&& forall|c: int|
+        0 <= c < s.len() ==> {
+            &&& (#[trigger] s[c]).len() == blocks[c].done.len()
+            &&& run(l, p, contexts, mem, e, c, s[c]) == Some(blocks[c].end)
+        }
+}
+
+pub open spec fn extends(s: Seq<Seq<int>>, t: Seq<Seq<int>>) -> bool {
+    &&& s.len() == t.len()
+    &&& forall|c: int|
+        0 <= c < s.len() ==> {
+            &&& (#[trigger] s[c]).len() <= t[c].len()
+            &&& t[c].take(s[c].len() as int) == s[c]
+        }
+}
+
+/// Observations can coalesce arbitrarily many selections. If any selection
+/// is ready, some block must eventually receive service, possibly another.
+pub open spec fn serviced(
+    l: &CoreLaunch,
+    p: &KernelProgram,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    e: Environment,
+    history: spec_fn(nat) -> Seq<Seq<int>>,
+) -> bool {
+    &&& forall|i: nat| reached(l, p, contexts, mem, e, #[trigger] history(i))
+    &&& forall|i: nat, j: nat| i < j ==> extends(#[trigger] history(i), #[trigger] history(j))
+    &&& forall|i: nat|
+        enabled(l, p, contexts, mem, e, #[trigger] history(i)) ==> exists|j: nat, c: int|
+            i < j && 0 <= c < history(i).len() && (#[trigger] history(j)[c]).len() > history(
+                i,
+            )[c].len()
+}
+
+} // verus!
+    }
+}
+
+/// Whole-warp execution. A group is a fixed contiguous slice of the launch, not
+/// a set of matching PCs. The physical, ideal and event projections share one
+/// reached return per group. Each entry in the length vector counts one group's
+/// committed rounds; Ret is the terminal fetch, not another committed round.
+pub mod joint {
+    use super::*;
+    use crate::warp::rounds::{self, WarpState};
+    use verimath_model::analysis::Cut;
+    use vstd::arithmetic::div_mod::*;
+    use vstd::arithmetic::mul::*;
+
+    verus! {
+
+pub open spec fn members(contexts: Seq<ThreadContext>, g: int) -> Seq<ThreadContext>
+    recommends
+        0 <= g && g * 32 + 32 <= contexts.len(),
+{
+    contexts.subrange(g * 32, g * 32 + 32)
+}
+
+pub open spec fn family(
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    init: ThreadState,
+    ns: Seq<nat>,
+    ends: Seq<WarpState>,
+) -> bool {
+    &&& 0 < ends.len() == ns.len()
+    &&& contexts.len() == 32 * ends.len()
+    &&& forall|g: int|
+        0 <= g < ends.len() ==> rounds::returned(
+            lines,
+            members(contexts, g),
+            init,
+            ns[g],
+            #[trigger] ends[g],
+        )
+}
+
+pub open spec fn lane_ideal(ends: Seq<WarpState>, t: int) -> IdealValues
+    recommends
+        0 <= t < 32 * ends.len(),
+{
+    ends[t / 32].ideals[t % 32]
+}
+
+pub open spec fn traces(ends: Seq<WarpState>) -> Seq<Seq<MemoryEvent>> {
+    Seq::new(32 * ends.len(), |t: int| ends[t / 32].traces[t % 32])
+}
+
+/// Include every ideal store override; the physical completion supplies the
+/// other words. Two different values for the same address cannot both fit.
+pub open spec fn supplied(ends: Seq<WarpState>, a: int, x: Cut) -> bool {
+    exists|t: int|
+        0 <= t < ends.len() * 32 && (#[trigger] lane_ideal(ends, t)).words.contains_pair(a, x)
+}
+
+pub open spec fn merged_words(ends: Seq<WarpState>, words: Map<int, Cut>) -> bool {
+    forall|a: int, x: Cut| #[trigger] words.contains_pair(a, x) <==> supplied(ends, a, x)
+}
+
+pub open spec fn completed(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+    ends: Seq<WarpState>,
+    words: Map<int, Cut>,
+) -> bool {
+    let init = spec_initial_state_for_program(p, mem);
+    &&& family(kernel_lines(p), contexts, init, ns, ends)
+    &&& observed(s, p, inp, contexts, mem, after, ends, words)
+}
+
+/// Every grouped execution, regardless of its local synchronization rules,
+/// owes the same conflict check, ideal stores and completed byte observation.
+pub open spec fn observed(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    after: Map<int, int>,
+    ends: Seq<WarpState>,
+    words: Map<int, Cut>,
+) -> bool {
+    let init = spec_initial_state_for_program(p, mem);
+    let events = traces(ends);
+    let ctx = contexts[0];
+    &&& conflict_free(events)
+    &&& cells::accesses_allowed(s, inp, ctx, grid_events(events))
+    &&& cells::store_coverage(s, inp, ctx, grid_events(events))
+    &&& grid_completion(mem, after, events)
+    &&& merged_words(ends, words)
+    &&& ideal_image_matches(
+        s,
+        inp,
+        ctx,
+        ThreadState { mem: after, ..init },
+        IdealValues { words, ..empty_ideal() },
+    )
+    &&& run_obligations(
+        s,
+        inp,
+        &cells::image::observation(s, inp, ctx, after, events, Storage::F32),
+    )
+}
+
+pub open spec fn returned(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+) -> bool {
+    exists|ends: Seq<WarpState>, words: Map<int, Cut>| #[trigger]
+        completed(s, p, inp, contexts, mem, ns, after, ends, words)
+}
+
+} // verus!
+    /// One byte image and one sparse ideal overlay for the same reached warps.
+pub mod memory {
+        use super::*;
+        use crate::visibility::*;
+        use crate::warp::rounds::memory::*;
+        use verimath_model::analysis::Cut;
+
+        verus! {
+
+/// The lane-local facts needed to merge global images. The history producing
+/// each endpoint and the proof of conflict freedom are separate obligations.
+pub open spec fn framed(init: ThreadState, ns: Seq<nat>, ends: Seq<WarpState>) -> bool {
+    let ts = traces(ends);
+    &&& spec_state_well_formed(init)
+    &&& 0 < ends.len() == ns.len()
+    &&& forall|g: int| 0 <= g < ends.len() ==> rounds::full(#[trigger] ends[g])
+    &&& forall|g: int, l: int|
+        0 <= g < ends.len() && 0 <= l < 32 ==> spec_state_well_formed(#[trigger] ends[g].threads[l])
+    &&& forall|t: int, a: int|
+        0 <= t < ts.len() ==> #[trigger] trace_byte_effect(
+            init.mem,
+            ends[t / 32].threads[t % 32].mem,
+            ts[t],
+            a,
+        )
+    &&& forall|t: int| 0 <= t < ts.len() ==> lane_events(#[trigger] ts[t], ns[t / 32])
+    &&& forall|t: int, a: int|
+        0 <= t < ts.len() && #[trigger] lane_ideal(ends, t).words.dom().contains(a)
+            ==> thread_writes_byte(ts, t, a)
+}
+
+/// The last store, not necessarily the first witness of a write, determines
+/// all four bytes and the optional override. None clears any earlier override.
+pub open spec fn writer_image(
+    init: ThreadState,
+    ns: Seq<nat>,
+    ends: Seq<WarpState>,
+    after: Map<int, int>,
+    words: Map<int, Cut>,
+    t: int,
+    i: int,
+    a: int,
+) -> bool {
+    let ts = traces(ends);
+    let end = ends[t / 32].threads[t % 32];
+    &&& latest_store(ts, t, i, a)
+    &&& f32_store_at(ts[t], i, a)
+    &&& ts[t][i].step_index < ns[t / 32]
+    &&& forall|u: int, j: int| #[trigger] latest_store(ts, u, j, a) ==> u == t && j == i
+    &&& lane_ideal(ends, t).words.get(a) == words.get(a)
+    &&& forall|b: int| a <= b < a + 4 ==> #[trigger] after[b] == ts[t][i].bytes[b - a]
+    &&& spec_bytes_initialized(after, a, 4)
+    &&& spec_bytes_initialized(end.mem, a, 4)
+    &&& spec_load_u32_le(after, a) == spec_load_u32_le(end.mem, a)
+    &&& ideal_word(ThreadState { mem: after, ..init }, IdealValues { words, ..empty_ideal() }, a)
+        == ideal_word(end, lane_ideal(ends, t), a)
+}
+
+} // verus!
+    }
+}
+
+/// Transfer an isolated grid return to the actual requests and their synchronized
+/// image. Terminal views need not contain the final bytes.
+pub mod observation {
+    use super::*;
+    use crate::coherence::observation::adaptive::*;
+    use crate::coherence::observation::*;
+    use crate::coherence::*;
+    use crate::dispatch::adaptive::*;
+    use crate::dispatch::*;
+    use verimath_model::analysis::Cut;
+
+    verus! {
+
+pub open spec fn requested_result(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    schedule: Seq<Service>,
+    requests: spec_fn(nat, nat) -> int,
+    reference_after: Map<int, int>,
+) -> bool {
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    let actual = requested_traces(lines, contexts, schedule, requests);
+    &&& grid_completion(mem, reference_after, actual)
+    &&& cells::store_coverage(s, inp, contexts[0], grid_events(actual))
+    &&& forall|after: Map<int, int>| #[trigger]
+        grid_completion(mem, after, actual) ==> {
+            &&& after == reference_after
+            &&& run_obligations(
+                s,
+                inp,
+                &cells::image::observation(s, inp, contexts[0], after, actual, Storage::F32),
+            )
+            &&& exists|words: Map<int, Cut>|
+                requested_ideal_completion(lines, contexts, init, schedule, requests, after, words)
+            &&& forall|words: Map<int, Cut>| #[trigger]
+                requested_ideal_completion(lines, contexts, init, schedule, requests, after, words)
+                    ==> ideal_image_matches(
+                    s,
+                    inp,
+                    contexts[0],
+                    ThreadState { mem: after, ..init },
+                    IdealValues { words, ..empty_ideal() },
+                )
+        }
+}
+
+} // verus!
+}
+
+/// Safety of the attempts already serviced, without requiring a complete schedule.
+pub mod prefix {
+    use super::*;
+    use crate::coherence::observation::adaptive::*;
+    use crate::coherence::*;
+    use crate::dispatch::adaptive::*;
+    use crate::dispatch::*;
+    use crate::footprint::*;
+    use crate::hazards::conditional::*;
+    use crate::visibility::*;
+
+    verus! {
+
+pub open spec fn requested_prefix_safe(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    schedule: Seq<Service>,
+    requests: spec_fn(nat, nat) -> int,
+    choices: spec_fn(nat, nat) -> int,
+    ns: Seq<nat>,
+) -> bool {
+    let family = spec_rebound_contexts(contexts, choices);
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    let actual = requested_traces(lines, contexts, schedule, requests);
+    let isolated = isolated_traces(lines, family, init, ns);
+    &&& conflict_free(actual)
+    &&& forall|t: int|
+        0 <= t < contexts.len() ==> {
+            let events = #[trigger] actual[t];
+            &&& events.len() <= isolated[t].len()
+            &&& events == isolated[t].take(events.len() as int)
+            &&& cells::accesses_allowed(s, inp, contexts[t], events)
+        }
+    &&& forall|i: int|
+        0 <= i < schedule.len() ==> {
+            let service = #[trigger] schedule[i];
+            let t = service.thread;
+            let k = spec_projection(schedule.take(i), t).len();
+            let ctx = spec_with_choices(contexts[t as int], |_: nat| requests(t, k));
+            let reference = spec_trace_state_after(lines, family[t as int], init, k);
+            &&& t < contexts.len()
+            &&& k <= ns[t as int]
+            &&& spec_same_private(service.state, reference)
+            &&& !(spec_step(lines, ctx, service.state) is Faulted)
+            &&& spec_attempted_load(lines, service.state) matches Some((addr, width))
+                ==> spec_same_load_bytes(service.state, reference, addr, width)
+        }
+}
+
+} // verus!
+}

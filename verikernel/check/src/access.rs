@@ -1,6 +1,8 @@
 //! Local affine F32 access search bound to complete canonical PTX. A match establishes
 //! the instructions, not reachability, liveness, address safety or kernel correctness.
+use crate::model_proofs::address::*;
 use verikernel_format::emit::*;
+use verikernel_format::encoding_lemmas::*;
 use verikernel_model::address::*;
 use verikernel_model::encoding::*;
 use verikernel_model::ir::*;

@@ -139,7 +139,7 @@ pub(in crate::scalar::replay) proof fn lemma_ordered(
                 valid(l, p, q) && physical(l, p, q) == a && past(q).contains(r);
             lemma_injective(l, p, k, q);
         }
-        visibility::lemma_visible(hs, a, past(k), s);
+        crate::model_proofs::warp_retirement::visibility::lemma_visible(hs, a, past(k), s);
     }
 }
 

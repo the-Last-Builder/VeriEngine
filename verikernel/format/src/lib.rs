@@ -22,6 +22,7 @@
 )]
 
 pub mod emit;
+pub mod encoding_lemmas;
 pub mod hint;
 pub mod launch;
 pub mod operator;

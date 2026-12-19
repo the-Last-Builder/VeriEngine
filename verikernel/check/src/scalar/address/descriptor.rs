@@ -64,7 +64,14 @@ pub fn row(word: u64, base: u32, bytes: u32, rows: u32, line: u32, k: u32) -> (o
     }
     proof {
         let range = SharedRange { base, bytes: bytes as nat };
-        model::lemma_row(word as int, range, rows as int, line as int, k as int, a as int);
+        crate::model_proofs::warp_descriptor::descriptor::lemma_row(
+            word as int,
+            range,
+            rows as int,
+            line as int,
+            k as int,
+            a as int,
+        );
     }
     Some(a)
 }
@@ -106,7 +113,7 @@ pub fn relative_row(relative: u64, bytes: u32, rows: u32, line: u32, k: u32) -> 
             &&& r.base + off + 16 <= 4294967296
         } by {
             let r = placement::binding(l, p, id)->Some_0;
-            placed::lemma_resolve(
+            crate::model_proofs::launch_placement::descriptor::lemma_resolve(
                 l,
                 p,
                 id,
@@ -233,7 +240,7 @@ pub(in crate::scalar) fn bind(l: &CoreLaunch, bank: &AddrBank, reg: Reg64, rows:
             let r = placement::binding(l, p, region);
             &&& r is Some && r->Some_0.bytes == decl.count
         } by {
-            placement::lemma_binding(l, p, i);
+            crate::model_proofs::launch_placement::placement::lemma_binding(l, p, i);
         }
     }
     Some(Bound { region, relative, bytes: decl.count, rows })

@@ -88,7 +88,7 @@ pub(super) proof fn lemma_barrier(
     service::lemma_selected(b, epoch, g, end, z);
     let pre = z.xs[g].group.warp;
     assert(pre.threads[0].pc == a.pc);
-    barrier::lemma_arrival(b, g, z.xs[g]);
+    crate::model_proofs::satisfaction_grouped::barrier::lemma_arrival(b, g, z.xs[g]);
     let t = service::lemma_arrive(b, &k.launch, p, q, s, epoch, g, end, z, a.pc as nat);
     let post = t.xs[g].group.warp;
     assert forall|i: int|

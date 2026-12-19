@@ -916,6 +916,7 @@ pub fn check_symbolic_linear_wrap(dims: &Vec<DimBound>, l: &CoreLaunch, stride: 
                 let t0 = LinearTerm { coeff: 1, var_id: 1, scope: VarScope::ThreadLocal };
                 assert(expr.terms@ =~= empty.push(t0));
                 crate::linear::lemma_eval_linear_terms_push(empty, t0, env);
+                lemma_mul_basics(tid);
                 assert(eval_linear_expr(expr, env) == tid);
                 assert(cta * 0 == 0);
             } else {

@@ -1,16 +1,20 @@
 //! Isolated single-step operational + ideal + memory-event lemmas for
 //! `normalized::program`. Keeping each `spec_step` / `ideal_step` unfolding in
 //! its own small helper prevents SMT quantifier blowup in loop inductions.
+use crate::model_proofs::counted_loop::core::*;
+use crate::model_proofs::hardware::scalar::*;
+use crate::model_proofs::operational::core::*;
+use crate::model_proofs::operational::prefix::*;
+use crate::model_proofs::operational::scalar::*;
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::element;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::hardware::scalar::*;
-use verikernel_model::ideal::sfu::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CmpOp, CoreParamKind};
 use verikernel_model::machine::*;
-use verikernel_model::operational::{prefix::*, scalar::*, *};
+use verikernel_model::operational::{scalar::*, *};
 use verimath_model::analysis::Cut;
 use verimath_model::opspec::Storage;
 use vstd::arithmetic::div_mod::*;
@@ -541,7 +545,7 @@ pub(super) proof fn lemma_step_ld_bf16(
     let raw = element::load(Storage::Bf16, pre.mem, addr);
     lemma_first_uninit_byte_none_iff_initialized(pre.mem, addr, 2);
     lemma_widen_value(raw);
-    let wide = verikernel_model::hardware::scalar::lemma_widen(ctx.target_arch, raw);
+    let wide = crate::model_proofs::hardware::scalar::lemma_widen(ctx.target_arch, raw);
     assert(wide == raw * 65536);
     assert(verikernel_model::hardware::scalar::cvt_f32_bf16(ctx.target_arch, raw).allows(wide));
     let inner = ThreadState {
@@ -853,7 +857,7 @@ pub(super) proof fn lemma_step_st_bf16(
     let b = spec_resolve_scalar(res, (ctx.scalar_choices)(pre.scalar_ordinal))->Ok_0;
     assert(res.allows(b));
     vstd::set_lib::lemma_int_range(0, 65536);
-    broadcast use ScalarResult::lemma_from_codes;
+    broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
 
     let st_ok = bf16::spec_store(ctx, pre, addr_rd, tmp_h, src_f, k);
     assert(st_ok is Ok);

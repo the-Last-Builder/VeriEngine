@@ -185,7 +185,15 @@ pub(super) proof fn lemma_step(
         dst,
         region,
     );
-    let post = placement::lemma_smem_base(l, p, lines, contexts, pre, j, dst);
+    let post = crate::model_proofs::launch_placement::placement::lemma_smem_base(
+        l,
+        p,
+        lines,
+        contexts,
+        pre,
+        j,
+        dst,
+    );
     let updated = words::advance(lines, pre, views);
     assert(updated.len() == 32);
     assert forall|i: int| 0 <= i < 32 implies {

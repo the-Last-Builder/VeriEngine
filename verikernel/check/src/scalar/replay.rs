@@ -3,13 +3,15 @@
 //! all initial images, parameter bases and scalar choice streams.
 use super::guidance::Guide;
 use super::{address, control, coverage, float::Float, image, memory, registers, Prepared};
+use crate::model_proofs::geometry::core::*;
+use crate::model_proofs::operational::prefix::*;
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::geometry::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreLaunch, DimExpr};
-use verikernel_model::operational::{prefix::*, *};
+use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::{domain::*, formula};
 use verimath_check::numerics::affine::Cell;

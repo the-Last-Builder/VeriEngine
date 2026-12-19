@@ -1,6 +1,7 @@
 //! Two gathers observe one released image. Record their union once, at the
 //! physical leader issue supplied by the caller, not once per row or warp.
 use super::*;
+use crate::model_proofs::satisfaction_grouped::publication::*;
 use fragments::{
     exchange,
     shared::{events, gather, Line},
@@ -61,7 +62,7 @@ pub(in crate::scalar::replay) proof fn lemma_row(
     let h = base(l, p, key) + 2 * col;
     if footprint(l, p, x, op).contains(h) {
         let (other, j) = lemma_selected(l, p, x, op, r, h);
-        matrix::lemma_unique(
+        crate::model_proofs::launch_placement::matrix::lemma_unique(
             l,
             p,
             key.0,

@@ -5,9 +5,6 @@ use super::shuffle::*;
 use super::*;
 use crate::ideal::*;
 
-pub mod memory;
-pub mod words;
-
 verus! {
 
 pub ghost struct WarpState {
@@ -119,328 +116,235 @@ pub open spec fn returned(
             == StepOutcome::Terminated(end.threads[l])
 }
 
-pub proof fn lemma_zero(lines: Seq<FlatPtxLine>, contexts: Seq<ThreadContext>, init: ThreadState)
-    requires
-        participants(contexts),
-    ensures
-        prefix(lines, contexts, init, 0, start(init)),
-{
-    assert(path(lines, contexts, init, 0, seq![start(init)]));
-}
+} // verus!
+/// Lane-local global memory along a single history, before any conflict check or merge.
+pub mod memory {
+    use super::*;
+    use crate::effects::*;
+    use crate::footprint::*;
+    use crate::global_effects::*;
+    use crate::ideal::views::*;
+    use crate::interference::*;
+    use verimath_model::analysis::Cut;
 
-pub proof fn lemma_next(
-    lines: Seq<FlatPtxLine>,
-    contexts: Seq<ThreadContext>,
-    init: ThreadState,
-    n: nat,
-    pre: WarpState,
-    post: WarpState,
-)
-    requires
-        prefix(lines, contexts, init, n, pre),
-        ordinary(lines, contexts, n, pre, post) || collective(lines, pre, post),
-    ensures
-        prefix(lines, contexts, init, n + 1, post),
-{
-    hide(spec_step);
-    hide(ideal_step);
-    hide(spec_step_mem_event);
-    hide(shuffle_step);
-    hide(ideal_shuffle_step);
-    let states = choose|s: Seq<WarpState>| #[trigger]
-        path(lines, contexts, init, n, s) && s[n as int] == pre;
-    let extended = states.push(post);
-    assert forall|i: int| 0 <= i < n + 1 implies {
-        let a = #[trigger] extended[i];
-        let b = extended[i + 1];
-        ordinary(lines, contexts, i as nat, a, b) || collective(lines, a, b)
-    } by {
-        assert(extended[i] == states[i]);
-        if i < n {
-            assert(extended[i + 1] == states[i + 1]);
+    verus! {
+
+/// A frame for global memory only. It does not authorize the transition or
+/// constrain the computation of registers, including their ideal values.
+pub open spec fn transparent(pre: WarpState, post: WarpState) -> bool {
+    &&& full(pre) && full(post)
+    &&& post.traces == pre.traces
+    &&& forall|l: int|
+        0 <= l < 32 ==> {
+            let t = #[trigger] post.threads[l];
+            &&& spec_state_well_formed(t)
+            &&& t.mem == pre.threads[l].mem
+            &&& post.ideals[l].words == pre.ideals[l].words
         }
-    }
-    assert(path(lines, contexts, init, n + 1, extended));
 }
 
-pub proof fn lemma_last(
+/// All transitions count toward the step index, even when no event is appended.
+pub open spec fn history(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     init: ThreadState,
-    n: nat,
-    post: WarpState,
-) -> (pre: WarpState)
-    requires
-        prefix(lines, contexts, init, n + 1, post),
-    ensures
-        prefix(lines, contexts, init, n, pre),
-        ordinary(lines, contexts, n, pre, post) || collective(lines, pre, post),
-{
-    hide(spec_step);
-    hide(ideal_step);
-    hide(spec_step_mem_event);
-    hide(shuffle_step);
-    hide(ideal_shuffle_step);
-    let states = choose|s: Seq<WarpState>| #[trigger]
-        path(lines, contexts, init, n + 1, s) && s[n as int + 1] == post;
-    let shorter = states.take(n as int + 1);
-    assert(path(lines, contexts, init, n, shorter));
-    let pre = states[n as int];
-    assert(ordinary(lines, contexts, n, pre, post) || collective(lines, pre, post));
-    pre
-}
-
-// Unsupported by scalar execution is not by itself a warp fault: the whole
-// warp can instead execute a shuffle. No lane of that shuffle can step alone.
-proof fn shuffle_is_not_scalar(lines: Seq<FlatPtxLine>, ctx: ThreadContext, pre: WarpState, l: int)
-    requires
-        shuffle_step(lines, pre.threads) is Some,
-        0 <= l < 32,
-    ensures
-        spec_step(lines, ctx, pre.threads[l]) is Faulted,
-{
-    let s = pre.threads[l];
-    assert(s.pc == pre.threads[0].pc);
-    lemma_unsupported_inst_faults(lines[s.pc as int]->Inst_inst, ctx, s);
-}
-
-pub proof fn lemma_prefix_unique(
-    lines: Seq<FlatPtxLine>,
-    contexts: Seq<ThreadContext>,
-    init: ThreadState,
-    n: nat,
-    a: WarpState,
-    b: WarpState,
-)
-    requires
-        prefix(lines, contexts, init, n, a),
-        prefix(lines, contexts, init, n, b),
-    ensures
-        a == b,
-    decreases n,
-{
-    hide(spec_step);
-    hide(ideal_step);
-    hide(spec_step_mem_event);
-    hide(shuffle_step);
-    hide(ideal_shuffle_step);
-    if n > 0 {
-        let k = (n - 1) as nat;
-        let pre = lemma_last(lines, contexts, init, k, a);
-        let other = lemma_last(lines, contexts, init, k, b);
-        lemma_prefix_unique(lines, contexts, init, k, pre, other);
-        if shuffle_step(lines, pre.threads) is Some {
-            shuffle_is_not_scalar(lines, contexts[0], pre, 0);
-        } else {
-            assert forall|l: int|
-                #![trigger a.threads[l]]
-                #![trigger a.ideals[l]]
-                #![trigger a.traces[l]]
-                0 <= l < 32 implies {
-                &&& a.threads[l] == b.threads[l]
-                &&& a.ideals[l] == b.ideals[l]
-                &&& a.traces[l] == b.traces[l]
-            } by {
-                assert(spec_step(lines, contexts[l], pre.threads[l]) is Next);
-            }
-            assert(a.threads =~= b.threads);
-            assert(a.ideals =~= b.ideals);
-            assert(a.traces =~= b.traces);
+    states: Seq<WarpState>,
+) -> bool {
+    &&& states.len() > 0
+    &&& states[0] == start(init)
+    &&& forall|i: int|
+        0 <= i && i + 1 < states.len() ==> {
+            let pre = #[trigger] states[i];
+            let post = states[i + 1];
+            ordinary(lines, contexts, i as nat, pre, post) || transparent(pre, post)
         }
-    } else {
-        let x = choose|s: Seq<WarpState>| #[trigger] path(lines, contexts, init, 0, s) && s[0] == a;
-        let y = choose|s: Seq<WarpState>| #[trigger] path(lines, contexts, init, 0, s) && s[0] == b;
-        assert(x[0] == y[0]);
-    }
 }
 
-/// A single exit, scalar fault without a joint transition, or undefined ideal
-/// transfer prevents *every* longer prefix, even if the other lanes are live.
-pub proof fn lemma_blocked(
+/// Event indices count accesses; step indices also count intervening rounds.
+pub open spec fn lane_events(events: Seq<MemoryEvent>, n: nat) -> bool {
+    forall|i: int|
+        0 <= i < events.len() ==> {
+            let e = #[trigger] events[i];
+            &&& valid_event_data(e)
+            &&& (e.width == 2 && e.addr % 2 == 0) || (e.width == 4 && e.addr % 4 == 0)
+            &&& e.step_index < n
+            &&& forall|j: int|
+                i < j < events.len() ==> e.step_index < #[trigger] events[j].step_index
+        }
+}
+
+/// The original lane supplies both the fetched instruction and its operand.
+/// A plain F32 copy can clear the override; a narrowing store cannot.
+pub open spec fn store_source_at(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
-    init: ThreadState,
-    n: nat,
     pre: WarpState,
     l: int,
-    m: nat,
-    end: WarpState,
-)
-    requires
-        prefix(lines, contexts, init, n, pre),
-        0 <= l < 32,
-        ideal_step(lines, contexts[l], pre.threads[l], pre.ideals[l]) is None,
-        shuffle_step(lines, pre.threads) is None,
-        prefix(lines, contexts, init, m, end),
-    ensures
-        m <= n,
-    decreases m,
-{
-    if m > n {
-        let k = (m - 1) as nat;
-        let prev = lemma_last(lines, contexts, init, k, end);
-        if k == n {
-            lemma_prefix_unique(lines, contexts, init, n, pre, prev);
-        } else {
-            lemma_blocked(lines, contexts, init, n, pre, l, k, prev);
-        }
+    e: MemoryEvent,
+    value: Option<Cut>,
+) -> bool {
+    &&& 0 <= l < 32
+    &&& e.is_write
+    &&& spec_step_mem_event(lines, contexts[l], pre.threads[l], e.step_index) == Some(e)
+    &&& spec_mem_event_fields(lines, contexts[l], pre.threads[l], e.step_index, e)
+    &&& spec_matches_attempt(lines, pre.threads[l], e.step_index, e)
+    &&& match lines[pre.threads[l].pc as int] {
+        FlatPtxLine::Inst { inst } => store_provenance(inst, pre.threads[l], pre.ideals[l]) == Some(
+            value,
+        ),
+        _ => false,
     }
 }
 
-pub proof fn lemma_exit(
+/// The event at local trace index `i` was appended by this exact transition.
+pub open spec fn history_store_source(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
-    init: ThreadState,
-    n: nat,
-    pre: WarpState,
+    states: Seq<WarpState>,
     l: int,
-    m: nat,
-    end: WarpState,
-)
-    requires
-        prefix(lines, contexts, init, n, pre),
-        0 <= l < 32,
-        spec_step(lines, contexts[l], pre.threads[l]) is Terminated,
-        prefix(lines, contexts, init, m, end),
-    ensures
-        m <= n,
-{
-    if shuffle_step(lines, pre.threads) is Some {
-        shuffle_is_not_scalar(lines, contexts[l], pre, l);
-    }
-    lemma_blocked(lines, contexts, init, n, pre, l, m, end);
+    i: int,
+    e: MemoryEvent,
+    value: Option<Cut>,
+) -> bool {
+    let k = e.step_index as int;
+    &&& k + 1 < states.len()
+    &&& ordinary(lines, contexts, e.step_index, states[k], states[k + 1])
+    &&& store_source_at(lines, contexts, states[k], l, e, value)
+    &&& i == states[k].traces[l].len()
+    &&& states[k + 1].traces[l] == states[k].traces[l].push(e)
+    &&& states[k + 1].ideals[l].words.get(e.addr) == value
 }
 
-pub proof fn lemma_return_unique(
+/// The source of the last store is read from the reached joint snapshot, not
+/// a scalar replay.
+pub open spec fn store_source(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     init: ThreadState,
-    n: nat,
-    a: WarpState,
-    m: nat,
-    b: WarpState,
-)
-    requires
-        returned(lines, contexts, init, n, a),
-        returned(lines, contexts, init, m, b),
-    ensures
-        n == m,
-        a == b,
-{
-    lemma_exit(lines, contexts, init, n, a, 0, m, b);
-    lemma_exit(lines, contexts, init, m, b, 0, n, a);
-    lemma_prefix_unique(lines, contexts, init, n, a, b);
-}
-
-// Controls use a nonzero warp index and distinct scalar choices.
-spec fn contexts_example() -> Seq<ThreadContext> {
-    Seq::new(
-        32,
-        |l: int|
-            ThreadContext {
-                target_arch: crate::launch::TargetArch::Sm90a,
-                scalar_choices: |_: nat| l,
-                coords: ThreadCoords {
-                    tid_x: (32 + l) as u32,
-                    tid_y: 0,
-                    tid_z: 0,
-                    lane_id: l as u32,
-                    cta_x: 0,
-                    cta_y: 0,
-                    cta_z: 0,
-                    ncta_x: 2,
-                    ncta_y: 1,
-                    ncta_z: 1,
-                },
-                params_u32: Map::empty(),
-                params_u64: Map::empty(),
-            },
-    )
-}
-
-proof fn membership()
-    ensures
-        participants(contexts_example()),
-{
-    let c = contexts_example();
-    assert(participants(c));
-    let mixed = ThreadContext { coords: ThreadCoords { cta_x: 1, ..c[7].coords }, ..c[7] };
-    let duplicate = ThreadContext { coords: ThreadCoords { lane_id: 6, ..c[7].coords }, ..c[7] };
-    let swapped = c.update(7, c[6]).update(6, c[7]);
-    assert(!participants(c.take(31)));
-    assert(!participants(swapped)) by {
-        assert(swapped[7] == c[6]);
-    }
-    assert(!participants(c.update(7, mixed))) by {
-        assert(c.update(7, mixed)[7] == mixed);
-    }
-    assert(!participants(c.update(7, duplicate))) by {
-        assert(c.update(7, duplicate)[7] == duplicate);
-    }
-}
-
-proof fn scalar_return(init: ThreadState)
-    requires
-        init.pc == 0,
-{
-    membership();
-    let c = contexts_example();
-    let lines = seq![FlatPtxLine::Label { id: 0 }, FlatPtxLine::Ret];
-    let pre = start(init);
-    let post = start(spec_with_pc(init, 1));
-    lemma_zero(lines, c, init);
-    assert(!returned(lines, c, init, 0, pre)) by {
-        assert(spec_step(lines, c[0], pre.threads[0]) is Next);
-    }
-    assert(ordinary(lines, c, 0, pre, post));
-    lemma_next(lines, c, init, 0, pre, post);
-    assert(returned(lines, c, init, 1, post));
-}
-
-proof fn repeated_pc() {
-    membership();
-    let c = contexts_example();
-    let init = ThreadState {
-        f: seq![Some(42int), None],
-        ..spec_initial_state_for_counts(0, 0, 0, 0, 2, Map::empty())
-    };
-    let lines = seq![
-        FlatPtxLine::Label { id: 0 },
-        FlatPtxLine::Inst {
-            inst: KernelInst::ShflSyncBflyF32 {
-                src_f: RegF32 { id: 0 },
-                dst_f: RegF32 { id: 1 },
-                offset: 1,
-                clamp: 31,
-                membermask: u32::MAX,
-            },
-        },
-        FlatPtxLine::Branch { target_label: 0 },
-    ];
-    let a = start(init);
-    let b = start(spec_with_pc(init, 1));
-    lemma_zero(lines, c, init);
-    assert(ordinary(lines, c, 0, a, b));
-    lemma_next(lines, c, init, 0, a, b);
-    assert(shuffle_ready(lines, b.threads));
-    let d = WarpState {
-        threads: shuffle_step(lines, b.threads)->Some_0,
-        ideals: ideal_shuffle_step(lines, b.threads, b.ideals)->Some_0,
-        traces: b.traces,
-    };
-    assert(collective(lines, b, d));
-    lemma_next(lines, c, init, 1, b, d);
-    let e = WarpState { threads: Seq::new(32, |l: int| spec_with_pc(d.threads[l], 0)), ..d };
-    assert(spec_find_label(lines, 0) == Some(0));
-    assert(ordinary(lines, c, 2, d, e));
-    lemma_next(lines, c, init, 2, d, e);
-    assert(e.threads[0].pc == a.threads[0].pc);
-    assert(e.threads[0].f[1] is Some);
-    assert(!prefix(lines, c, init, 3, a)) by {
-        if prefix(lines, c, init, 3, a) {
-            lemma_prefix_unique(lines, c, init, 3, a, e);
-        }
-    }
+    l: int,
+    e: MemoryEvent,
+    value: Option<Cut>,
+) -> bool {
+    exists|pre: WarpState| #[trigger]
+        prefix(lines, contexts, init, e.step_index, pre) && store_source_at(
+            lines,
+            contexts,
+            pre,
+            l,
+            e,
+            value,
+        )
 }
 
 } // verus!
+}
+
+/// Packed mathematical halves survive genuine word transport. A computed
+/// integer or shared address defines a new, untyped word, even if its bits
+/// happen to equal the old contents of the destination. All sources and
+/// predicates are read from the old state, including in-place selection.
+pub mod words {
+    use super::*;
+    use verimath_model::analysis::Cut;
+
+    verus! {
+
+pub type Packed = Map<(u32, int), Cut>;
+
+pub open spec fn start() -> Seq<Packed> {
+    Seq::new(32, |_: int| Map::empty())
+}
+
+/// Only an intact register copy transfers a packed value. Conversion and
+/// matrix load have their own definitions and do not use this treatment.
+pub open spec fn definition(inst: KernelInst, s: ThreadState) -> Option<(Reg32, Option<Reg32>)> {
+    match inst {
+        KernelInst::MovU32 { dst_r, src_u32 } => Some((dst_r, operand(src_u32))),
+        KernelInst::SelpU32 { dst_r, a_u32, b_u32, pred } => Some(
+            (
+                dst_r,
+                operand(
+                    if spec_current_p(s, pred) == Ok(true) {
+                        a_u32
+                    } else {
+                        b_u32
+                    },
+                ),
+            ),
+        ),
+        KernelInst::LoadParamU32 { dst_r, .. }
+        | KernelInst::ReadSpecial { dst_r, .. }
+        | KernelInst::SmemBase { dst_r, .. }
+        | KernelInst::AddU32 { dst_r, .. }
+        | KernelInst::SubU32 { dst_r, .. }
+        | KernelInst::MulLoU32 { dst_r, .. }
+        | KernelInst::MadLoU32 { dst_r, .. }
+        | KernelInst::MinU32 { dst_r, .. }
+        | KernelInst::ShlB32 { dst_r, .. }
+        | KernelInst::ShrU32 { dst_r, .. }
+        | KernelInst::AndB32 { dst_r, .. }
+        | KernelInst::XorB32 { dst_r, .. } => Some((dst_r, None)),
+        _ => None,
+    }
+}
+
+pub open spec fn operand(x: U32Operand) -> Option<Reg32> {
+    match x {
+        U32Operand::Reg { reg } => Some(reg),
+        U32Operand::Imm { .. } => None,
+    }
+}
+
+pub open spec fn origin(line: FlatPtxLine, s: ThreadState, id: u32) -> Option<u32> {
+    if let FlatPtxLine::Inst { inst } = line {
+        if let Some((d, src)) = definition(inst, s) {
+            if d.id == id {
+                match src {
+                    Some(r) => Some(r.id),
+                    None => None,
+                }
+            } else {
+                Some(id)
+            }
+        } else {
+            Some(id)
+        }
+    } else {
+        Some(id)
+    }
+}
+
+pub open spec fn replace(v: Packed, dst: u32, h: int, x: Option<Cut>) -> Packed {
+    match x {
+        Some(x) => v.insert((dst, h), x),
+        None => v.remove((dst, h)),
+    }
+}
+
+pub open spec fn transfer(line: FlatPtxLine, s: ThreadState, v: Packed) -> Packed {
+    match line {
+        FlatPtxLine::Inst { inst } => match definition(inst, s) {
+            Some((d, Some(r))) => replace(
+                replace(v, d.id, 0, v.get((r.id, 0))),
+                d.id,
+                1,
+                v.get((r.id, 1)),
+            ),
+            Some((d, None)) => v.remove((d.id, 0)).remove((d.id, 1)),
+            None => v,
+        },
+        _ => v,
+    }
+}
+
+pub open spec fn advance(lines: Seq<FlatPtxLine>, pre: WarpState, views: Seq<Packed>) -> Seq<Packed>
+    recommends
+        full(pre),
+        views.len() == 32,
+        forall|l: int| 0 <= l < 32 ==> (#[trigger] pre.threads[l]).pc < lines.len(),
+{
+    Seq::new(32, |l: int| transfer(lines[pre.threads[l].pc as int], pre.threads[l], views[l]))
+}
+
+} // verus!
+}

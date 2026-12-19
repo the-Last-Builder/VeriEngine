@@ -178,10 +178,10 @@ pub(super) proof fn lemma_context(k: &Prepared, c: int, x: Invocation, h: int)
     let contexts = grid_contexts(l, x.base, x.choices);
     let b = x.block(k, c);
     let members = joint::members(b.contexts, h);
-    cta::lemma_extent(l, c, contexts);
+    crate::model_proofs::satisfaction_grid::cta::lemma_extent(l, c, contexts);
     vstd::arithmetic::mul::lemma_mul_is_associative(c, cta::warps(l), 32);
     assert(u * 32 == c * l.block[0] + 32 * h);
-    joint::lemma_members(l, x.base, x.choices, u);
+    crate::model_proofs::satisfaction_grid::joint::lemma_members(l, x.base, x.choices, u);
     assert(members =~= joint::members(contexts, u));
     assert forall|i: int| 0 <= i < 32 implies {
         let ctx = #[trigger] members[i];
@@ -226,7 +226,14 @@ proof fn lemma_begin(k: &Prepared, c: int, ws: Seq<Warp>, shared: &Shared, x: In
     hide(spec_initial_state_for_program);
     let b = x.block(k, c);
     let l = &k.launch;
-    cta::lemma_launch(l, &k.program, x.base, x.choices, x.mem, c);
+    crate::model_proofs::satisfaction_grid::cta::lemma_launch(
+        l,
+        &k.program,
+        x.base,
+        x.choices,
+        x.mem,
+        c,
+    );
     let z = service::lemma_start(b, l, x.place, x.requests);
     events::lemma_empty(l, x.place, old_at(&k.contract, &x.inp));
     assert forall|h: int| 0 <= h < ws.len() implies {

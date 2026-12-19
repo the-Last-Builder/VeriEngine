@@ -1,5 +1,6 @@
 //! F32 to BF16 conversion preserves the source ideal, not its rounded realization.
 use super::*;
+use crate::model_proofs::hardware_tensor::tensor::*;
 use crate::profile::hw_profile;
 use verikernel_model::hardware::scalar::packed as hw;
 use verikernel_model::hardware::tensor::*;
@@ -175,7 +176,7 @@ pub fn cast(arch: TargetArch, v: Float) -> (out: Option<Float>)
                 result.allows(b) ==> 0 <= b < 65536 && bf16_models(r, at, b as u16, ideal)
         } by {
             let result = cvt_rn_bf16_f32(arch, a);
-            let pair = hw::lemma_packed_exists(arch, a, a);
+            let pair = crate::model_proofs::hardware_packed::lemma_packed_exists(arch, a, a);
             assert(result.allows(pair % 65536));
             lemma_binary_value(Storage::F32, a);
             vstd::set_lib::lemma_int_range(0, 65536);
@@ -189,7 +190,7 @@ pub fn cast(arch: TargetArch, v: Float) -> (out: Option<Float>)
                 if let Some(code) = witness {
                     super::lemma_zero(v.error);
                     assert(Storage::F32.decode(a) == real_dy(v.ideal.bias));
-                    hw::lemma_exact(arch, a, b, code as int);
+                    crate::model_proofs::hardware_packed::lemma_exact(arch, a, b, code as int);
                 } else {
                     lemma_radius(arch, a, b, real_dy(v.bound));
                 }
@@ -242,7 +243,7 @@ pub fn cast_bounds(arch: TargetArch, bound: CoreDy, error: CoreDy) -> (out: Opti
                     result.allows(b) ==> 0 <= b < 65536 && bf16_models(r, at, b as u16, exact_cut)
             } by {
                 let result = cvt_rn_bf16_f32(arch, a);
-                let pair = hw::lemma_packed_exists(arch, a, a);
+                let pair = crate::model_proofs::hardware_packed::lemma_packed_exists(arch, a, a);
                 assert(result.allows(pair % 65536));
                 lemma_binary_value(Storage::F32, a);
                 vstd::set_lib::lemma_int_range(0, 65536);
@@ -289,11 +290,11 @@ pub proof fn lemma_packed(
         &&& bf16_models(high, at, (word / 65536) as u16, x)
         &&& bf16_models(low, at, (word % 65536) as u16, y)
     } by {
-        hw::lemma_packed_halves(arch, a, b, word);
+        crate::model_proofs::hardware_packed::lemma_packed_halves(arch, a, b, word);
         assert(cvt_rn_bf16_f32(arch, a).allows(word / 65536));
         assert(cvt_rn_bf16_f32(arch, b).allows(word % 65536));
     }
-    hw::lemma_packed_exists(arch, a, b)
+    crate::model_proofs::hardware_packed::lemma_packed_exists(arch, a, b)
 }
 
 // The observed BF16 word need not equal its ideal. Using only the new

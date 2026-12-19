@@ -361,9 +361,36 @@ pub(super) proof fn lemma_store_owner(
     hide(element::at);
     let p = seq![c.index as int];
     let (b, q) = choose|b: u32, q: Shape| cells::permitted_at(s, inp, ctx, events[i], b, q);
-    cells::lemma_cell_bounds(s, inp, params, ctx, mem, b, q);
-    cells::lemma_cell_bounds(s, inp, params, ctx, mem, c.buffer, p);
-    cells::lemma_unique_owner(s, inp, params, ctx, mem, b, q, c.buffer, p, events[i].addr);
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        params,
+        ctx,
+        mem,
+        b,
+        q,
+    );
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        params,
+        ctx,
+        mem,
+        c.buffer,
+        p,
+    );
+    crate::model_proofs::effects_ownership::ownership::lemma_unique_owner(
+        s,
+        inp,
+        params,
+        ctx,
+        mem,
+        b,
+        q,
+        c.buffer,
+        p,
+        events[i].addr,
+    );
 }
 
 /// The binding refers to the initial image, never the current memory. The
@@ -396,14 +423,33 @@ pub proof fn lemma_extend(
     let p = seq![cell.index as int];
     lemma_vector_index(s, inp, b as int, cell.index as int);
     assert(cells::permitted_at(s, inp, ctx, e, b, p));
-    cells::lemma_cell_bounds(s, inp, params, ctx, mem, b, p);
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        params,
+        ctx,
+        mem,
+        b,
+        p,
+    );
     lemma_push_permissions(s, inp, ctx, events, e, cell);
     let next = events.push(e);
     assert forall|c: Cell| #[trigger] after.contains(c) <==> written(s, inp, ctx, next, c) by {
         lemma_push_written(s, inp, ctx, events, e, c);
         let q = seq![c.index as int];
         if cells::event_at(s, inp, ctx, e, c.buffer, q) {
-            cells::lemma_unique_owner(s, inp, params, ctx, mem, b, p, c.buffer, q, e.addr);
+            crate::model_proofs::effects_ownership::ownership::lemma_unique_owner(
+                s,
+                inp,
+                params,
+                ctx,
+                mem,
+                b,
+                p,
+                c.buffer,
+                q,
+                e.addr,
+            );
             assert(p[0] == q[0]);
             assert(c == cell);
         }
@@ -545,7 +591,15 @@ proof fn protected_rewrite(
     let b = c.buffer;
     let p = seq![c.index as int];
     let a = element::at(s, ctx, b, p);
-    cells::lemma_cell_bounds(s, inp, params, ctx, mem, b, p);
+    crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+        s,
+        inp,
+        params,
+        ctx,
+        mem,
+        b,
+        p,
+    );
     let d = buffer_dtype_at(s, b as int);
     let e = MemoryEvent {
         step_index: 0,
@@ -560,7 +614,18 @@ proof fn protected_rewrite(
     assert(written(s, inp, ctx, events, c));
     assert(!tracking(s, inp, ctx, events, writes)) by {
         if tracking(s, inp, ctx, events, writes) {
-            cells::lemma_access_byte(s, inp, params, ctx, mem, events, 0, b, p, a);
+            crate::model_proofs::effects_ownership::ownership::lemma_access_byte(
+                s,
+                inp,
+                params,
+                ctx,
+                mem,
+                events,
+                0,
+                b,
+                p,
+                a,
+            );
         }
     }
 }

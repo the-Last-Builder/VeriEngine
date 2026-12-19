@@ -2,6 +2,7 @@
 use super::address;
 use super::float::{sfu as constant_sfu, symbolic::*, *};
 use super::image::coordinate::*;
+use crate::model_proofs::operational::scalar::*;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;

@@ -1,6 +1,7 @@
 //! Compose local store ledgers over actual event occurrences. Flattening counts
 //! stores; it does not impose a schedule on the threads.
 use super::{coverage::*, replay};
+use crate::model_proofs::interference::*;
 use verikernel_model::effects::element::{self, ownership as cells};
 use verikernel_model::interference::*;
 use verikernel_model::launch::CoreParamDecl;
@@ -34,7 +35,14 @@ pub proof fn lemma_written_store(
 {
     hide(cells::event_at);
     let p = seq![c.index as int];
-    cells::lemma_write_index(s, inp, ctx, events, c.buffer, p);
+    crate::model_proofs::effects_ownership::ownership::lemma_write_index(
+        s,
+        inp,
+        ctx,
+        events,
+        c.buffer,
+        p,
+    );
     let store = |ev: MemoryEvent| ev.is_write && cells::event_at(s, inp, ctx, ev, c.buffer, p);
     let j = choose|j: int| 0 <= j < events.len() && store(#[trigger] events[j]);
     assert(cells::write_indices(s, inp, ctx, events, c.buffer, p).contains(j));
@@ -214,7 +222,18 @@ pub proof fn lemma_grid_tracking(
             } else {
                 e.addr
             };
-            cells::lemma_unique_owner(s, inp, params, ctx, initial, b, p, c, q, a);
+            crate::model_proofs::effects_ownership::ownership::lemma_unique_owner(
+                s,
+                inp,
+                params,
+                ctx,
+                initial,
+                b,
+                p,
+                c,
+                q,
+                a,
+            );
             assert(b == c && p == q);
             assert(access_at(s, b as int) != Some(Access::InOut));
             assert(e.is_write && f.is_write);

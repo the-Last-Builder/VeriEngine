@@ -177,7 +177,7 @@ pub fn decode<'a>(p: &KernelProgram, l: &CoreLaunch, group: u32, inst: &'a Kerne
         &&& tid / 128 == group && tid % 128 == t
         &&& tid / 32 == 4 * group + t / 32 && tid % 32 == t % 32
     } by {
-        layout::lemma_group_thread(l, group as int, t);
+        crate::model_proofs::fragments::warpgroup::lemma_group_thread(l, group as int, t);
     }
     Some(f)
 }
@@ -198,13 +198,13 @@ proof fn lemma_d_width(n: int, row: int, col: int)
 {
     hide(layout::d_coord);
     hide(layout::d_slot);
-    layout::lemma_d_slot(256, row, col);
+    crate::model_proofs::fragments::warpgroup::lemma_d_slot(256, row, col);
     let (thread, slot) = layout::d_slot(row, col);
     if spec_wgmma_bf16_width(n) {
         if col < n {
-            layout::lemma_d_slot(n, row, col);
+            crate::model_proofs::fragments::warpgroup::lemma_d_slot(n, row, col);
         } else if slot < n / 2 {
-            layout::lemma_d_coord(n, thread, slot);
+            crate::model_proofs::fragments::warpgroup::lemma_d_coord(n, thread, slot);
         }
     }
 }
@@ -273,9 +273,17 @@ impl<'a> Fragments<'a> {
             return None;
         }
         proof {
-            layout::lemma_d_coord(256, thread as int, slot as int);
+            crate::model_proofs::fragments::warpgroup::lemma_d_coord(
+                256,
+                thread as int,
+                slot as int,
+            );
             if spec_wgmma_bf16_width(self.width()) {
-                layout::lemma_d_coord(self.width(), thread as int, slot as int);
+                crate::model_proofs::fragments::warpgroup::lemma_d_coord(
+                    self.width(),
+                    thread as int,
+                    slot as int,
+                );
             }
         }
         let row = 16 * (thread / 32) + (thread % 32) / 4 + 8 * ((slot % 4) / 2);
@@ -340,7 +348,7 @@ impl<'a> Fragments<'a> {
             return None;
         }
         proof {
-            layout::lemma_a_slot(row as int, k as int);
+            crate::model_proofs::fragments::warpgroup::lemma_a_slot(row as int, k as int);
         }
         let thread = 32 * (row / 16) + 4 * (row % 8) + (k % 8) / 2;
         let slot = (row % 16) / 8 + 2 * (k / 8);
@@ -363,7 +371,11 @@ pub fn a_coord(thread: usize, slot: usize, half: usize) -> (out: Option<(usize, 
         return None;
     }
     proof {
-        layout::lemma_a_coord(thread as int, slot as int, half as int);
+        crate::model_proofs::fragments::warpgroup::lemma_a_coord(
+            thread as int,
+            slot as int,
+            half as int,
+        );
     }
     let row = 16 * (thread / 32) + (thread % 32) / 4 + 8 * (slot % 2);
     let k = 2 * (thread % 4) + half + 8 * (slot / 2);

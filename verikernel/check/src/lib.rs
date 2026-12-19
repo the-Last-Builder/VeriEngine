@@ -31,6 +31,7 @@ pub mod index;
 mod ir_aux;
 pub mod lifting;
 pub mod linear;
+pub mod model_proofs;
 pub mod operands;
 pub mod partition;
 pub mod partition_nd;
@@ -38,6 +39,7 @@ pub mod profile;
 pub mod reduction;
 pub mod scalar;
 pub mod spans;
+pub mod spec_laws;
 pub mod swizzle;
 pub mod sym_int;
 

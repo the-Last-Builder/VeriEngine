@@ -2,6 +2,7 @@
 use super::grid::*;
 use super::math::*;
 use super::vector::*;
+use crate::model_proofs::satisfaction::binding::*;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
@@ -10,7 +11,6 @@ use verikernel_model::interference::grid_events;
 use verikernel_model::ir::KernelProgram;
 use verikernel_model::launch::{CoreLaunch, TargetArch};
 use verikernel_model::operational::*;
-use verikernel_model::satisfaction::binding::lemma_f32_vector_binding;
 use verikernel_model::satisfaction::grid::grid_return;
 use verikernel_model::satisfaction::*;
 use verimath_model::opspec::expr::buffer_dtype_at;
@@ -87,7 +87,13 @@ proof fn lemma_vector_formation(
         cells::binding(s, &inp, l.params@, base, mem) by {
         let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
             f32_binding(s, &inp, l.params@, base, mem);
-        cells::lemma_f32_binding(s, &inp, l.params@, base, mem);
+        crate::model_proofs::effects_ownership::ownership::lemma_f32_binding(
+            s,
+            &inp,
+            l.params@,
+            base,
+            mem,
+        );
     }
 }
 
@@ -125,7 +131,13 @@ pub(super) proof fn lemma_vector_copy_launch(
         &&& exists|ns: Seq<nat>, after: Map<int, int>|
             grid_return(s, p, &inp, contexts, mem, ns, after)
     } by {
-        cells::lemma_f32_binding(s, &inp, l.params@, base, mem);
+        crate::model_proofs::effects_ownership::ownership::lemma_f32_binding(
+            s,
+            &inp,
+            l.params@,
+            base,
+            mem,
+        );
         lemma_vector_copy_grid_return(s, p, l, count, &inp, base, mem, choices);
     }
 }
@@ -189,7 +201,13 @@ pub(super) proof fn lemma_vector_copy_bad_stride(
     assert(input_valid(s, &inp));
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
         f32_binding(s, &inp, l.params@, base, mem);
-    cells::lemma_f32_binding(s, &inp, l.params@, base, mem);
+    crate::model_proofs::effects_ownership::ownership::lemma_f32_binding(
+        s,
+        &inp,
+        l.params@,
+        base,
+        mem,
+    );
     assert forall|choices: spec_fn(nat, nat) -> int|
         {
             let contexts = #[trigger] grid_contexts(l, base, choices);
