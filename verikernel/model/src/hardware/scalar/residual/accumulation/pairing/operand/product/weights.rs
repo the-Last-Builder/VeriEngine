@@ -9,6 +9,7 @@ use verimath_model::rounding::interval::completed;
 
 pub mod contribution;
 mod controls;
+pub mod selection;
 
 verus! {
 
