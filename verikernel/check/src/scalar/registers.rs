@@ -11,6 +11,8 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
+mod rounded;
+
 verus! {
 
 pub open spec fn uninitialized(n: u32) -> Seq<Option<Float>> {
@@ -160,7 +162,7 @@ spec fn writes(before: Seq<Option<Float>>, after: Seq<Option<Float>>, dst: RegF3
     &&& after == before.update(dst.id as int, after[dst.id as int])
 }
 
-// Both sides of a select must be readable before the destination is replaced.
+// Both register sources and literal operands refer to the pre-instruction value.
 spec fn copied(bank: Seq<Option<Float>>, src: F32Operand, x: Float) -> bool {
     match src {
         F32Operand::Reg { reg } => reg.id < bank.len() && bank[reg.id as int] == Some(x),
@@ -233,17 +235,7 @@ pub closed spec fn transfer(
                 after[dst_f.id as int] == before[b_f.id as int]
             }
         },
-        KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => {
-            &&& writes(before, after, dst_f)
-            &&& initialized(before, a_f) && initialized(before, b_f) && initialized(before, c_f)
-            &&& fma_correct(
-                before[a_f.id as int]->Some_0,
-                before[b_f.id as int]->Some_0,
-                before[c_f.id as int]->Some_0,
-                after[dst_f.id as int]->Some_0,
-            )
-        },
-        _ => false,
+        _ => rounded::transfer(before, after, inst),
     }
 }
 
@@ -276,70 +268,12 @@ pub fn step(addr: &address::AddrBank, bank: &mut Vec<Option<Float>>, inst: &Kern
                 ),
             )
         },
-        KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => {
-            let Some(a) = read(bank, *a_f) else {
-                return false;
-            };
-            let Some(b) = read(bank, *b_f) else {
-                return false;
-            };
-            let Some(c) = read(bank, *c_f) else {
-                return false;
-            };
-            (*dst_f, fma(a, b, c))
-        },
-        _ => return false,
+        _ => return rounded::step(bank, inst),
     };
     let Some(f) = result else {
         return false;
     };
     put(bank, dst, f)
-}
-
-// Nonemptiness ensures progress for any request. Membership then bounds the
-// actual chosen word, not just the witness of nonemptiness.
-proof fn lemma_fma_word(
-    addr: &address::AddrBank,
-    before: Seq<Option<Float>>,
-    after: Seq<Option<Float>>,
-    original: spec_fn(Cell) -> real,
-    ctx: ThreadContext,
-    pre: ThreadState,
-    v: IdealValues,
-    dst_f: RegF32,
-    a_f: RegF32,
-    b_f: RegF32,
-    c_f: RegF32,
-)
-    requires
-        represented(before, original, pre, v),
-        transfer(addr, before, after, KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f }),
-    ensures
-        ({
-            let inst = KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f };
-            let word = spec_scalar_word(inst, ctx, pre);
-            let r = after[dst_f.id as int]->Some_0;
-            let exact = Some(affine::eval(r.ideal, original));
-            &&& word is Ok
-            &&& models(r, original, word->Ok_0, exact)
-            &&& ideal_transfer(inst, pre, v) == Some(write_ideal_reg(v, dst_f, exact))
-        }),
-{
-    let a = before[a_f.id as int]->Some_0;
-    let b = before[b_f.id as int]->Some_0;
-    let c = before[c_f.id as int]->Some_0;
-    lemma_read(before, original, pre, v, a_f, a);
-    lemma_read(before, original, pre, v, b_f, b);
-    lemma_read(before, original, pre, v, c_f, c);
-    let result = fma_rn_f32(
-        ctx.target_arch,
-        spec_current_f(pre, a_f)->Ok_0,
-        spec_current_f(pre, b_f)->Ok_0,
-        spec_current_f(pre, c_f)->Ok_0,
-    );
-    assert(exists|word: int| result.allows(word));
-    lemma_resolve_scalar(result, (ctx.scalar_choices)(pre.scalar_ordinal));
-    reveal(spec_scalar_result);
 }
 
 pub proof fn lemma_next(
@@ -398,12 +332,12 @@ pub proof fn lemma_next(
             }
             (dst_f, spec_eval_selp_f32(pre, a_f32, b_f, pred)->Ok_0)
         },
-        KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => {
-            lemma_fma_word(addr, before, after, old_at(s, inp), ctx, pre, v, dst_f, a_f, b_f, c_f);
-            lemma_scalar_step(lines, ctx, pre, inst, dst_f, index);
-            (dst_f, spec_scalar_word(inst, ctx, pre)->Ok_0)
+        _ => {
+            rounded::lemma_word(before, after, old_at(s, inp), ctx, pre, v, inst);
+            let dst = spec_scalar_dst(inst)->Some_0;
+            lemma_scalar_step(lines, ctx, pre, inst, dst, index);
+            (dst, spec_scalar_word(inst, ctx, pre)->Ok_0)
         },
-        _ => return,
     };
     let post = spec_step(lines, ctx, pre)->Next_0;
     let u = ideal_step(lines, ctx, pre, v)->Some_0;
@@ -472,6 +406,50 @@ mod tests {
         assert!(zero.ideal.variable.is_none());
         assert_eq!(zero.ideal.bias.m, 0);
         assert_eq!(zero.error.m, 0);
+    }
+
+    #[test]
+    fn rounded_sum_does_not_disappear_on_cancellation() {
+        let addr = address::empty(0, 0, 0);
+        let mut bank = empty(2);
+        assert!(step(&addr, &mut bank, &mov(X, 0x3f80_0000)));
+        assert!(step(
+            &addr,
+            &mut bank,
+            &AddRnF32 {
+                dst_f: Y,
+                lhs_f: X,
+                rhs_f32: F32Operand::Bits { bits: 0x3380_0000 },
+            }
+        ));
+        assert!(step(
+            &addr,
+            &mut bank,
+            &SubRnF32 {
+                dst_f: X,
+                lhs_f: Y,
+                rhs_f: X
+            }
+        ));
+        let r = read(&bank, X).unwrap();
+        // (1 + 2^-24) - 1 is 2^-24 ideally but zero after the first RN.
+        assert!(affine::equivalent(
+            r.ideal,
+            immediate(0x3380_0000).unwrap().ideal
+        ));
+        assert!(exact::cmp(r.error, CoreDy { m: 1, e: -24 }) >= 0);
+        assert!(step(&addr, &mut bank, &mov(Y, 0x8000_0000)));
+        assert!(step(
+            &addr,
+            &mut bank,
+            &MulRnF32 {
+                dst_f: Y,
+                lhs_f: Y,
+                rhs_f32: F32Operand::Bits { bits: 0x3f80_0000 },
+            }
+        ));
+        let zero = read(&bank, Y).unwrap();
+        assert_eq!((zero.ideal.bias.m, zero.error.m), (0, 0));
     }
 
     #[test]

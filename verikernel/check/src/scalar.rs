@@ -1284,21 +1284,199 @@ mod tests {
     }
 
     #[test]
+    fn explicit_rn_instructions_keep_their_own_rounding_and_output_definition() {
+        use crate::{verify, Verdict, Violation};
+        use verikernel_format::hint::{Hints, Represents};
+        use verimath_model::CoreValueRange;
+
+        let b = RegF32 { id: 1 };
+        for arch in [
+            TargetArch::Sm90,
+            TargetArch::Sm90a,
+            TargetArch::Sm120,
+            TargetArch::Sm120a,
+        ] {
+            // The second store consumes x + half an ulp or x / 2. The first
+            // still observes x; neither the hint nor an alias may retarget it.
+            for (bits, op) in [
+                (
+                    0x3380_0000,
+                    AddRnF32 {
+                        dst_f: F,
+                        lhs_f: F,
+                        rhs_f32: F32Operand::Bits { bits: 0x3380_0000 },
+                    },
+                ),
+                (
+                    0x3380_0000,
+                    AddRnF32 {
+                        dst_f: F,
+                        lhs_f: b,
+                        rhs_f32: F32Operand::Reg { reg: F },
+                    },
+                ),
+                (
+                    0xb380_0000,
+                    SubRnF32 {
+                        dst_f: F,
+                        lhs_f: F,
+                        rhs_f: b,
+                    },
+                ),
+                (
+                    0x3f00_0000,
+                    MulRnF32 {
+                        dst_f: F,
+                        lhs_f: F,
+                        rhs_f32: F32Operand::Bits { bits: 0x3f00_0000 },
+                    },
+                ),
+                (
+                    0x3f00_0000,
+                    MulRnF32 {
+                        dst_f: F,
+                        lhs_f: b,
+                        rhs_f32: F32Operand::Reg { reg: F },
+                    },
+                ),
+            ] {
+                let (mut s, mut p, l) = affine_pair(arch, bits);
+                let multiply = matches!(op, MulRnF32 { .. });
+                if multiply {
+                    s.domain.buffers[0].value_range = Some(CoreValueRange {
+                        lo: CoreDy { m: -1, e: 0 },
+                        hi: CoreDy { m: 1, e: 0 },
+                    });
+                    s.math.nodes[2] = Expr::RealLit {
+                        real_val: CoreDy { m: 1, e: -1 },
+                    };
+                    s.math.nodes[3] = Expr::Binary {
+                        binary_op: BinaryOp::Mul,
+                        lhs: ValueId { node: 1, output: 0 },
+                        rhs: ValueId { node: 2, output: 0 },
+                    };
+                    s.numerics.output_tolerance[2] = Some(bounded(-20));
+                }
+                p.body[9] = KernelStmt::Inst {
+                    site_id: 109,
+                    inst: op,
+                };
+                let sb = freeze_spec(&s).unwrap();
+                let pb = freeze_program(&p).unwrap();
+                let lb = freeze_launch(&l).unwrap();
+                let hints = Hints {
+                    contract: &sb,
+                    program: &pb,
+                    launch: &lb,
+                    observations: &[Represents {
+                        statement: 9,
+                        result: F,
+                        value: s.math.outputs[0].body,
+                        index: 0,
+                    }],
+                };
+                let ptx = verikernel_format::encode_ptx(&l, &p).unwrap();
+                for advice in [None, Some(&hints)] {
+                    let report = verify(&sb, &pb, &lb, advice);
+                    let Verdict::Pass(k) = report.verdict else {
+                        panic!("valid RN transfer with {bits:#x} on {arch:?}")
+                    };
+                    assert_eq!(k.emit(), ptx);
+                    assert_eq!(report.work.reused, u64::from(advice.is_some()));
+                }
+                if !multiply {
+                    s.numerics.output_tolerance[2] = Some(bounded(-25));
+                    let tight = freeze_spec(&s).unwrap();
+                    assert!(matches!(
+                        verify(&tight, &pb, &lb, None).verdict,
+                        Verdict::Fail(Violation::NoWordAtOne {
+                            cell: Cell {
+                                buffer: 2,
+                                index: 0
+                            },
+                            ..
+                        })
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_rn_distinguishes_undefined_overflow_and_bad_source_ids() {
+        use crate::{verify, Pending, Verdict};
+        let (s, l) = inputs(TargetArch::Sm90a);
+        let sb = freeze_spec(&s).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let frame = |op| {
+            freeze_program(&program(vec![
+                MovF32 {
+                    dst_f: F,
+                    src_f32: F32Operand::Bits { bits: 0x7f7f_ffff },
+                },
+                op,
+            ]))
+            .unwrap()
+        };
+        for op in [
+            SubRnF32 {
+                dst_f: F,
+                lhs_f: F,
+                rhs_f: RegF32 { id: 1 },
+            },
+            MulRnF32 {
+                dst_f: F,
+                lhs_f: F,
+                rhs_f32: F32Operand::Bits { bits: 0x4000_0000 },
+            },
+            AddRnF32 {
+                dst_f: F,
+                lhs_f: F,
+                rhs_f32: F32Operand::Bits { bits: 0x7f80_0000 },
+            },
+        ] {
+            assert!(matches!(
+                verify(&sb, &frame(op), &lb, None).verdict,
+                Verdict::Inconclusive(Pending::Execution(replay::Stop::Float { pc: 1 }))
+            ));
+        }
+        assert!(matches!(
+            verify(
+                &sb,
+                &frame(MulRnF32 {
+                    dst_f: F,
+                    lhs_f: F,
+                    rhs_f32: F32Operand::Reg {
+                        reg: RegF32 { id: 3 }
+                    }
+                }),
+                &lb,
+                None
+            )
+            .verdict,
+            Verdict::Invalid(PrepareError::Lower(LowerError::Operand(OperandError {
+                site_id: 101,
+                code: OperandIssue::InvalidRegisterIndex
+            })))
+        ));
+    }
+
+    #[test]
     fn classify_truncation_limits_unsupported_transfers_and_bitwise_rounding() {
         use crate::{verify, Pending, Verdict};
         let (mut s, mut l) = inputs(TargetArch::Sm90a);
         let sb = freeze_spec(&s).unwrap();
         let lb = freeze_launch(&l).unwrap();
-        let load = MovF32 {
-            dst_f: F,
-            src_f32: F32Operand::Bits { bits: 0x3f80_0000 },
+        let load = ReadSpecial {
+            dst_r: R,
+            reg: SpecialReg::TidX,
         };
-        let add = AddRnF32 {
-            dst_f: F,
-            lhs_f: F,
-            rhs_f32: F32Operand::Bits { bits: 0 },
+        let min = MinU32 {
+            dst_r: R,
+            lhs_r: R,
+            rhs_r: R,
         };
-        let pb = freeze_program(&program(vec![load, add])).unwrap();
+        let pb = freeze_program(&program(vec![load, min])).unwrap();
         assert!(matches!(
             verify(&sb, &pb, &[b'L', 1, 255, 255, 255, 255], None).verdict,
             Verdict::Invalid(PrepareError::Launch(WireError::Truncated))
