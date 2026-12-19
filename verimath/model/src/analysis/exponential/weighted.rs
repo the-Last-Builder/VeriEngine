@@ -3,7 +3,9 @@
 use super::*;
 use crate::analysis::ring::quotient::*;
 use crate::analysis::ring::*;
+pub mod range;
 pub mod residual;
+pub mod updates;
 
 verus! {
 

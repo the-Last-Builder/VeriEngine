@@ -16,7 +16,9 @@ use operand::{
 use verimath_model::opspec::{expr::weighted::application, semantics};
 
 mod controls;
+pub mod graph;
 pub mod narrowing;
+pub mod policy;
 pub mod store;
 
 verus! {
