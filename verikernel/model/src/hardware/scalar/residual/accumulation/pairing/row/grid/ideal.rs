@@ -4,6 +4,8 @@ use crate::ideal as model;
 use model::grid as union;
 use verimath_model::opspec::value::{self, quantity};
 
+pub mod complete;
+
 verus! {
 
 pub open spec fn local(d: Grid, t: int, row: grouped::Row, b: Inputs, g: Graph, w: Sites) -> bool {

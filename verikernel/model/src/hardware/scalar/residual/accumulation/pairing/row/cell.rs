@@ -6,6 +6,7 @@ use live::trace;
 use output::{graph, policy};
 use verimath_model::opspec::{expr::weighted::application::grouped::score::Graph, semantics};
 
+pub mod exact;
 pub mod store;
 
 verus! {
