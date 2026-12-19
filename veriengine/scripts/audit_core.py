@@ -18,13 +18,16 @@ Enforcement is partitioned across three orthogonal layers with zero duplicate ch
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
+import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 
@@ -1205,15 +1208,32 @@ def collect_rs_files(
     return sorted_files
 
 
+def _isolated_cargo_env(base_dir: pathlib.Path, slot: str) -> dict[str, str] | None:
+    """Create a per-worker CARGO_HOME symlinking read-only cache entries to avoid lock contention."""
+    cargo_home = pathlib.Path(os.environ.get("CARGO_HOME") or pathlib.Path.home() / ".cargo")
+    if not (cargo_home / "registry").exists():
+        return None
+    isolated = base_dir / f"cargo_{slot}"
+    isolated.mkdir()
+    for entry in ("bin", "env", "git", "registry"):
+        src = cargo_home / entry
+        if src.exists():
+            (isolated / entry).symlink_to(src)
+    env = os.environ.copy()
+    env["CARGO_HOME"] = str(isolated)
+    return env
+
+
 def audit_ast_grep_scopes(
     veriengine_root: pathlib.Path,
     crate_dir: pathlib.Path,
     pkg_name: str,
     tier: TierPolicy,
     failures: list[str],
+    prefetched_scans: dict[tuple[str, int, str], subprocess.CompletedProcess[str]] | None = None,
 ) -> None:
     sgconfig = veriengine_root / "sgconfig.yml"
-    for scope in tier.ast_grep_scopes:
+    for scope_idx, scope in enumerate(tier.ast_grep_scopes):
         ctx = f"{pkg_name} [{tier.name}]"
         rs_files = collect_rs_files(
             crate_dir, scope.include_dirs, scope.exclude_paths, failures, ctx
@@ -1226,19 +1246,23 @@ def audit_ast_grep_scopes(
             if not rule_path.is_file():
                 failures.append(f"{ctx}: missing ast-grep rule file `{rule_path}`")
                 continue
-            proc = subprocess.run(
-                [
-                    "ast-grep",
-                    "scan",
-                    "-c",
-                    str(sgconfig),
-                    "-r",
-                    str(rule_path),
-                    *file_args,
-                ],
-                capture_output=True,
-                text=True,
-            )
+            key = (pkg_name, scope_idx, rule)
+            if prefetched_scans is not None and key in prefetched_scans:
+                proc = prefetched_scans[key]
+            else:
+                proc = subprocess.run(
+                    [
+                        "ast-grep",
+                        "scan",
+                        "-c",
+                        str(sgconfig),
+                        "-r",
+                        str(rule_path),
+                        *file_args,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
             if proc.returncode != 0:
                 detail = (proc.stdout + "\n" + proc.stderr).strip()
                 failures.append(
@@ -1252,27 +1276,31 @@ def audit_safety_comments(
     pkg_name: str,
     display_base: pathlib.Path,
     failures: list[str],
+    prefetched_unsafe_sites: subprocess.CompletedProcess[str] | None = None,
 ) -> None:
     src_dir = (crate_dir / "src").resolve()
     if not src_dir.is_dir():
         failures.append(f"{pkg_name}: missing `src/` directory for `// SAFETY:` audit")
         return
-    sgconfig = veriengine_root / "sgconfig.yml"
-    unsafe_sites_rule = veriengine_root / "rules" / "unsafe-sites.yml"
-    proc = subprocess.run(
-        [
-            "ast-grep",
-            "scan",
-            "-c",
-            str(sgconfig),
-            "-r",
-            str(unsafe_sites_rule),
-            "--json=compact",
-            str(src_dir),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    if prefetched_unsafe_sites is not None:
+        proc = prefetched_unsafe_sites
+    else:
+        sgconfig = veriengine_root / "sgconfig.yml"
+        unsafe_sites_rule = veriengine_root / "rules" / "unsafe-sites.yml"
+        proc = subprocess.run(
+            [
+                "ast-grep",
+                "scan",
+                "-c",
+                str(sgconfig),
+                "-r",
+                str(unsafe_sites_rule),
+                "--json=compact",
+                str(src_dir),
+            ],
+            capture_output=True,
+            text=True,
+        )
     if proc.returncode not in (0, 1):
         failures.append(
             f"{pkg_name}: `ast-grep` failed while extracting unsafe AST sites: {proc.stderr.strip()}"
@@ -1378,6 +1406,9 @@ def audit_package(
     *,
     strict_clippy_exact: bool,
     link_visited: set[str] | None = None,
+    prefetched_tree: subprocess.CompletedProcess[str] | None = None,
+    prefetched_scans: dict[tuple[str, int, str], subprocess.CompletedProcess[str]] | None = None,
+    prefetched_unsafe_sites: subprocess.CompletedProcess[str] | None = None,
 ) -> None:
     pkg_name = pkg["name"]
     crate_dir = pathlib.Path(pkg["manifest_path"]).resolve().parent
@@ -1521,22 +1552,25 @@ def audit_package(
 
     # 4. Single-package feature tree check (zero `vericache/cuda` and zero unseeded
     #    `fastrand/{std,js}` on pure-CPU tiers).
-    proc = subprocess.run(
-        [
-            "cargo",
-            "tree",
-            "--manifest-path",
-            str(tree_manifest),
-            "-p",
-            pkg_name,
-            "--edges",
-            "normal,dev,build",
-            "--format",
-            "{p} [{f}]",
-        ],
-        capture_output=True,
-        text=True,
-    )
+    if prefetched_tree is not None:
+        proc = prefetched_tree
+    else:
+        proc = subprocess.run(
+            [
+                "cargo",
+                "tree",
+                "--manifest-path",
+                str(tree_manifest),
+                "-p",
+                pkg_name,
+                "--edges",
+                "normal,dev,build",
+                "--format",
+                "{p} [{f}]",
+            ],
+            capture_output=True,
+            text=True,
+        )
     if proc.returncode != 0:
         failures.append(
             f"{pkg_name} [{tier.name}]: `cargo tree` failed: {proc.stderr.strip()}"
@@ -1603,10 +1637,24 @@ def audit_package(
 
     # 6. AST-based `// SAFETY:` verification (sole CUDA unsafe boundary).
     if tier.require_safety_comments:
-        audit_safety_comments(veriengine_root, crate_dir, pkg_name, display_base, failures)
+        audit_safety_comments(
+            veriengine_root,
+            crate_dir,
+            pkg_name,
+            display_base,
+            failures,
+            prefetched_unsafe_sites=prefetched_unsafe_sites,
+        )
 
     # 7. Scoped `ast-grep` redline rules (anti-suppression, lexical, string-literal, and sub-crate exemptions).
-    audit_ast_grep_scopes(veriengine_root, crate_dir, pkg_name, tier, failures)
+    audit_ast_grep_scopes(
+        veriengine_root,
+        crate_dir,
+        pkg_name,
+        tier,
+        failures,
+        prefetched_scans=prefetched_scans,
+    )
 
 
 def discover_workspace_crates(
@@ -1905,6 +1953,7 @@ def compute_workspace_metrics(
     veriengine_root: pathlib.Path,
     discovered: list[tuple[dict, TierPolicy]],
     failures: list[str],
+    prefetched_unsafe_sites: subprocess.CompletedProcess[str] | None = None,
 ) -> dict[str, int]:
     """Compute deterministic static code-health metrics across production `src/` files."""
     allow_attrs = 0
@@ -1985,23 +2034,26 @@ def compute_workspace_metrics(
 
     # Count unique AST `unsafe` sites in `veriengine/cuda/src` via `unsafe-sites.yml`.
     unsafe_sites = 0
-    cuda_src_dir = (veriengine_root / "cuda" / "src").resolve()
-    sgconfig = veriengine_root / "sgconfig.yml"
-    unsafe_sites_rule = veriengine_root / "rules" / "unsafe-sites.yml"
-    proc = subprocess.run(
-        [
-            "ast-grep",
-            "scan",
-            "-c",
-            str(sgconfig),
-            "-r",
-            str(unsafe_sites_rule),
-            "--json=compact",
-            str(cuda_src_dir),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    if prefetched_unsafe_sites is not None:
+        proc = prefetched_unsafe_sites
+    else:
+        cuda_src_dir = (veriengine_root / "cuda" / "src").resolve()
+        sgconfig = veriengine_root / "sgconfig.yml"
+        unsafe_sites_rule = veriengine_root / "rules" / "unsafe-sites.yml"
+        proc = subprocess.run(
+            [
+                "ast-grep",
+                "scan",
+                "-c",
+                str(sgconfig),
+                "-r",
+                str(unsafe_sites_rule),
+                "--json=compact",
+                str(cuda_src_dir),
+            ],
+            capture_output=True,
+            text=True,
+        )
     if proc.returncode not in (0, 1):
         failures.append(
             f"static metrics ratchet: `ast-grep` failed counting unsafe sites: {proc.stderr.strip()}"
@@ -2035,9 +2087,15 @@ def audit_metrics_ratchet(
     veriengine_root: pathlib.Path,
     discovered: list[tuple[dict, TierPolicy]],
     failures: list[str],
+    prefetched_unsafe_sites: subprocess.CompletedProcess[str] | None = None,
 ) -> dict[str, int]:
     """Fail-closed debt ratchet: production debt metrics may decrease but never exceed baseline."""
-    current = compute_workspace_metrics(veriengine_root, discovered, failures)
+    current = compute_workspace_metrics(
+        veriengine_root,
+        discovered,
+        failures,
+        prefetched_unsafe_sites=prefetched_unsafe_sites,
+    )
     baseline_path = (repo_root / METRICS_BASELINE_REL).resolve()
     if not baseline_path.is_file():
         failures.append(
@@ -2174,6 +2232,95 @@ def run_workspace_audit(repo_root: pathlib.Path) -> int:
     if not discovered:
         failures.append("fail-closed: zero workspace crates discovered under `veriengine/` or `templates/`")
 
+    # Pre-fetch independent read-only `cargo tree` and `ast-grep` scans concurrently
+    # across all discovered crates while keeping failure ordering deterministic.
+    sgconfig = veriengine_root / "sgconfig.yml"
+    cuda_src_dir = (veriengine_root / "cuda" / "src").resolve()
+    unsafe_sites_rule = veriengine_root / "rules" / "unsafe-sites.yml"
+
+    scan_jobs: list[tuple[tuple[str, int, str], list[str]]] = []
+    for pkg, tier in discovered:
+        pkg_name = pkg["name"]
+        crate_dir = pathlib.Path(pkg["manifest_path"]).resolve().parent
+        scratch_failures: list[str] = []
+        for scope_idx, scope in enumerate(tier.ast_grep_scopes):
+            rs_files = collect_rs_files(
+                crate_dir, scope.include_dirs, scope.exclude_paths, scratch_failures, pkg_name
+            )
+            if not rs_files:
+                continue
+            file_args = [str(p) for p in rs_files]
+            for rule in scope.rules:
+                rule_path = veriengine_root / "rules" / f"{rule}.yml"
+                if rule_path.is_file():
+                    scan_jobs.append(
+                        (
+                            (pkg_name, scope_idx, rule),
+                            [
+                                "ast-grep",
+                                "scan",
+                                "-c",
+                                str(sgconfig),
+                                "-r",
+                                str(rule_path),
+                                *file_args,
+                            ],
+                        )
+                    )
+
+    max_workers = min(max(len(discovered) + len(scan_jobs) + 1, 1), min(os.cpu_count() or 8, 32))
+    prefetched_trees: dict[str, subprocess.CompletedProcess[str]] = {}
+    prefetched_scans: dict[tuple[str, int, str], subprocess.CompletedProcess[str]] = {}
+    prefetched_unsafe_sites: subprocess.CompletedProcess[str] | None = None
+
+    with tempfile.TemporaryDirectory() as cargo_tmp, ThreadPoolExecutor(max_workers=max_workers) as pool:
+        cargo_tmp_path = pathlib.Path(cargo_tmp)
+        tree_futs = {
+            pkg["name"]: pool.submit(
+                subprocess.run,
+                [
+                    "cargo",
+                    "tree",
+                    "--manifest-path",
+                    str(root_manifest),
+                    "-p",
+                    pkg["name"],
+                    "--edges",
+                    "normal,dev,build",
+                    "--format",
+                    "{p} [{f}]",
+                ],
+                env=_isolated_cargo_env(cargo_tmp_path, str(idx)),
+                capture_output=True,
+                text=True,
+            )
+            for idx, (pkg, _tier) in enumerate(discovered)
+        }
+        scan_futs = {
+            key: pool.submit(subprocess.run, cmd, capture_output=True, text=True)
+            for key, cmd in scan_jobs
+        }
+        unsafe_fut = pool.submit(
+            subprocess.run,
+            [
+                "ast-grep",
+                "scan",
+                "-c",
+                str(sgconfig),
+                "-r",
+                str(unsafe_sites_rule),
+                "--json=compact",
+                str(cuda_src_dir),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        for pkg_name, fut in tree_futs.items():
+            prefetched_trees[pkg_name] = fut.result()
+        for key, fut in scan_futs.items():
+            prefetched_scans[key] = fut.result()
+        prefetched_unsafe_sites = unsafe_fut.result()
+
     link_visited: set[str] = set()
     for pkg, tier in discovered:
         audit_package(
@@ -2186,9 +2333,18 @@ def run_workspace_audit(repo_root: pathlib.Path) -> int:
             failures,
             strict_clippy_exact=True,
             link_visited=link_visited,
+            prefetched_tree=prefetched_trees.get(pkg["name"]),
+            prefetched_scans=prefetched_scans,
+            prefetched_unsafe_sites=prefetched_unsafe_sites if tier.require_safety_comments else None,
         )
 
-    metrics = audit_metrics_ratchet(repo_root, veriengine_root, discovered, failures)
+    metrics = audit_metrics_ratchet(
+        repo_root,
+        veriengine_root,
+        discovered,
+        failures,
+        prefetched_unsafe_sites=prefetched_unsafe_sites,
+    )
 
     if failures:
         print("VERIENGINE REDLINE AUDIT FAILED:", file=sys.stderr)

@@ -36,7 +36,7 @@ focus crate mod *args:
     rc=0
     timeout --kill-after=5s "$limit" \
         cargo verus focus --locked --offline --target-dir "$proof" -p "$1" -- \
-        -V spinoff-all --time-expanded --verify-module "$2" "${@:3}" || rc=$?
+        -V spinoff-all --time --verify-module "$2" "${@:3}" || rc=$?
     if [[ $rc -eq 124 ]]; then
         cat >&2 <<EOF
     focus timed out after $limit (exit 124).
@@ -60,7 +60,7 @@ focus-fn crate mod fn_name *args:
     rc=0
     timeout --kill-after=5s "$limit" \
         cargo verus focus --locked --offline --target-dir "$proof" -p "$1" -- \
-        -V spinoff-all --time-expanded --verify-only-module "$2" --verify-function "$3" "${@:4}" || rc=$?
+        -V spinoff-all --time --verify-only-module "$2" --verify-function "$3" "${@:4}" || rc=$?
     if [[ $rc -eq 124 ]]; then
         cat >&2 <<EOF
     focus-fn timed out after $limit (exit 124).
@@ -148,9 +148,97 @@ preflight: fmt-check
     ./scripts/audit-tcb.sh
     cargo clippy --offline --locked {{all_packages}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
 
-cargo-check: check-hw-harness
+cargo-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp=$(mktemp -d)
+    pids=()
+    cleanup() {
+        for pid in "${pids[@]}"; do
+            kill "$pid" 2>/dev/null || true
+        done
+        wait 2>/dev/null || true
+        rm -rf "$tmp"
+    }
+    trap cleanup EXIT
+    cuda_root=$(dirname "$(dirname "$(realpath "$(command -v nvcc)")")")
+    nvcc_pids=()
+    for arch in sm_90a sm_120a; do
+        nvcc -O3 -std=c++17 -arch="$arch" ../tools/ptx-sim/sota_driver_cublaslt_runner.cu \
+            -o "$tmp/runner_$arch" -L"$cuda_root/lib64/stubs" -lcuda -lcublasLt >"$tmp/nvcc_$arch.log" 2>&1 &
+        nvcc_pids+=($!)
+        pids+=($!)
+    done
     cargo clippy --offline --locked {{all_packages}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
-    cargo test --offline --locked {{all_packages}}
+    cargo test --offline --locked {{all_packages}} --no-run --message-format=json-render-diagnostics >"$tmp/artifacts.json"
+    mapfile -t test_entries < <(
+        jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test == true)
+               | [.target.name, (.manifest_path | sub("/Cargo\\.toml$"; "")), .executable]
+               | @tsv' "$tmp/artifacts.json" | awk -F '\t' '!seen[$3]++'
+    )
+    if [[ ${#test_entries[@]} -eq 0 ]]; then
+        echo "No compiled test binaries discovered for cargo-check" >&2
+        exit 1
+    fi
+    rustc_lib="$(rustc --print sysroot)/lib:$(rustc --print target-libdir)"
+    test_pids=()
+    test_logs=()
+    test_names=()
+    seen_gemm=0
+    seen_attention=0
+    for idx in "${!test_entries[@]}"; do
+        IFS=$'\t' read -r name manifest_dir exe <<<"${test_entries[$idx]}"
+        log="$tmp/test_${idx}_${name}.log"
+        test_logs+=("$log")
+        test_names+=("$name")
+        if [[ $name == gemm ]]; then seen_gemm=1; fi
+        if [[ $name == attention ]]; then seen_attention=1; fi
+        (
+            cd "$manifest_dir"
+            LD_LIBRARY_PATH="${rustc_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                CARGO_MANIFEST_DIR="$manifest_dir" "$exe" --format pretty
+        ) >"$log" 2>&1 &
+        test_pids+=($!)
+        pids+=($!)
+    done
+    cargo test --offline --locked {{all_packages}} --doc >"$tmp/doctests.log" 2>&1 &
+    doc_pid=$!
+    pids+=("$doc_pid")
+    status=0
+    for pid in "${nvcc_pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    for arch in sm_90a sm_120a; do
+        [[ ! -s "$tmp/nvcc_$arch.log" ]] || cat "$tmp/nvcc_$arch.log" >&2
+    done
+    for idx in "${!test_pids[@]}"; do
+        name="${test_names[$idx]}"
+        log="${test_logs[$idx]}"
+        if ! wait "${test_pids[$idx]}"; then
+            cat "$log" >&2
+            status=1
+        else
+            cat "$log"
+            if [[ $name == gemm || $name == attention ]]; then
+                grep -Eq '^test [^ ]*flagship_assembles[^ ]* \.\.\. ok$' "$log" || {
+                    echo "No flagship_assembles test passed in $name" >&2
+                    status=1
+                }
+            fi
+        fi
+    done
+    if [[ $seen_gemm -ne 1 || $seen_attention -ne 1 ]]; then
+        echo "Missing flagship hardware harness suite (seen_gemm=$seen_gemm seen_attention=$seen_attention)" >&2
+        status=1
+    fi
+    if ! wait "$doc_pid"; then
+        cat "$tmp/doctests.log" >&2
+        status=1
+    else
+        cat "$tmp/doctests.log"
+    fi
+    pids=()
+    exit "$status"
 
 # Full formal and CPU gate (fail-fast: fast checks before Z3 proofs).
 check: fmt-check cargo-check audit verify

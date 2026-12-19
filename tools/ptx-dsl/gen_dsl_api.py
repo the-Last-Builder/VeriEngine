@@ -172,12 +172,15 @@ def run_rustdoc_json(repo_root: pathlib.Path) -> pathlib.Path:
 
     raw_target = env.get("CARGO_TARGET_DIR")
     if raw_target:
-        target_dir = pathlib.Path(raw_target)
-        if not target_dir.is_absolute():
-            target_dir = (repo_root / target_dir).resolve()
-        env["CARGO_TARGET_DIR"] = str(target_dir)
+        base_target = pathlib.Path(raw_target)
+        if not base_target.is_absolute():
+            base_target = (repo_root / base_target).resolve()
     else:
-        target_dir = repo_root / "target"
+        base_target = repo_root / "target"
+    # Isolate RUSTC_BOOTSTRAP=1 rustdoc artifacts from normal builds and from
+    # `gen_public_api.py`'s `rustdoc-json` dir so both can run concurrently.
+    target_dir = base_target / "rustdoc-json-dsl"
+    env["CARGO_TARGET_DIR"] = str(target_dir)
 
     cmd = [
         "cargo",
