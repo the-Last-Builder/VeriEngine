@@ -105,11 +105,13 @@ proof fn frame_step(
     }
 }
 
-/// Carry back the actual consumer read through the entire open interval.
+/// Carry up to the consumer's entry without requiring it to execute.
 pub proof fn lemma_carry(r: Run, def: nat, use_at: nat, reg: RegF32, j: nat)
     requires
         clear(r, def, use_at, reg),
-        path(r, use_at + 1),
+        forall|i: nat|
+            def < i < use_at ==> #[trigger] spec_step(r.lines, r.ctx, r.before(i))
+                == StepOutcome::Next(r.before(i + 1)),
         def < j <= use_at,
     ensures
         spec_current_f(r.before(j), reg) == spec_current_f(r.before(use_at), reg),
