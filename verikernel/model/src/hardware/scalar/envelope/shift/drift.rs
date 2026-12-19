@@ -73,6 +73,23 @@ proof fn flush_error(a: int)
     }
 }
 
+// Keep this a linear-field statement: the scale is one rational constant.
+// The subtraction error is scaled; the multiply rounding and FTZ are not.
+proof fn composed_error(exact: real, d: real, a: real, f: real)
+    requires
+        abs(d - exact) <= 1real / 262144real,
+        abs(a - d * coefficient()) <= 1real / 262144real,
+        abs(f - a) < 1real / 16777216real,
+    ensures
+        abs(f - exact * coefficient()) < 1real / 65536real,
+{
+    let c = 12102203real / 8388608real;
+    assert(-1real / 262144real <= d - exact <= 1real / 262144real);
+    assert(-1real / 262144real <= a - d * c <= 1real / 262144real);
+    assert(-1real / 16777216real < f - a < 1real / 16777216real);
+    assert(-1real / 65536real < f - exact * c < 1real / 65536real);
+}
+
 proof fn physical(x: Shift, i: int)
     requires
         x.ready(32real),
@@ -111,7 +128,12 @@ proof fn physical(x: Shift, i: int)
     scale_cell();
     assert(-33real <= t.decode(d) <= 0real);
     product_range(32real, t.decode(d), t.decode(x.scale));
-    assert(-64real <= t.decode(d) * t.decode(x.scale) <= 0real);
+    assert(0real < t.decode(x.scale) <= 3real / 2real);
+    assert(-64real <= t.decode(d) * t.decode(x.scale) <= 0real) by (nonlinear_arith)
+        requires
+            -33real <= t.decode(d) <= 0real,
+            0real < t.decode(x.scale) <= 3real / 2real,
+    ;
     let a = rounding::binary::lemma_mul_singleton(x.arch, d, x.scale);
     singleton(mul_rn_f32(x.arch, d, x.scale), a);
     assert(a == x.argument(i));
@@ -122,10 +144,8 @@ proof fn physical(x: Shift, i: int)
     );
     flush_error(a);
     assert(abs(t.decode(d) - exact) <= 1real / 262144real);
-    // Expose the rational factor so both products are linear arithmetic.
-    let c = 12102203real / 8388608real;
-    assert(abs(t.decode(a) - t.decode(d) * c) <= 1real / 262144real);
-    assert(abs(rat_real(flushed(a)) - exact * c) < 1real / 65536real);
+    assert(abs(t.decode(a) - t.decode(d) * coefficient()) <= 1real / 262144real);
+    composed_error(exact, t.decode(d), t.decode(a), rat_real(flushed(a)));
 }
 
 spec fn lo() -> real {
