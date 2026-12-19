@@ -3,6 +3,21 @@ use super::*;
 
 verus! {
 
+// Declaration order fixes the byte count even when placement reverses the regions.
+proof fn two_declarations(l: &CoreLaunch)
+    requires
+        static_shared(l),
+        sizes(l).len() == 2,
+    ensures
+        l.static_smem_bytes == align16(sizes(l)[0]) + sizes(l)[1],
+{
+    let b = sizes(l);
+    assert(l.shared_regions@.len() == 2);
+    assert(declared_bytes(b, 0) == 0);
+    assert(declared_bytes(b, 1) == b[0]);
+    assert(declared_bytes(b, 2) == align16(b[0]) + b[1]);
+}
+
 proof fn residues(l: &CoreLaunch, origin: u32)
     requires
         static_shared(l),
@@ -10,7 +25,7 @@ proof fn residues(l: &CoreLaunch, origin: u32)
         origin == 16 || origin == 112 || origin == 128,
 {
     let p = Placement { origin, offsets: seq![0nat, 624nat] };
-    reveal_with_fuel(declared_bytes, 3);
+    two_declarations(l);
     assert(l.static_smem_bytes == 632);
     assert(admissible(l, p));
     let r = lemma_binding(l, p, 0);
@@ -34,6 +49,8 @@ proof fn upper_edge(l: &CoreLaunch, c: Seq<ThreadContext>)
     hide(ordinary);
     hide(smem_base_step);
     let p = Placement { origin: 4294966656, offsets: seq![16nat, 0nat] };
+    two_declarations(l);
+    assert(l.static_smem_bytes == 632);
     assert(admissible(l, p));
     let dst = Reg32 { id: 0 };
     let bar = Reg32 { id: 1 };
@@ -64,7 +81,7 @@ proof fn short(l: &CoreLaunch)
         sizes(l) == seq![623nat, 8nat],
 {
     let p = Placement { origin: 16, offsets: seq![0nat, 624nat] };
-    reveal_with_fuel(declared_bytes, 3);
+    two_declarations(l);
     assert(l.static_smem_bytes == 632);
     assert(admissible(l, p));
     let r = lemma_binding(l, p, 0);
