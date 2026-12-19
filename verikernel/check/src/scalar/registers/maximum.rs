@@ -105,6 +105,35 @@ pub(super) fn evaluate(a: Float, b: Float) -> (out: Option<Float>)
     )
 }
 
+pub(super) fn evaluate_sym(a: SymFloat, b: SymFloat) -> (out: Option<SymFloat>)
+    ensures
+        out is Some ==> forall|t: u32| #[trigger] correct(a.at(t), b.at(t), out->Some_0.at(t)),
+{
+    let left = if a.variable.is_none() && b.variable.is_some() {
+        constant_wins(a.bias, b.at_zero())?
+    } else if b.variable.is_none() && a.variable.is_some() {
+        !constant_wins(b.bias, a.at_zero())?
+    } else if a.variable.is_none() && b.variable.is_none() {
+        exact::cmp(a.bias, b.bias) >= 0
+    } else {
+        return None;
+    };
+    let error = larger(a.error, b.error);
+    let bound = larger(a.bound, b.bound);
+    let out = if left {
+        SymFloat { error, bound, ..a }
+    } else {
+        SymFloat { error, bound, ..b }
+    };
+    proof {
+        assert forall|t: u32| #[trigger] correct(a.at(t), b.at(t), out.at(t)) by {
+            assert(radius(a.at(t)) == radius(a.at(0)));
+            assert(radius(b.at(t)) == radius(b.at(0)));
+        }
+    }
+    Some(out)
+}
+
 proof fn lemma_nonexpansive(x: real, y: real, u: real, v: real)
     ensures
         abs(max(x, y) - max(u, v)) <= max(abs(x - u), abs(y - v)),

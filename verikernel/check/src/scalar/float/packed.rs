@@ -199,6 +199,64 @@ pub fn cast(arch: TargetArch, v: Float) -> (out: Option<Float>)
     Some(r)
 }
 
+/// Ideal-independent BF16 narrowing certificate parameterized only by physical bound and error.
+pub fn cast_bounds(arch: TargetArch, bound: CoreDy, error: CoreDy) -> (out: Option<
+    (CoreDy, CoreDy),
+>)
+    ensures
+        out is Some ==> forall|ideal: Affine| #[trigger]
+            cast_correct(
+                arch,
+                Float { ideal, bound, error },
+                Float { ideal, bound: out->Some_0.0, error: out->Some_0.1 },
+            ),
+{
+    let limit = CoreDy { m: 511, e: 119 };
+    if bound.m < 0 || error.m < 0 || exact::cmp(bound, limit) >= 0 {
+        return None;
+    }
+    let p = hw_profile(arch);
+    let radius = add_up(mul_up(p.bf16_cast_rel, bound)?, p.bf16_cast_abs)?;
+    let out_bound = add_up(bound, radius)?;
+    let out_error = add_up(error, radius)?;
+    proof {
+        assert(real_dy(limit) == two(128) - two(119)) by {
+            lemma_dy_scale(limit);
+            reveal(vstd::arithmetic::power::pow);
+            assert(511real * two(119) == two(128) - two(119)) by (compute);
+        }
+        assert forall|ideal: Affine| #[trigger]
+            cast_correct(
+                arch,
+                Float { ideal, bound, error },
+                Float { ideal, bound: out_bound, error: out_error },
+            ) by {
+            let v = Float { ideal, bound, error };
+            let r = Float { ideal, bound: out_bound, error: out_error };
+            assert forall|at: spec_fn(Cell) -> real, a: int, exact_cut: Cut| #[trigger]
+                models(v, at, a, Some(exact_cut)) implies {
+                let result = cvt_rn_bf16_f32(arch, a);
+                &&& hw::castable(a)
+                &&& exists|b: int| result.allows(b)
+                &&& forall|b: int| #[trigger]
+                    result.allows(b) ==> 0 <= b < 65536 && bf16_models(r, at, b as u16, exact_cut)
+            } by {
+                let result = cvt_rn_bf16_f32(arch, a);
+                let pair = hw::lemma_packed_exists(arch, a, a);
+                assert(result.allows(pair % 65536));
+                lemma_binary_value(Storage::F32, a);
+                vstd::set_lib::lemma_int_range(0, 65536);
+                assert forall|b: int| #[trigger] result.allows(b) implies 0 <= b < 65536
+                    && bf16_models(r, at, b as u16, exact_cut) by {
+                    assert(hw::rounded(arch, a, b));
+                    lemma_radius(arch, a, b, real_dy(v.bound));
+                }
+            }
+        }
+    }
+    Some((out_bound, out_error))
+}
+
 /// The PTX first source supplies the high half. Both ideals use the same input cells.
 pub proof fn lemma_packed(
     arch: TargetArch,
