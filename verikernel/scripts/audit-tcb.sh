@@ -376,7 +376,9 @@ PY
 # Scan the roots and both complete subtrees, not just the linked files.
 # A verification-only impl could change method resolution in production code.
 suites=(check/src/effects_tests.rs ../verimath/check/src/opspec_proof_tests.rs)
-for file in "${suites[@]}" check/src/effects_tests/{copy,copy/execution,copy/formation,copy/grid,copy/math,copy/vector,fma,fma/execution,fma/math,shared}.rs; do
+for file in "${suites[@]}" \
+  check/src/effects_tests/{copy,copy/execution,copy/formation,copy/grid,copy/math,copy/vector,fma,fma/execution,fma/math,shared}.rs \
+  ../verimath/check/src/opspec_proof_tests/{cancel,const_out,empty_undef,multi_exec,multi_wf,protected_inout,quantize_cast,quantized_ids,shared}.rs; do
   [[ -f $file ]] || { echo "TCB AUDIT FAILED: missing private proof suite file: $file" >&2; exit 1; }
 done
 for dir in "${suites[@]%.rs}"; do
@@ -447,7 +449,7 @@ check_verus_only() {
   fi
 }
 
-# Only the ten private out-of-line declarations may link suite modules.
+# Only the nineteen private out-of-line declarations may link suite modules.
 # Check the declaring file as well as the text. Both copy and fma declare
 # a module named math; two occurrences alone would not establish both links.
 suite_modules='
@@ -461,6 +463,15 @@ rule:
 check_suite_modules() {
   if ! ast-grep scan "${scan_args[@]}" --inline-rules "$suite_modules" --json=compact "${suites[@]}" |
     jq -e 'map([.file, .text]) | sort == [
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod cancel;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod const_out;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod empty_undef;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod multi_exec;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod multi_wf;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod protected_inout;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod quantize_cast;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod quantized_ids;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod shared;"],
       ["check/src/effects_tests.rs", "mod copy;"],
       ["check/src/effects_tests.rs", "mod fma;"],
       ["check/src/effects_tests.rs", "mod shared;"],
