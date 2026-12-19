@@ -51,11 +51,27 @@ pub open spec fn entry(
     cols: u32,
 ) -> bool {
     let w = x.group.warp;
-    let pc = w.threads[0].pc as int;
     &&& 0 <= h < b.warps
     &&& rounds::participants(grouped::members(b.contexts, h))
     &&& x.group.status is Ready && rounds::full(w) && warp::warp_ready(b.lines, w.threads)
     &&& 0 <= base && base + 512 <= 4294967296
+    &&& operands(b, w, w.threads[0].pc, d, dst, base, r, rows, cols)
+}
+
+/// The register bank and the code starting at `pc`. A preceding barrier
+/// changes the program counter but leaves these operands untouched.
+pub open spec fn operands(
+    b: barrier::Cta,
+    w: rounds::WarpState,
+    pc: nat,
+    d: Reg32,
+    dst: [Reg32; 4],
+    base: int,
+    r: Registers,
+    rows: u32,
+    cols: u32,
+) -> bool {
+    let pc = pc as int;
     &&& d.id != r.tile.id && d.id != r.lane.id && d.id != r.half.id
     &&& forall|k: int|
         0 <= k < 32 ==> {
