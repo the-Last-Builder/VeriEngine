@@ -1,6 +1,6 @@
 //! Exact values along the concrete thread's data flow. Arithmetic and
-//! rounded constants introduce new mathematical values. There is no ideal control flow, address calculation
-//! or event stream.
+//! rounded constants introduce new mathematical values. There is no ideal
+//! control flow, address calculation or event stream.
 //!
 //! Ask what the fetched instructions would compute without F32 arithmetic
 //! or BF16 store rounding, keeping physical decisions fixed. `ideal_after` obtains
@@ -9,6 +9,7 @@
 //! to the independent operator formula. It does not bound rounding error:
 //! `satisfaction::kernel_return` also checks the actual stored words.
 use crate::effects::*;
+use crate::hardware::scalar::ex2;
 use crate::ir::*;
 use crate::launch::CoreParamDecl;
 use crate::operational::*;
@@ -22,6 +23,8 @@ use vstd::prelude::*;
 
 mod controls;
 pub mod grid;
+pub mod inputs;
+pub mod sfu;
 pub mod views;
 
 verus! {
@@ -209,6 +212,18 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             ideal_reg(pre, v, c_f),
         ) {
             (Some(a), Some(b), Some(c)) => Some(write_ideal_reg(v, dst_f, Some(a.mul(b).add(c)))),
+            _ => None,
+        },
+        // FTZ and approximation govern the physical step, never the ideal
+        // operand. A nonzero physical divisor can have an exact value of zero.
+        KernelInst::Ex2ApproxF32 { dst_f, src_f, ftz: true } => match ideal_reg(pre, v, src_f) {
+            Some(x) if x.wf() => Some(write_ideal_reg(v, dst_f, Some(ex2::exp2(x)))),
+            _ => None,
+        },
+        KernelInst::RcpApproxFtzF32 { dst_f, src_f } => match ideal_reg(pre, v, src_f) {
+            Some(x) if x.wf() && x != Cut::point(0real) => Some(
+                write_ideal_reg(v, dst_f, Some(Cut::point(1real).div(x))),
+            ),
             _ => None,
         },
         // Max is arithmetic, not a predicate-controlled move. Two physical

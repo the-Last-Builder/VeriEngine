@@ -3,6 +3,8 @@ use super::*;
 use crate::counted_loop;
 use crate::operational::scalar as op;
 
+pub mod ideal;
+
 verus! {
 
 /// Only used on successful steps. A write is identified by its destination,

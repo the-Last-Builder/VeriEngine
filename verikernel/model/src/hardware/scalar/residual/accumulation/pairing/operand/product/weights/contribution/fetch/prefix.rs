@@ -24,8 +24,49 @@ proof fn value_range(r: Run, e: weighted::Environment, v: indexed::Row, d: int, 
     lemma_widen_value(v.bits(e, d));
 }
 
-// Restrict the selected steps as well as the rows. The prior pair is
-// unchanged because it only observes the immediately preceding step.
+// Restricting a prefix cannot change the operands of the next step. Keep
+// the selected-state projection out of the quantifier over earlier rows.
+proof fn prior(r: Run, rows: Seq<execution::Row>, end: int, i: int)
+    requires
+        0 <= i <= end <= rows.len(),
+    ensures
+        at(execution::steps(r.lines, r.ctx, r.init, rows.subrange(0, end)), i) == at(
+            execution::steps(r.lines, r.ctx, r.init, rows),
+            i,
+        ),
+{
+    hide(execution::Row::selected);
+    hide(spec_trace_state_after);
+    if i > 0 {
+        assert(rows.subrange(0, end)[i - 1] == rows[i - 1]);
+    }
+}
+
+proof fn commit(r: Run, rows: Seq<execution::Row>, i: int)
+    requires
+        0 <= i < rows.len(),
+        execution::prefix::inputs(r.lines, r.ctx, r.init, rows),
+    ensures
+        ({
+            let row = rows[i];
+            let xs = execution::steps(r.lines, r.ctx, r.init, rows);
+            row.committed(r.lines, r.ctx, r.before(row.step_index), at(xs, i))
+        }),
+{
+    hide(execution::prefix::inputs);
+    hide(execution::steps);
+    hide(execution::Row::ready);
+    hide(execution::Row::in_range);
+    hide(execution::Row::converted);
+    hide(execution::Row::committed);
+    hide(at);
+    hide(spec_trace_state_after);
+    let row = rows[i];
+    let xs = execution::steps(r.lines, r.ctx, r.init, rows);
+    execution::prefix::lemma_ready(r.lines, r.ctx, r.init, rows);
+    execution::lemma_execute(r.lines, r.ctx, r.before(row.step_index), row, at(xs, i));
+}
+
 proof fn extend(r: Run, rows: Seq<execution::Row>, j: int)
     requires
         0 <= j < rows.len() <= 384,
@@ -49,18 +90,17 @@ proof fn extend(r: Run, rows: Seq<execution::Row>, j: int)
         }),
 {
     hide(spec_trace_state_after);
-    hide(execution::Row::selected);
+    hide(execution::steps);
+    hide(at);
     hide(execution::Row::ready);
-    hide(execution::Row::in_range);
-    hide(execution::Row::converted);
     hide(execution::Row::committed);
+    hide(Storage::finite);
+    hide(Storage::decode);
     let past = rows.subrange(0, j);
     let next = rows.subrange(0, j + 1);
-    let before = execution::steps(r.lines, r.ctx, r.init, past);
     let after = execution::steps(r.lines, r.ctx, r.init, next);
-    let xs = execution::steps(r.lines, r.ctx, r.init, rows);
     let t = Storage::F32;
-    assert(at(after, j) == at(xs, j));
+    prior(r, rows, j + 1, j);
     assert forall|i: int| 0 <= i < next.len() implies {
         let u = #[trigger] next[i];
         &&& i > 0 ==> next[i - 1].step_index + 2 <= u.step_index
@@ -71,12 +111,11 @@ proof fn extend(r: Run, rows: Seq<execution::Row>, j: int)
     } by {
         if i < j {
             assert(next[i] == past[i]);
-            assert(at(after, i) == at(before, i));
+            prior(r, rows, j, i);
+            prior(r, rows, j + 1, i);
         }
     }
-    execution::prefix::lemma_ready(r.lines, r.ctx, r.init, next);
-    let u = next[j];
-    execution::lemma_execute(r.lines, r.ctx, r.before(u.step_index), u, at(after, j));
+    commit(r, next, j);
 }
 
 proof fn build(

@@ -3,6 +3,7 @@
 use super::*;
 use crate::operational::scalar as op;
 
+pub mod ideal;
 pub mod precision;
 
 verus! {
