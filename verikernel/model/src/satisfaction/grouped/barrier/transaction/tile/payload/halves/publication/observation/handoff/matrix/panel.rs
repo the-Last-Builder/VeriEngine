@@ -3,6 +3,8 @@
 use super::*;
 use crate::fragments;
 
+pub mod address;
+
 verus! {
 
 pub open spec fn slot(row: int, col: int) -> origin::Slot {
