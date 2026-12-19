@@ -11,6 +11,7 @@ mod controls;
 pub mod input;
 pub mod maximum;
 pub mod scale;
+pub mod weights;
 
 verus! {
 
