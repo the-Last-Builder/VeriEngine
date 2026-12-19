@@ -1,6 +1,6 @@
 set working-directory := '..'
 
-veriengine_pkgs := "-p veriengine-pool -p veriengine-step -p veriengine-contract -p veriengine-cuda -p veriengine-runtime -p veriengine-verify -p veriengine-cli -p veriengine-model-package-template"
+veriengine_pkgs := "-p veriengine-pool -p veriengine-step -p veriengine-weights -p veriengine-opt -p veriengine-contract -p veriengine-cuda -p veriengine-runtime -p veriengine-verify -p veriengine-bench -p veriengine-sim -p veriengine-cli -p veriengine -p veriengine-testing -p veriengine-model-package-template -p veriengine-policy-template -p veriengine-topology-template"
 
 [private]
 default:
