@@ -67,7 +67,7 @@ pub open spec fn zero_fold(nodes: Seq<Expr>, id: ValueId, step: ValueId, end: i6
     }
 }
 
-proof fn seed(e: Environment, id: ValueId, step: ValueId, end: i64)
+pub proof fn seed(e: Environment, id: ValueId, step: ValueId, end: i64)
     requires
         zero_fold(e.nodes, id, step, end),
     ensures
