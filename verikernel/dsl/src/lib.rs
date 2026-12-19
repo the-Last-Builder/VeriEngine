@@ -67,8 +67,8 @@
 mod instructions;
 
 pub use instructions::{
-    Def, Hint, Kernel, LoopState, Mbarrier, Reg, SharedB8, Source, TensorDescriptor, TensorMap,
-    WgmmaAcc,
+    Def, Hint, Kernel, LoopState, Mbarrier, Reg, SharedB8, Source, SourceBank, TensorDescriptor,
+    TensorMap, WgmmaAcc,
 };
 pub use verikernel_format::hint::{Hints, Represents};
 use verikernel_format::{WireError, freeze_launch, freeze_program, freeze_spec};
