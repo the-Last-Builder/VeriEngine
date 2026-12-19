@@ -9,23 +9,28 @@ default:
 # Full VeriEngine CPU gate (zero GPU required): fmt + clippy + redline audits + CPU unit, property, and template tests.
 veriengine:
     script/dev exec bash -euo pipefail -c '\
-        cargo fmt {{veriengine_pkgs}} -- --check && \
-        cargo clippy -p veriengine -p veriengine-testing --no-default-features --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
-        cargo clippy {{veriengine_pkgs}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
-        ast-grep test -c veriengine/sgconfig.yml --skip-snapshot-tests && \
-        ./veriengine/scripts/audit-redlines.sh && \
-        python3 veriengine/scripts/gen_public_api.py check . && \
-        cargo test -p veriengine-pool -p veriengine-step -p veriengine-weights -p veriengine-opt -p veriengine-contract -p veriengine-verify -p veriengine-bench -p veriengine-sim && \
-        cargo test -p veriengine-cuda --lib -- --skip ::gpu_tests:: && \
-        cargo test -p veriengine-runtime --lib && \
-        cargo test -p veriengine-cli --lib && \
-        cargo test -p veriengine-model-package-template --lib && \
-        cargo test -p veriengine-model-package-template --test cpu_gate && \
-        cargo test -p veriengine-policy-template && \
-        cargo test -p veriengine-topology-template --lib && \
-        cargo test -p veriengine-topology-template --test cpu_gate && \
-        bash templates/kernel/checks/pre_commit_gate.sh && \
-        bash templates/step-graph/checks/pre_commit_gate.sh \
+        tmp=$(mktemp -d); pids=(); \
+        cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; rm -rf "$tmp"; }; \
+        trap cleanup EXIT; \
+        cargo fmt {{veriengine_pkgs}} -- --check >"$tmp/fmt.log" 2>&1 & pids+=($!); \
+        ast-grep test -c veriengine/sgconfig.yml --skip-snapshot-tests >"$tmp/ast.log" 2>&1 & pids+=($!); \
+        ./veriengine/scripts/audit-redlines.sh >"$tmp/redlines.log" 2>&1 & pids+=($!); \
+        python3 veriengine/scripts/gen_public_api.py check . >"$tmp/api.log" 2>&1 & pids+=($!); \
+        bash templates/kernel/checks/pre_commit_gate.sh >"$tmp/kernel.log" 2>&1 & pids+=($!); \
+        bash templates/step-graph/checks/pre_commit_gate.sh >"$tmp/stepgraph.log" 2>&1 & pids+=($!); \
+        failed=0; \
+        { \
+            cargo clippy -p veriengine -p veriengine-testing --no-default-features --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
+            cargo clippy {{veriengine_pkgs}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
+            cargo test -p veriengine-pool -p veriengine-step -p veriengine-weights -p veriengine-opt -p veriengine-contract -p veriengine-verify -p veriengine-bench -p veriengine-sim -p veriengine-policy-template && \
+            cargo test -p veriengine-cuda -p veriengine-runtime -p veriengine-cli -p veriengine-model-package-template -p veriengine-topology-template --lib -- --skip ::gpu_tests:: && \
+            cargo test -p veriengine-model-package-template -p veriengine-topology-template --test cpu_gate; \
+        } || failed=1; \
+        for pair in "0:fmt.log" "1:ast.log" "2:redlines.log" "3:api.log" "4:kernel.log" "5:stepgraph.log"; do \
+            idx="${pair%%:*}"; log="$tmp/${pair#*:}"; \
+            if ! wait "${pids[$idx]}"; then cat "$log" >&2; failed=1; else cat "$log"; fi; \
+        done; \
+        pids=(); exit "$failed" \
     '
 
 # Optional veriengine-serve CPU gate (zero GPU required): fmt + clippy + redline audits + SimScheduler E2E HTTP/SSE tests.

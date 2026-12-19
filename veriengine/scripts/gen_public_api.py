@@ -486,6 +486,17 @@ def run_rustdoc_json(repo_root: pathlib.Path) -> pathlib.Path:
     env = os.environ.copy()
     env["RUSTC_BOOTSTRAP"] = "1"
     env["RUSTDOCFLAGS"] = "-Z unstable-options --output-format json"
+    raw_target = env.get("CARGO_TARGET_DIR")
+    if raw_target:
+        base_target = pathlib.Path(raw_target)
+        if not base_target.is_absolute():
+            base_target = (repo_root / base_target).resolve()
+    else:
+        base_target = repo_root / "target"
+    # Isolate RUSTC_BOOTSTRAP=1 rustdoc artifacts so `cargo doc` never invalidates
+    # normal `cargo check`/`clippy`/`test` fingerprints in `<base_target>/debug`.
+    target_dir = base_target / "rustdoc-json"
+    env["CARGO_TARGET_DIR"] = str(target_dir)
     cmd = [
         "cargo",
         "doc",
@@ -506,7 +517,6 @@ def run_rustdoc_json(repo_root: pathlib.Path) -> pathlib.Path:
             file=sys.stderr,
         )
         sys.exit(1)
-    target_dir = pathlib.Path(env.get("CARGO_TARGET_DIR", repo_root / "target"))
     return target_dir / "doc"
 
 
