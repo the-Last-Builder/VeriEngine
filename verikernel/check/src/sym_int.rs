@@ -1848,6 +1848,29 @@ proof fn lemma_xor_row(start: int, col: int, pitch: int, m: int, kind: SwizzleKi
     assert(start <= y < start + pitch);
 }
 
+proof fn lemma_physical_row(base: int, row: int, pitch: int, y: int)
+    requires
+        0 < pitch,
+        base + row * pitch <= y < base + row * pitch + pitch,
+    ensures
+        (y - base) / pitch == row,
+{
+    let start = base + row * pitch;
+    lemma_mul_is_commutative(row, pitch);
+    lemma_fundamental_div_mod_converse(y - base, pitch, row, y - start);
+}
+
+proof fn lemma_xor_atom_inverse(kind: SwizzleKind, x: int, y: int)
+    requires
+        y / 128 == x / 128,
+        xor_word(y, atom_mask(kind, x)) == x,
+    ensures
+        atom_mask(kind, y) == atom_mask(kind, x),
+        xor_word(y, atom_mask(kind, y)) == x,
+{
+    assert(atom_mask(kind, y) == atom_mask(kind, x));
+}
+
 proof fn lemma_row_chunk(base: int, row: int, col: int, y: int, m: int)
     requires
         base % 1024 == 0,
@@ -1903,14 +1926,11 @@ pub proof fn lemma_decode_xor(kind: SwizzleKind, base: int, row: int, col: int, 
     }
     lemma_mod_pos_bound(x / 128, chunks(kind));
     lemma_xor_row(start, col, pitch, m, kind);
+    lemma_physical_row(base, row, pitch, y);
+    lemma_xor_atom_inverse(kind, x, y);
     if kind == SwizzleKind::Xor128B && pitch == 128 {
         lemma_row_chunk(base, row, col, y, m);
     }
-    assert(atom_mask(kind, y) == m * 16);
-    assert(y - base == pitch * row + (y - start)) by {
-        lemma_mul_is_commutative(row, pitch);
-    }
-    lemma_fundamental_div_mod_converse(y - base, pitch, row, y - start);
 }
 
 /// In particular, equal physical 128-byte-layout addresses identify the same
