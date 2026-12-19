@@ -945,6 +945,7 @@ mod tests {
         let (module, ptx) = lower_and_encode_ptx(&launch, &program).unwrap();
         let jumps = control::build(&module.lines).unwrap();
         Prepared {
+            replay: crate::scalar::ReplayPlan::Enumerate,
             threads: 64,
             fetch_limit: 64 * 64,
             max_cells: 64,

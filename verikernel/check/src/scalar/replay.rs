@@ -21,6 +21,7 @@ pub(super) mod arrival;
 pub(super) mod banks;
 pub(super) mod base;
 pub mod block;
+pub(super) mod coordinate;
 pub mod epochs;
 pub mod fragments;
 pub mod group;

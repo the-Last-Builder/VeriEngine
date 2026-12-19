@@ -364,6 +364,7 @@ fn identity(x: Value<Real, 1>) -> Value<Real, 1> {
 
 fn vector(
     target: TargetArch,
+    shape: (u64, u32),
     n: u64,
     stride: u32,
     contract: Contract,
@@ -374,8 +375,8 @@ fn vector(
     let launch = Launch {
         entry: "grid_copy",
         target,
-        grid: [2, 1, 1],
-        block: [33, 1, 1],
+        grid: [shape.0, 1, 1],
+        block: [shape.1, 1, 1],
     };
     build(&op, launch, |k, op| {
         let (a, b, off) = (k.rd()?, k.rd()?, k.rd()?);
@@ -685,6 +686,97 @@ fn conversion_decisions(arch: TargetArch) {
         Verdict::Fail(Violation::MissingGridStore { cell }) if cell.buffer == 1 && cell.index == 66));
 }
 
+#[function(outputs(y, z))]
+fn routes(a: Value<Real, 1>, b: Value<Real, 1>) -> (Value<Real, 1>, Value<Real, 1>) {
+    (a, b)
+}
+
+// The first output is written last. Both the temporary pointer and the F32
+// register are overwritten after the first store, before the second load.
+fn routed(target: TargetArch, wrong_source: bool) -> Submission {
+    let t = Tensor::f32([1 << 24]);
+    let op = routes::freeze(
+        routes::Tensors {
+            a: t,
+            b: t,
+            y: t,
+            z: t,
+        },
+        exact_reals(),
+    )
+    .unwrap();
+    let launch = Launch {
+        entry: "scattered_order",
+        target,
+        grid: [1 << 17, 1, 1],
+        block: [128, 1, 1],
+    };
+    build(&op, launch, |k, op| {
+        let (c, t) = (k.r()?, k.r()?);
+        let (ptr, off, f) = (k.rd()?, k.rd()?, k.f32()?);
+        let tid = k.read_special(t, SpecialReg::TidX)?;
+        let block = k.read_special(c, SpecialReg::CtaIdX)?;
+        let id = k.mad_lo_u32(c, block, 128, tid)?;
+        let bytes = k.mul_wide_u32(off, id, 4)?;
+        let b = k.ld_param_u64(ptr, op.ports().b)?;
+        let src = k.add_u64(ptr, bytes, b)?;
+        let word = k.ld_global_f32(f, src)?;
+        let z = k.ld_param_u64(ptr, op.ports().z)?;
+        let dst = k.add_u64(ptr, z, bytes)?;
+        k.st_global_f32(dst, word)?;
+        let a = if wrong_source {
+            k.ld_param_u64(ptr, op.ports().b)?
+        } else {
+            k.ld_param_u64(ptr, op.ports().a)?
+        };
+        let src = k.add_u64(ptr, a, bytes)?;
+        let word = k.ld_global_f32(f, src)?;
+        let y = k.ld_param_u64(ptr, op.ports().y)?;
+        let dst = k.add_u64(ptr, y, bytes)?;
+        k.st_global_f32(dst, word)
+    })
+    .unwrap()
+}
+
+fn indexed_decisions(arch: TargetArch) {
+    use verikernel_check::Pending;
+    for shape in [(4097, 33), (1 << 26, 64)] {
+        let n = shape.0 * u64::from(shape.1);
+        let plain = vector(arch, shape, n, shape.1, exact_reals(), false);
+        let hinted = vector(arch, shape, n, shape.1, exact_reals(), true);
+        let (a, _) = accepted(&plain, false);
+        let (b, work) = accepted(&hinted, true);
+        assert_eq!(a.frames(), b.frames());
+        assert_eq!(a.emit(), b.emit());
+        assert_eq!(work.reused, 0);
+        // Correct declarations and an apparently helpful hint cannot repair
+        // a collision in an unenumerated CTA, or change a bitwise obligation.
+        let alias = vector(arch, shape, n, shape.1 - 1, exact_reals(), true);
+        let (s, p, l) = alias.frames();
+        assert_eq!((s, l), (a.frames().0, a.frames().2));
+        assert!(matches!(
+            verify(s, p, l, Some(&alias.hints())).verdict,
+            Verdict::Inconclusive(Pending::Execution(_))
+        ));
+        let bits = vector(arch, shape, n, shape.1, Contract::exact_bits(), false);
+        let (s, p, l) = bits.frames();
+        assert_eq!((p, l), (a.frames().1, a.frames().2));
+        assert!(matches!(
+            verify(s, p, l, None).verdict,
+            Verdict::Inconclusive(Pending::Output(_))
+        ));
+    }
+    let right = routed(arch, false);
+    let wrong = routed(arch, true);
+    let (k, _) = accepted(&right, false);
+    let (s, p, l) = wrong.frames();
+    assert_eq!((s, l), (k.frames().0, k.frames().2));
+    assert!(matches!(
+        verify(s, p, l, None).verdict,
+        Verdict::Inconclusive(Pending::Output(_))
+    ));
+}
+
 fn grid_decisions() {
     use verikernel_check::Pending;
     for arch in [
@@ -694,14 +786,15 @@ fn grid_decisions() {
         TargetArch::Sm120a,
     ] {
         conversion_decisions(arch);
-        let plain = vector(arch, 66, 33, exact_reals(), false);
-        let hinted = vector(arch, 66, 33, exact_reals(), true);
+        indexed_decisions(arch);
+        let plain = vector(arch, (2, 33), 66, 33, exact_reals(), false);
+        let hinted = vector(arch, (2, 33), 66, 33, exact_reals(), true);
         assert_eq!(plain.frames(), hinted.frames());
         let (a, _) = accepted(&plain, false);
         let (b, _) = accepted(&hinted, true);
         assert_eq!(a.emit(), b.emit());
 
-        let overlap = vector(arch, 66, 32, exact_reals(), true);
+        let overlap = vector(arch, (2, 33), 66, 32, exact_reals(), true);
         let (s, p, l) = overlap.frames();
         assert_eq!((s, l), (a.frames().0, a.frames().2));
         assert_ne!(p, a.frames().1);
@@ -711,20 +804,20 @@ fn grid_decisions() {
                     if cell.buffer == 1 && cell.index == 32));
         }
 
-        let gap = vector(arch, 67, 33, exact_reals(), false);
+        let gap = vector(arch, (2, 33), 67, 33, exact_reals(), false);
         let (s, p, l) = gap.frames();
         assert_eq!((p, l), (a.frames().1, a.frames().2));
         assert!(matches!(verify(s, p, l, None).verdict,
             Verdict::Fail(Violation::MissingGridStore { cell }) if cell.buffer == 1 && cell.index == 66));
 
-        let overrun = vector(arch, 66, 34, exact_reals(), true);
+        let overrun = vector(arch, (2, 33), 66, 34, exact_reals(), true);
         let (s, p, l) = overrun.frames();
         assert!(matches!(
             verify(s, p, l, Some(&overrun.hints())).verdict,
             Verdict::Inconclusive(Pending::Thread { thread: 65, .. })
         ));
 
-        let bits = vector(arch, 66, 33, Contract::exact_bits(), false);
+        let bits = vector(arch, (2, 33), 66, 33, Contract::exact_bits(), false);
         let (s, p, l) = bits.frames();
         assert_eq!((p, l), (a.frames().1, a.frames().2));
         assert!(matches!(
