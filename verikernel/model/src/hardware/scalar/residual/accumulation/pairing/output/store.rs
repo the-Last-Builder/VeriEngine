@@ -3,6 +3,8 @@
 use super::*;
 use crate::operational::scalar as op;
 
+pub mod precision;
+
 verus! {
 
 pub ghost struct Tail {
