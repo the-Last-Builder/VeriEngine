@@ -20,6 +20,7 @@ use phase::issue::{self, Issued};
 use tile::binding::Binding;
 use verimath_model::opspec::{semantics::InputState, OpSpec};
 
+pub mod acquire;
 mod controls;
 pub mod frame;
 pub mod producer;
