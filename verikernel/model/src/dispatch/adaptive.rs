@@ -360,6 +360,63 @@ proof fn example_independent_requests(base: ThreadContext) {
     assert(spec_projection(schedule, 2).len() == 0);
 }
 
+// A fault may end a prefix, but it cannot supply another attempt. Replay
+// needs only private continuity and the concrete events of the two requests.
+proof fn replay_open_fault(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    init: ThreadState,
+    requests: spec_fn(nat, nat) -> int,
+    a: ThreadState,
+    b: ThreadState,
+)
+    requires
+        spec_isolated_returns(lines, seq![ctx], init, seq![2nat]),
+        spec_same_private(a, init),
+        ({
+            let first = spec_with_choices(ctx, |_: nat| requests(0, 0));
+            let last = spec_with_choices(ctx, |_: nat| requests(0, 1));
+            let event = spec_step_mem_event(lines, first, a, 0);
+            &&& spec_is_next(lines, first, a)
+            &&& spec_same_private(b, spec_next_state(lines, first, a))
+            &&& event is Some && event->Some_0.bytes[0] == 1
+            &&& event != spec_step_mem_event(lines, ctx, init, 0)
+            &&& spec_step(lines, last, b) == StepOutcome::Faulted(
+                b,
+                StepFault::UninitializedRead { addr: 7 },
+            )
+            &&& spec_step_mem_event(lines, last, b, 1) == None
+        }),
+{
+    hide(spec_step);
+    hide(spec_isolated_returns);
+    hide(spec_step_mem_event);
+    hide(spec_same_private);
+    reveal_with_fuel(spec_projection, 3);
+    let contexts = seq![ctx];
+    let lengths = seq![2nat];
+    let schedule = seq![Service { thread: 0, state: a }, Service { thread: 0, state: b }];
+    assert(spec_projection(schedule, 0) =~= seq![a, b]);
+    assert(spec_adaptive_schedule(lines, contexts, init, schedule, requests));
+    let choices = lemma_schedule_choices(lines, contexts, init, schedule, requests);
+    let replay = spec_rebound_contexts(contexts, choices);
+    assert(spec_projection(schedule, 0)[0] == a && spec_projection(schedule, 0)[1] == b);
+    let event = spec_step_mem_event(lines, replay[0], a, 0);
+    assert(event is Some && event->Some_0.bytes[0] == 1);
+    assert(event != spec_step_mem_event(lines, ctx, init, 0));
+    assert(spec_step(lines, replay[0], b) == StepOutcome::Faulted(
+        b,
+        StepFault::UninitializedRead { addr: 7 },
+    ));
+    assert(spec_step_mem_event(lines, replay[0], b, 1) == None);
+    let repeated = schedule.push(schedule.last());
+    assert(!spec_adaptive_schedule(lines, contexts, init, repeated, requests)) by {
+        lemma_projection_push(schedule, schedule.last(), 0);
+        assert(spec_projection(repeated, 0)[1] == b);
+    }
+    lemma_adaptive_bound(lines, contexts, init, lengths, schedule, requests);
+}
+
 /// An initial refresh changes a committed read. Refreshing again can fault
 /// at the same address even though both isolated reads succeed.
 proof fn example_open_fault(ctx: ThreadContext, requests: spec_fn(nat, nat) -> int) {
@@ -369,7 +426,6 @@ proof fn example_open_fault(ctx: ThreadContext, requests: spec_fn(nat, nat) -> i
     hide(scalar::spec_scalar_word);
     hide(bf16::spec_load);
     hide(bf16::spec_store);
-    reveal_with_fuel(spec_projection, 3);
     reveal_with_fuel(spec_first_uninit_byte, 5);
     let load = FlatPtxLine::Inst {
         inst: KernelInst::LdGlobalF32 { addr_rd: Reg64 { id: 0 }, dst_f: RegF32 { id: 0 } },
@@ -394,8 +450,6 @@ proof fn example_open_fault(ctx: ThreadContext, requests: spec_fn(nat, nat) -> i
     let first = spec_with_choices(ctx, |_: nat| requests(0, 0));
     let last = spec_with_choices(ctx, |_: nat| requests(0, 1));
     let b = ThreadState { mem: mem.remove(7), ..spec_next_state(lines, first, a) };
-    let schedule = seq![Service { thread: 0, state: a }, Service { thread: 0, state: b }];
-    assert(spec_projection(schedule, 0) =~= seq![a, b]);
     assert(spec_is_next(lines, first, a) && b.pc == 1 && b.f[0] == Some(1)) by {
         reveal(spec_step);
     }
@@ -405,24 +459,7 @@ proof fn example_open_fault(ctx: ThreadContext, requests: spec_fn(nat, nat) -> i
     )) by {
         reveal(spec_step);
     }
-    assert(spec_adaptive_schedule(lines, contexts, init, schedule, requests));
-    let choices = lemma_schedule_choices(lines, contexts, init, schedule, requests);
-    let replay = spec_rebound_contexts(contexts, choices);
-    assert(spec_projection(schedule, 0)[0] == a && spec_projection(schedule, 0)[1] == b);
-    let event = spec_step_mem_event(lines, replay[0], a, 0);
-    assert(event is Some && event->Some_0.bytes[0] == 1);
-    assert(event != spec_step_mem_event(lines, ctx, init, 0));
-    assert(spec_step(lines, replay[0], b) == StepOutcome::Faulted(
-        b,
-        StepFault::UninitializedRead { addr: 7 },
-    ));
-    assert(spec_step_mem_event(lines, replay[0], b, 1) == None);
-    let repeated = schedule.push(schedule.last());
-    assert(!spec_adaptive_schedule(lines, contexts, init, repeated, requests)) by {
-        lemma_projection_push(schedule, schedule.last(), 0);
-        assert(spec_projection(repeated, 0)[1] == b);
-    }
-    lemma_adaptive_bound(lines, contexts, init, lengths, schedule, requests);
+    replay_open_fault(lines, ctx, init, requests, a, b);
 }
 
 } // verus!

@@ -332,6 +332,38 @@ spec fn exit_gap() -> Seq<FlatPtxLine> {
     ]
 }
 
+// Follow the branch on a symbolic instruction sequence. Resolving its label
+// does not require unfolding the operand banks, initial memory or FMA choice.
+proof fn exit_path(r: Run)
+    requires
+        r.before(2).pc == 2,
+        r.lines.len() > 4,
+        r.lines[0] is Inst,
+        r.lines[1] is Inst,
+        r.lines[2] == (FlatPtxLine::Branch { target_label: 2 }),
+        r.lines[3] is Inst,
+        r.lines[4] == (FlatPtxLine::Label { id: 2 }),
+    ensures
+        trace::path(r, 4),
+        r.before(4) == spec_with_pc(r.before(2), 5),
+        forall|j: nat|
+            1 < j < 4 ==> trace::destination(r.lines[#[trigger] r.before(j).pc as int]) == None,
+{
+    hide(spec_trace_state_after);
+    let s = r.before(2);
+    reveal_with_fuel(spec_find_label_from, 6);
+    assert(spec_step(r.lines, r.ctx, s) == StepOutcome::Next(spec_with_pc(s, 4)));
+    trace::lemma_path(r, 2);
+    assert(r.before(3) == spec_with_pc(s, 4));
+    trace::lemma_path(r, 3);
+    assert(r.before(4) == spec_with_pc(s, 5));
+    assert forall|j: nat| 1 < j < 4 implies trace::destination(
+        r.lines[#[trigger] r.before(j).pc as int],
+    ) == None by {
+        assert(j == 2 || j == 3);
+    }
+}
+
 proof fn through_exit(base: ThreadContext)
     ensures
         ({
@@ -347,23 +379,13 @@ proof fn through_exit(base: ThreadContext)
             &&& spec_current_f(r.before(4), half().regs.numerator) == Ok(pair().numerator)
         }),
 {
+    hide(spec_step);
     hide(spec_trace_state_after);
     hide(fma_rn_f32);
     hide(add_rn_f32);
     let r = run(base, exit_gap(), half(), 18);
     prefix_row(base, exit_gap(), half(), 18);
-    let s = r.before(2);
-    reveal_with_fuel(spec_find_label_from, 6);
-    assert(spec_step(r.lines, r.ctx, s) == StepOutcome::Next(spec_with_pc(s, 4)));
-    trace::lemma_path(r, 2);
-    assert(r.before(3) == spec_with_pc(s, 4));
-    trace::lemma_path(r, 3);
-    assert(r.before(4) == spec_with_pc(s, 5));
-    assert forall|j: nat| 1 < j < 4 implies trace::destination(
-        r.lines[#[trigger] r.before(j).pc as int],
-    ) == None by {
-        assert(j == 2 || j == 3);
-    }
+    exit_path(r);
     let raw = execution::Row { half: None, ..row() };
     store::lemma_arrival(r, raw, 4, half(), pair());
     let steps = execution::steps(r.lines, r.ctx, r.init, seq![raw]);

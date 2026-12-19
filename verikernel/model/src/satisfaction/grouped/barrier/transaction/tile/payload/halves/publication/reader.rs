@@ -211,6 +211,44 @@ proof fn lemma_dispatch(
     lemma_latest(t.live.seen, key(a), epoch(a), b);
 }
 
+// Retain just the producer facts needed by a reader. The proof of publication
+// also relates the wait history and future reuse; neither is an input to a load.
+proof fn published_cell(g: Projection, a: Fetch, c: Cut, q: Request, b: int)
+    requires
+        c.ready(g, a, q),
+        keys(q).contains(b),
+    ensures
+        c.delivered(g, a, q),
+        q.supported() && q.barrier is Some && q.dtype == Storage::Bf16,
+        0 <= q.shared && q.shared + q.bytes() <= 4294967296,
+        ({
+            let z = c.publish(g, a, q)->Some_0;
+            let i = key(a);
+            &&& dispatch::coherent(z) && z.seen.dom().contains(i)
+            &&& z.seen[i] == record(q, after(q, c.now()), epoch(a))
+            &&& z.seen[i].generation == epoch(a) && z.seen[i].writes.dom().contains(b)
+        }),
+{
+    hide(Cut::ready);
+    hide(Cut::publish);
+    hide(Cut::now);
+    hide(Cut::delivered);
+    hide(reuse::linked);
+    hide(reuse::at);
+    hide(dispatch::coherent);
+    hide(epoch);
+    hide(key);
+    hide(init_log::reserved);
+    hide(Request::supported);
+    hide(Request::bytes);
+    hide(keys);
+    hide(after);
+    hide(record);
+    hide(shared_log::bits);
+    hide(shared_log::ideals);
+    lemma_publish(g, a, q, c);
+}
+
 /// Select an actual event, not a supplied epoch or a requested value. Both
 /// matrix and descriptor readers consult these same released maps. A later
 /// reuse needs a new proof: this theorem covers only the next rendezvous.
@@ -272,14 +310,12 @@ pub proof fn lemma_read(
     hide(old_bits);
     hide(shared);
     hide(Request::count);
-    hide(reuse::linked);
-    hide(reuse::at);
+    hide(Request::bytes);
     hide(dispatch::coherent);
     hide(epoch);
     hide(key);
     hide(reads);
     hide(barrier::released);
-    hide(init_log::reserved);
     hide(Request::supported);
     hide(keys);
     hide(after);
@@ -292,7 +328,7 @@ pub proof fn lemma_read(
     hide(shared_log::source);
     hide(shared_log::latest);
     hide(Storage::decode);
-    lemma_publish(g, a, q, c);
+    published_cell(g, a, c, q, b);
     let i = lemma_half(g, a, c, q, b);
     lemma_dispatch(g, a, c.publish(g, a, q)->Some_0, s, t, warp, next, b);
     i
