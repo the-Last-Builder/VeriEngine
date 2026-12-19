@@ -111,6 +111,7 @@ pub proof fn lemma_run(
     ensures
         d.covered(),
         interference::conflict_free(d.traces()),
+        outputs_defined(&d.op, &d.input),
         reference::grid_execution(&d.op, &d.program, &d.input, d.contexts, d.mem),
 {
     hide(ownership::accesses_allowed);
@@ -129,6 +130,7 @@ pub proof fn lemma_run(
     hide(spec_collect_trace_events);
     hide(spec_trace_state_after);
     hide(reference::grid_return);
+    hide(outputs_defined);
     hide(reference::grid_execution);
     geometry::lemma_grid_threads(&d.launch);
     binding(d, time, groups, b, g, sites);

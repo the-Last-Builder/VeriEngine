@@ -210,6 +210,7 @@ pub proof fn lemma_image(
                 #[trigger] sites[t],
             ),
     ensures
+        outputs_defined(&d.op, &d.input),
         outputs_numeric_satisfied(&d.op, &d.input, &d.image(after)),
         union::grid_ideal_outputs_match(
             &d.op,
@@ -280,6 +281,10 @@ pub proof fn lemma_image(
         let a = element::at(&d.op, d.contexts[0], o.target, p);
         assert(model::ideal_cell(end, v, ty, a) == words.get(a));
     }
+    assert(positive(sh)) by {
+        reveal(interleave::launch);
+    }
+    assert(outputs_defined(&d.op, &d.input));
     assert(model::ideal_image_matches(&d.op, &d.input, d.contexts[0], end, v));
     union::lemma_grid_ideal_comparison(
         &d.op,

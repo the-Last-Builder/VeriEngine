@@ -3,6 +3,7 @@
 use super::*;
 use crate::satisfaction::grid as reference;
 
+pub mod program;
 pub mod run;
 use cell::exact;
 
@@ -92,6 +93,7 @@ pub proof fn lemma_execution(
     ensures
         exists|after: Map<int, int>|
             reference::grid_return(&d.op, &d.program, &d.input, d.contexts, d.mem, d.ns, after),
+        outputs_defined(&d.op, &d.input),
         reference::grid_execution(&d.op, &d.program, &d.input, d.contexts, d.mem),
 {
     hide(interleaved);
@@ -107,6 +109,7 @@ pub proof fn lemma_execution(
     hide(reference::grid_return);
     hide(union::grid_ideal_outputs_match);
     hide(satisfaction::kernel_lines);
+    hide(outputs_defined);
     hide(outputs_numeric_satisfied);
     hide(spec_initial_state_for_program);
     hide(spec_collect_trace_events);
@@ -123,6 +126,7 @@ pub proof fn lemma_execution(
             d.ns,
             after,
         )
+        &&& outputs_defined(&d.op, &d.input)
         &&& outputs_numeric_satisfied(&d.op, &d.input, &d.image(after))
     } by {
         lemma_image(d, time, groups, b, g, sites, after);
@@ -136,6 +140,11 @@ pub proof fn lemma_execution(
         d.mem,
         d.ns,
     );
+    let after = choose|after: Map<int, int>|
+        reference::grid_return(&d.op, &d.program, &d.input, d.contexts, d.mem, d.ns, after);
+    assert(global_effects::grid_completion(d.mem, after, d.traces())) by {
+        reveal(reference::grid_return);
+    }
 }
 
 } // verus!
