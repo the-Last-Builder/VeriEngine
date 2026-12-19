@@ -118,8 +118,41 @@ pub proof fn lemma_issue(
     }
 }
 
-/// A credited phase may still require an arrival; reaching the arrival
-/// cannot consume a credit a second time. The next instruction is Ret.
+/// Either order of arrival and credit advances exactly one generation.
+proof fn credit_order_controls(
+    l: &CoreLaunch,
+    p: Placement,
+    lines: Seq<FlatPtxLine>,
+    t: ThreadState,
+    target: MbarTarget,
+)
+    requires
+        t.pc == 1 && t.pc < lines.len(),
+        spec_state_well_formed(t),
+        lines[1] == (FlatPtxLine::Inst {
+            inst: KernelInst::MbarrierArriveExpectTx { target, tx_bytes: 64 },
+        }),
+        resolve_target(l, p, t, target) == Some(80int),
+{
+    let b = start(80, 1);
+    let early = change(b, Change::Complete(64));
+    assert(early == Some(Phase { debt: -64, ..b }));
+    let end = Phase { generation: 1, observed: false, ..b };
+    let done = spec_with_pc(t, 2);
+    assert(issue(l, p, lines, t, early) == Some(
+        Issued { phase: end, post: done, delta: Some(Change::Arrive(64)) },
+    ));
+    let waiting = issue(l, p, lines, t, Some(b));
+    assert(waiting == Some(
+        Issued {
+            phase: Phase { pending: 0, debt: 64, ..b },
+            post: done,
+            delta: Some(Change::Arrive(64)),
+        },
+    ));
+    assert(change(waiting->Some_0.phase, Change::Complete(64)) == Some(end));
+}
+
 proof fn producer_controls(l: &CoreLaunch)
     requires
         example(l, 23),
@@ -141,29 +174,20 @@ proof fn producer_controls(l: &CoreLaunch)
     assert(first == Some(Issued { phase: b, post: spec_with_pc(s, 1), delta: None }));
     assert(issue(l, p, lines, s, Some(b)) is None);
     let a = first->Some_0.post;
+    assert(resolve_target(l, p, a, indirect) is None);
     assert(issue(l, p, lines, a, Some(b)) is None);
-    assert(issue(l, p, lines, spec_set_r(a, 0, 88), Some(b)) is None);
+    let other = spec_set_r(a, 0, 88);
+    assert(covers(l, p, 91, 88));
+    assert(resolve_target(l, p, other, indirect) == Some(88int));
+    assert(issue(l, p, lines, other, Some(b)) is None);
     let t = spec_set_r(a, 0, 80);
     assert(covers(l, p, 91, 80));
     assert(resolve_target(l, p, t, indirect) == Some(80int));
     assert(spec_state_well_formed(t));
     assert(issue(l, p, lines, t, None) is None);
-    let early = change(b, Change::Complete(64));
-    assert(early == Some(Phase { debt: -64, ..b }));
+    credit_order_controls(l, p, lines, t, indirect);
     let end = Phase { generation: 1, observed: false, ..b };
     let done = spec_with_pc(t, 2);
-    assert(issue(l, p, lines, t, early) == Some(
-        Issued { phase: end, post: done, delta: Some(Change::Arrive(64)) },
-    ));
-    let waiting = issue(l, p, lines, t, Some(b));
-    assert(waiting == Some(
-        Issued {
-            phase: Phase { pending: 0, debt: 64, ..b },
-            post: done,
-            delta: Some(Change::Arrive(64)),
-        },
-    ));
-    assert(change(waiting->Some_0.phase, Change::Complete(64)) == Some(end));
     assert(issue(l, p, lines, done, Some(b)) is None);
     assert(issue(l, p, lines, spec_with_pc(done, 3), Some(b)) is None);
     let plain = lines.update(1, FlatPtxLine::Inst { inst: KernelInst::MbarrierArrive { target } });

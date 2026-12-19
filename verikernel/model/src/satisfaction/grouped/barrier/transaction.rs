@@ -97,6 +97,17 @@ pub proof fn lemma_same_object(
     assert(covers(l, p, id, r.base as int));
 }
 
+// Separation follows from alignment alone, even for two interior addresses
+// in the same region. No comparison of placement slots is needed.
+proof fn aligned_barrier_words(a: int, b: int)
+    requires
+        a % 8 == 0,
+        b % 8 == 0,
+    ensures
+        a == b || a + 8 <= b || b + 8 <= a,
+{
+}
+
 pub proof fn lemma_disjoint_or_identical(
     l: &CoreLaunch,
     p: Placement,
@@ -115,6 +126,7 @@ pub proof fn lemma_disjoint_or_identical(
 {
     lemma_resolved(l, p, s, x, a);
     lemma_resolved(l, p, t, y, b);
+    aligned_barrier_words(a, b);
 }
 
 /// Do not truncate a register or immediate to its low bit.
