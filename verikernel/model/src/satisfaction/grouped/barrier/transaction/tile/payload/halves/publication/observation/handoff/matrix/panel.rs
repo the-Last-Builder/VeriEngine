@@ -5,6 +5,7 @@ use crate::fragments;
 
 pub mod address;
 pub mod footprint;
+pub mod load;
 
 verus! {
 
