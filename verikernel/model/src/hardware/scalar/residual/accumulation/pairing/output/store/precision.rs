@@ -1,6 +1,8 @@
 //! Discharge the pre-choice normalization and store obligations in numerator units.
 use super::*;
 
+pub mod row;
+
 verus! {
 
 spec fn coefficients(h: HwNumericProfile) -> bool {
