@@ -4,6 +4,8 @@ use super::*;
 use progress::observation as obs;
 use wait::replay as polls;
 
+pub mod reader;
+
 verus! {
 
 /// Name the join for the schedule premises. The two produces and dispatch

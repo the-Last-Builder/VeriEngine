@@ -20,6 +20,7 @@ use crate::warp::{
 };
 
 mod controls;
+pub mod setup;
 
 verus! {
 

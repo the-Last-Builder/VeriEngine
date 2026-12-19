@@ -229,6 +229,44 @@ proof fn lemma_plan(
     plan
 }
 
+/// A reached physical suffix and its logical panel. Keep the correspondence
+/// attached to this exact trace when composing with other service steps.
+pub open spec fn observed(
+    g: Projection,
+    a: Fetch,
+    q: Request,
+    w: wait::Cut,
+    lane: int,
+    bytes: ByteHistory,
+    order: Seq<int>,
+    h: int,
+    d: Reg32,
+    dst: [Reg32; 4],
+    load: Load,
+) -> bool {
+    let p = a.publication;
+    let z = bytes.inserted(g, a, q, w);
+    &&& published(g, a, q, w, lane, bytes)
+    &&& load.suffix == order + seq![h, h, h, h]
+    &&& load.warp == h && load.addr == d && load.dst == dst
+    &&& providers(load, q.shared) && load.apart(g.initial.address)
+    &&& load.trace.live.seen == z.seen && load.issued(g, a, z)
+    &&& run::steps(&g.launch, g.placement, p.cta, p.choices, run::empty(z), load.suffix.push(h))
+        == Some(run::record(p.cta, load.trace, h, load.next))
+    &&& forall|row: int, col: int|
+        0 <= row < 16 && 0 <= col < 16 ==> #[trigger] received(
+            g,
+            a,
+            q,
+            w,
+            lane,
+            bytes,
+            load,
+            slot(row, col),
+            16 * row + col,
+        )
+}
+
 /// For any reader and any barrier arrival permutation (including a single
 /// warp), issue the first 16 by 16 BF16 panel from the inserted publication.
 /// No other service is interleaved with this reader after release.
@@ -256,37 +294,7 @@ pub proof fn lemma_issue(
             &&& inputs(a.publication.cta, z, pc, h, d, dst, q.shared, r)
         }),
     ensures
-        published(g, a, q, w, lane, bytes),
-        load.suffix == order + seq![h, h, h, h],
-        load.warp == h && load.addr == d && load.dst == dst,
-        providers(load, q.shared),
-        load.apart(g.initial.address),
-        ({
-            let p = a.publication;
-            let z = bytes.inserted(g, a, q, w);
-            &&& load.trace.live.seen == z.seen
-            &&& load.issued(g, a, z)
-            &&& run::steps(
-                &g.launch,
-                g.placement,
-                p.cta,
-                p.choices,
-                run::empty(z),
-                load.suffix.push(h),
-            ) == Some(run::record(p.cta, load.trace, h, load.next))
-        }),
-        forall|row: int, col: int|
-            0 <= row < 16 && 0 <= col < 16 ==> #[trigger] received(
-                g,
-                a,
-                q,
-                w,
-                lane,
-                bytes,
-                load,
-                slot(row, col),
-                16 * row + col,
-            ),
+        observed(g, a, q, w, lane, bytes, order, h, d, dst, load),
 {
     hide(ByteHistory::inserted);
     hide(Request::count);
