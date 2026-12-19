@@ -4,6 +4,7 @@ use super::*;
 use crate::warp::{self, rounds};
 
 pub mod history;
+pub mod issue;
 mod round;
 
 verus! {
@@ -37,21 +38,21 @@ pub open spec fn before(load: Load, n: int) -> barrier::Local {
     }
 }
 
-pub open spec fn setup(
+/// The physical operands and fetches at entry, independent of any log.
+pub open spec fn entry(
     b: barrier::Cta,
-    load: Load,
+    h: int,
+    x: barrier::Local,
+    d: Reg32,
+    dst: [Reg32; 4],
     base: int,
     r: Registers,
     rows: u32,
     cols: u32,
 ) -> bool {
-    let h = load.warp;
-    let d = load.addr;
-    let x = before(load, 4);
     let w = x.group.warp;
     let pc = w.threads[0].pc as int;
-    &&& 0 <= h < b.warps && h < load.trace.paths.len() && h < load.trace.live.xs.len()
-    &&& load.trace.paths[h].len() >= 4
+    &&& 0 <= h < b.warps
     &&& rounds::participants(grouped::members(b.contexts, h))
     &&& x.group.status is Ready && rounds::full(w) && warp::warp_ready(b.lines, w.threads)
     &&& 0 <= base && base + 512 <= 4294967296
@@ -81,8 +82,22 @@ pub open spec fn setup(
         inst: KernelInst::AddU32 { dst_r: d, lhs_r: d, rhs_u32: U32Operand::Reg { reg: r.half } },
     })
     &&& b.lines[pc + 4] == (FlatPtxLine::Inst {
-        inst: KernelInst::LdMatrixX4B16 { addr_r: d, dst_r4: load.dst, trans: false },
+        inst: KernelInst::LdMatrixX4B16 { addr_r: d, dst_r4: dst, trans: false },
     })
+}
+
+pub open spec fn setup(
+    b: barrier::Cta,
+    load: Load,
+    base: int,
+    r: Registers,
+    rows: u32,
+    cols: u32,
+) -> bool {
+    let h = load.warp;
+    &&& h < load.trace.paths.len() && h < load.trace.live.xs.len()
+    &&& load.trace.paths[h].len() >= 4
+    &&& entry(b, h, before(load, 4), load.addr, load.dst, base, r, rows, cols)
 }
 
 pub open spec fn slice(
