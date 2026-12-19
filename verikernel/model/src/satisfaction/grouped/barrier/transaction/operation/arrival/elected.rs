@@ -16,6 +16,7 @@ use publication::{
     wait::Cut,
 };
 
+pub mod reentry;
 pub mod service;
 
 verus! {
