@@ -5,6 +5,7 @@ use verimath_model::analysis::{self, addition, exponential, limits, positive, ri
 
 pub mod base;
 pub mod existence;
+pub mod integer;
 
 verus! {
 

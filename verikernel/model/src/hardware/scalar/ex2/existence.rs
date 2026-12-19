@@ -177,7 +177,7 @@ proof fn enclose(arch: TargetArch, x: SpecRat, z: Cut, word: int, lo: real, hi: 
 // The integral filter uses a rational point, not a completed exponential.
 // Relate that point directly to the same power-of-two bin, even when the
 // input exponent is too negative to fit in the bounded CoreDy format.
-proof fn integral(e: int)
+pub(super) proof fn integral(e: int)
     requires
         e <= 0,
     ensures
