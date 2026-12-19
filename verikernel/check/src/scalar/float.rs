@@ -14,6 +14,7 @@ use vstd::prelude::*;
 
 mod cell;
 pub mod packed;
+pub(super) mod sfu;
 
 verus! {
 
