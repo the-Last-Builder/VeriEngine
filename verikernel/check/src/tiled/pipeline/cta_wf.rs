@@ -544,4 +544,100 @@ pub proof fn lemma_cta_step_preserves_well_formed(
     }
 }
 
+/// Frame facts for any `cta_step_single_thread` transition without revealing it at call sites.
+pub proof fn lemma_single_thread_step_frame(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    inp: &InputState,
+    place: Placement,
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    pre: CtaState,
+    post: CtaState,
+    t: int,
+)
+    requires
+        0 <= t < contexts.len(),
+        cta_state_shapes(pre, contexts.len()),
+        cta_step_single_thread(s, l, inp, place, lines, contexts, pre, post, t),
+    ensures
+        post.threads.len() == pre.threads.len(),
+        forall|u: int| 0 <= u < pre.threads.len() && u != t ==> post.threads[u] == pre.threads[u],
+        post.pending_wgmmas == pre.pending_wgmmas,
+        post.next_wgmma_group == pre.next_wgmma_group,
+        post.wgmma_seen_fence == pre.wgmma_seen_fence,
+        post.wgmma_ordinal == pre.wgmma_ordinal,
+        post.mma_ordinal == pre.mma_ordinal,
+        pre.threads[t].pc < lines.len(),
+        match lines[pre.threads[t].pc as int] {
+            FlatPtxLine::Label { .. } | FlatPtxLine::Inst { .. } => post.threads[t].pc
+                == pre.threads[t].pc + 1,
+            FlatPtxLine::Branch { target_label } => spec_find_label(lines, target_label) is Some
+                && post.threads[t].pc == spec_find_label(lines, target_label)->Some_0,
+            FlatPtxLine::BranchIf { target_label, .. } => post.threads[t].pc == pre.threads[t].pc
+                + 1 || (spec_find_label(lines, target_label) is Some && post.threads[t].pc
+                == spec_find_label(lines, target_label)->Some_0),
+            FlatPtxLine::Ret => false,
+        },
+{
+    reveal(cta_step_single_thread);
+    let th = pre.threads[t];
+    let ctx = contexts[t];
+    match lines[th.pc as int] {
+        FlatPtxLine::Label { .. }
+        | FlatPtxLine::Branch { .. }
+        | FlatPtxLine::BranchIf { .. }
+        | FlatPtxLine::Ret => {},
+        FlatPtxLine::Inst { inst } => {
+            match inst {
+                KernelInst::SmemBase { .. }
+                | KernelInst::LoadParamTensorMap { .. }
+                | KernelInst::TmaLoadG2S { .. }
+                | KernelInst::TmaStoreS2G { .. }
+                | KernelInst::BulkCommitGroup
+                | KernelInst::BulkWaitGroup { .. }
+                | KernelInst::MbarrierInit { .. }
+                | KernelInst::MbarrierArrive { .. }
+                | KernelInst::MbarrierArriveExpectTx { .. }
+                | KernelInst::MbarrierWaitParity { .. }
+                | KernelInst::FenceMbarrierInitReleaseCluster
+                | KernelInst::FenceProxyAsyncSharedCta
+                | KernelInst::CvtRnBf16x2F32 { .. } => {},
+                _ => {
+                    assert(spec_step(lines, ctx, th) is Next);
+                },
+            }
+        },
+    }
+}
+
+/// Frame facts for any `cta_step_tma_service` transition.
+pub proof fn lemma_tma_service_step_frame(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    pre: CtaState,
+    post: CtaState,
+    idx: int,
+    chunk: u32,
+    reads: Seq<MemoryEvent>,
+)
+    requires
+        cta_step_tma_service(s, l, inp, contexts, pre, post, idx, chunk, reads),
+    ensures
+        post.threads == pre.threads,
+        post.ideal_regs == pre.ideal_regs,
+        post.packed_regs == pre.packed_regs,
+        post.pending_wgmmas == pre.pending_wgmmas,
+        post.next_wgmma_group == pre.next_wgmma_group,
+        post.wgmma_seen_fence == pre.wgmma_seen_fence,
+        post.wgmma_unfenced_f == pre.wgmma_unfenced_f,
+        post.wgmma_unfenced_r == pre.wgmma_unfenced_r,
+        post.wgmma_ordinal == pre.wgmma_ordinal,
+        post.mma_ordinal == pre.mma_ordinal,
+{
+    reveal(cta_step_tma_service);
+}
+
 } // verus!

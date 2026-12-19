@@ -307,6 +307,7 @@ pub open spec fn pure_step_valid(
         || inst is MbarrierArriveExpectTx || inst is MbarrierWaitParity
         || inst is FenceMbarrierInitReleaseCluster || inst is FenceProxyAsyncSharedCta
         || inst is CvtRnBf16x2F32)
+    &&& (forall|id: u32| #[trigger] inst_touches_f(inst, id) ==> (inst is MovF32 || inst is MulRnF32))
     &&& match inst {
         KernelInst::MulRnF32 { lhs_f, .. } => (lhs_f.id as int) < pre_sym.f@.len()
             && match pre_sym.f@[lhs_f.id as int] {
@@ -789,6 +790,10 @@ proof fn lemma_step_u64_or_one(
             }
         }),
 {
+    hide(pure_step_valid);
+    hide(eval_sym_u32);
+    hide(eval_sym_pred);
+    hide(eval_sym_f32);
     lemma_agrees_shapes(st, s, l, inp, place, ctx, ec, th, iv);
     let _ = placement::general_binding(l, place, region);
     let slot = (ec.iter % ec.stages) as int;
@@ -1648,6 +1653,42 @@ pub fn step_sym_inst(
     step_sym_f32(st, inst, l, env)
 }
 
+proof fn lemma_spec_exec_preserves_other_r(
+    inst: KernelInst,
+    ctx: ThreadContext,
+    th: ThreadState,
+    next_th: ThreadState,
+)
+    requires
+        !(inst is CvtRnBf16x2F32),
+        spec_exec_inst(inst, ctx, th) == Ok(next_th),
+    ensures
+        forall|rid: u32|
+            (rid as int) < th.r.len() && inst_dst_r(inst) != Some(rid) ==> next_th.r[rid as int]
+                == th.r[rid as int],
+{
+    assert forall|rid: u32|
+        (rid as int) < th.r.len() && inst_dst_r(inst) != Some(rid) implies next_th.r[rid as int]
+        == th.r[rid as int] by {
+        match inst {
+            KernelInst::LoadParamU32 { .. }
+            | KernelInst::ReadSpecial { .. }
+            | KernelInst::MovU32 { .. }
+            | KernelInst::AddU32 { .. }
+            | KernelInst::SubU32 { .. }
+            | KernelInst::MulLoU32 { .. }
+            | KernelInst::MadLoU32 { .. }
+            | KernelInst::MinU32 { .. }
+            | KernelInst::ShlB32 { .. }
+            | KernelInst::ShrU32 { .. }
+            | KernelInst::AndB32 { .. }
+            | KernelInst::XorB32 { .. }
+            | KernelInst::SelpU32 { .. } => {},
+            _ => {},
+        }
+    }
+}
+
 /// Lift any `pure_step_valid` instruction directly to `cta_step_single_thread`
 /// existence and frame preservation.
 pub proof fn lemma_pure_step_cta(
@@ -1728,6 +1769,14 @@ pub proof fn lemma_pure_step_cta(
         post.pending_loads == pre.pending_loads && post.pending_stores == pre.pending_stores,
         post.pending_wgmmas == pre.pending_wgmmas && post.next_wgmma_group == pre.next_wgmma_group,
         post.wgmma_seen_fence == pre.wgmma_seen_fence,
+        post.wgmma_unfenced_f == mark_unfenced_f(pre.wgmma_unfenced_f, t, inst),
+        post.wgmma_unfenced_r == mark_unfenced_r(pre.wgmma_unfenced_r, t, inst),
+        forall|rid: u32|
+            (rid as int) < pre.threads[t].r.len() && inst_dst_r(inst) != Some(rid)
+                ==> post.threads[t].r[rid as int] == pre.threads[t].r[rid as int],
+        forall|rid: u32, half: int|
+            inst_dst_r(inst) != Some(rid) ==> #[trigger] post.packed_regs[t].get((rid, half))
+                == pre.packed_regs[t].get((rid, half)),
         post.mma_ordinal == pre.mma_ordinal && post.wgmma_ordinal == pre.wgmma_ordinal,
         post.bar_epoch == pre.bar_epoch,
         post.block_branch_history == pre.block_branch_history && post.warp_branch_history
@@ -1742,6 +1791,16 @@ pub proof fn lemma_pure_step_cta(
         KernelInst::SmemBase { dst_r, region_id } => {
             let r = placement::general_binding(l, place, region_id)->Some_0;
             let next_th = spec_with_pc(spec_set_r(th, dst_r.id, r.base as int), th.pc + 1);
+            assert(mark_unfenced_f(pre.wgmma_unfenced_f, t, inst) =~= pre.wgmma_unfenced_f) by {
+                let wg = t / 128;
+                if 0 <= wg < pre.wgmma_unfenced_f.len() {
+                    assert(all_u32_set().filter(|id: u32| inst_touches_f(inst, id))
+                        =~= Set::empty());
+                    assert(pre.wgmma_unfenced_f[wg].union(
+                        all_u32_set().filter(|id: u32| inst_touches_f(inst, id)),
+                    ) =~= pre.wgmma_unfenced_f[wg]);
+                }
+            }
             CtaState {
                 threads: pre.threads.update(t, next_th),
                 packed_regs: pre.packed_regs.update(
@@ -1757,6 +1816,24 @@ pub proof fn lemma_pure_step_cta(
                 spec_set_rd(th, dst_rd.id, ctx.params_u64[param_id] as int),
                 th.pc + 1,
             );
+            assert(mark_unfenced_f(pre.wgmma_unfenced_f, t, inst) =~= pre.wgmma_unfenced_f
+                && mark_unfenced_r(pre.wgmma_unfenced_r, t, inst) =~= pre.wgmma_unfenced_r) by {
+                let wg = t / 128;
+                if 0 <= wg < pre.wgmma_unfenced_f.len() {
+                    assert(all_u32_set().filter(|id: u32| inst_touches_f(inst, id))
+                        =~= Set::empty());
+                    assert(pre.wgmma_unfenced_f[wg].union(
+                        all_u32_set().filter(|id: u32| inst_touches_f(inst, id)),
+                    ) =~= pre.wgmma_unfenced_f[wg]);
+                }
+                if 0 <= wg < pre.wgmma_unfenced_r.len() {
+                    assert(all_u32_set().filter(|id: u32| inst_touches_r(inst, id))
+                        =~= Set::empty());
+                    assert(pre.wgmma_unfenced_r[wg].union(
+                        all_u32_set().filter(|id: u32| inst_touches_r(inst, id)),
+                    ) =~= pre.wgmma_unfenced_r[wg]);
+                }
+            }
             CtaState { threads: pre.threads.update(t, next_th), ..pre }
         },
         _ => {
@@ -1780,6 +1857,7 @@ pub proof fn lemma_pure_step_cta(
                 _ => {},
             }
             let next_th0 = spec_exec_inst(inst, ctx, th)->Ok_0;
+            lemma_spec_exec_preserves_other_r(inst, ctx, th, next_th0);
             let next_th = spec_with_pc(next_th0, th.pc + 1);
             let next_iv = ideal_transfer(inst, th, iv)->Some_0;
             assert(spec_step(lines, ctx, th) == StepOutcome::Next(next_th));

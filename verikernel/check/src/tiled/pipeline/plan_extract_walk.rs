@@ -600,6 +600,11 @@ pub fn walk_compute_wgmma(
                     &&& lines@[wait_pc as int] == (FlatPtxLine::Inst {
                         inst: KernelInst::WgmmaWaitGroup { max_pending: 0 },
                     })
+                    &&& f_slots_exact_acc(sa[step_pcs@[0] as int], acc_regs@)
+                    &&& f_slots_exact_acc(sa[wait_pc as int], acc_regs@)
+                    &&& (forall|q: int|
+                        fence_pc < q < wait_pc && !is_compute_pc(&comp, q as usize)
+                            ==> !line_is_mov_f32(#[trigger] lines@[q]))
                     &&& sym_subsumes(
                         sa[wait_pc as int],
                         if wait_pc + 1 == arrive_empty_pc {
@@ -693,7 +698,8 @@ pub fn walk_compute_wgmma(
                     sym_at@[(fence_pc_opt->Some_0 + 1) as int]
                 },
             ),
-            step_pcs@.len() > 0 ==> fence_pc_opt is Some && fence_pc_opt->Some_0 < step_pcs@[0],
+            step_pcs@.len() > 0 ==> fence_pc_opt is Some && fence_pc_opt->Some_0 < step_pcs@[0]
+                && f_slots_exact_acc(sym_at@[step_pcs@[0] as int], acc_regs@),
             forall|ks: int|
                 0 <= ks < step_pcs@.len() ==> {
                     let spc = #[trigger] step_pcs@[ks];
@@ -749,7 +755,7 @@ pub fn walk_compute_wgmma(
                 commit_pc_opt is Some && commit_pc_opt->Some_0 < wpc < pc
                     && lines@[wpc as int] == (FlatPtxLine::Inst {
                         inst: KernelInst::WgmmaWaitGroup { max_pending: 0 },
-                    }) && sym_subsumes(
+                    }) && f_slots_exact_acc(sym_at@[wpc as int], acc_regs@) && sym_subsumes(
                     sym_at@[wpc as int],
                     if wpc + 1 == pc { cur } else { sym_at@[(wpc + 1) as int] },
                 )
@@ -765,7 +771,9 @@ pub fn walk_compute_wgmma(
                     sym_at@[q],
                     sym_next_at(sym_at@, cur, pc, q),
                     false,
-                ),
+                ) && (fence_pc_opt is Some && (fence_pc_opt->Some_0 as int) < q && (
+                    wait_pc_opt is None || q < (wait_pc_opt->Some_0 as int)
+                ) ==> !line_is_mov_f32(lines@[q])),
         decreases arrive_empty_pc - pc,
     {
         match match_wgmma_line(&lines[pc]) {
@@ -838,6 +846,9 @@ pub fn walk_compute_wgmma(
                 ) {
                     return None;
                 }
+                if step_pcs.len() == 0 && !check_f_slots_exact_acc(&cur, acc_regs) {
+                    return None;
+                }
                 let ghost old_sa = sym_at@;
                 let ghost old_cur = cur;
                 let ghost old_steps = step_pcs@;
@@ -898,6 +909,9 @@ pub fn walk_compute_wgmma(
                 if commit_pc_opt.is_none() || wait_pc_opt.is_some() {
                     return None;
                 }
+                if !check_f_slots_exact_acc(&cur, acc_regs) {
+                    return None;
+                }
                 wait_pc_opt = Some(pc);
                 let next = cur.clone_file();
                 proof { lemma_sym_subsumes_eq(cur, next); }
@@ -906,6 +920,11 @@ pub fn walk_compute_wgmma(
                 pc += 1;
             },
             None => {
+                if fence_pc_opt.is_some() && wait_pc_opt.is_none() {
+                    if let FlatPtxLine::Inst { inst: KernelInst::MovF32 { .. } } = lines[pc] {
+                        return None;
+                    }
+                }
                 let next = step_pure_line_exec(&cur, &lines[pc], l, env, false)?;
                 sym_at.push(cur);
                 cur = next;
@@ -922,6 +941,25 @@ pub fn walk_compute_wgmma(
     let comp = ComputeSites::Wgmma { fence_pc, step_pcs, commit_pc, wait_pc };
     proof {
         reveal(wgmma_pcs_sorted);
+        assert forall|q: int|
+            fence_pc < q < wait_pc && !is_compute_pc(&comp, q as usize) implies !line_is_mov_f32(
+            #[trigger] lines@[q],
+        ) by {
+            assert(fence_pc_opt != Some(q as usize) && commit_pc_opt != Some(q as usize)
+                && wait_pc_opt != Some(q as usize));
+            assert(!(exists|i: int| 0 <= i < step_pcs@.len() && (#[trigger] step_pcs@[i]) == q)) by {
+                if exists|i: int| 0 <= i < step_pcs@.len() && step_pcs@[i] == q {
+                    let i = choose|i: int| 0 <= i < step_pcs@.len() && step_pcs@[i] == q;
+                    match &comp {
+                        ComputeSites::Wgmma { step_pcs: s2, .. } => {
+                            assert(s2@[i] == q as usize);
+                        },
+                        _ => {},
+                    }
+                    assert(is_compute_pc(&comp, q as usize));
+                }
+            }
+        }
         assert forall|q: int|
             start <= q < arrive_empty_pc && !is_compute_pc(&comp, q as usize) implies pure_line_at(
             l,

@@ -1316,6 +1316,7 @@ proof fn lemma_tma_service_rem0_tracking(
         })
         &&& (done == 0 && !cur_loaded ==> !post.smem_tma_sync.dom().contains(a)
             && !post.smem_last_reads.dom().contains(a))
+        &&& (cur_loaded ==> !post.smem_last_reads.dom().contains(a))
         &&& (post.smem_last_reads.dom().contains(a) ==> forall|r: nat| #[trigger]
             post.smem_last_reads[a].dom().contains(r) ==> (r as int) < n && if k_col > 0 && si == (
                 (k_col - 1) as nat

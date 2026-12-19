@@ -1813,6 +1813,11 @@ spec fn compute_back_ok(
             &&& lines[*wait_pc as int] == (FlatPtxLine::Inst {
                 inst: KernelInst::WgmmaWaitGroup { max_pending: 0 },
             })
+            &&& f_slots_exact_acc(sym_at[step_pcs@[0] as int], acc_regs)
+            &&& f_slots_exact_acc(sym_at[*wait_pc as int], acc_regs)
+            &&& (forall|q: int|
+                *fence_pc < q < *wait_pc && !is_compute_pc(&compute, q as usize)
+                    ==> !line_is_mov_f32(#[trigger] lines[q]))
             &&& sym_subsumes(sym_at[*wait_pc as int], sym_at[(*wait_pc + 1) as int])
             &&& (forall|ks: int|
                 0 <= ks < step_pcs@.len() ==> {

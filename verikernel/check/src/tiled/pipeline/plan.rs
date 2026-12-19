@@ -445,6 +445,27 @@ pub open spec fn ldmatrix_r_slot_ok(
     }
 }
 
+pub open spec fn line_is_mov_f32(line: FlatPtxLine) -> bool {
+    match line {
+        FlatPtxLine::Inst { inst: KernelInst::MovF32 { .. } } => true,
+        _ => false,
+    }
+}
+
+/// Exact `%f` slot mapping at tensor-core accumulation sites (`acc_regs[i]` holds `Acc(i)`,
+/// and every other `%f` register is `Unknown`, preventing `%f` aliasing on retirement/update).
+pub open spec fn f_slots_exact_acc(sym: SymRegFile, acc_regs: Seq<RegF32>) -> bool {
+    &&& (forall|i: int|
+        0 <= i < acc_regs.len() ==> ((#[trigger] acc_regs[i]).id as int) < sym.f@.len()
+            && sym.f@[acc_regs[i].id as int] == SymF32::Acc(i as u32))
+    &&& (forall|r: int|
+        0 <= r < sym.f@.len() ==> match #[trigger] sym.f@[r] {
+            SymF32::Unknown => true,
+            SymF32::Acc(i) => (i as int) < acc_regs.len() && acc_regs[i as int].id as int == r,
+            _ => false,
+        })
+}
+
 /// Named predicate for `MbarrierWaitParity` symbolic `%p` register update.
 pub open spec fn wait_pred_slot_ok(
     sym: SymRegFile,
@@ -906,6 +927,7 @@ pub open spec fn mma_compute_sites_ok(
             })
             &&& a_ld.pc < st.pc && b_ld.pc < st.pc
             &&& mma_step_regs_live(lines, a_ld, b_ld, st)
+            &&& f_slots_exact_acc(sym_at[st.pc as int], acc_regs)
             &&& sym_subsumes(sym_at[st.pc as int], sym_at[(st.pc + 1) as int])
             &&& match lines[st.pc as int] {
                 FlatPtxLine::Inst {
@@ -1063,6 +1085,11 @@ impl PipelinePlan {
                 &&& lines[*wait_pc as int] == (FlatPtxLine::Inst {
                     inst: KernelInst::WgmmaWaitGroup { max_pending: 0 },
                 })
+                &&& f_slots_exact_acc(self.sym_at@[step_pcs@[0] as int], self.acc_regs@)
+                &&& f_slots_exact_acc(self.sym_at@[*wait_pc as int], self.acc_regs@)
+                &&& (forall|q: int|
+                    *fence_pc < q < *wait_pc && !is_compute_pc(&self.compute, q as usize)
+                        ==> !line_is_mov_f32(#[trigger] lines[q]))
                 &&& sym_subsumes(self.sym_at@[*wait_pc as int], self.sym_at@[(*wait_pc + 1) as int])
                 &&& (forall|ks: int|
                     0 <= ks < step_pcs@.len() ==> {

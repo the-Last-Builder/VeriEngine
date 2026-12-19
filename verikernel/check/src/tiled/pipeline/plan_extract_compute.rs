@@ -1049,6 +1049,58 @@ pub enum WgmmaLineKind {
     Wait0,
 }
 
+/// Check `f_slots_exact_acc(sym, acc_regs)` in `O(acc_regs.len() + sym.f.len())`.
+pub fn check_f_slots_exact_acc(sym: &SymRegFile, acc_regs: &Vec<RegF32>) -> (ok: bool)
+    ensures
+        ok ==> f_slots_exact_acc(*sym, acc_regs@),
+{
+    let mut i: usize = 0;
+    while i < acc_regs.len()
+        invariant
+            0 <= i <= acc_regs@.len(),
+            forall|k: int|
+                0 <= k < i ==> ((#[trigger] acc_regs@[k]).id as int) < sym.f@.len()
+                    && sym.f@[acc_regs@[k].id as int] == SymF32::Acc(k as u32),
+        decreases acc_regs@.len() - i,
+    {
+        let rid = acc_regs[i].id as usize;
+        if rid >= sym.f.len() {
+            return false;
+        }
+        if !eq_sym_f32(sym.f[rid], SymF32::Acc(i as u32)) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut r: usize = 0;
+    while r < sym.f.len()
+        invariant
+            0 <= r <= sym.f@.len(),
+            forall|k: int|
+                0 <= k < r ==> match #[trigger] sym.f@[k] {
+                    SymF32::Unknown => true,
+                    SymF32::Acc(idx) => (idx as int) < acc_regs@.len() && acc_regs@[idx as int].id
+                        as int == k,
+                    _ => false,
+                },
+        decreases sym.f@.len() - r,
+    {
+        match sym.f[r] {
+            SymF32::Unknown => {},
+            SymF32::Acc(idx) => {
+                if (idx as usize) >= acc_regs.len() || (acc_regs[idx as usize].id as usize) != r {
+                    return false;
+                }
+            },
+            _ => {
+                return false;
+            },
+        }
+        r += 1;
+    }
+    true
+}
+
 pub fn match_wgmma_line(line: &FlatPtxLine) -> (out: Option<WgmmaLineKind>)
     ensures
         match out {

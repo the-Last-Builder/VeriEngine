@@ -502,6 +502,7 @@ spec fn walk_mma_inv(
             })
             &&& a_ld.pc < st.pc && b_ld.pc < st.pc
             &&& mma_step_regs_live(lines, a_ld, b_ld, st)
+            &&& f_slots_exact_acc(sym_at[st.pc as int], acc_regs)
             &&& sym_subsumes(sym_at[st.pc as int], sym_next_at(sym_at, cur, pc, st.pc as int))
             &&& match lines[st.pc as int] {
                 FlatPtxLine::Inst {
@@ -725,6 +726,7 @@ proof fn lemma_walk_mma_step_sync(
             })
             &&& a_ld.pc < pc && b_ld.pc < pc
             &&& mma_step_regs_live(lines, a_ld, b_ld, item)
+            &&& f_slots_exact_acc(cur, acc_regs)
             &&& sym_subsumes(cur, next)
             &&& match lines[pc as int] {
                 FlatPtxLine::Inst {
@@ -1360,6 +1362,9 @@ pub fn walk_compute_mma(
                 }
                 let a_load_idx = a_idx_opt?;
                 let b_load_idx = b_idx_opt?;
+                if !check_f_slots_exact_acc(&cur, acc_regs) {
+                    return None;
+                }
                 let ghost old_sa = sym_at@;
                 let ghost old_cur = cur;
                 let ghost old_steps = steps@;

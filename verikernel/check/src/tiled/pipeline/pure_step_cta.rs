@@ -94,6 +94,26 @@ pub proof fn lemma_pure_line_cta(
         post.pending_loads == pre.pending_loads && post.pending_stores == pre.pending_stores,
         post.pending_wgmmas == pre.pending_wgmmas && post.next_wgmma_group == pre.next_wgmma_group,
         post.wgmma_seen_fence == pre.wgmma_seen_fence,
+        post.wgmma_unfenced_f == mark_unfenced_f(
+            pre.wgmma_unfenced_f,
+            t,
+            lines[pre.threads[t].pc as int]->Inst_inst,
+        ),
+        post.wgmma_unfenced_r == mark_unfenced_r(
+            pre.wgmma_unfenced_r,
+            t,
+            lines[pre.threads[t].pc as int]->Inst_inst,
+        ),
+        forall|rid: u32|
+            (rid as int) < pre.threads[t].r.len() && inst_dst_r(
+                lines[pre.threads[t].pc as int]->Inst_inst,
+            ) != Some(rid) ==> post.threads[t].r[rid as int] == pre.threads[t].r[rid as int],
+        forall|rid: u32, half: int|
+            inst_dst_r(lines[pre.threads[t].pc as int]->Inst_inst) != Some(rid)
+                ==> #[trigger] post.packed_regs[t].get((rid, half)) == pre.packed_regs[t].get((
+                rid,
+                half,
+            )),
         post.mma_ordinal == pre.mma_ordinal && post.wgmma_ordinal == pre.wgmma_ordinal,
         post.bar_epoch == pre.bar_epoch,
         post.block_branch_history == pre.block_branch_history && post.warp_branch_history
@@ -136,6 +156,24 @@ pub proof fn lemma_pure_line_cta(
         IdealValues { regs: post.ideal_regs[t], words: post.global_ideal },
     );
     post
+}
+
+/// A pure line with `allow_mul == false` that is not `MovF32` never touches any `%f` register.
+pub proof fn lemma_pure_line_no_touch_f(
+    l: &CoreLaunch,
+    env: SymEnv,
+    line: FlatPtxLine,
+    pre_sym: SymRegFile,
+    post_sym: SymRegFile,
+)
+    requires
+        pure_line_at(l, env, line, pre_sym, post_sym, false),
+        !line_is_mov_f32(line),
+    ensures
+        line is Inst,
+        forall|id: u32| !#[trigger] inst_touches_f(line->Inst_inst, id),
+{
+    let _ = lemma_pure_line_at_elim(l, env, line, pre_sym, post_sym, false);
 }
 
 } // verus!

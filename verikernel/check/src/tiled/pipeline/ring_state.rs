@@ -279,6 +279,7 @@ pub open spec fn ring_slot_tracking(
             })
             &&& (done == 0 && !cur_loaded ==> !st.smem_tma_sync.dom().contains(a)
                 && !st.smem_last_reads.dom().contains(a))
+            &&& (cur_loaded ==> !st.smem_last_reads.dom().contains(a))
             &&& (st.smem_last_reads.dom().contains(a) ==> forall|r: nat| #[trigger]
                 st.smem_last_reads[a].dom().contains(r) ==> (r as int) < n && if k_col > 0 && si == (
                     (k_col - 1) as nat

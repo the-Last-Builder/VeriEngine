@@ -1039,7 +1039,27 @@ pub proof fn lemma_pipe_step_pure(
                     && post.ideal_regs[u] == pre.ideal_regs[u] && post.packed_regs[u]
                     == pre.packed_regs[u])
             &&& post.pending_wgmmas == pre.pending_wgmmas
+                && post.next_wgmma_group == pre.next_wgmma_group
                 && post.wgmma_seen_fence == pre.wgmma_seen_fence
+                && post.wgmma_unfenced_f == mark_unfenced_f(
+                    pre.wgmma_unfenced_f,
+                    t,
+                    lines[pre.threads[t].pc as int]->Inst_inst,
+                )
+                && post.wgmma_unfenced_r == mark_unfenced_r(
+                    pre.wgmma_unfenced_r,
+                    t,
+                    lines[pre.threads[t].pc as int]->Inst_inst,
+                )
+                && (forall|rid: u32|
+                    (rid as int) < pre.threads[t].r.len() && inst_dst_r(
+                        lines[pre.threads[t].pc as int]->Inst_inst,
+                    ) != Some(rid) ==> post.threads[t].r[rid as int]
+                        == pre.threads[t].r[rid as int])
+                && (forall|rid: u32, half: int|
+                    inst_dst_r(lines[pre.threads[t].pc as int]->Inst_inst) != Some(rid)
+                        ==> #[trigger] post.packed_regs[t].get((rid, half))
+                        == pre.packed_regs[t].get((rid, half)))
                 && post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
                 && post.pending_loads == pre.pending_loads
         }),
@@ -1822,7 +1842,10 @@ pub proof fn lemma_pipe_step_ctrl(
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, t) ==> p2 == post)
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
             &&& post.pending_wgmmas == pre.pending_wgmmas
+                && post.next_wgmma_group == pre.next_wgmma_group
                 && post.wgmma_seen_fence == pre.wgmma_seen_fence
+                && post.wgmma_unfenced_f == pre.wgmma_unfenced_f
+                && post.wgmma_unfenced_r == pre.wgmma_unfenced_r
                 && post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
                 && post.pending_loads == pre.pending_loads
                 && post.packed_regs == pre.packed_regs
