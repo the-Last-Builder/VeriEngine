@@ -2,8 +2,9 @@
 //! derived reference, never an assertion about the program's error or stores.
 use super::float::Float;
 use super::registers;
-use crate::advice::{Issue, Plan};
-use verikernel_format::hint::Represents;
+use crate::advice::{GuidedPlan, Issue, Plan, TrackPlan};
+use verikernel_format::hint::{Represents, ScopedRepresents, TargetSlice, TrackBinding};
+use verikernel_model::ir::RegF32;
 use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::affine::{self, Affine};
 use verimath_model::opspec::expr::*;
@@ -59,6 +60,8 @@ struct Projection {
 
 pub(super) struct Guide {
     requests: Vec<Represents>,
+    scoped: Vec<ScopedRepresents>,
+    tracks: Vec<TrackPlan>,
     next: usize,
     region: usize,
     checked: Vec<Projection>,
@@ -83,6 +86,8 @@ impl Guide {
     {
         Self {
             requests: Vec::new(),
+            scoped: Vec::new(),
+            tracks: Vec::new(),
             next: 0,
             region: 0,
             checked: Vec::new(),
@@ -103,6 +108,104 @@ impl Guide {
             assert(start.sound(&s));
         }
         out
+    }
+
+    pub(super) fn new_guided(plan: GuidedPlan) -> (out: Self)
+        ensures
+            forall|s: OpSpec| #[trigger] out.sound(&s),
+    {
+        let mut out = Self::empty();
+        let ghost start = out;
+        out.requests = plan.observations;
+        out.scoped = plan.scoped;
+        out.tracks = plan.tracks;
+        out.work.issue = plan.issue;
+        assert forall|s: OpSpec| #[trigger] out.sound(&s) by {
+            assert(start.sound(&s));
+        }
+        out
+    }
+
+    /// Record bounded reuse of a validated symbolic-coordinate or recurrence-prefix hint.
+    /// Does not relax any verification obligation or modify dense/expanded work bounds.
+    pub(super) fn record_scoped_hint(&mut self, s: &OpSpec, value: ValueId) -> (matched: bool)
+        ensures
+            old(self).sound(s) ==> final(self).sound(s),
+    {
+        let mut i = 0;
+        while i < self.scoped.len()
+            invariant
+                i <= self.scoped.len(),
+                old(self).sound(s) ==> self.sound(s),
+            decreases self.scoped.len() - i,
+        {
+            let row = self.scoped[i];
+            if row.value.node == value.node && row.value.output == value.output
+                && matches!(
+                row.slice,
+                TargetSlice::SymbolicCoord | TargetSlice::RecurrencePrefix { .. }
+            ) {
+                self.work.sparse_nodes = self.work.sparse_nodes.saturating_add(1);
+                self.work.reused = self.work.reused.saturating_add(1);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Record bounded reuse of validated loop-header `Track` hints referencing `regs`.
+    /// Purely diagnostic/advisory: the checker always proves the invariant independently.
+    pub(super) fn record_track_hint(
+        &mut self,
+        s: &OpSpec,
+        reg_a: RegF32,
+        reg_b: Option<RegF32>,
+    ) -> (matched: bool)
+        ensures
+            old(self).sound(s) ==> final(self).sound(s),
+    {
+        let mut i = 0;
+        let mut hit = false;
+        while i < self.tracks.len()
+            invariant
+                i <= self.tracks.len(),
+                old(self).sound(s) ==> self.sound(s),
+            decreases self.tracks.len() - i,
+        {
+            let t = &self.tracks[i];
+            let mut has_a = false;
+            let mut has_b = reg_b.is_none();
+            let mut k = 0;
+            while k < t.bindings.len()
+                invariant
+                    k <= t.bindings.len(),
+                    i < self.tracks.len(),
+                    old(self).sound(s) ==> self.sound(s),
+                decreases t.bindings.len() - k,
+            {
+                if let TrackBinding::Register { reg, .. } = t.bindings[k] {
+                    if reg.id == reg_a.id {
+                        has_a = true;
+                    }
+                    if let Some(rb) = reg_b {
+                        if reg.id == rb.id {
+                            has_b = true;
+                        }
+                    }
+                }
+                k += 1;
+            }
+            if has_a && has_b {
+                self.work.sparse_nodes = self.work.sparse_nodes.saturating_add(
+                    t.nodes.len() as u64,
+                );
+                self.work.reused = self.work.reused.saturating_add(1);
+                hit = true;
+            }
+            i += 1;
+        }
+        hit
     }
 
     pub(super) fn finish(self) -> Work {

@@ -41,6 +41,7 @@ pub mod replay;
 pub mod rounding;
 pub mod shared_launch;
 pub mod spacing;
+pub mod symbolic_domain;
 pub mod tensor;
 pub mod truth;
 pub mod verdict;
@@ -480,6 +481,7 @@ pub enum PrepareError {
     Launch(WireError),
     Graph(GraphError),
     InvalidPolicies,
+    SymbolicDomain(symbolic_domain::SymbolicDomainError),
     UnsupportedDomain,
     UnsupportedLabels,
     Lower(LowerError),
@@ -568,6 +570,16 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
         return Err(PrepareError::InvalidPolicies);
     }
     if matches!(vector_domain(&contract), VectorDomain::Unsupported) {
+        if (!contract.domain.dims.is_empty() || !contract.domain.scalars.is_empty())
+            && contract.domain.constraints.is_empty() {
+            if let Err(e) = symbolic_domain::check_symbolic_submission(
+                &contract,
+                &program,
+                &launch,
+            ) {
+                return Err(PrepareError::SymbolicDomain(e));
+            }
+        }
         return Err(PrepareError::UnsupportedDomain);
     }
     let threads = match threads(&launch) {
@@ -589,7 +601,7 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
         // One walk proves every coordinate, with one store per output.
         // There is no fallback to an undercharged enumerating execution.
         Err(Limit::Projection) if threads > 1 && threads <= 4294967296 && !shape.joint
-            && shape.shifts.is_empty() && !contract.math.outputs.is_empty()
+            && !contract.math.outputs.is_empty()
             && matches!(shape.stores_per_lane, Some(n) if n == contract.math.outputs.len()) => {
             match capacity(&contract, &shape, &launch, 1, ReplayPlan::Indexed) {
                 Ok(n) => (ReplayPlan::Indexed, n),
@@ -2960,5 +2972,349 @@ mod tests {
             run(&p).err(),
             Some(PrepareError::WorkLimit(Limit::Projection))
         );
+    }
+
+    #[test]
+    fn symbolic_bf16_dot_loop_verifies_o1_with_erasable_guidance_and_rejects_twins() {
+        use crate::{verify, verify_guided, Verdict};
+        use verikernel_format::hint::{
+            Guidance, HintScope, Projection, ScopedRepresents, TargetSlice, Track, TrackBinding,
+        };
+        use verimath_model::opspec::ReduceKind;
+        use verimath_model::CoreValueRange;
+
+        let n_threads = 1024u64 * 64;
+        let k_len = 128u32;
+        let range = Some(CoreValueRange {
+            lo: CoreDy { m: -1, e: 0 },
+            hi: CoreDy { m: 1, e: 0 },
+        });
+        let vid = |node: u32| ValueId { node, output: 0 };
+        let bf16_buf = |len: u64, value_range| BufferDecl {
+            dtype: Storage::Bf16,
+            shape: vec![Extent::Const { val: len }],
+            value_range,
+            elem_invariant: None,
+        };
+        let s = OpSpec {
+            domain: Domain {
+                dims: vec![],
+                scalars: vec![],
+                buffers: vec![
+                    bf16_buf(n_threads * u64::from(k_len), range),
+                    bf16_buf(n_threads * u64::from(k_len), range),
+                    bf16_buf(n_threads, None),
+                ],
+                constraints: vec![],
+            },
+            math: Math {
+                nodes: vec![
+                    Expr::Coord { axis: 0 },
+                    Expr::IntLit {
+                        int_val: i64::from(k_len),
+                    },
+                    Expr::Binary {
+                        binary_op: BinaryOp::Mul,
+                        lhs: vid(0),
+                        rhs: vid(1),
+                    },
+                    Expr::IntLit { int_val: 0 },
+                    Expr::Local { depth: 0 },
+                    Expr::Binary {
+                        binary_op: BinaryOp::Add,
+                        lhs: vid(2),
+                        rhs: vid(4),
+                    },
+                    Expr::Read {
+                        buf: 0,
+                        index: vid(5),
+                    },
+                    Expr::Read {
+                        buf: 1,
+                        index: vid(5),
+                    },
+                    Expr::Binary {
+                        binary_op: BinaryOp::Mul,
+                        lhs: vid(6),
+                        rhs: vid(7),
+                    },
+                    Expr::Reduce {
+                        kind: ReduceKind::Sum,
+                        lo: vid(3),
+                        hi: vid(1),
+                        body: vid(8),
+                    },
+                ],
+                outputs: vec![OutputDef {
+                    target: 2,
+                    body: vid(9),
+                }],
+            },
+            numerics: Numerics {
+                mode: Mode::ExactAlgebraic,
+                min_acc_dtype: Storage::F32,
+                require_finite: true,
+                default_tolerance: Some(TolerancePolicy::Bounded {
+                    abs_tol: CoreDy { m: 1, e: 0 },
+                    rel_tol: CoreDy { m: 0, e: 0 },
+                    scale: ToleranceScale::Exact,
+                }),
+                output_tolerance: vec![None, None, None],
+            },
+            effects: Effects {
+                access: vec![Access::In, Access::In, Access::Out],
+                null_slot_protected: vec![false, false, false],
+            },
+        };
+        let build_prog = |trip_bound: u32, byte_stride: u32| -> KernelProgram {
+            let (cta, tid, t_r, row_r, iv, limit) = (
+                Reg32 { id: 0 },
+                Reg32 { id: 1 },
+                Reg32 { id: 2 },
+                Reg32 { id: 3 },
+                Reg32 { id: 4 },
+                Reg32 { id: 5 },
+            );
+            let (a_base, b_base, o_base, off, ptr_a, ptr_b) = (
+                Reg64 { id: 0 },
+                Reg64 { id: 1 },
+                Reg64 { id: 2 },
+                Reg64 { id: 3 },
+                Reg64 { id: 4 },
+                Reg64 { id: 5 },
+            );
+            let (acc, fa, fb) = (RegF32 { id: 0 }, RegF32 { id: 1 }, RegF32 { id: 2 });
+            let (ha, hb) = (Reg16 { id: 0 }, Reg16 { id: 1 });
+            let inst = |site_id, inst| KernelStmt::Inst { site_id, inst };
+            let mut body: Vec<KernelStmt> = [
+                ReadSpecial {
+                    dst_r: cta,
+                    reg: SpecialReg::CtaIdX,
+                },
+                ReadSpecial {
+                    dst_r: tid,
+                    reg: SpecialReg::TidX,
+                },
+                MadLoU32 {
+                    dst_r: t_r,
+                    a_r: cta,
+                    b_u32: U32Operand::Imm { val: 64 },
+                    c_r: tid,
+                },
+                MulLoU32 {
+                    dst_r: row_r,
+                    lhs_r: t_r,
+                    rhs_u32: U32Operand::Imm { val: k_len },
+                },
+                MulWideU32 {
+                    dst_rd: off,
+                    lhs_r: row_r,
+                    rhs_u32: U32Operand::Imm { val: 2 },
+                },
+                LoadParamU64 {
+                    dst_rd: a_base,
+                    param_id: 0,
+                },
+                AddU64 {
+                    dst_rd: a_base,
+                    lhs_rd: a_base,
+                    rhs_rd: off,
+                },
+                LoadParamU64 {
+                    dst_rd: b_base,
+                    param_id: 1,
+                },
+                AddU64 {
+                    dst_rd: b_base,
+                    lhs_rd: b_base,
+                    rhs_rd: off,
+                },
+                MulWideU32 {
+                    dst_rd: off,
+                    lhs_r: t_r,
+                    rhs_u32: U32Operand::Imm { val: 2 },
+                },
+                LoadParamU64 {
+                    dst_rd: o_base,
+                    param_id: 2,
+                },
+                AddU64 {
+                    dst_rd: o_base,
+                    lhs_rd: o_base,
+                    rhs_rd: off,
+                },
+                MovU32 {
+                    dst_r: iv,
+                    src_u32: U32Operand::Imm { val: 0 },
+                },
+                MovU32 {
+                    dst_r: limit,
+                    src_u32: U32Operand::Imm { val: trip_bound },
+                },
+                MovF32 {
+                    dst_f: acc,
+                    src_f32: F32Operand::Bits { bits: 0 },
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ins)| inst(i as u32, ins))
+            .collect();
+            body.push(KernelStmt::WhileLtU32 {
+                site_id: 15,
+                iv,
+                limit,
+                step: 1,
+                cond_pred: Pred { id: 0 },
+                loop_state_u32: vec![],
+                loop_state_f32: vec![acc],
+                body: vec![
+                    inst(
+                        16,
+                        MulWideU32 {
+                            dst_rd: off,
+                            lhs_r: iv,
+                            rhs_u32: U32Operand::Imm { val: byte_stride },
+                        },
+                    ),
+                    inst(
+                        17,
+                        AddU64 {
+                            dst_rd: ptr_a,
+                            lhs_rd: a_base,
+                            rhs_rd: off,
+                        },
+                    ),
+                    inst(
+                        18,
+                        LdGlobalBf16ToF32 {
+                            dst_f: fa,
+                            tmp_h: ha,
+                            addr_rd: ptr_a,
+                        },
+                    ),
+                    inst(
+                        19,
+                        AddU64 {
+                            dst_rd: ptr_b,
+                            lhs_rd: b_base,
+                            rhs_rd: off,
+                        },
+                    ),
+                    inst(
+                        20,
+                        LdGlobalBf16ToF32 {
+                            dst_f: fb,
+                            tmp_h: hb,
+                            addr_rd: ptr_b,
+                        },
+                    ),
+                    inst(
+                        21,
+                        FmaRnF32 {
+                            dst_f: acc,
+                            a_f: fa,
+                            b_f: fb,
+                            c_f: acc,
+                        },
+                    ),
+                ],
+            });
+            body.push(inst(
+                22,
+                StGlobalF32AsBf16 {
+                    addr_rd: o_base,
+                    tmp_h: ha,
+                    val_f: acc,
+                },
+            ));
+            KernelProgram {
+                reg_p_count: 1,
+                reg_h_count: 2,
+                reg_r_count: 6,
+                reg_rd_count: 6,
+                reg_f_count: 3,
+                body,
+            }
+        };
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&build_prog(k_len, 2)).unwrap();
+        let param = |i, name: &[u8]| CoreParamDecl {
+            param_id: i,
+            name: name.to_vec(),
+            kind: CoreParamKind::Ptr { buf_id: i },
+        };
+        for arch in [TargetArch::Sm90a, TargetArch::Sm120a] {
+            let l = CoreLaunch {
+                entry_name: b"bf16_dot_loop".to_vec(),
+                target_arch: arch,
+                block: [64, 1, 1],
+                grid: [
+                    DimExpr::Const { val: 1024 },
+                    DimExpr::Const { val: 1 },
+                    DimExpr::Const { val: 1 },
+                ],
+                static_smem_bytes: 0,
+                dynamic_smem_bytes: 0,
+                max_smem_limit: hw_profile(arch).caps.max_smem_bytes,
+                maxnreg: None,
+                params: vec![param(0, b"pa"), param(1, b"pb"), param(2, b"po")],
+                tensor_maps: vec![],
+                shared_regions: vec![],
+            };
+            let lb = freeze_launch(&l).unwrap();
+            let plain = verify(&sb, &pb, &lb, None);
+            let k_plain = match plain.verdict {
+                Verdict::Pass(k) => k,
+                Verdict::Fail(w) => panic!("expected Pass ({arch:?}), got Fail({w:?})"),
+                Verdict::Invalid(e) => panic!("expected Pass ({arch:?}), got Invalid({e:?})"),
+                Verdict::Inconclusive(p) => {
+                    panic!("expected Pass ({arch:?}), got Inconclusive({p:?})")
+                }
+            };
+            let scoped = [ScopedRepresents {
+                statement: 15,
+                scope: HintScope::TopLevel,
+                result: RegF32 { id: 0 },
+                value: vid(9),
+                slice: TargetSlice::SymbolicCoord,
+            }];
+            let track_bindings = [TrackBinding::Register {
+                reg: RegF32 { id: 0 },
+                projection: Projection::Decoded,
+            }];
+            let track_nodes = [Expr::Scalar { id: 0 }];
+            let tracks = [Track {
+                loop_statement: 15,
+                bindings: &track_bindings,
+                nodes: &track_nodes,
+                root: vid(0),
+            }];
+            let g = Guidance {
+                contract: &sb,
+                program: &pb,
+                launch: &lb,
+                observations: &[],
+                scoped: &scoped,
+                reads_from: &[],
+                tracks: &tracks,
+            };
+            let guided = verify_guided(&sb, &pb, &lb, Some(&g));
+            assert!(guided.work.issue.is_none());
+            assert!(guided.work.reused >= 2);
+            let Verdict::Pass(k_guided) = guided.verdict else {
+                panic!("expected Pass with valid guidance ({arch:?})");
+            };
+            assert_eq!(k_plain.emit(), k_guided.emit());
+
+            // Negative twins: truncated loop bound or wrong byte stride must never Pass.
+            for bad in [build_prog(k_len - 1, 2), build_prog(k_len, 4)] {
+                let pb_bad = freeze_program(&bad).unwrap();
+                assert!(!matches!(
+                    verify(&sb, &pb_bad, &lb, None).verdict,
+                    Verdict::Pass(_)
+                ));
+            }
+        }
     }
 }

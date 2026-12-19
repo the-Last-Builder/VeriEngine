@@ -1,6 +1,7 @@
 //! A coordinate family stores buffer identities only. Cell indices, ideal
 //! values and per-thread event images are projections, never allocations.
 use super::*;
+use crate::scalar::float::symbolic::{SymCell, SymFloat, SymRun};
 use crate::scalar::replay::ThreadImage;
 use verikernel_model::hardware::scalar;
 use verimath_check::numerics::affine::{self, Affine, Run};
@@ -101,6 +102,75 @@ pub open spec fn thread(stores: Seq<Store>, t: u32, steps: nat) -> ThreadImage {
 
 pub open spec fn runs(stores: Seq<Store>, n: u64, steps: nat) -> Seq<ThreadImage> {
     Seq::new(n as nat, |t: int| thread(stores, t as u32, steps))
+}
+
+/// A symbolic store to `target[t]` carrying a thread-parametric affine float value.
+#[derive(Clone, Copy, Debug)]
+pub struct SymStore {
+    pub target: u32,
+    pub value: SymFloat,
+}
+
+pub open spec fn sym_bank(regs: Seq<Option<SymFloat>>, t: u32) -> Seq<Option<Float>> {
+    Seq::new(
+        regs.len(),
+        |i: int|
+            match regs[i] {
+                Some(v) => Some(v.at(t)),
+                None => None,
+            },
+    )
+}
+
+pub open spec fn sym_writes(stores: Seq<SymStore>, t: u32) -> Seq<Cell> {
+    Seq::new(stores.len(), |i: int| Cell { buffer: stores[i].target, index: t })
+}
+
+pub open spec fn sym_values(stores: Seq<SymStore>, t: u32) -> Seq<Float> {
+    Seq::new(stores.len(), |i: int| stores[i].value.at(t))
+}
+
+pub open spec fn sym_thread(stores: Seq<SymStore>, t: u32, steps: nat) -> ThreadImage {
+    ThreadImage { steps, writes: sym_writes(stores, t), values: sym_values(stores, t) }
+}
+
+pub open spec fn sym_runs(stores: Seq<SymStore>, n: u64, steps: nat) -> Seq<ThreadImage> {
+    Seq::new(n as nat, |t: int| sym_thread(stores, t as u32, steps))
+}
+
+/// An untouched input cell loaded through `sym_input` satisfies `image::value`.
+pub proof fn lemma_sym_input_value(
+    s: &OpSpec,
+    w: Seq<Cell>,
+    f: Seq<Float>,
+    cell: SymCell,
+    t: u32,
+    v: SymFloat,
+)
+    requires
+        !w.contains(cell.at(t)),
+        cell.buffer < s.domain.buffers@.len(),
+        v.variable == Some(cell),
+        v.run == SymRun::single(),
+        real_dy(v.error) == 0real,
+        forall|tt: u32, at: spec_fn(Cell) -> real, d: Storage, bits: int|
+            (d == Storage::F32 || d == Storage::Bf16) && d.finite(bits) && d.decode(bits) == at(
+                cell.at(tt),
+            ) && in_range(s.domain.buffers@[cell.buffer as int].value_range, at(cell.at(tt)))
+                ==> #[trigger] stored(v.at(tt), at, d, bits, Some(Cut::point(at(cell.at(tt))))),
+    ensures
+        value(s.domain.buffers@, w, f, cell.at(t), v.at(t)),
+{
+    let c = cell.at(t);
+    assert forall|old: spec_fn(Cell) -> real, d: Storage, bits: int|
+        supported(d) && d.finite(bits) && d.decode(bits) == old(c) && (c.buffer
+            < s.domain.buffers@.len() ==> in_range(
+            s.domain.buffers@[c.buffer as int].value_range,
+            old(c),
+        )) implies #[trigger] stored(v.at(t), old, d, bits, Some(Cut::point(old(c)))) by {
+        assert(d == Storage::F32 || d == Storage::Bf16);
+        assert(c.buffer == cell.buffer);
+    }
 }
 
 } // verus!
