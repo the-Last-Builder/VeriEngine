@@ -395,7 +395,14 @@ fn mbar_declared(l: &CoreLaunch, target: MbarTarget) -> (ok: bool)
 
 pub open spec fn spec_tma_rank_valid(l: &CoreLaunch, id: u32, rank: nat) -> bool {
     match spec_find_tensor_map(l, id) {
-        Some(m) => 1 <= rank <= 5 && m.box_dims@.len() == rank && m.elem_strides@.len() == rank,
+        Some(m) => {
+            &&& 1 <= rank <= 5
+            &&& m.box_dims@.len() == rank
+            &&& m.elem_strides@.len() == rank
+            &&& forall|d: int|
+                0 <= d < rank ==> 1 <= #[trigger] m.box_dims@[d] <= 256 && 1 <= m.elem_strides@[d]
+                    <= 8
+        },
         None => false,
     }
 }
@@ -404,11 +411,28 @@ fn valid_tma_rank(l: &CoreLaunch, id: u32, rank: usize) -> (ok: bool)
     ensures
         ok ==> spec_tma_rank_valid(l, id, rank as nat),
 {
-    match find_tensor_map(l, id) {
-        Some(m) => rank > 0 && rank <= 5 && m.box_dims.len() == rank && m.elem_strides.len()
-            == rank,
-        None => false,
+    let Some(m) = find_tensor_map(l, id) else {
+        return false;
+    };
+    if rank == 0 || rank > 5 || m.box_dims.len() != rank || m.elem_strides.len() != rank {
+        return false;
     }
+    let mut d: usize = 0;
+    while d < rank
+        invariant
+            d <= rank == m.box_dims@.len() == m.elem_strides@.len(),
+            forall|k: int|
+                0 <= k < d ==> 1 <= #[trigger] m.box_dims@[k] <= 256 && 1 <= m.elem_strides@[k]
+                    <= 8,
+        decreases rank - d,
+    {
+        if m.box_dims[d] == 0 || m.box_dims[d] > 256 || m.elem_strides[d] == 0 || m.elem_strides[d]
+            > 8 {
+            return false;
+        }
+        d += 1;
+    }
+    true
 }
 
 pub open spec fn spec_inst_contract_valid(l: &CoreLaunch, inst: &KernelInst) -> bool {
@@ -445,11 +469,17 @@ pub open spec fn spec_inst_contract_valid(l: &CoreLaunch, inst: &KernelInst) -> 
             *map_id,
             coords@.len(),
         ),
-        KernelInst::MbarrierInit { target, expected_arrivals } => *expected_arrivals > 0
+        KernelInst::MbarrierInit { target, expected_arrivals } => 0 < *expected_arrivals <= 1048575
             && spec_mbar_declared(l, *target),
-        KernelInst::MbarrierArriveExpectTx { target, .. }
-        | KernelInst::MbarrierArrive { target }
-        | KernelInst::MbarrierWaitParity { target, .. } => spec_mbar_declared(l, *target),
+        KernelInst::MbarrierArriveExpectTx { target, tx_bytes } => *tx_bytes <= 1048575
+            && spec_mbar_declared(l, *target),
+        KernelInst::MbarrierArrive { target } => spec_mbar_declared(l, *target),
+        KernelInst::MbarrierWaitParity { target, parity, .. } => spec_mbar_declared(l, *target)
+            && match *parity {
+            ParityOperand::Imm { val } => val <= 1,
+            ParityOperand::Reg { .. } => true,
+        },
+        KernelInst::BulkWaitGroup { max_pending, .. } => *max_pending <= WGMMA_MAX_PENDING,
         KernelInst::SetMaxNReg { regs, .. } => l.target_arch.spec_supports_setmaxnreg() && 24
             <= *regs <= 256 && *regs % 8 == 0,
         KernelInst::WgmmaFence
@@ -522,15 +552,37 @@ fn validate_inst(p: &KernelProgram, l: &CoreLaunch, inst: &KernelInst, site: u32
             if *expected_arrivals == 0 {
                 return Err(operand_error(site, OperandIssue::ZeroArrivals));
             }
+            if *expected_arrivals > 1048575 {
+                return Err(operand_error(site, OperandIssue::UnsupportedInstructionPattern));
+            }
             if !mbar_declared(l, *target) {
                 return Err(operand_error(site, OperandIssue::InvalidSharedDecl));
             }
         },
-        KernelInst::MbarrierArriveExpectTx { target, .. }
-        | KernelInst::MbarrierArrive { target }
-        | KernelInst::MbarrierWaitParity { target, .. } => {
+        KernelInst::MbarrierArriveExpectTx { target, tx_bytes } => {
+            if *tx_bytes > 1048575 {
+                return Err(operand_error(site, OperandIssue::UnsupportedInstructionPattern));
+            }
             if !mbar_declared(l, *target) {
                 return Err(operand_error(site, OperandIssue::InvalidSharedDecl));
+            }
+        },
+        KernelInst::MbarrierArrive { target } => {
+            if !mbar_declared(l, *target) {
+                return Err(operand_error(site, OperandIssue::InvalidSharedDecl));
+            }
+        },
+        KernelInst::MbarrierWaitParity { target, parity, .. } => {
+            if matches!(parity, ParityOperand::Imm { val } if *val > 1) {
+                return Err(operand_error(site, OperandIssue::UnsupportedInstructionPattern));
+            }
+            if !mbar_declared(l, *target) {
+                return Err(operand_error(site, OperandIssue::InvalidSharedDecl));
+            }
+        },
+        KernelInst::BulkWaitGroup { max_pending, .. } => {
+            if *max_pending > WGMMA_MAX_PENDING {
+                return Err(operand_error(site, OperandIssue::UnsupportedInstructionPattern));
             }
         },
         KernelInst::SetMaxNReg { regs, .. } => {
@@ -1117,6 +1169,104 @@ mod tests {
                 }
             ),
             Err(OperandIssue::ZeroArrivals)
+        );
+        assert_eq!(
+            check_inst(
+                &l,
+                KernelInst::MbarrierInit {
+                    target: MbarTarget::StaticRegion { region_id: 1 },
+                    expected_arrivals: 1_048_575
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_inst(
+                &l,
+                KernelInst::MbarrierInit {
+                    target: MbarTarget::StaticRegion { region_id: 1 },
+                    expected_arrivals: 1_048_576
+                }
+            ),
+            Err(OperandIssue::UnsupportedInstructionPattern)
+        );
+        assert_eq!(
+            check_inst(
+                &l,
+                KernelInst::MbarrierArriveExpectTx {
+                    target: MbarTarget::StaticRegion { region_id: 1 },
+                    tx_bytes: 1_048_575
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_inst(
+                &l,
+                KernelInst::MbarrierArriveExpectTx {
+                    target: MbarTarget::StaticRegion { region_id: 1 },
+                    tx_bytes: 1_048_576
+                }
+            ),
+            Err(OperandIssue::UnsupportedInstructionPattern)
+        );
+        for (val, expected) in [
+            (0, Ok(())),
+            (1, Ok(())),
+            (2, Err(OperandIssue::UnsupportedInstructionPattern)),
+        ] {
+            assert_eq!(
+                check_inst(
+                    &l,
+                    KernelInst::MbarrierWaitParity {
+                        target: MbarTarget::StaticRegion { region_id: 1 },
+                        parity: ParityOperand::Imm { val },
+                        pred: Pred { id: 0 },
+                    }
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            check_inst(
+                &l,
+                KernelInst::BulkWaitGroup {
+                    max_pending: 7,
+                    read_only: false
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_inst(
+                &l,
+                KernelInst::BulkWaitGroup {
+                    max_pending: 8,
+                    read_only: true
+                }
+            ),
+            Err(OperandIssue::UnsupportedInstructionPattern)
+        );
+        l.tensor_maps[0].box_dims = vec![257, 8];
+        assert_eq!(
+            check_inst(&l, load(2, 1)),
+            Err(OperandIssue::InvalidTensorMap)
+        );
+        l.tensor_maps[0].box_dims = vec![0, 8];
+        assert_eq!(
+            check_inst(&l, load(2, 1)),
+            Err(OperandIssue::InvalidTensorMap)
+        );
+        l.tensor_maps[0].box_dims = vec![16, 8];
+        l.tensor_maps[0].elem_strides = vec![1, 9];
+        assert_eq!(
+            check_inst(&l, load(2, 1)),
+            Err(OperandIssue::InvalidTensorMap)
+        );
+        l.tensor_maps[0].elem_strides = vec![0, 1];
+        assert_eq!(
+            check_inst(&l, load(2, 1)),
+            Err(OperandIssue::InvalidTensorMap)
         );
     }
 }

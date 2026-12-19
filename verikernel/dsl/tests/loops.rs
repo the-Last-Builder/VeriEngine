@@ -632,3 +632,89 @@ fn caught_failures_cannot_turn_loop_observations_into_a_program_switch() {
         assert_eq!(candidate(hint).err(), Some(Error::NestedObservation));
     }
 }
+
+#[test]
+fn multi_slot_mbarrier_ring_producer_consumer_loop_carries_and_controls() {
+    use verikernel::MbarrierRing;
+
+    for stages in [2u32, 3, 4] {
+        let candidate = author(|k, i, n, acc, y| {
+            // Negative controls: stages < 2 is rejected without mutating shared regions.
+            assert_eq!(
+                MbarrierRing::declare(k, 0).err(),
+                Some(Error::InvalidRingStages(0))
+            );
+            assert_eq!(
+                MbarrierRing::declare(k, 1).err(),
+                Some(Error::InvalidRingStages(1))
+            );
+
+            let ring = MbarrierRing::declare(k, stages)?;
+            assert_eq!(ring.stages(), stages);
+            let p = k.pred()?;
+            let leader = k.setp_u32(p, CmpOp::Eq, i, 0)?;
+            assert_eq!(ring.init(k, 0, 128), Err(Error::InvalidArrivalCount(0)));
+            assert_eq!(
+                ring.init(k, 1, 1 << 20),
+                Err(Error::InvalidArrivalCount(1 << 20))
+            );
+            k.if_then(leader, |k| ring.init(k, 1, 128))?;
+            k.bar_sync()?;
+
+            // Zero step, aliased iv/limit, and aliased advance_slot fail cleanly.
+            assert_eq!(
+                ring.advance_slot(k, i, i).err(),
+                Some(Error::DuplicateDestination)
+            );
+            assert_eq!(
+                ring.producer_loop(k, i, n, 0, [], |_, _, _, _, f| Ok(f))
+                    .err(),
+                Some(Error::ZeroStep)
+            );
+            assert_eq!(
+                ring.consumer_loop(k, i, i, 1, [acc], |_, _, _, _, f| Ok(f))
+                    .err(),
+                Some(Error::InvalidLoopState)
+            );
+
+            // Consumer loop carries F32 accumulator across wraparound slots and signals empty.
+            let (exit_iv, [out_acc]) =
+                ring.consumer_loop(k, i, n, 1, [acc], |k, _, _, empty_mb, [sum]| {
+                    let next = k.add_rn_f32(sum.reg(), sum, 0x3f80_0000)?;
+                    k.mbarrier_arrive(empty_mb)?;
+                    Ok([next])
+                })?;
+            k.hint(out_acc).represents(y, [0]);
+
+            // Producer loop with empty F32 carries starts from a fresh iv.
+            let iv2 = k.mov_u32(exit_iv.reg(), 0)?;
+            ring.producer_loop(k, iv2, n, 1, [], |k, _, _, full_mb, []| {
+                k.mbarrier_arrive_expect_tx(full_mb, 512)?;
+                Ok([])
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let (_, p, l) = candidate.frames();
+        let launch = read_launch(l).unwrap();
+        let program = read_program(p).unwrap();
+        assert_eq!(launch.shared_regions.len(), 2);
+        assert_eq!(launch.shared_regions[0].count, stages * 8);
+        assert_eq!(launch.shared_regions[1].count, stages * 8);
+        let text = String::from_utf8(encode_ptx(&launch, &program).unwrap()).unwrap();
+        assert!(text.contains("setp.eq.u32"));
+        assert!(text.contains(&format!(", {stages};")), "{text}");
+        assert!(text.contains("xor.b32"), "{text}");
+        assert!(text.contains("selp.u32"), "{text}");
+        assert!(
+            text.contains("mbarrier.try_wait.parity.shared::cta.b64"),
+            "{text}"
+        );
+        assert!(text.contains("mbarrier.arrive.shared::cta.b64"), "{text}");
+        assert!(
+            text.contains("mbarrier.arrive.expect_tx.shared::cta.b64"),
+            "{text}"
+        );
+    }
+}

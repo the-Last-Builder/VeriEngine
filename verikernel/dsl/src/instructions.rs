@@ -1,5 +1,6 @@
 use super::{
-    CmpOp, Error, Pred, Reg32, Reg64, RegF32, Represents, Result, SpecialReg, Storage, TargetArch,
+    CmpOp, Error, Pred, Reg32, Reg64, RegF32, Represents, Result, SpecialReg, Storage, SwizzleKind,
+    TargetArch, arch_max_smem_bytes,
 };
 use std::marker::PhantomData;
 use std::mem;
@@ -9,10 +10,12 @@ use verikernel_model::ir::{
     Constant, F32Operand, KernelInst, KernelProgram, KernelStmt, Reg16, U32Operand,
     WGMMA_MAX_PENDING,
 };
-use verikernel_model::launch::{CoreLaunch, CoreSharedDecl, SharedElemKind};
-use verimath::{Location, Port, Real, Reference};
+use verikernel_model::launch::{CoreLaunch, CoreParamKind, CoreSharedDecl, SharedElemKind};
+use verimath::{Int, Location, Port, Real, Reference};
 
+mod pipeline;
 mod transfer;
+pub use pipeline::{MbarrierRing, SharedArena, SharedSlice};
 pub use transfer::{Mbarrier, TensorDescriptor, TensorMap};
 
 type Owner<'k> = PhantomData<fn(&'k ()) -> &'k ()>;
@@ -401,6 +404,9 @@ impl<'k> Hint<'_, 'k> {
 pub struct Kernel<'k> {
     owner: Owner<'k>,
     launch: CoreLaunch,
+    scalar_param_base: u32,
+    has_extern_shared: bool,
+    extern_align: u32,
     body: Body,
     next_scope: u32,
     nested_observation: bool,
@@ -451,10 +457,13 @@ impl Drop for Guard<'_, '_> {
 }
 
 impl<'k> Kernel<'k> {
-    pub(super) fn new(launch: CoreLaunch) -> Self {
+    pub(super) fn new(launch: CoreLaunch, scalar_param_base: u32) -> Self {
         Self {
             owner: PhantomData,
             launch,
+            scalar_param_base,
+            has_extern_shared: false,
+            extern_align: 16,
             body: Body::default(),
             next_scope: 1,
             nested_observation: false,
@@ -575,6 +584,31 @@ impl<'k> Kernel<'k> {
         Ok(())
     }
 
+    /// Author a single-arm conditional statement with an empty else branch.
+    pub fn if_then(
+        &mut self,
+        cond: Def<'k, Pred>,
+        then_arm: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.if_else(cond, then_arm, |_| Ok(()))
+    }
+
+    /// Partition a multi-warpgroup CTA into warpgroup 0 (`producer`) and
+    /// remaining warpgroups (`consumer`), passing `wg = tid_x >> 7` to the
+    /// consumer callback.
+    pub fn warpgroup_specialize(
+        &mut self,
+        tid_x: Def<'k, Reg32>,
+        producer: impl FnOnce(&mut Self) -> Result<()>,
+        consumer: impl FnOnce(&mut Self, Def<'k, Reg32>) -> Result<()>,
+    ) -> Result<()> {
+        self.word_reg(tid_x)?;
+        let (wg_r, pred_r) = (self.r()?, self.pred()?);
+        let wg = self.shr_u32(wg_r, tid_x, 7)?;
+        let is_prod = self.setp_u32(pred_r, CmpOp::Eq, wg, 0)?;
+        self.if_else(is_prod, producer, |k| consumer(k, wg))
+    }
+
     /// Author `while iv < limit { body; iv += step; }` once. The step must
     /// be positive; construction does not prove absence of wrap or termination.
     ///
@@ -662,6 +696,10 @@ impl<'k> Kernel<'k> {
             id: self.r.current(src)?,
         })
     }
+    fn check_r_writable(&self, dst: Reg<'k, Reg32>) -> Result<()> {
+        self.r.writable(dst, &self.body)?;
+        Ok(())
+    }
     fn word(&self, src: Source<'k, Reg32>) -> Result<U32Operand> {
         Ok(match src {
             Source::Bits(val) => U32Operand::Imm { val },
@@ -680,6 +718,66 @@ impl<'k> Kernel<'k> {
                 },
             },
         })
+    }
+
+    /// Load a 32-bit unsigned scalar parameter (`Storage::U32`) into a 32-bit register.
+    ///
+    /// ```compile_fail
+    /// use verikernel::Kernel;
+    /// use verimath::{Input, Int, Port};
+    /// fn foreign<'a, 'b>(k: &mut Kernel<'a>, port: Port<'b, Input, Int, 0>) -> verikernel::Result<()> {
+    ///     let r = k.r()?;
+    ///     k.ld_param_u32(r, port)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    /// ```compile_fail,E0308
+    /// use verikernel::Kernel;
+    /// use verimath::{Input, Port, Real};
+    /// fn wrong_kind<'k>(k: &mut Kernel<'k>, port: Port<'k, Input, Real, 0>) -> verikernel::Result<()> {
+    ///     let r = k.r()?;
+    ///     k.ld_param_u32(r, port)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    /// ```compile_fail,E0308
+    /// use verikernel::Kernel;
+    /// use verimath::{Input, Int, Port};
+    /// fn wrong_rank<'k>(k: &mut Kernel<'k>, port: Port<'k, Input, Int, 1>) -> verikernel::Result<()> {
+    ///     let r = k.r()?;
+    ///     k.ld_param_u32(r, port)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn ld_param_u32<A>(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        port: Port<'k, A, Int, 0>,
+    ) -> Result<Def<'k, Reg32>> {
+        if port.storage() != Storage::U32 {
+            return Err(Error::ScalarParameters);
+        }
+        let Location::Scalar(scalar_id) = port.location() else {
+            return Err(Error::ScalarParameters);
+        };
+        let param_id = self
+            .scalar_param_base
+            .checked_add(scalar_id)
+            .ok_or(Error::Capacity)?;
+        let valid = self.launch.params.get(param_id as usize).is_some_and(|p| {
+            p.param_id == param_id && matches!(p.kind, CoreParamKind::ScalarDim { .. })
+        });
+        if !valid {
+            return Err(Error::ScalarParameters);
+        }
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::LoadParamU32 {
+                dst_r: Reg32 { id: dst.id },
+                param_id,
+            },
+        )
     }
 
     /// Load the global byte address of an F32 or BF16 tensor parameter.
@@ -802,6 +900,67 @@ impl<'k> Kernel<'k> {
                 a_r,
                 b_u32,
                 c_r,
+            },
+        )
+    }
+    /// Unsigned 32-bit minimum (`min.u32`).
+    ///
+    /// ```compile_fail
+    /// use verikernel::{Def, Kernel, Reg32};
+    /// fn foreign<'a, 'b>(k: &mut Kernel<'a>, lhs: Def<'a, Reg32>, rhs: Def<'b, Reg32>) -> verikernel::Result<()> {
+    ///     let dst = k.r()?;
+    ///     k.min_u32(dst, lhs, rhs)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn min_u32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        lhs: Def<'k, Reg32>,
+        rhs: Def<'k, Reg32>,
+    ) -> Result<Def<'k, Reg32>> {
+        let lhs_r = self.word_reg(lhs)?;
+        let rhs_r = self.word_reg(rhs)?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::MinU32 {
+                dst_r: Reg32 { id: dst.id },
+                lhs_r,
+                rhs_r,
+            },
+        )
+    }
+    /// Select one 32-bit unsigned source using the current predicate (`selp.u32`).
+    ///
+    /// ```compile_fail
+    /// use verikernel::{Def, Kernel, Pred, Reg32};
+    /// fn foreign<'a, 'b>(k: &mut Kernel<'a>, x: Def<'a, Reg32>, cond: Def<'b, Pred>) -> verikernel::Result<()> {
+    ///     let dst = k.r()?;
+    ///     k.selp_u32(dst, x, 0, cond)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn selp_u32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        when_true: impl Into<Source<'k, Reg32>>,
+        when_false: impl Into<Source<'k, Reg32>>,
+        condition: Def<'k, Pred>,
+    ) -> Result<Def<'k, Reg32>> {
+        let pred = Pred {
+            id: self.p.current(condition)?,
+        };
+        let a_u32 = self.word(when_true.into())?;
+        let b_u32 = self.word(when_false.into())?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::SelpU32 {
+                dst_r: Reg32 { id: dst.id },
+                a_u32,
+                b_u32,
+                pred,
             },
         )
     }
@@ -1148,24 +1307,83 @@ impl<'k> Kernel<'k> {
             },
         )
     }
-    /// Declare a static `.shared .align 16 .b8` array at kernel scope only.
-    /// Visible in all subsequent bodies. The aligned footprint, including
-    /// inter-array padding, must fit the 48 KiB static (non-opt-in) budget.
-    pub fn shared_b8(&mut self, bytes: u32) -> Result<SharedB8<'k>> {
-        const ALIGN: u32 = 16;
+    fn combined_smem_limit(
+        &self,
+        static_bytes: u32,
+        dynamic_bytes: u32,
+        extern_align: u32,
+    ) -> Result<u32> {
+        let cap = arch_max_smem_bytes(self.launch.target_arch);
+        if dynamic_bytes == 0 {
+            if static_bytes > cap {
+                return Err(Error::Capacity);
+            }
+            return Ok(static_bytes);
+        }
+        let aligned_static = static_bytes
+            .checked_next_multiple_of(extern_align)
+            .ok_or(Error::Capacity)?;
+        let total = aligned_static
+            .checked_add(dynamic_bytes)
+            .filter(|&total| total <= cap)
+            .ok_or(Error::Capacity)?;
+        Ok(total)
+    }
+
+    fn check_static_shared_pair(&self, bytes: u32, align: u32) -> Result<()> {
         if self.body.scope != 0 {
             return Err(Error::NestedSharedDeclaration);
         }
         if bytes == 0 {
             return Err(Error::EmptySharedRegion);
         }
-        let launch = &mut self.launch;
-        let end = launch
+        if !pipeline::is_valid_shared_align(align) {
+            return Err(Error::InvalidSharedAlignment(align));
+        }
+        let first = self
+            .launch
             .static_smem_bytes
-            .checked_next_multiple_of(ALIGN)
+            .checked_next_multiple_of(align)
+            .and_then(|start| start.checked_add(bytes))
+            .ok_or(Error::Capacity)?;
+        let second = first
+            .checked_next_multiple_of(align)
             .and_then(|start| start.checked_add(bytes))
             .filter(|&end| end <= 48 * 1024)
             .ok_or(Error::Capacity)?;
+        self.combined_smem_limit(second, self.launch.dynamic_smem_bytes, self.extern_align)?;
+        Ok(())
+    }
+
+    /// Declare a static `.shared .align 16 .b8` array at kernel scope only.
+    /// Visible in all subsequent bodies. The aligned footprint, including
+    /// inter-array padding, must fit the 48 KiB static (non-opt-in) budget.
+    pub fn shared_b8(&mut self, bytes: u32) -> Result<SharedB8<'k>> {
+        self.shared_b8_aligned(bytes, 16)
+    }
+
+    /// Declare a static `.shared .align <align_bytes> .b8` array at kernel
+    /// scope only, where `align_bytes` is a power of two in `16..=1024`.
+    pub fn shared_b8_aligned(&mut self, bytes: u32, align_bytes: u32) -> Result<SharedB8<'k>> {
+        if self.body.scope != 0 {
+            return Err(Error::NestedSharedDeclaration);
+        }
+        if bytes == 0 {
+            return Err(Error::EmptySharedRegion);
+        }
+        if !pipeline::is_valid_shared_align(align_bytes) {
+            return Err(Error::InvalidSharedAlignment(align_bytes));
+        }
+        let end = self
+            .launch
+            .static_smem_bytes
+            .checked_next_multiple_of(align_bytes)
+            .and_then(|start| start.checked_add(bytes))
+            .filter(|&end| end <= 48 * 1024)
+            .ok_or(Error::Capacity)?;
+        let max_limit =
+            self.combined_smem_limit(end, self.launch.dynamic_smem_bytes, self.extern_align)?;
+        let launch = &mut self.launch;
         let id = launch.shared_regions.len() as u32;
         let mut name = format!("smem_{id}");
         if name.as_bytes() == launch.entry_name {
@@ -1174,18 +1392,121 @@ impl<'k> Kernel<'k> {
         launch.shared_regions.push(CoreSharedDecl {
             region_id: id,
             name: name.into_bytes(),
-            align_bytes: ALIGN,
+            align_bytes,
             elem_bytes: 1,
             count: bytes,
             is_extern: false,
             elem_kind: SharedElemKind::B8,
         });
         launch.static_smem_bytes = end;
-        launch.max_smem_limit = end;
+        launch.max_smem_limit = max_limit;
         Ok(SharedB8 {
             id,
             owner: PhantomData,
         })
+    }
+
+    /// Declare the single `.extern .shared .align <align_bytes> .b8` dynamic
+    /// shared-memory region at kernel scope (`> 48 KiB` opt-in capacity up to
+    /// the target hardware limit). A second extern declaration is rejected
+    /// because PTX aliases multiple `.extern .shared` symbols at offset 0.
+    pub fn extern_shared_b8(&mut self, bytes: u32, align_bytes: u32) -> Result<SharedB8<'k>> {
+        if self.body.scope != 0 {
+            return Err(Error::NestedSharedDeclaration);
+        }
+        if self.has_extern_shared {
+            return Err(Error::DuplicateExternShared);
+        }
+        if bytes == 0 {
+            return Err(Error::EmptySharedRegion);
+        }
+        if !pipeline::is_valid_shared_align(align_bytes) {
+            return Err(Error::InvalidSharedAlignment(align_bytes));
+        }
+        let dynamic_bytes = if self.launch.dynamic_smem_bytes == 0 {
+            bytes
+        } else if bytes <= self.launch.dynamic_smem_bytes {
+            self.launch.dynamic_smem_bytes
+        } else {
+            return Err(Error::Capacity);
+        };
+        let max_limit =
+            self.combined_smem_limit(self.launch.static_smem_bytes, dynamic_bytes, align_bytes)?;
+        let launch = &mut self.launch;
+        let id = launch.shared_regions.len() as u32;
+        let mut name = format!("smem_{id}");
+        if name.as_bytes() == launch.entry_name {
+            name.push('_');
+        }
+        launch.shared_regions.push(CoreSharedDecl {
+            region_id: id,
+            name: name.into_bytes(),
+            align_bytes,
+            elem_bytes: 1,
+            count: bytes,
+            is_extern: true,
+            elem_kind: SharedElemKind::B8,
+        });
+        launch.dynamic_smem_bytes = dynamic_bytes;
+        launch.max_smem_limit = max_limit;
+        self.has_extern_shared = true;
+        self.extern_align = align_bytes;
+        Ok(SharedB8 {
+            id,
+            owner: PhantomData,
+        })
+    }
+
+    /// Declare a single `.extern .shared` dynamic byte arena and return a
+    /// lifetime-branded sub-allocator for disjoint aligned tiles.
+    pub fn shared_arena(&mut self, bytes: u32, align_bytes: u32) -> Result<SharedArena<'k>> {
+        let region = self.extern_shared_b8(bytes, align_bytes)?;
+        Ok(SharedArena::new(region, bytes, align_bytes))
+    }
+
+    /// Compute a canonical swizzled CTA shared-memory address for `(row, col_bytes)`.
+    pub fn swizzled_smem_addr(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        base: Def<'k, Reg32>,
+        row: Def<'k, Reg32>,
+        col_bytes: Def<'k, Reg32>,
+        row_bytes: u32,
+        swizzle: SwizzleKind,
+    ) -> Result<Def<'k, Reg32>> {
+        let (pitch, mask) = match swizzle {
+            SwizzleKind::Linear if row_bytes > 0 && row_bytes.is_multiple_of(16) => {
+                (row_bytes, 0u32)
+            }
+            SwizzleKind::Pad16B if row_bytes > 0 && row_bytes.is_multiple_of(64) => {
+                (row_bytes.checked_add(16).ok_or(Error::Capacity)?, 0u32)
+            }
+            SwizzleKind::Xor32B if row_bytes > 0 && row_bytes.is_multiple_of(32) => {
+                (row_bytes, 1u32)
+            }
+            SwizzleKind::Xor64B if row_bytes > 0 && row_bytes.is_multiple_of(64) => {
+                (row_bytes, 3u32)
+            }
+            SwizzleKind::Xor128B if row_bytes > 0 && row_bytes.is_multiple_of(128) => {
+                (row_bytes, 7u32)
+            }
+            _ => return Err(Error::InvalidSwizzleStride(row_bytes)),
+        };
+        self.word_reg(base)?;
+        self.word_reg(row)?;
+        self.word_reg(col_bytes)?;
+        self.r.writable(dst, &self.body)?;
+        let lin_r = self.r()?;
+        let off = self.mad_lo_u32(lin_r, row, pitch, col_bytes)?;
+        if mask == 0 {
+            return self.add_u32(dst, base, off);
+        }
+        let swz_r = self.r()?;
+        let atom = self.shr_u32(swz_r, off, 7)?;
+        let bits = self.and_b32(swz_r, atom, mask)?;
+        let swz = self.shl_b32(swz_r, bits, 4)?;
+        let swz_off = self.xor_b32(lin_r, off, swz)?;
+        self.add_u32(dst, base, swz_off)
     }
 
     /// Materialize the region's shared address in a 32-bit register.
@@ -1325,6 +1646,73 @@ impl<'k> Kernel<'k> {
             TargetArch::Sm90a => Ok(()),
             target => Err(Error::UnsupportedWgmmaTarget(target)),
         }
+    }
+
+    fn setmaxnreg(&mut self, regs: u32, is_inc: bool) -> Result<()> {
+        if !matches!(
+            self.launch.target_arch,
+            TargetArch::Sm90a | TargetArch::Sm120a
+        ) {
+            return Err(Error::UnsupportedSetMaxNRegTarget(self.launch.target_arch));
+        }
+        if !(24..=256).contains(&regs) || !regs.is_multiple_of(8) {
+            return Err(Error::InvalidMaxNReg(regs));
+        }
+        append(&mut self.body, KernelInst::SetMaxNReg { regs, is_inc })?;
+        Ok(())
+    }
+
+    /// Increase per-thread register allocation for consumer warpgroups
+    /// (`setmaxnreg.inc.sync.aligned.u32`). Requires `Sm90a` or `Sm120a`.
+    pub fn setmaxnreg_inc(&mut self, regs: u32) -> Result<()> {
+        self.setmaxnreg(regs, true)
+    }
+
+    /// Decrease per-thread register allocation for producer warpgroups
+    /// (`setmaxnreg.dec.sync.aligned.u32`). Requires `Sm90a` or `Sm120a`.
+    pub fn setmaxnreg_dec(&mut self, regs: u32) -> Result<()> {
+        self.setmaxnreg(regs, false)
+    }
+
+    /// Encode a canonical 64-bit Hopper WGMMA shared-memory matrix descriptor
+    /// from CTA shared address `smem_addr` and `swizzle` (`Linear`, `Xor32B`,
+    /// `Xor64B`, `Xor128B`).
+    pub fn gmma_smem_desc(
+        &mut self,
+        dst: Reg<'k, Reg64>,
+        smem_addr: Def<'k, Reg32>,
+        swizzle: SwizzleKind,
+    ) -> Result<Def<'k, Reg64>> {
+        self.require_wgmma()?;
+        let upper = match swizzle {
+            SwizzleKind::Linear => (8u64 << 16) | (16u64 << 32),
+            SwizzleKind::Xor128B => (1u64 << 16) | (64u64 << 32) | (1u64 << 62),
+            SwizzleKind::Xor64B => (1u64 << 16) | (32u64 << 32) | (2u64 << 62),
+            SwizzleKind::Xor32B => (1u64 << 16) | (16u64 << 32) | (3u64 << 62),
+            SwizzleKind::Pad16B => return Err(Error::UnsupportedWgmmaSwizzle(swizzle)),
+        };
+        self.word_reg(smem_addr)?;
+        self.rd.writable(dst, &self.body)?;
+        let tmp = self.r()?;
+        let sh = self.shr_u32(tmp, smem_addr, 4)?;
+        let lo = self.and_b32(tmp, sh, 0x3fff)?;
+        let wide = self.cvt_u64_u32(dst, lo)?;
+        self.or_b64_imm(dst, wide, upper)
+    }
+
+    /// Advance a 64-bit Hopper WGMMA descriptor start address by `byte_delta`
+    /// bytes (must be a multiple of 16 bytes).
+    pub fn gmma_desc_add_byte_offset(
+        &mut self,
+        dst: Reg<'k, Reg64>,
+        desc: Def<'k, Reg64>,
+        byte_delta: u32,
+    ) -> Result<Def<'k, Reg64>> {
+        self.require_wgmma()?;
+        if !byte_delta.is_multiple_of(16) {
+            return Err(Error::UnalignedDescriptorOffset(byte_delta));
+        }
+        self.add_u64_imm(dst, desc, u64::from(byte_delta >> 4))
     }
 
     /// Order prior register accesses before subsequent WGMMA accesses.

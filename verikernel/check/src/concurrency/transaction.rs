@@ -105,6 +105,95 @@ impl Barrier {
         Some(Self { expected: *expected_arrivals, generation: 0 })
     }
 
+    /// Construct a published barrier from `MbarrierInit` and either CTA async-proxy
+    /// or cluster release initialization fence (`FenceProxyAsyncSharedCta` or
+    /// `FenceMbarrierInitReleaseCluster`).
+    pub fn published_any_fence(init: &KernelInst, fence: &KernelInst) -> (out: Option<Self>)
+        ensures
+            out is Some ==> {
+                &&& (*init) is MbarrierInit
+                &&& ((*fence) is FenceProxyAsyncSharedCta || (
+                *fence) is FenceMbarrierInitReleaseCluster)
+                &&& forall|a: int| #[trigger]
+                    out->Some_0.begins(
+                        phase::start(a, (*init)->MbarrierInit_expected_arrivals as nat),
+                    )
+            },
+    {
+        let KernelInst::MbarrierInit { expected_arrivals, .. } = init else {
+            return None;
+        };
+        if *expected_arrivals == 0 || *expected_arrivals > 1048575
+            || !matches!(
+            fence,
+            KernelInst::FenceProxyAsyncSharedCta | KernelInst::FenceMbarrierInitReleaseCluster
+        ) {
+            return None;
+        }
+        Some(Self { expected: *expected_arrivals, generation: 0 })
+    }
+
+    /// Current monotonic generation counter tracked independently of the 1-bit parity.
+    pub fn generation(&self) -> (g: u64)
+        ensures
+            forall|b: Phase| #[trigger] self.begins(b) ==> b.generation == g as nat,
+    {
+        self.generation
+    }
+
+    /// Account one phase with exact arrival count `arrivals`, expected transaction bytes
+    /// `expect_bytes`, and credited completion bytes `credit_bytes`, establishing an
+    /// explicit balanced schedule for all interleavings without per-thread allocation.
+    pub fn check_tx_phase(
+        &mut self,
+        ordinal: u64,
+        bit: u32,
+        arrivals: u32,
+        expect_bytes: u32,
+        credit_bytes: u32,
+    ) -> (ok: bool)
+        ensures
+            !ok ==> *final(self) == *old(self),
+            ok ==> forall|b: Phase| #[trigger]
+                old(self).begins(b) ==> {
+                    let r = Remaining {
+                        arrivals: arrivals as nat,
+                        expect: expect_bytes as nat,
+                        credit: credit_bytes as nat,
+                    };
+                    &&& b.generation == ordinal && bit == ordinal % 2
+                    &&& arrivals == b.expected && expect_bytes == credit_bytes
+                    &&& balanced(b, r)
+                    &&& exists|steps: Seq<Change>| #[trigger] schedule(r, steps)
+                    &&& final(self).begins(Phase { generation: b.generation + 1, ..b })
+                },
+    {
+        if ordinal != self.generation || bit != (ordinal % 2) as u32 || ordinal == u64::MAX {
+            return false;
+        }
+        if arrivals != self.expected || expect_bytes != credit_bytes || expect_bytes > 1048575 {
+            return false;
+        }
+        self.generation += 1;
+        proof {
+            let r = Remaining {
+                arrivals: arrivals as nat,
+                expect: expect_bytes as nat,
+                credit: credit_bytes as nat,
+            };
+            assert forall|b: Phase| #[trigger] old(self).begins(b) implies {
+                &&& b.generation == ordinal && bit == ordinal % 2
+                &&& arrivals == b.expected && expect_bytes == credit_bytes
+                &&& balanced(b, r)
+                &&& exists|steps: Seq<Change>| #[trigger] schedule(r, steps)
+                &&& self.begins(Phase { generation: b.generation + 1, ..b })
+            } by {
+                lemma_tx_phase_schedule(arrivals, expect_bytes);
+            }
+        }
+        true
+    }
+
     /// `ordinal` counts this consumer's prior phases on this object. It must
     /// not be inferred from a parity match or from the producer's cursor.
     pub fn check(&mut self, ordinal: u64, bit: u32, steps: &[Change]) -> (ok: bool)
@@ -166,6 +255,65 @@ pub proof fn lemma_order(b: Phase, r: Remaining, steps: Seq<Change>, actual: Seq
 {
     lemma_schedule(b, r, steps);
     lemma_schedule(b, r, actual);
+}
+
+proof fn lemma_plain_arrivals_schedule(n: u32) -> (steps: Seq<Change>)
+    requires
+        n <= 1048575,
+    ensures
+        schedule(Remaining { arrivals: n as nat, expect: 0, credit: 0 }, steps),
+    decreases n,
+{
+    if n == 0 {
+        Seq::empty()
+    } else {
+        let rest = lemma_plain_arrivals_schedule((n - 1) as u32);
+        let steps = seq![Change::Arrive(0)] + rest;
+        let r = Remaining { arrivals: n as nat, expect: 0, credit: 0 };
+        let t = Remaining { arrivals: (n - 1) as nat, expect: 0, credit: 0 };
+        assert(steps[0] == Change::Arrive(0));
+        assert(steps.drop_first() =~= rest);
+        assert(consumes(r, steps[0], t));
+        steps
+    }
+}
+
+proof fn lemma_tx_phase_schedule(arrivals: u32, tx_bytes: u32) -> (steps: Seq<Change>)
+    requires
+        0 < arrivals <= 1048575,
+        tx_bytes <= 1048575,
+    ensures
+        schedule(
+            Remaining {
+                arrivals: arrivals as nat,
+                expect: tx_bytes as nat,
+                credit: tx_bytes as nat,
+            },
+            steps,
+        ),
+{
+    let tail = lemma_plain_arrivals_schedule((arrivals - 1) as u32);
+    let r = Remaining {
+        arrivals: arrivals as nat,
+        expect: tx_bytes as nat,
+        credit: tx_bytes as nat,
+    };
+    if tx_bytes == 0 {
+        lemma_plain_arrivals_schedule(arrivals)
+    } else {
+        let t1 = Remaining { arrivals: (arrivals - 1) as nat, expect: 0, credit: tx_bytes as nat };
+        let t2 = Remaining { arrivals: (arrivals - 1) as nat, expect: 0, credit: 0 };
+        let s1 = seq![Change::Complete(tx_bytes)] + tail;
+        assert(s1[0] == Change::Complete(tx_bytes));
+        assert(s1.drop_first() =~= tail);
+        assert(consumes(t1, s1[0], t2));
+        assert(schedule(t1, s1));
+        let steps = seq![Change::Arrive(tx_bytes)] + s1;
+        assert(steps[0] == Change::Arrive(tx_bytes));
+        assert(steps.drop_first() =~= s1);
+        assert(consumes(r, steps[0], t1));
+        steps
+    }
 }
 
 } // verus!
