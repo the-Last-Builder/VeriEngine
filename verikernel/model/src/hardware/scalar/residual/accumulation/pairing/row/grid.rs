@@ -11,6 +11,8 @@ use grouped::score::{self, Graph};
 use output::graph;
 use verimath_model::opspec::{semantics::*, tensor::*, OpSpec};
 
+pub mod ideal;
+
 verus! {
 
 pub ghost struct Grid {
