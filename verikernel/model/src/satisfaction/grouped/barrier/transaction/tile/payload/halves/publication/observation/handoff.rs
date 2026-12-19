@@ -1,6 +1,8 @@
 //! One dispatched reader of the released record.
 use super::*;
 
+pub mod matrix;
+
 verus! {
 
 /// The reader premise names only physical dispatches and the touched half.
