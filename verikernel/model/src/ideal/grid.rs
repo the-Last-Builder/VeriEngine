@@ -5,6 +5,7 @@ use super::*;
 use crate::global_effects::*;
 use crate::interference::*;
 use crate::visibility::*;
+use verimath_model::analysis::Cut;
 
 mod controls;
 
@@ -29,7 +30,7 @@ pub open spec fn supplied_override(
     init: ThreadState,
     ns: Seq<nat>,
     a: int,
-    x: real,
+    x: Cut,
 ) -> bool {
     exists|t: int|
         0 <= t < contexts.len() && match #[trigger] ideal_after(lines, contexts[t], init, ns[t]) {
@@ -45,12 +46,12 @@ pub open spec fn grid_ideal_completion(
     init: ThreadState,
     ns: Seq<nat>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
 ) -> bool {
     &&& isolated_returns(lines, contexts, init, ns)
     &&& grid_completion(init.mem, after, isolated_traces(lines, contexts, init, ns))
     &&& defined_folds(lines, contexts, init, ns)
-    &&& forall|a: int, x: real| #[trigger]
+    &&& forall|a: int, x: Cut| #[trigger]
         words.contains_pair(a, x) <==> supplied_override(lines, contexts, init, ns, a, x)
 }
 
@@ -64,7 +65,7 @@ pub open spec fn grid_ideal_outputs_match(
     after: Map<int, int>,
 ) -> bool {
     &&& contexts.len() > 0
-    &&& exists|words: Map<int, real>|
+    &&& exists|words: Map<int, Cut>|
         {
             &&& #[trigger] grid_ideal_completion(lines, contexts, init, ns, after, words)
             &&& ideal_image_matches(
@@ -142,7 +143,7 @@ proof fn lemma_supplier(
     init: ThreadState,
     ns: Seq<nat>,
     a: int,
-    x: real,
+    x: Cut,
 ) -> (t: int)
     requires
         isolated_returns(lines, contexts, init, ns),
@@ -182,7 +183,7 @@ pub proof fn lemma_grid_ideal_exists(
         conflict_free(isolated_traces(lines, contexts, init, ns)),
         defined_folds(lines, contexts, init, ns),
     ensures
-        exists|after: Map<int, int>, words: Map<int, real>|
+        exists|after: Map<int, int>, words: Map<int, Cut>|
             grid_ideal_completion(lines, contexts, init, ns, after, words),
 {
     hide(ideal_after);
@@ -192,22 +193,22 @@ pub proof fn lemma_grid_ideal_exists(
     let after = choose|after: Map<int, int>| grid_completion(init.mem, after, traces);
     let words = Map::new(
         after.dom().filter(
-            |a: int| exists|x: real| supplied_override(lines, contexts, init, ns, a, x),
+            |a: int| exists|x: Cut| supplied_override(lines, contexts, init, ns, a, x),
         ),
-        |a: int| choose|x: real| supplied_override(lines, contexts, init, ns, a, x),
+        |a: int| choose|x: Cut| supplied_override(lines, contexts, init, ns, a, x),
     );
-    assert forall|a: int, x: real| #[trigger]
+    assert forall|a: int, x: Cut| #[trigger]
         words.contains_pair(a, x) <==> supplied_override(lines, contexts, init, ns, a, x) by {
         if supplied_override(lines, contexts, init, ns, a, x) {
             let t = lemma_supplier(lines, contexts, init, ns, a, x);
             assert(grid_byte_effect(init.mem, after, traces, a));
             assert(words.dom().contains(a));
-            let y = choose|y: real| supplied_override(lines, contexts, init, ns, a, y);
+            let y = choose|y: Cut| supplied_override(lines, contexts, init, ns, a, y);
             let u = lemma_supplier(lines, contexts, init, ns, a, y);
             lemma_unique_writing_thread(traces, t, u, a);
             assert(x == y);
         } else if words.contains_pair(a, x) {
-            let y = choose|y: real| supplied_override(lines, contexts, init, ns, a, y);
+            let y = choose|y: Cut| supplied_override(lines, contexts, init, ns, a, y);
             assert(x == y);
         }
     }
@@ -220,9 +221,9 @@ pub proof fn lemma_grid_ideal_unique(
     init: ThreadState,
     ns: Seq<nat>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     other: Map<int, int>,
-    more: Map<int, real>,
+    more: Map<int, Cut>,
 )
     requires
         grid_ideal_completion(lines, contexts, init, ns, after, words),
@@ -259,7 +260,7 @@ pub proof fn lemma_grid_ideal_writer(
     init: ThreadState,
     ns: Seq<nat>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     t: int,
     a: int,
     n: nat,
@@ -339,7 +340,7 @@ pub proof fn lemma_grid_ideal_unwritten(
     init: ThreadState,
     ns: Seq<nat>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     a: int,
 )
     requires
@@ -402,7 +403,7 @@ pub proof fn lemma_grid_ideal_comparison(
     init: ThreadState,
     ns: Seq<nat>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
 )
     requires
         contexts.len() > 0,
@@ -419,7 +420,7 @@ pub proof fn lemma_grid_ideal_comparison(
     hide(ideal_image_matches);
     hide(grid_ideal_completion);
     if grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after) {
-        let other = choose|other: Map<int, real>|
+        let other = choose|other: Map<int, Cut>|
             {
                 &&& #[trigger] grid_ideal_completion(lines, contexts, init, ns, after, other)
                 &&& ideal_image_matches(
@@ -531,7 +532,7 @@ proof fn lemma_run_inclusion(
             &&& forall|local: Seq<MemoryEvent>| #[trigger]
                 locals.contains(local) ==> traces.contains(local)
             &&& defined_folds(lines, contexts, init, ns) ==> defined_folds(lines, other, init, ms)
-            &&& forall|a: int, x: real| #[trigger]
+            &&& forall|a: int, x: Cut| #[trigger]
                 supplied_override(lines, other, init, ms, a, x) ==> supplied_override(
                     lines,
                     contexts,
@@ -564,7 +565,7 @@ proof fn lemma_run_inclusion(
         let u = choose|u: int| 0 <= u < locals.len() && #[trigger] locals[u] == local;
         assert(traces.contains(locals[u]));
     }
-    assert forall|a: int, x: real| #[trigger]
+    assert forall|a: int, x: Cut| #[trigger]
         supplied_override(lines, other, init, ms, a, x) implies supplied_override(
         lines,
         contexts,
@@ -599,7 +600,7 @@ pub proof fn lemma_grid_ideal_reordered(
     init: ThreadState,
     ns: Seq<nat>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     other: Seq<ThreadContext>,
     ms: Seq<nat>,
 )
@@ -665,7 +666,7 @@ pub proof fn lemma_singleton_ideal(
             &&& grid_completion(init.mem, after, isolated_traces(lines, seq![ctx], init, seq![n]))
             &&& match ideal_after(lines, ctx, init, n) {
                 Some(v) => grid_ideal_completion(lines, seq![ctx], init, seq![n], after, v.words),
-                None => forall|words: Map<int, real>|
+                None => forall|words: Map<int, Cut>|
                     !#[trigger] grid_ideal_completion(
                         lines,
                         seq![ctx],

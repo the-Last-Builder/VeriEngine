@@ -68,14 +68,45 @@ impl Quantity {
     }
 }
 
-/// A physical shadow may be absent, but a missing value cannot agree
-/// with a non-native reference. Only the ideal, not its scale, is compared.
-pub open spec fn agrees(v: Value, word: Option<real>) -> bool {
+/// Compare exact values in one completion, never scales or rounded words.
+/// A missing ideal cannot satisfy either branch.
+pub open spec fn agrees(v: Value, word: Option<Cut>) -> bool {
     match v {
-        Value::Real(n) => n.valid && word == Some(n.x),
-        Value::Completed(q) => word is Some && q.x == Cut::point(word->Some_0),
+        Value::Real(n) => n.valid && word == Some(Cut::point(n.x)),
+        Value::Completed(q) => q.x.wf() && word == Some(q.x),
         _ => false,
     }
+}
+
+/// An exact finite sum with the same empty identity and term order as `sum`.
+/// This projection has no tolerance scale: the caller still owns error bounds.
+pub open spec fn sum_cuts(n: nat, f: spec_fn(int) -> Cut) -> Cut
+    decreases n,
+{
+    if n == 0 {
+        Cut::point(0real)
+    } else {
+        sum_cuts((n - 1) as nat, f).add(f(n - 1))
+    }
+}
+
+/// Recover the native value when each summand is represented, including
+/// the incoming accumulator. No such representation is required in general.
+pub proof fn lemma_sum_points(seed: real, n: nat, f: spec_fn(int) -> Number, g: spec_fn(int) -> Cut)
+    requires
+        forall|k: int| 0 <= k < n ==> #[trigger] g(k) == Cut::point(#[trigger] f(k).x),
+    ensures
+        sum_cuts(n, g) == Cut::point(sum(n, f).x),
+        Cut::point(seed).add(sum_cuts(n, g)) == Cut::point(seed + sum(n, f).x),
+    decreases n,
+{
+    if n > 0 {
+        let m = (n - 1) as nat;
+        lemma_sum_points(seed, m, f, g);
+        assert(g(n - 1) == Cut::point(f(n - 1).x));
+        crate::analysis::addition::lemma_add_points(sum(m, f).x, f(n - 1).x);
+    }
+    crate::analysis::addition::lemma_add_points(seed, sum(n, f).x);
 }
 
 pub open spec fn binary(op: BinaryOp, l: Value, r: Value) -> Value {

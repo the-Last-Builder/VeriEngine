@@ -1,6 +1,7 @@
 //! Local witnesses on a two-declaration launch. The second array starts at
 //! address 336, after the partial last row of the first array and padding.
 use super::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -62,7 +63,10 @@ spec fn before(last: Option<int>) -> WarpState {
 
 spec fn values() -> MatrixValues {
     MatrixValues {
-        packed: Seq::new(32, |k: int| map![(0u32, 0int) => k as real, (0u32, 1int) => 1real]),
+        packed: Seq::new(
+            32,
+            |k: int| map![(0u32, 0int) => Cut::point(k as real), (0u32, 1int) => Cut::point(1real)],
+        ),
         shared: Map::empty(),
     }
 }
@@ -140,7 +144,7 @@ proof fn round_trip(l: &CoreLaunch, c: Seq<ThreadContext>)
     lemma_dispatch(l, placed(), code(), c, t.warp, t.shared, mid.values, id, r, out);
     assert(step(l, placed(), code(), c, pre, shared, values()) == Some(mid));
     assert(step(l, placed(), code(), c, t.warp, t.shared, mid.values) == Some(out));
-    assert(out.values.packed[31].get((0u32, 1int)) == Some(1real));
+    assert(out.values.packed[31].get((0u32, 1int)) == Some(Cut::point(1real)));
 }
 
 // All 32 rows fit a single enclosing range and the original store succeeds.

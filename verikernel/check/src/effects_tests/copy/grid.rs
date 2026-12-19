@@ -14,6 +14,7 @@ use verikernel_model::launch::CoreLaunch;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::grid::*;
 use verikernel_model::satisfaction::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::eval_expr;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
@@ -160,7 +161,7 @@ proof fn lemma_vector_observation(s: &OpSpec, count: u64, inp: &InputState, exec
         let ideal = eval_expr(s, inp, pos, seq![], &s.math.outputs@[0].body);
         &&& Storage::F32.finite(bits)
         &&& reference_value_defined(Storage::F32, ideal)
-        &&& quantity::agrees(ideal, Some(Storage::F32.decode(bits)))
+        &&& quantity::agrees(ideal, Some(Cut::point(Storage::F32.decode(bits))))
     } by {
         lemma_vector_copy_read(s, count, inp, pos);
     }

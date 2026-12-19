@@ -2,6 +2,7 @@
 use super::*;
 use verikernel_model::satisfaction::grid::joint::*;
 use verikernel_model::warp::rounds::WarpState;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -31,7 +32,7 @@ pub proof fn lemma_merged_image(
     ns: Seq<nat>,
     ends: Seq<WarpState>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     w: Seq<Cell>,
     f: Seq<Float>,
 )

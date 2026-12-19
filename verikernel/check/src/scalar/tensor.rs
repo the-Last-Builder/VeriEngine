@@ -6,6 +6,7 @@ use verikernel_model::hardware::tensor::{feasibility::*, *};
 use verikernel_model::launch::TargetArch;
 use verimath_check::numerics::affine::{self, Affine, Cell};
 use verimath_check::numerics::{core_dy_zero, exact, CoreDy};
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
 use verimath_model::rounding::*;
@@ -26,11 +27,21 @@ pub open spec fn operands(
 ) -> bool {
     &&& words.a.len() == a.len() == 16
     &&& words.b.len() == b.len() == 16
-    &&& models(c, at, words.c as int, Some(affine::eval(c.ideal, at)))
+    &&& models(c, at, words.c as int, Some(Cut::point(affine::eval(c.ideal, at))))
     &&& forall|i: int|
-        0 <= i < 16 ==> bf16_models(a[i], at, #[trigger] words.a[i], affine::eval(a[i].ideal, at))
+        0 <= i < 16 ==> bf16_models(
+            a[i],
+            at,
+            #[trigger] words.a[i],
+            Cut::point(affine::eval(a[i].ideal, at)),
+        )
     &&& forall|i: int|
-        0 <= i < 16 ==> bf16_models(b[i], at, #[trigger] words.b[i], affine::eval(b[i].ideal, at))
+        0 <= i < 16 ==> bf16_models(
+            b[i],
+            at,
+            #[trigger] words.b[i],
+            Cut::point(affine::eval(b[i].ideal, at)),
+        )
 }
 
 pub open spec fn ideal(
@@ -65,7 +76,12 @@ pub open spec fn dot_correct(
             &&& words.has_headroom(arch)
             &&& exists|d: u32| words.permits(arch, d)
             &&& forall|d: u32| #[trigger]
-                words.permits(arch, d) ==> models(r, at, d as int, Some(ideal(a, b, c, 16, at)))
+                words.permits(arch, d) ==> models(
+                    r,
+                    at,
+                    d as int,
+                    Some(Cut::point(ideal(a, b, c, 16, at))),
+                )
         }
 }
 
@@ -169,12 +185,8 @@ fn extend(bound: CoreDy, error: CoreDy, a: Float, b: Float) -> (out: Option<(Cor
         out is Some ==> {
             let r = out->Some_0;
             &&& forall|at: spec_fn(Cell) -> real, i: u16, j: u16| #[trigger]
-                bf16_models(a, at, i, affine::eval(a.ideal, at)) && #[trigger] bf16_models(
-                    b,
-                    at,
-                    j,
-                    affine::eval(b.ideal, at),
-                ) ==> {
+                bf16_models(a, at, i, Cut::point(affine::eval(a.ideal, at)))
+                    && #[trigger] bf16_models(b, at, j, Cut::point(affine::eval(b.ideal, at))) ==> {
                     let u = Storage::Bf16.decode(i as int);
                     let v = Storage::Bf16.decode(j as int);
                     &&& real_dy(bound) + abs(u) * abs(v) <= real_dy(r.0)
@@ -192,11 +204,11 @@ fn extend(bound: CoreDy, error: CoreDy, a: Float, b: Float) -> (out: Option<(Cor
     let next_error = add_up(error, add_up(linear, mul_up(a.error, b.error)?)?)?;
     proof {
         assert forall|at: spec_fn(Cell) -> real, i: u16, j: u16| #[trigger]
-            bf16_models(a, at, i, affine::eval(a.ideal, at)) && #[trigger] bf16_models(
+            bf16_models(a, at, i, Cut::point(affine::eval(a.ideal, at))) && #[trigger] bf16_models(
                 b,
                 at,
                 j,
-                affine::eval(b.ideal, at),
+                Cut::point(affine::eval(b.ideal, at)),
             ) implies {
             let u = Storage::Bf16.decode(i as int);
             let v = Storage::Bf16.decode(j as int);
@@ -261,8 +273,18 @@ pub fn dot(arch: TargetArch, a: &[Float], b: &[Float], c: Float) -> (out: Option
                 &&& words.decoded(k).mag <= real_dy(next_mag)
                 &&& abs(words.decoded(k).x - ideal(a@, b@, c, k, at)) <= real_dy(next_error)
             } by {
-                assert(bf16_models(x, at, words.a[n as int], affine::eval(x.ideal, at)));
-                assert(bf16_models(y, at, words.b[n as int], affine::eval(y.ideal, at)));
+                assert(bf16_models(
+                    x,
+                    at,
+                    words.a[n as int],
+                    Cut::point(affine::eval(x.ideal, at)),
+                ));
+                assert(bf16_models(
+                    y,
+                    at,
+                    words.b[n as int],
+                    Cut::point(affine::eval(y.ideal, at)),
+                ));
             }
         }
         mag = next_mag;
@@ -278,7 +300,12 @@ pub fn dot(arch: TargetArch, a: &[Float], b: &[Float], c: Float) -> (out: Option
             &&& words.has_headroom(arch)
             &&& exists|d: u32| words.permits(arch, d)
             &&& forall|d: u32| #[trigger]
-                words.permits(arch, d) ==> models(r, at, d as int, Some(ideal(a@, b@, c, 16, at)))
+                words.permits(arch, d) ==> models(
+                    r,
+                    at,
+                    d as int,
+                    Some(Cut::point(ideal(a@, b@, c, 16, at))),
+                )
         } by {
             assert(radius::bounded(words.a, ma));
             assert(radius::bounded(words.b, mb));
@@ -288,7 +315,7 @@ pub fn dot(arch: TargetArch, a: &[Float], b: &[Float], c: Float) -> (out: Option
                 r,
                 at,
                 d as int,
-                Some(ideal(a@, b@, c, 16, at)),
+                Some(Cut::point(ideal(a@, b@, c, 16, at))),
             ) by {
                 lemma_dot_error(words, arch, d);
                 assert(rat_real(words.radius(arch)) <= real_dy(radius));

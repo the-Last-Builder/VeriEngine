@@ -7,6 +7,7 @@ use crate::launch::{
 };
 use crate::warp::{descriptor::*, matrix::SharedRange};
 use std::sync::Arc;
+use verimath_model::analysis::Cut;
 use vstd::set_lib::*;
 
 verus! {
@@ -71,17 +72,17 @@ spec fn image(rs: bool, init: bool) -> Image {
         ),
         ..spec_initial_state_for_counts(0, 0, 0, 0, 0, Map::empty())
     };
-    let regs = map![0u32 => 9real];
+    let regs = map![0u32 => Cut::point(9real)];
     let v = IdealValues {
         regs: if init {
-            regs.insert(1, 3real)
+            regs.insert(1, Cut::point(3real))
         } else {
             regs
         },
         ..empty_ideal()
     };
     let packed = if rs {
-        map![(0u32,0int) => 2real, (0u32,1int) => 2real]
+        map![(0u32,0int) => Cut::point(2real), (0u32,1int) => Cut::point(2real)]
     } else {
         Map::empty()
     };
@@ -97,7 +98,7 @@ spec fn image(rs: bool, init: bool) -> Image {
         ),
         packed: Seq::new(4, |_: int| Seq::new(32, |_: int| packed)),
         shared: Map::new(keys, |_: int| 0u16),
-        values: Map::new(keys, |_: int| 1real),
+        values: Map::new(keys, |_: int| Cut::point(1real)),
     }
 }
 
@@ -224,9 +225,9 @@ proof fn cell(
             let op = inst(d, rs, init);
             forall|k: int|
                 0 <= k < 16 ==> #[trigger] product(l, p, x, op, r, c, k) == if rs {
-                    2real
+                    Cut::point(2real)
                 } else {
-                    1real
+                    Cut::point(1real)
                 }
         }),
 {
@@ -246,12 +247,14 @@ proof fn cell(
         0 <= k < 16 implies {
         &&& v.a[k] == 0 && v.b[k] == 0
         &&& product(l, p, x, op, r, c, k) == if rs {
-            2real
+            Cut::point(2real)
         } else {
-            1real
+            Cut::point(1real)
         }
     } by {
         super::lemma_term(l, p, x, op, r, c, k);
+        verimath_model::analysis::ring::lemma_mul_points(1real, 1real);
+        verimath_model::analysis::ring::lemma_mul_points(2real, 1real);
         if rs {
             let (u, i, h) = a_slot(r, k);
             assert(i == 0 || i == 1 || i == 2 || i == 3);
@@ -265,12 +268,14 @@ proof fn cell(
     assert(1 <= d@[i].id <= 12);
 }
 
-proof fn constant(f: spec_fn(int) -> Number, a: real)
+proof fn constant(f: spec_fn(int) -> Cut, a: real, seed: real)
     requires
-        forall|k: int| 0 <= k < 16 ==> #[trigger] f(k) == exact(a),
+        forall|k: int| 0 <= k < 16 ==> #[trigger] f(k) == Cut::point(a),
     ensures
-        sum(16, f).x == 16real * a,
+        Cut::point(seed).add(quantity::sum_cuts(16, f)) == Cut::point(seed + 16real * a),
 {
+    let g = |_: int| exact(a);
+    quantity::lemma_sum_points(seed, 16, g, f);
     reveal_with_fuel(sum, 17);
 }
 
@@ -278,15 +283,17 @@ proof fn expected(l: &CoreLaunch, p: Placement, d: Arc<Vec<RegF32>>, rs: bool, i
     requires
         example(l, p, d),
     ensures
-        ideal(l, p, image(rs, init), inst(d, rs, init), 57, 21) == (if rs {
-            32real
-        } else {
-            16real
-        }) + (if init {
-            3real
-        } else {
-            0real
-        }),
+        ideal(l, p, image(rs, init), inst(d, rs, init), 57, 21) == Cut::point(
+            (if rs {
+                32real
+            } else {
+                16real
+            }) + (if init {
+                3real
+            } else {
+                0real
+            }),
+        ),
 {
     hide(ready);
     hide(dot);
@@ -295,17 +302,24 @@ proof fn expected(l: &CoreLaunch, p: Placement, d: Arc<Vec<RegF32>>, rs: bool, i
     let op = inst(d, rs, init);
     cell(l, p, d, rs, init, 57, 21);
     constant(
-        |k: int| exact(product(l, p, x, op, 57, 21, k)),
+        |k: int| product(l, p, x, op, 57, 21, k),
         if rs {
             2real
         } else {
             1real
         },
+        if init {
+            3real
+        } else {
+            0real
+        },
     );
     assert(d_slot(57, 21) == (102, 11));
     if init {
         assert(Storage::F32.finite(0)) by (compute_only);
-        assert(ideal_reg(snapshot(x).threads[102], x.warps[3].ideals[6], d@[11]) == Some(3real));
+        assert(ideal_reg(snapshot(x).threads[102], x.warps[3].ideals[6], d@[11]) == Some(
+            Cut::point(3real),
+        ));
     } else {
         assert(x.warps[3].threads[6].f[1] is None && x.warps[3].ideals[6].regs.get(1) is None);
     }
@@ -375,7 +389,7 @@ proof fn fidelity(
     assert(d_slot(57, 21) == (102, 11));
     assert(spec_current_f(u, RegF32 { id: 1 }) == Ok(bits as int));
     assert(!ids(op).contains(0));
-    assert(u.f[0] == Some(0x3f800000int) && v.regs.get(0) == Some(9real));
+    assert(u.f[0] == Some(0x3f800000int) && v.regs.get(0) == Some(Cut::point(9real)));
     assert(u.pc == 1 && u.r == x.warps[3].threads[6].r);
     expected(l, p, d, rs, init);
     let z = if rs {
@@ -384,11 +398,13 @@ proof fn fidelity(
         16real
     };
     assert(v.regs.get(1) == Some(
-        z + if init {
-            3real
-        } else {
-            0real
-        },
+        Cut::point(
+            z + if init {
+                3real
+            } else {
+                0real
+            },
+        ),
     ));
     let bad = w.take(127);
     assert(!writes(l, p, snapshot(x), op, bad));

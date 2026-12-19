@@ -5,6 +5,7 @@
 use super::*;
 use crate::satisfaction::grouped::publication::Access;
 use crate::warp::matrix;
+use verimath_model::analysis::Cut;
 use vstd::arithmetic::power2::*;
 
 mod controls;
@@ -69,13 +70,13 @@ pub open spec fn record(q: Request, post: Images, epoch: nat) -> Access {
             |a: int|
                 {
                     let w = physical(post.shared)[a];
-                    (w, Storage::Bf16.decode(w as int))
+                    (w, Cut::point(Storage::Bf16.decode(w as int)))
                 },
         ),
     }
 }
 
-pub open spec fn ideals(old: Map<int, real>, e: Access) -> Map<int, real> {
+pub open spec fn ideals(old: Map<int, Cut>, e: Access) -> Map<int, Cut> {
     Map::new(
         old.dom().union(e.writes.dom()),
         |a: int|
@@ -91,7 +92,7 @@ pub open spec fn frame(
     q: Request,
     now: Images,
     post: Images,
-    old: Map<int, real>,
+    old: Map<int, Cut>,
     e: Access,
 ) -> bool {
     let pre = physical(now.shared);
@@ -114,7 +115,7 @@ pub open spec fn frame(
         }
 }
 
-proof fn lemma_pair_frame(q: Request, now: Images, post: Images, old: Map<int, real>, epoch: nat)
+proof fn lemma_pair_frame(q: Request, now: Images, post: Images, old: Map<int, Cut>, epoch: nat)
     requires
         q.supported() && q.barrier is Some && q.dtype == Storage::Bf16,
         0 <= q.shared && q.shared + q.bytes() <= 4294967296,
@@ -194,7 +195,7 @@ pub open spec fn cell(
     &&& Storage::Bf16.finite(w) && 0 <= w < 65536
     &&& post.shared.get(a) == Some(bytes[0]) && post.shared.get(a + 1) == Some(bytes[1])
     &&& physical(post.shared).get(a) == Some(w as u16)
-    &&& e.writes.get(a) == Some((w as u16, Storage::Bf16.decode(w)))
+    &&& e.writes.get(a) == Some((w as u16, Cut::point(Storage::Bf16.decode(w))))
     &&& if inside(q.shape, p) {
         let b = q.allocation.base + 2 * offset(q.shape, p);
         &&& global(q, i) == Some(b)
@@ -205,7 +206,7 @@ pub open spec fn cell(
     } else {
         &&& global(q, i) is None && q.desc.map.oob_zero
         &&& post.shared.get(a) == Some(0int) && post.shared.get(a + 1) == Some(0int)
-        &&& e.writes.get(a) == Some((0u16, 0real))
+        &&& e.writes.get(a) == Some((0u16, Cut::point(0real)))
     }
 }
 
@@ -266,7 +267,7 @@ pub proof fn lemma_copy(
     inp: &InputState,
     issue: Images,
     now: Images,
-    old: Map<int, real>,
+    old: Map<int, Cut>,
     epoch: nat,
 )
     requires

@@ -1,6 +1,7 @@
 //! A service-count bound is not a time bound. Stuttering is unrestricted
 //! except for eventual aggregate service while at least one warp is ready.
 use super::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -15,7 +16,7 @@ pub proof fn lemma_bound_family(
     base: ThreadContext,
     mem: Map<int, int>,
     choices: spec_fn(nat, nat) -> int,
-) -> (witness: (Seq<nat>, Map<int, int>, Seq<WarpState>, Map<int, real>))
+) -> (witness: (Seq<nat>, Map<int, int>, Seq<WarpState>, Map<int, Cut>))
     requires
         kernel_satisfies_spec(s, p, l),
         has_joint_site(kernel_lines(p)),
@@ -48,7 +49,7 @@ pub proof fn lemma_bound_family(
     assert(grid::grid_execution(s, p, inp, contexts, mem));
     let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
         joint::returned(s, p, inp, contexts, mem, ns, after);
-    let (ends, words) = choose|ends: Seq<WarpState>, words: Map<int, real>| #[trigger]
+    let (ends, words) = choose|ends: Seq<WarpState>, words: Map<int, Cut>| #[trigger]
         joint::completed(s, p, inp, contexts, mem, ns, after, ends, words);
     (ns, after, ends, words)
 }
@@ -277,7 +278,7 @@ pub proof fn lemma_completion(
     ns: Seq<nat>,
     after: Map<int, int>,
     ends: Seq<WarpState>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     schedule: Seq<int>,
 )
     requires
@@ -329,7 +330,7 @@ pub proof fn lemma_progress(
     ns: Seq<nat>,
     after: Map<int, int>,
     ends: Seq<WarpState>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     history: spec_fn(nat) -> Seq<int>,
     now: nat,
 ) -> (k: nat)

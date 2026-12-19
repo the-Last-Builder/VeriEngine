@@ -108,6 +108,8 @@ pub proof fn lemma_scaled_weight(score: real, width: real)
             &&& value_valid(d) && value_valid(scaled) && value_valid(w)
             &&& Quantity::read(w) == Some(Quantity::exact(y))
             &&& y.above(0real)
+            &&& agrees(w, Some(y))
+            &&& !agrees(w, Some(Cut::point(0real)))
             &&& !agrees(w, None)
         }),
 {

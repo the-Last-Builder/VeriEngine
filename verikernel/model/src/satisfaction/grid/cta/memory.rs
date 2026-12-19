@@ -2,6 +2,7 @@
 use super::*;
 use crate::satisfaction::grouped::realization::outcome;
 use crate::warp::rounds;
+use verimath_model::analysis::Cut;
 use vstd::arithmetic::div_mod::*;
 
 verus! {
@@ -158,12 +159,12 @@ pub proof fn lemma_completion_unique(
     ns: Seq<nat>,
     after: Map<int, int>,
     ends: Seq<WarpState>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     other_blocks: Seq<Return>,
     other_ns: Seq<nat>,
     other_after: Map<int, int>,
     other_ends: Seq<WarpState>,
-    other_words: Map<int, real>,
+    other_words: Map<int, Cut>,
 )
     requires
         completed(s, p, l, inp, contexts, mem, e, blocks, ns, after, ends, words),

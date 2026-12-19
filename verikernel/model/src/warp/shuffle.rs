@@ -4,6 +4,7 @@
 //! This transition supplies no scheduling, memory visibility or progress guarantee.
 use super::*;
 use crate::ideal::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::Storage;
 
 verus! {
@@ -282,9 +283,9 @@ proof fn in_place_exchange() {
                 f,
                 Some(
                     if l == 31 {
-                        7real
+                        Cut::point(7real)
                     } else {
-                        5real
+                        Cut::point(5real)
                     },
                 ),
             ),
@@ -298,8 +299,8 @@ proof fn in_place_exchange() {
     assert(post[31].pc == 2 && post[31].f[1] == None);
     reveal(vstd::arithmetic::power::pow);
     assert(Storage::F32.finite(0x3f800000) && Storage::F32.finite(0x40000000)) by (compute_only);
-    assert(ideal_reg(post[0], w[0], f) == Some(7real));
-    assert(ideal_reg(post[31], w[31], f) == Some(5real));
+    assert(ideal_reg(post[0], w[0], f) == Some(Cut::point(7real)));
+    assert(ideal_reg(post[31], w[31], f) == Some(Cut::point(5real)));
     assert(shuffle_step(lines, post) == None);
     assert(ideal_shuffle_step(lines, pre, v.take(31)) == None);
 }
@@ -309,12 +310,12 @@ proof fn raw_transport() {
     let src = RegF32 { id: 0 };
     let dst = RegF32 { id: 1 };
     let pre = lanes().update(1, spec_set_f(lanes()[1], 0, 0x7fc00000));
-    let history = write_ideal_reg(empty_ideal(), dst, Some(9real));
+    let history = write_ideal_reg(empty_ideal(), dst, Some(Cut::point(9real)));
     let v = Seq::new(
         32,
         |l: int|
             if l == 1 {
-                write_ideal_reg(history, src, Some(3real))
+                write_ideal_reg(history, src, Some(Cut::point(3real)))
             } else {
                 history
             },
@@ -326,10 +327,10 @@ proof fn raw_transport() {
     assert(shuffle_peer(0, 1) == 1 && shuffle_peer(1, 1) == 0) by (compute_only);
     reveal(vstd::arithmetic::power::pow);
     assert(!Storage::F32.finite(0x7fc00000) && Storage::F32.finite(0x3f800000)) by (compute_only);
-    assert(post[0].f[1] == Some(0x7fc00000int) && w[0].regs.get(1) == Some(3real));
+    assert(post[0].f[1] == Some(0x7fc00000int) && w[0].regs.get(1) == Some(Cut::point(3real)));
     assert(ideal_reg(post[0], w[0], dst) == None);
     assert(w[1].regs.get(1) == None);
-    assert(ideal_reg(post[1], w[1], dst) == Some(Storage::F32.decode(0x3f800000)));
+    assert(ideal_reg(post[1], w[1], dst) == Some(Cut::point(Storage::F32.decode(0x3f800000))));
 }
 
 proof fn blocked_steps() {

@@ -9,6 +9,7 @@ use verikernel_model::fragments::warpgroup as layout;
 use verikernel_model::ir::*;
 use verikernel_model::launch::TargetArch;
 use verimath_check::numerics::affine::Cell;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::value::*;
 use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;
@@ -40,7 +41,7 @@ pub(super) open spec fn shape(
 
 pub(super) open spec fn zero(c: Float) -> bool {
     &&& real_dy(c.error) == 0real
-    &&& forall|at: spec_fn(Cell) -> real| #[trigger] models(c, at, 0, Some(0real))
+    &&& forall|at: spec_fn(Cell) -> real| #[trigger] models(c, at, 0, Some(Cut::point(0real)))
 }
 
 pub(super) open spec fn shared_line(rows: &[[Float; 8]], line: int, x: Seq<Float>) -> bool {

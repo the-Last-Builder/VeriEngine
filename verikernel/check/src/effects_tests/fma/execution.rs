@@ -10,6 +10,7 @@ use verikernel_model::machine::*;
 use verikernel_model::operational::scalar::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
@@ -340,7 +341,7 @@ proof fn lemma_fma_ideal_store(
             let t = Storage::F32;
             &&& v is Some
             &&& v->Some_0.words.get(ctx.params_u64[1] as int) == Some(
-                t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int),
+                Cut::point(t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int)),
             )
         }),
 {
@@ -366,12 +367,17 @@ proof fn lemma_fma_ideal_store(
     assert(ideal_after(lines, ctx, init, 4) == Some(empty));
     assert(ideal_after(lines, ctx, init, 5) == Some(empty));
     let pre = spec_trace_state_after(lines, ctx, init, 5);
-    assert(ideal_reg(pre, empty, X) == Some(t.decode(x)));
-    assert(ideal_reg(pre, empty, FACTOR) == Some(t.decode(0x3f800000)));
-    assert(ideal_reg(pre, empty, ADDEND) == Some(t.decode(addend as int)));
-    let computed = write_ideal_reg(empty, X, Some(fused));
+    assert(ideal_reg(pre, empty, X) == Some(Cut::point(t.decode(x))));
+    assert(ideal_reg(pre, empty, FACTOR) == Some(Cut::point(t.decode(0x3f800000))));
+    assert(ideal_reg(pre, empty, ADDEND) == Some(Cut::point(t.decode(addend as int))));
+    verimath_model::analysis::ring::lemma_mul_points(t.decode(x), t.decode(0x3f800000));
+    verimath_model::analysis::addition::lemma_add_points(
+        t.decode(x) * t.decode(0x3f800000),
+        t.decode(addend as int),
+    );
+    let computed = write_ideal_reg(empty, X, Some(Cut::point(fused)));
     assert(ideal_after(lines, ctx, init, 6) == Some(computed));
-    let stored = IdealValues { words: empty.words.insert(dst, fused), ..computed };
+    let stored = IdealValues { words: empty.words.insert(dst, Cut::point(fused)), ..computed };
     assert(ideal_after(lines, ctx, init, 7) == Some(stored));
 }
 
@@ -462,7 +468,7 @@ pub(super) proof fn lemma_fma_trace(
     let stored = ideal_after(lines, ctx, init, 7)->Some_0;
     let t = Storage::F32;
     let fused = t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int);
-    assert(ideal_word(end, stored, dst) == Some(fused));
+    assert(ideal_word(end, stored, dst) == Some(Cut::point(fused)));
     // Discharge the raw scalar outcome and ideal word premises here; callers
     // need only their comparison with the independently specified formula.
     super::lemma_fma_observation(s, inp, lines, ctx, init, l.target_arch, tight, addend);

@@ -4,17 +4,18 @@ use crate::profile::hw_profile;
 use verikernel_model::hardware::scalar::packed as hw;
 use verikernel_model::hardware::tensor::*;
 use verikernel_model::hardware::*;
+use verimath_model::analysis::Cut;
 use vstd::arithmetic::power2::*;
 
 verus! {
 
-pub open spec fn bf16_models(v: Float, at: spec_fn(Cell) -> real, bits: u16, ideal: real) -> bool {
+pub open spec fn bf16_models(v: Float, at: spec_fn(Cell) -> real, bits: u16, ideal: Cut) -> bool {
     stored(v, at, Storage::Bf16, bits as int, Some(ideal))
 }
 
 pub open spec fn cast_correct(arch: TargetArch, v: Float, r: Float) -> bool {
     &&& r.ideal == v.ideal
-    &&& forall|at: spec_fn(Cell) -> real, a: int, ideal: real| #[trigger]
+    &&& forall|at: spec_fn(Cell) -> real, a: int, ideal: Cut| #[trigger]
         models(v, at, a, Some(ideal)) ==> {
             let result = cvt_rn_bf16_f32(arch, a);
             &&& hw::castable(a)
@@ -165,7 +166,7 @@ pub fn cast(arch: TargetArch, v: Float) -> (out: Option<Float>)
             reveal(vstd::arithmetic::power::pow);
             assert(511real * two(119) == two(128) - two(119)) by (compute);
         }
-        assert forall|at: spec_fn(Cell) -> real, a: int, ideal: real| #[trigger]
+        assert forall|at: spec_fn(Cell) -> real, a: int, ideal: Cut| #[trigger]
             models(v, at, a, Some(ideal)) implies {
             let result = cvt_rn_bf16_f32(arch, a);
             &&& hw::castable(a)
@@ -187,7 +188,7 @@ pub fn cast(arch: TargetArch, v: Float) -> (out: Option<Float>)
                 assert(hw::rounded(arch, a, b));
                 if let Some(code) = witness {
                     super::lemma_zero(v.error);
-                    assert(Storage::F32.decode(a) == ideal && ideal == real_dy(v.ideal.bias));
+                    assert(Storage::F32.decode(a) == real_dy(v.ideal.bias));
                     hw::lemma_exact(arch, a, b, code as int);
                 } else {
                     lemma_radius(arch, a, b, real_dy(v.bound));
@@ -208,8 +209,8 @@ pub proof fn lemma_packed(
     at: spec_fn(Cell) -> real,
     a: int,
     b: int,
-    x: real,
-    y: real,
+    x: Cut,
+    y: Cut,
 ) -> (witness: int)
     requires
         cast_correct(arch, hi, high),
@@ -243,6 +244,16 @@ proof fn inherited_error_control() {
     reveal(dy_to_rat);
     reveal(dy_int_to_rat);
     reveal(vstd::arithmetic::power::pow);
+    verimath_model::analysis::limits::lemma_point_order(-two(-133), 0real);
+    assert({
+        &&& -two(-133) < 0real && 2real * two(-134) == two(-133)
+        &&& real_dy(CoreDy { m: -1i128, e: -133i64 }) == -two(-133)
+        &&& real_dy(CoreDy { m: 1, e: -133i64 }) == two(-133)
+        &&& real_dy(CoreDy { m: 1, e: -134i64 }) == two(-134)
+        &&& Storage::F32.finite(0x80008000) && Storage::F32.decode(0x80008000) == -two(-134)
+        &&& Storage::Bf16.finite(0x8000) && Storage::Bf16.decode(0x8000) == 0real
+        &&& Storage::Bf16.decode(0x8001) == -two(-133)
+    }) by (compute);
     assert({
         let at = |_: Cell| 0real;
         let one = CoreDy { m: 1, e: 0 };
@@ -255,13 +266,13 @@ proof fn inherited_error_control() {
         };
         let v = Float { ideal, bound: tiny, error: tiny };
         let r = Float { ideal, bound: tiny, error: CoreDy { m: 1, e: -133i64 } };
-        let x = -two(-133);
+        let x = Cut::point(-two(-133));
         &&& models(v, at, 0x80008000, Some(x))
         &&& !bf16_models(v, at, 0x8000, x)
         &&& bf16_models(r, at, 0x8000, x)
-        &&& !bf16_models(r, at, 0x8000, 0real)
+        &&& !bf16_models(r, at, 0x8000, Cut::point(0real))
         &&& !bf16_models(r, at, 0x8001, x)
-    }) by (compute);
+    });
 }
 
 } // verus!

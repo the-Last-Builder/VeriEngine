@@ -7,6 +7,7 @@ use verimath_check::numerics::{
     affine::{self, Affine, Cell},
     policy,
 };
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::value::*;
@@ -40,10 +41,9 @@ pub open spec fn proved(s: &OpSpec, c: Cell, body: ValueId, v: Float) -> bool {
     &&& match resolved_policy(s, c.buffer as int) {
         Some(TolerancePolicy::Bounded { abs_tol, rel_tol, .. }) => {
             &&& 0real <= real_dy(rel_tol)
-            &&& forall|at: spec_fn(Cell) -> real, bits: int, ideal: Option<real>| #[trigger]
-                float::stored(v, at, d, bits, ideal) ==> d.castable(ideal->Some_0) && abs(
-                    d.decode(bits) - ideal->Some_0,
-                ) <= real_dy(abs_tol)
+            &&& forall|at: spec_fn(Cell) -> real, bits: int, ideal: Option<Cut>| #[trigger]
+                float::stored(v, at, d, bits, ideal) ==> d.castable(affine::eval(v.ideal, at))
+                    && abs(d.decode(bits) - affine::eval(v.ideal, at)) <= real_dy(abs_tol)
         },
         _ => false,
     }
@@ -133,7 +133,7 @@ pub proof fn lemma_output(
     body: ValueId,
     v: Float,
     exec: &Execution,
-    ideal: Option<real>,
+    ideal: Option<Cut>,
 )
     requires
         proved(s, c, body, v),
@@ -147,7 +147,9 @@ pub proof fn lemma_output(
         ),
     ensures
         ideal == Some(
-            value_to_number(eval_expr(s, inp, seq![c.index as int], Seq::empty(), &body)).x,
+            Cut::point(
+                value_to_number(eval_expr(s, inp, seq![c.index as int], Seq::empty(), &body)).x,
+            ),
         ),
         output_value_ok(s, inp, exec, c.buffer as int, seq![c.index as int], &body),
 {

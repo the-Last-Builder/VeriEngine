@@ -8,6 +8,7 @@ use crate::ideal::grid::*;
 use crate::ideal::views::*;
 use crate::ideal::*;
 use crate::interference::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
 
@@ -60,7 +61,7 @@ pub open spec fn projected_override(
     contexts: Seq<ThreadContext>,
     schedule: Seq<Service>,
     a: int,
-    x: real,
+    x: Cut,
 ) -> bool {
     let folds = projected_folds(lines, contexts, schedule);
     exists|t: int|
@@ -76,14 +77,14 @@ pub open spec fn projected_ideal_completion(
     init: ThreadState,
     schedule: Seq<Service>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
 ) -> bool {
     &&& spec_coherent_schedule(lines, contexts, init, schedule)
     &&& spec_all_returned(lines, contexts, schedule)
     &&& grid_completion(init.mem, after, projected_traces(lines, contexts, schedule))
     &&& forall|t: int|
         0 <= t < contexts.len() ==> #[trigger] projected_folds(lines, contexts, schedule)[t] is Some
-    &&& forall|a: int, x: real| #[trigger]
+    &&& forall|a: int, x: Cut| #[trigger]
         words.contains_pair(a, x) <==> projected_override(lines, contexts, schedule, a, x)
 }
 
@@ -252,7 +253,7 @@ pub proof fn lemma_projected_ideal_completion(
                 contexts,
                 schedule,
             )[t] is Some) <==> defined_folds(lines, contexts, init, ns),
-        forall|a: int, x: real| #[trigger]
+        forall|a: int, x: Cut| #[trigger]
             projected_override(lines, contexts, schedule, a, x) <==> supplied_override(
                 lines,
                 contexts,
@@ -261,7 +262,7 @@ pub proof fn lemma_projected_ideal_completion(
                 a,
                 x,
             ),
-        forall|after: Map<int, int>, words: Map<int, real>|
+        forall|after: Map<int, int>, words: Map<int, Cut>|
             #![trigger projected_ideal_completion(lines, contexts, init, schedule, after, words)]
             #![trigger grid_ideal_completion(lines, contexts, init, ns, after, words)]
             projected_ideal_completion(lines, contexts, init, schedule, after, words)
@@ -275,7 +276,7 @@ pub proof fn lemma_projected_ideal_completion(
     hide(spec_trace_ends);
     lemma_returned_projections(lines, contexts, init, ns, schedule);
     let folds = projected_folds(lines, contexts, schedule);
-    assert forall|a: int, x: real| #[trigger]
+    assert forall|a: int, x: Cut| #[trigger]
         projected_override(lines, contexts, schedule, a, x) <==> supplied_override(
             lines,
             contexts,
@@ -324,10 +325,10 @@ pub proof fn lemma_projected_ideal_union(
         spec_all_returned(lines, contexts, schedule),
         grid_completion(init.mem, after, projected_traces(lines, contexts, schedule)),
     ensures
-        (exists|words: Map<int, real>|
+        (exists|words: Map<int, Cut>|
             projected_ideal_completion(lines, contexts, init, schedule, after, words))
             <==> defined_folds(lines, contexts, init, ns),
-        forall|left: Map<int, real>, right: Map<int, real>| #[trigger]
+        forall|left: Map<int, Cut>, right: Map<int, Cut>| #[trigger]
             projected_ideal_completion(lines, contexts, init, schedule, after, left)
                 && #[trigger] projected_ideal_completion(
                 lines,
@@ -346,7 +347,7 @@ pub proof fn lemma_projected_ideal_union(
     lemma_projected_ideal_completion(lines, contexts, init, ns, schedule);
     if defined_folds(lines, contexts, init, ns) {
         lemma_grid_ideal_exists(lines, contexts, init, ns);
-        let (other, words) = choose|other: Map<int, int>, words: Map<int, real>|
+        let (other, words) = choose|other: Map<int, int>, words: Map<int, Cut>|
             grid_ideal_completion(lines, contexts, init, ns, other, words);
         lemma_grid_completion_unique(
             init.mem,
@@ -356,7 +357,7 @@ pub proof fn lemma_projected_ideal_union(
         );
         assert(projected_ideal_completion(lines, contexts, init, schedule, after, words));
     }
-    assert forall|left: Map<int, real>, right: Map<int, real>| #[trigger]
+    assert forall|left: Map<int, Cut>, right: Map<int, Cut>| #[trigger]
         projected_ideal_completion(lines, contexts, init, schedule, after, left)
             && #[trigger] projected_ideal_completion(
             lines,
@@ -407,7 +408,7 @@ pub proof fn lemma_projected_observation(
             &&& forall|b: u32, p: Seq<int>| #[trigger]
                 (observed.writes)(b, p) == (expected.writes)(b, p)
         }),
-        forall|words: Map<int, real>| #[trigger]
+        forall|words: Map<int, Cut>| #[trigger]
             projected_ideal_completion(lines, contexts, init, schedule, after, words)
                 ==> grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after)
                 == ideal_image_matches(
@@ -418,7 +419,7 @@ pub proof fn lemma_projected_observation(
                 IdealValues { words, ..empty_ideal() },
             ),
         grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after) <==> exists|
-            words: Map<int, real>,
+            words: Map<int, Cut>,
         |
             {
                 &&& #[trigger] projected_ideal_completion(
@@ -443,7 +444,7 @@ pub proof fn lemma_projected_observation(
     hide(grid_ideal_completion);
     lemma_returned_projections(lines, contexts, init, ns, schedule);
     lemma_projected_ideal_completion(lines, contexts, init, ns, schedule);
-    assert forall|words: Map<int, real>| #[trigger]
+    assert forall|words: Map<int, Cut>| #[trigger]
         projected_ideal_completion(
             lines,
             contexts,

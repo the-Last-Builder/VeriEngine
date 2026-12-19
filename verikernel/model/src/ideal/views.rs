@@ -7,6 +7,7 @@ use crate::hardware::*;
 use crate::launch::TargetArch;
 use crate::operational::scalar::*;
 use crate::visibility::*;
+use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 
 verus! {
@@ -137,7 +138,7 @@ pub open spec fn store_override(
     ctx: ThreadContext,
     states: Seq<ThreadState>,
     e: MemoryEvent,
-    value: Option<real>,
+    value: Option<Cut>,
 ) -> bool {
     &&& e.step_index < states.len()
     &&& e.is_write
@@ -448,8 +449,8 @@ proof fn example_overwrite(ctx: ThreadContext) {
     assert(!init.mem.dom().contains(8) && states[3].mem[8] == 42);
     lemma_visible_ideal_replay(lines, ctx, init, 4, states, 4);
     lemma_visible_ideal_replay(lines, ctx, init, 4, states, 5);
-    let reg = IdealValues { regs: Map::empty().insert(0u32, 0real), ..empty_ideal() };
-    let stored = IdealValues { words: reg.words.insert(4, 0real), ..reg };
+    let reg = IdealValues { regs: Map::empty().insert(0u32, Cut::point(0real)), ..empty_ideal() };
+    let stored = IdealValues { words: reg.words.insert(4, Cut::point(0real)), ..reg };
     assert(local_ideal_after(lines, ctx, states, 0) == Some(empty_ideal()));
     assert(local_ideal_after(lines, ctx, states, 1) == Some(reg));
     assert(local_ideal_after(lines, ctx, states, 2) == Some(stored));
@@ -469,7 +470,7 @@ proof fn example_overwrite(ctx: ThreadContext) {
     reveal_with_fuel(spec_bytes_initialized, 5);
     assert(ideal_word(states[4], empty_ideal(), 4) is None);
     assert(ideal_word(spec_trace_state_after(lines, ctx, init, 4), empty_ideal(), 4) == Some(
-        0real,
+        Cut::point(0real),
     ));
 }
 
