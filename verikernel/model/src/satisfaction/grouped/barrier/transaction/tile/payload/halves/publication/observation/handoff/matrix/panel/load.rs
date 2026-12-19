@@ -4,6 +4,8 @@ use super::*;
 use crate::satisfaction::grouped::barrier::transaction::tile;
 use crate::warp::rounds;
 
+pub mod issue;
+
 verus! {
 
 proof fn target(g: Projection, a: Fetch)

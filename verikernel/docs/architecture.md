@@ -200,6 +200,8 @@ At a fully paid cut, a [unanimous observation](../model/src/satisfaction/grouped
 
 For a non-transposed BF16 x4 load, the [reader proof](../model/src/satisfaction/grouped/barrier/transaction/tile/payload/halves/publication/observation/handoff/matrix/panel/load.rs) takes a reached suffix and four address-setup instructions. It reconstructs the row addresses and shared range, issues the load and relates all 256 observed pairs to the published tile. The caller supplies an eligible warp, an unobstructed footprint and the required views, not the result of dispatch. This does not establish that every schedule reaches such a suffix.
 
+For a [single-warp launch](../model/src/satisfaction/grouped/barrier/transaction/operation/arrival/elected/service/fair/launch/panel.rs), the descriptor load starts at the actual initial state. Given a successful register-only prefix and the first guard, the proof derives the fresh init, proxy fence, CTA acquire, re-election, fair common wait, second CTA release and matrix read. It requires fresh storage outside the recorded history, matching physical operands, a legal fair service stream and a complete, noninterfering projection of prior and concurrent accesses. It does not prove those premises for a particular kernel or establish the following MMA, stores or return.
+
 ## Conditional grid results
 
 For a satisfying launch without a collective site, the [service theorems](../model/src/satisfaction/schedule.rs) first bound raw service counts and exclude foreign conflicting accesses, including attempted accesses. They require neither a supplied replay witness nor a visibility premise for that exclusion.

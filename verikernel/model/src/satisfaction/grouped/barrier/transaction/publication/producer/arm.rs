@@ -5,6 +5,8 @@ use super::*;
 use crate::satisfaction::grouped::realization;
 use crate::warp::rounds::words;
 
+pub mod fresh;
+
 verus! {
 
 pub ghost struct Arm {

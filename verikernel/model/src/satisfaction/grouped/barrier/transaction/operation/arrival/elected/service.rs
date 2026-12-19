@@ -1,5 +1,5 @@
-//! Two contiguous fragments of one elected load, followed immediately by a
-//! synchronized physical try. The split can fall inside a BF16 element.
+//! Publication of one elected load. The immediate try follows two contiguous
+//! fragments (possibly split inside BF16); `fair` allows interleaved retries.
 use super::*;
 use credit::Fragment;
 use grouped::publication::{self as shared_log, Issue};
@@ -15,6 +15,7 @@ use tile::binding::arguments;
 use verimath_model::opspec::{expr::*, semantics::*, Storage};
 
 mod controls;
+pub mod fair;
 
 verus! {
 
@@ -158,6 +159,7 @@ proof fn continuity(
         w.live == start.live && w.cta == start.cta && w.warp == start.warp,
     ensures
         observation::continuity(load(pre, d), q, w),
+        load(pre, d).warp == w.warp && load(pre, d).live.xs.len() == start.cta.warps,
         w.warp == pre.warp && w.live.seen == pre.live.seen,
         halves_log::key(load(pre, d)) == (pre.warp, pre.live.xs[pre.warp].group.round + 1),
         halves_log::epoch(load(pre, d)) == halves_log::epoch(pre),
@@ -296,20 +298,11 @@ proof fn receipt(g: Projection, a: Fetch, q: Request, h: Seq<Step>)
     lemma_paid(g, a, q, h);
 }
 
-proof fn bind(
-    g: Projection,
-    pre: Fetch,
-    d: Arm,
-    q: Request,
-    n: int,
-    lane: int,
-    bytes: ByteHistory,
-    w: Cut,
-)
+proof fn bind(g: Projection, pre: Fetch, d: Arm, q: Request, lane: int, bytes: ByteHistory, w: Cut)
     requires
         q.dtype == Storage::Bf16,
         0 <= lane < 32,
-        protected(g, pre, d, q, n, bytes),
+        bytes.protected(g, load(pre, d), q, w),
         input_valid(&g.op, &g.inp),
         readable_buffer(&g.op, q.desc.map.buf_id as int),
         arguments::bound(
@@ -322,7 +315,7 @@ proof fn bind(
         ),
         load(pre, d).request(g) == Some(q),
         vote::paid(g, w),
-        w.history == split(g, load(pre, d), q, n),
+        w.history.len() > 0 && w.history[0] == load(pre, d).step(),
         observation::continuity(load(pre, d), q, w),
     ensures
         observation::evidence(g, load(pre, d), q, w, lane, bytes),
@@ -331,19 +324,14 @@ proof fn bind(
     hide(Arm::next);
     hide(Fetch::request);
     hide(Fetch::step);
-    hide(step);
-    hide(fragment);
-    hide(Request::bytes);
     hide(input_valid);
     hide(readable_buffer);
     hide(arguments::bound);
     hide(ByteHistory::protected);
     hide(observation::continuity);
     hide(observation::published);
-    let a = load(pre, d);
-    assert(bytes.protected(g, a, q, w));
     reveal(observation::evidence);
-    observation::lemma_bind(g, a, q, w, lane, bytes);
+    observation::lemma_bind(g, load(pre, d), q, w, lane, bytes);
 }
 
 /// Keep the producer and credit replay available without expanding either
@@ -383,6 +371,7 @@ proof fn replay(g: Projection, pre: Fetch, d: Arm, q: Request, n: int) -> (out: 
             let w = out.3;
             &&& a.request(g) == Some(q) && vote::paid(g, w)
             &&& w.history == split(g, a, q, n)
+            &&& w.history.len() > 0 && w.history[0] == a.step()
             &&& observation::continuity(a, q, w)
             &&& w.live.seen == pre.live.seen && w.warp == pre.warp
             &&& halves_log::key(a) == (pre.warp, pre.live.xs[pre.warp].group.round + 1)
@@ -467,6 +456,8 @@ pub proof fn lemma_publish(
     hide(prior);
     hide(load);
     hide(protected);
+    hide(ByteHistory::protected);
+    hide(Fetch::step);
     hide(readable_buffer);
     hide(Fetch::ctx);
     hide(observation::continuity);
@@ -481,7 +472,10 @@ pub proof fn lemma_publish(
     hide(halves_log::key);
     hide(halves_log::epoch);
     let out = replay(g, pre, d, q, n);
-    bind(g, pre, d, q, n, lane, bytes, out.3);
+    assert(bytes.protected(g, load(pre, d), q, out.3)) by {
+        reveal(protected);
+    }
+    bind(g, pre, d, q, lane, bytes, out.3);
     positive(g, out.3, lane);
     out
 }
