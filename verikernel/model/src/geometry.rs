@@ -15,6 +15,7 @@ use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 pub mod index;
+pub mod interleave;
 
 verus! {
 
