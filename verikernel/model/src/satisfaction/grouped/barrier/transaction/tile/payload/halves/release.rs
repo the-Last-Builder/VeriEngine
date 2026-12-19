@@ -16,6 +16,7 @@ use crate::satisfaction::grouped::barrier::transaction::{
     publication,
 };
 use lifetime::Access as Event;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -134,7 +135,7 @@ pub proof fn lemma_release(
     before: Seq<Images>,
     events: Seq<Event>,
     images: Seq<Images>,
-    old: Map<int, real>,
+    old: Map<int, Cut>,
     epoch: nat,
 )
     requires

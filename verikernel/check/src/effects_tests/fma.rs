@@ -12,6 +12,7 @@ use verikernel_model::ir::{FlatPtxLine, KernelProgram};
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr, TargetArch};
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::inside;
@@ -69,7 +70,7 @@ proof fn lemma_fma_image(
         ctx.params_u64.dom().contains(1),
     ensures
         ideal_image_matches(s, inp, ctx, end, v) == (ideal_word(end, v, ctx.params_u64[1] as int)
-            == Some(Storage::F32.decode(old_bits(inp, 0, seq![0int])) + two(-24))),
+            == Some(Cut::point(Storage::F32.decode(old_bits(inp, 0, seq![0int])) + two(-24)))),
 {
     hide(ideal_word);
     hide(input_valid);
@@ -85,7 +86,9 @@ proof fn lemma_fma_image(
     assert(reference_value_defined(Storage::F32, reference));
     assert(element::at(s, ctx, 1, pos) == ctx.params_u64[1] as int);
     assert(ideal_cell(end, v, buffer_dtype_at(s, 1), element::at(s, ctx, 1, pos)) == word);
-    assert(quantity::agrees(reference, word) == (word == Some(value_to_number(reference).x)));
+    assert(quantity::agrees(reference, word) == (word == Some(
+        Cut::point(value_to_number(reference).x),
+    )));
     if ideal_image_matches(s, inp, ctx, end, v) {
         assert(inside(buffer_shape(s, inp, s.math.outputs@[0].target as int), pos));
         assert(quantity::agrees(reference, word));
@@ -173,7 +176,7 @@ proof fn lemma_fma_observation(
             let end = spec_trace_state_after(lines, ctx, init, 7);
             &&& fma_rn_f32(arch, x, 0x3f800000, addend as int).allows((exec.bits)(1, seq![0int]))
             &&& v is Some && ideal_word(end, v->Some_0, ctx.params_u64[1] as int) == Some(
-                t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int),
+                Cut::point(t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int)),
             )
         }),
     ensures
@@ -200,6 +203,12 @@ proof fn lemma_fma_observation(
     lemma_fma_values(s, inp, &exec, arch, tight, addend);
     let v = ideal_after(lines, ctx, init, 7)->Some_0;
     let end = spec_trace_state_after(lines, ctx, init, 7);
+    let t = Storage::F32;
+    let x = t.decode(old_bits(inp, 0, seq![0int]));
+    verimath_model::analysis::limits::lemma_point_order(
+        x * t.decode(0x3f800000) + t.decode(addend as int),
+        x + two(-24),
+    );
     lemma_fma_image(s, tight, inp, ctx, end, v);
 }
 

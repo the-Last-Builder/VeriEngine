@@ -12,6 +12,7 @@ use verikernel_model::operational::*;
 use verikernel_model::satisfaction::{binding::*, *};
 use verimath_check::graph::domain::*;
 use verimath_check::numerics::affine::Cell;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
@@ -153,7 +154,7 @@ pub open spec fn wrong_at_zero(
             &&& y is Real
             &&& reference_value_defined(Storage::F32, y)
             &&& ideal_word(state, ideal->Some_0, f32_address(ctx, c.buffer, coords)) != Some(
-                value_to_number(y).x,
+                Cut::point(value_to_number(y).x),
             )
         }
 }

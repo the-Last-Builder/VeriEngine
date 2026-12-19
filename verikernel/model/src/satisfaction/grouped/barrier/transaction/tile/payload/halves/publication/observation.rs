@@ -5,6 +5,7 @@
 //! reuse and unrecorded generation crossings; endpoint equality is not a run.
 use super::*;
 use init_log::wait::{self, convergence};
+use verimath_model::analysis::Cut as RealCut;
 
 mod controls;
 pub mod handoff;
@@ -19,7 +20,7 @@ pub ghost struct ByteHistory {
     pub before: Seq<Images>,
     pub events: Seq<lifetime::Access>,
     pub images: Seq<Images>,
-    pub old: Map<int, real>,
+    pub old: Map<int, RealCut>,
 }
 
 impl ByteHistory {

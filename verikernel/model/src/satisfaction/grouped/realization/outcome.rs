@@ -7,6 +7,7 @@ use crate::effects::*;
 use crate::global_effects::*;
 use crate::operational::*;
 use crate::warp::rounds::{self, memory, WarpState};
+use verimath_model::analysis::Cut;
 
 pub mod prefix;
 
@@ -277,7 +278,7 @@ pub open spec fn logged_source(
     lane: int,
     i: int,
     e: MemoryEvent,
-    value: Option<real>,
+    value: Option<Cut>,
 ) -> bool {
     let k = e.step_index as int;
     let pre = t.paths[g][k].group;

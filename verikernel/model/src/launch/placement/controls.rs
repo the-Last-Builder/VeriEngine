@@ -1,6 +1,7 @@
 //! Physical limits and two positive regions with sparse, unordered symbol IDs.
 use super::*;
 use crate::ideal::IdealValues;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -168,7 +169,7 @@ spec fn before() -> WarpState {
         f: seq![Some(0int)],
         ..spec_initial_state_for_counts(0, 0, 2, 0, 1, map![4int => 11int])
     };
-    let v = IdealValues { regs: map![0u32 => 2real], words: Map::empty() };
+    let v = IdealValues { regs: map![0u32 => Cut::point(2real)], words: Map::empty() };
     let e = MemoryEvent {
         step_index: 0,
         pc: 0,
@@ -205,7 +206,7 @@ proof fn address_frame(l: &CoreLaunch, origin: u32)
     let t = post.threads[31];
     assert(t.pc == 2 && spec_current_r(t, Reg32 { id: 0 }) == Ok(origin + 16));
     assert(t.r[1] == Some(42int) && t.mem[4] == 11 && t.scalar_ordinal == 3);
-    assert(post.ideals[31].regs.get(0) == Some(2real) && post.traces[31][0].addr == 4);
+    assert(post.ideals[31].regs.get(0) == Some(Cut::point(2real)) && post.traces[31][0].addr == 4);
     assert(smem_base_step(l, p, lines, c, post) is None);
 }
 

@@ -7,6 +7,7 @@ use super::*;
 use crate::hardware::tensor::feasibility::*;
 use crate::hardware::tensor::Bf16Dot;
 use crate::ideal::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
 use verimath_model::rounding::*;
@@ -17,14 +18,14 @@ verus! {
 
 /// Each packed register is addressed by its physical id, then low/high half.
 /// Repeated handles read the same pair; unused registers need no shadow.
-pub open spec fn packed_pair(m: Map<(u32, int), real>, id: u32) -> bool {
+pub open spec fn packed_pair(m: Map<(u32, int), Cut>, id: u32) -> bool {
     m.contains_key((id, 0)) && m.contains_key((id, 1))
 }
 
 pub open spec fn ideal_inputs(
     inst: KernelInst,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
 ) -> bool {
     &&& full(pre) && packed.len() == 32
     &&& match inst {
@@ -45,25 +46,25 @@ pub open spec fn ideal_inputs(
 
 pub open spec fn ideal_product(
     inst: KernelInst,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
     row: int,
     col: int,
     k: int,
-) -> real {
+) -> Cut {
     let (la, ia, ha) = a_slot(row, k);
     let (lb, ib, hb) = b_slot(k, col);
     let a = inst->MmaSyncBf16M16N8K16_a_r4[ia];
     let b = inst->MmaSyncBf16M16N8K16_b_r2[ib];
-    packed[la][(a.id, ha)] * packed[lb][(b.id, hb)]
+    packed[la][(a.id, ha)].mul(packed[lb][(b.id, hb)])
 }
 
 pub open spec fn ideal_dot(
     inst: KernelInst,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
     row: int,
     col: int,
-) -> real
+) -> Cut
     recommends
         ideal_inputs(inst, pre, packed),
         0 <= row < 16,
@@ -71,10 +72,9 @@ pub open spec fn ideal_dot(
 {
     let (l, i) = cd_slot(row, col);
     let c = inst->MmaSyncBf16M16N8K16_c_f4[i];
-    ideal_reg(pre.threads[l], pre.ideals[l], c)->Some_0 + sum(
-        16,
-        |k: int| exact(ideal_product(inst, packed, row, col, k)),
-    ).x
+    ideal_reg(pre.threads[l], pre.ideals[l], c)->Some_0.add(
+        quantity::sum_cuts(16, |k: int| ideal_product(inst, packed, row, col, k)),
+    )
 }
 
 /// All four expressions close over the original warp, including every C
@@ -82,7 +82,7 @@ pub open spec fn ideal_dot(
 pub open spec fn ideal_commit(
     inst: KernelInst,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
 ) -> Seq<IdealValues>
     recommends
         ideal_inputs(inst, pre, packed),
@@ -113,7 +113,7 @@ pub open spec fn ready(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
 ) -> bool {
     &&& participants(contexts) && at_mma(lines, pre.threads)
     &&& {
@@ -139,9 +139,9 @@ pub open spec fn round(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
     post: WarpState,
-    after: Seq<Map<(u32, int), real>>,
+    after: Seq<Map<(u32, int), Cut>>,
 ) -> bool {
     &&& participants(contexts) && at_mma(lines, pre.threads)
     &&& mma_step(lines, contexts[0], pre.threads, MmaStep::Next(post.threads))
@@ -158,7 +158,7 @@ pub proof fn lemma_lift(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
     next: Seq<ThreadState>,
 ) -> (post: WarpState)
     requires
@@ -178,7 +178,7 @@ pub proof fn lemma_progress(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
 ) -> (post: WarpState)
     requires
         ready(lines, contexts, pre, packed),
@@ -211,9 +211,9 @@ pub proof fn lemma_snapshot(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
     post: WarpState,
-    after: Seq<Map<(u32, int), real>>,
+    after: Seq<Map<(u32, int), Cut>>,
 ) -> (w: Seq<Seq<(RegF32, u32)>>)
     requires
         round(lines, contexts, pre, packed, post, after),
@@ -241,7 +241,7 @@ pub proof fn lemma_snapshot(
 pub proof fn lemma_term(
     inst: KernelInst,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
     row: int,
     col: int,
     k: int,
@@ -266,10 +266,9 @@ pub proof fn lemma_term(
             &&& dot.a[k] == bf16_half(r[la][a as int]->Some_0, ha)
             &&& dot.b[k] == bf16_half(r[lb][b as int]->Some_0, hb)
             &&& packed[la].contains_key((a, ha)) && packed[lb].contains_key((b, hb))
-            &&& ideal_product(inst, packed, row, col, k) == packed[la][(a, ha)] * packed[lb][(
-                b,
-                hb,
-            )]
+            &&& ideal_product(inst, packed, row, col, k) == packed[la][(a, ha)].mul(
+                packed[lb][(b, hb)],
+            )
             &&& j != k ==> a_slot(row, j) != a_slot(row, k) && b_slot(j, col) != b_slot(k, col)
         }),
 {
@@ -287,9 +286,9 @@ pub proof fn lemma_cell(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
     post: WarpState,
-    after: Seq<Map<(u32, int), real>>,
+    after: Seq<Map<(u32, int), Cut>>,
     row: int,
     col: int,
 ) -> (bits: u32)
@@ -342,9 +341,9 @@ pub proof fn lemma_frame(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    packed: Seq<Map<(u32, int), real>>,
+    packed: Seq<Map<(u32, int), Cut>>,
     post: WarpState,
-    after: Seq<Map<(u32, int), real>>,
+    after: Seq<Map<(u32, int), Cut>>,
     l: int,
 )
     requires

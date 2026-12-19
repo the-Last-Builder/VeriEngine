@@ -12,6 +12,7 @@ use verimath_check::numerics::{
     affine::{self, Affine, Cell},
     exact,
 };
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
@@ -146,7 +147,9 @@ pub proof fn lemma_failure(
             let inp = vector_zero_input(s);
             let p = seq![c.index as int];
             let r = eval_expr(s, &inp, p, Seq::empty(), &s.math.outputs@[oi].body);
-            ideal_word(state, v, f32_address(ctx, c.buffer, p)) != Some(value_to_number(r).x)
+            ideal_word(state, v, f32_address(ctx, c.buffer, p)) != Some(
+                Cut::point(value_to_number(r).x),
+            )
         }),
 {
     hide(ideal_word);
@@ -165,11 +168,17 @@ pub proof fn lemma_failure(
         assert(readable_buffer(s, b));
     }
     image::lemma_value(s, &inp, l.params@, ctx, init, state, v, w, f, c, x);
+    verimath_model::analysis::limits::lemma_point_order(
+        affine::eval(x.ideal, old_at(s, &inp)),
+        value_to_number(r).x,
+    );
     let d = buffer_dtype_at(s, c.buffer as int);
     let a = element::at(s, ctx, c.buffer, p);
-    assert(ideal_cell(state, v, d, a) != Some(value_to_number(r).x));
+    assert(ideal_cell(state, v, d, a) != Some(Cut::point(value_to_number(r).x)));
     assert(d == Storage::F32);
-    assert(ideal_word(state, v, f32_address(ctx, c.buffer, p)) != Some(value_to_number(r).x));
+    assert(ideal_word(state, v, f32_address(ctx, c.buffer, p)) != Some(
+        Cut::point(value_to_number(r).x),
+    ));
 }
 
 } // verus!

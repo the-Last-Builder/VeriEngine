@@ -6,6 +6,7 @@ use crate::ir::*;
 use crate::operational::*;
 use crate::warp::rounds::*;
 use crate::warp::*;
+use verimath_model::analysis::Cut;
 use vstd::arithmetic::power2::*;
 
 verus! {
@@ -430,7 +431,7 @@ pub open spec fn ready(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    shadows: Seq<Map<(u32, int), real>>,
+    shadows: Seq<Map<(u32, int), Cut>>,
     dst: Reg32,
     hi: RegF32,
     lo: RegF32,
@@ -471,11 +472,11 @@ pub open spec fn write(s: ThreadState, dst: Reg32, word: int) -> ThreadState
 pub open spec fn project(
     s: ThreadState,
     v: IdealValues,
-    before: Map<(u32, int), real>,
+    before: Map<(u32, int), Cut>,
     dst: Reg32,
     hi: RegF32,
     lo: RegF32,
-) -> Map<(u32, int), real>
+) -> Map<(u32, int), Cut>
     recommends
         source(s, hi),
         source(s, lo),
@@ -493,12 +494,12 @@ pub open spec fn step(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    shadows: Seq<Map<(u32, int), real>>,
+    shadows: Seq<Map<(u32, int), Cut>>,
     dst: Reg32,
     hi: RegF32,
     lo: RegF32,
     post: WarpState,
-    after: Seq<Map<(u32, int), real>>,
+    after: Seq<Map<(u32, int), Cut>>,
 ) -> bool {
     &&& ready(lines, contexts, pre, shadows, dst, hi, lo)
     &&& full(post) && after.len() == 32
@@ -521,12 +522,12 @@ pub proof fn lemma_commit(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    shadows: Seq<Map<(u32, int), real>>,
+    shadows: Seq<Map<(u32, int), Cut>>,
     dst: Reg32,
     hi: RegF32,
     lo: RegF32,
     codes: Seq<int>,
-) -> (out: (WarpState, Seq<Map<(u32, int), real>>))
+) -> (out: (WarpState, Seq<Map<(u32, int), Cut>>))
     requires
         ready(lines, contexts, pre, shadows, dst, hi, lo),
         codes.len() == 32,
@@ -557,11 +558,11 @@ pub proof fn lemma_progress(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    shadows: Seq<Map<(u32, int), real>>,
+    shadows: Seq<Map<(u32, int), Cut>>,
     dst: Reg32,
     hi: RegF32,
     lo: RegF32,
-) -> (out: (WarpState, Seq<Map<(u32, int), real>>))
+) -> (out: (WarpState, Seq<Map<(u32, int), Cut>>))
     requires
         ready(lines, contexts, pre, shadows, dst, hi, lo),
     ensures
@@ -590,12 +591,12 @@ pub proof fn lemma_lane(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
-    shadows: Seq<Map<(u32, int), real>>,
+    shadows: Seq<Map<(u32, int), Cut>>,
     dst: Reg32,
     hi: RegF32,
     lo: RegF32,
     post: WarpState,
-    after: Seq<Map<(u32, int), real>>,
+    after: Seq<Map<(u32, int), Cut>>,
     l: int,
 ) -> (word: int)
     requires
@@ -741,11 +742,14 @@ proof fn shadow_controls(base: ThreadContext) {
         ..spec_initial_state_for_counts(0, 0, 1, 0, 2, Map::empty())
     };
     let v = IdealValues {
-        regs: Map::empty().insert(0u32, 2real).insert(1u32, -3real),
+        regs: Map::empty().insert(0u32, Cut::point(2real)).insert(1u32, Cut::point(-3real)),
         words: Map::empty(),
     };
     let pre = WarpState { ideals: Seq::new(32, |_: int| v), ..start(s) };
-    let old = Map::empty().insert((0u32, 0int), 6real).insert((1u32, 1int), 8real);
+    let old = Map::empty().insert((0u32, 0int), Cut::point(6real)).insert(
+        (1u32, 1int),
+        Cut::point(8real),
+    );
     let shadows = Seq::new(32, |_: int| old);
     assert(castable(0)) by {
         reveal(vstd::arithmetic::power::pow);
@@ -756,9 +760,9 @@ proof fn shadow_controls(base: ThreadContext) {
     let (post, after) = lemma_progress(lines, contexts, pre, shadows, dst, hi, lo);
     lemma_lane(lines, contexts, pre, shadows, dst, hi, lo, post, after, 9);
     assert(post.threads[9].scalar_ordinal == 7 && post.threads[9].pc == 1);
-    assert(after[9].get((0u32, 0int)) == Some(2real));
-    assert(after[9].get((0u32, 1int)) == Some(-3real));
-    assert(after[9].get((1u32, 1int)) == Some(8real));
+    assert(after[9].get((0u32, 0int)) == Some(Cut::point(2real)));
+    assert(after[9].get((0u32, 1int)) == Some(Cut::point(-3real)));
+    assert(after[9].get((1u32, 1int)) == Some(Cut::point(8real)));
     assert(after[9].get((1u32, 0int)) is None);
     let missing = ThreadState { f: s.f.update(1, None), ..s };
     let bad = WarpState { threads: pre.threads.update(9, missing), ..pre };

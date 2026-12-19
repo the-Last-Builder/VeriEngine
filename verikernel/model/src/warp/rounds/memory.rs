@@ -5,6 +5,7 @@ use crate::footprint::*;
 use crate::global_effects::*;
 use crate::ideal::views::*;
 use crate::interference::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -151,7 +152,7 @@ pub open spec fn store_source_at(
     pre: WarpState,
     l: int,
     e: MemoryEvent,
-    value: Option<real>,
+    value: Option<Cut>,
 ) -> bool {
     &&& 0 <= l < 32
     &&& e.is_write
@@ -174,7 +175,7 @@ pub open spec fn history_store_source(
     l: int,
     i: int,
     e: MemoryEvent,
-    value: Option<real>,
+    value: Option<Cut>,
 ) -> bool {
     let k = e.step_index as int;
     &&& k + 1 < states.len()
@@ -344,7 +345,7 @@ pub open spec fn store_source(
     init: ThreadState,
     l: int,
     e: MemoryEvent,
-    value: Option<real>,
+    value: Option<Cut>,
 ) -> bool {
     exists|pre: WarpState| #[trigger]
         prefix(lines, contexts, init, e.step_index, pre) && store_source_at(

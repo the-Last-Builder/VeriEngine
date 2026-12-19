@@ -14,6 +14,7 @@ use verikernel_model::operational::*;
 use verikernel_model::visibility::*;
 use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::affine::Cell;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
@@ -85,7 +86,7 @@ proof fn lemma_supplier(
     init: ThreadState,
     ns: Seq<nat>,
     a: int,
-    x: real,
+    x: Cut,
 )
     requires
         isolated_returns(lines, contexts, init, ns),
@@ -130,7 +131,7 @@ pub proof fn lemma_merged_image(
     init: ThreadState,
     ns: Seq<nat>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     w: Seq<Cell>,
     f: Seq<Float>,
 )
@@ -220,7 +221,7 @@ proof fn lemma_originals(
     init: ThreadState,
     ts: Seq<Seq<MemoryEvent>>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     w: Seq<Cell>,
 )
     requires

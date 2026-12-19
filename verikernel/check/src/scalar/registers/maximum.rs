@@ -1,6 +1,7 @@
 //! An affine winner must be proved for the ideals, not inferred from the words.
 use super::*;
 use verimath_check::numerics::exact;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::value::*;
 use verimath_model::CoreDy;
 
@@ -133,7 +134,7 @@ pub(super) proof fn lemma_word(
         ({
             let inst = KernelInst::MaxF32 { dst_f, lhs_f, rhs_f };
             let word = spec_scalar_word(inst, ctx, pre);
-            let exact = Some(affine::eval(r.ideal, at));
+            let exact = Some(Cut::point(affine::eval(r.ideal, at)));
             &&& word is Ok
             &&& models(r, at, word->Ok_0, exact)
             &&& ideal_transfer(inst, pre, v) == Some(write_ideal_reg(v, dst_f, exact))
@@ -155,6 +156,7 @@ pub(super) proof fn lemma_word(
     let y = affine::eval(b.ideal, at);
     assert(abs(x) <= radius(a) && abs(y) <= radius(b));
     assert(affine::eval(r.ideal, at) == max(x, y));
+    verimath_model::analysis::limits::lemma_point_order(x, y);
     lemma_nonexpansive(Storage::F32.decode(i), Storage::F32.decode(j), x, y);
 }
 

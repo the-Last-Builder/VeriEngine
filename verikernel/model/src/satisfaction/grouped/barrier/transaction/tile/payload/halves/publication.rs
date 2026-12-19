@@ -32,6 +32,7 @@ use crate::satisfaction::grouped::{
         Live,
     },
 };
+use verimath_model::analysis::Cut as RealCut;
 
 mod controls;
 pub mod observation;
@@ -88,7 +89,7 @@ pub ghost struct Cut {
     pub before: Seq<Images>,
     pub events: Seq<lifetime::Access>,
     pub images: Seq<Images>,
-    pub old: Map<int, real>,
+    pub old: Map<int, RealCut>,
 }
 
 impl Cut {

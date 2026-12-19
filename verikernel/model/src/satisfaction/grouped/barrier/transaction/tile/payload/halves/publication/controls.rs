@@ -1,5 +1,6 @@
 //! Local data and history controls, not an execution from kernel entry.
 use super::*;
+use verimath_model::analysis::Cut as RealCut;
 
 verus! {
 
@@ -49,16 +50,16 @@ proof fn handoff(m: CoreTensorMapDecl)
     let e = record(q, post, 4);
     assert(cell(q, &inp, now, now, post, e, 0) && cell(q, &inp, now, now, post, e, 1));
     assert(inside(q.shape, position(q, 0)) && !inside(q.shape, position(q, 1)));
-    assert(e.writes.get(128) == Some((0x3fc0u16, 3real / 2real)));
-    assert(e.writes.get(130) == Some((0u16, 0real)));
+    assert(e.writes.get(128) == Some((0x3fc0u16, RealCut::point(3real / 2real))));
+    assert(e.writes.get(130) == Some((0u16, RealCut::point(0real))));
     history(e);
 }
 
 proof fn history(e: Access)
     requires
         e.generation == 4 && e.reads == Set::<int>::empty(),
-        e.writes.get(128) == Some((0x3fc0u16, 3real / 2real)),
-        e.writes.get(130) == Some((0u16, 0real)),
+        e.writes.get(128) == Some((0x3fc0u16, RealCut::point(3real / 2real))),
+        e.writes.get(130) == Some((0u16, RealCut::point(0real))),
 {
     let i = (2int, 17nat);
     let stale = (2int, 3nat);
@@ -71,9 +72,9 @@ proof fn history(e: Access)
     reader::lemma_latest(s, i, 4, 128);
     reader::lemma_latest(s, i, 4, 130);
     assert(shared_log::bits(s, 5).get(128) == Some(0x3fc0u16));
-    assert(shared_log::ideals(s, 5).get(128) == Some(3real / 2real));
+    assert(shared_log::ideals(s, 5).get(128) == Some(RealCut::point(3real / 2real)));
     assert(shared_log::bits(s, 5).get(130) == Some(0u16));
-    assert(shared_log::ideals(s, 5).get(130) == Some(0real));
+    assert(shared_log::ideals(s, 5).get(130) == Some(RealCut::point(0real)));
     // Stale producer, identical bits and ideal, even the same slot parity.
     shared_log::lemma_source(s, 4, 128);
     assert(s[stale].writes.dom().contains(128));

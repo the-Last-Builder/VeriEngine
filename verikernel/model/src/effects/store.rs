@@ -3,6 +3,7 @@
 use super::*;
 use crate::effects::element::*;
 use crate::ideal::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -174,7 +175,7 @@ pub proof fn lemma_store_frame(
     before: IdealValues,
     after: IdealValues,
     word: int,
-    value: Option<real>,
+    value: Option<Cut>,
 )
     requires
         ownership::binding(s, inp, params, ctx, initial),
@@ -296,7 +297,7 @@ proof fn narrowing(ctx: ThreadContext, m: Map<int, int>) {
     assert(load(d, post.mem, a) == word);
     let transfer = ideal_transfer(inst, pre, empty_ideal());
     assert(transfer is Some);
-    assert(ideal_cell(post, transfer->Some_0, d, a) == Some(257real / 256real));
+    assert(ideal_cell(post, transfer->Some_0, d, a) == Some(Cut::point(257real / 256real)));
 }
 
 // An adjacent F32 write cannot complete a truncated BF16 input, even if
@@ -312,13 +313,13 @@ proof fn missing_high_byte(v: IdealValues) {
     assert(result is Ok);
     let post = result->Ok_0;
     assert(post.mem == write(Storage::F32, m, 4, 0x3f800000));
-    let u = IdealValues { words: v.words.insert(2, 1real), ..v };
+    let u = IdealValues { words: v.words.insert(2, Cut::point(1real)), ..v };
     lemma_write(Storage::F32, m, 4, 0x3f800000);
     reveal_with_fuel(spec_bytes_initialized, 3);
     assert(!post.mem.dom().contains(3));
     assert(ideal_cell(post, u, Storage::Bf16, 2) == None);
     assert(ideal_cell(post, empty_ideal(), Storage::F32, 4) == Some(
-        Storage::F32.decode(0x3f800000),
+        Cut::point(Storage::F32.decode(0x3f800000)),
     )) by {
         vstd::arithmetic::power2::lemma2_to64();
     }

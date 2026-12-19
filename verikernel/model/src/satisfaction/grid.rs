@@ -5,6 +5,7 @@ use crate::geometry::*;
 use crate::global_effects::*;
 use crate::ideal::grid::*;
 use crate::interference::*;
+use verimath_model::analysis::Cut;
 
 pub mod cta;
 pub mod joint;
@@ -176,7 +177,7 @@ pub proof fn lemma_block_return(
     Seq<nat>,
     Map<int, int>,
     Seq<crate::warp::rounds::WarpState>,
-    Map<int, real>,
+    Map<int, Cut>,
 ))
     requires
         kernel_satisfies_spec(s, p, l),
@@ -211,7 +212,7 @@ pub proof fn lemma_block_return(
         ns: Seq<nat>,
         after: Map<int, int>,
         ends: Seq<crate::warp::rounds::WarpState>,
-        words: Map<int, real>,
+        words: Map<int, Cut>,
     | #[trigger]
         cta::completed(s, p, l, inp, contexts, mem, e, blocks, ns, after, ends, words)
 }
@@ -231,7 +232,7 @@ pub open spec fn executed(
             e: cta::Environment,
             blocks: Seq<cta::Return>,
             ends: Seq<crate::warp::rounds::WarpState>,
-            words: Map<int, real>,
+            words: Map<int, Cut>,
         |
             cta::configured(l, e) && #[trigger] cta::completed(
                 s,
@@ -291,7 +292,7 @@ pub proof fn lemma_observation(
             e: cta::Environment,
             blocks: Seq<cta::Return>,
             ends: Seq<crate::warp::rounds::WarpState>,
-            words: Map<int, real>,
+            words: Map<int, Cut>,
         |
             cta::configured(l, e) && #[trigger] cta::completed(
                 s,
@@ -312,8 +313,7 @@ pub proof fn lemma_observation(
     } else if !warp_service(p, contexts) {
         isolated_traces(kernel_lines(p), contexts, spec_initial_state_for_program(p, mem), ns)
     } else {
-        let (ends, words) = choose|ends: Seq<crate::warp::rounds::WarpState>, words: Map<int, real>|
-
+        let (ends, words) = choose|ends: Seq<crate::warp::rounds::WarpState>, words: Map<int, Cut>|
             joint::completed(s, p, inp, contexts, mem, ns, after, ends, words);
         joint::traces(ends)
     }

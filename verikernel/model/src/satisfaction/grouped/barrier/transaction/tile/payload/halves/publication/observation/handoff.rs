@@ -1,5 +1,8 @@
 //! One dispatched reader of the released record.
 use super::*;
+use verimath_model::analysis::Cut as RealCut;
+
+pub mod matrix;
 
 verus! {
 
@@ -44,9 +47,11 @@ pub proof fn lemma_read(
             &&& exact.get(b) == ideals(c.old, u.seen[key(a)]).get(b)
             &&& if inside(q.shape, p) {
                 let word = old_bits(&g.inp, q.desc.map.buf_id as int, p);
-                bits.get(b) == Some(word as u16) && exact.get(b) == Some(Storage::Bf16.decode(word))
+                bits.get(b) == Some(word as u16) && exact.get(b) == Some(
+                    RealCut::point(Storage::Bf16.decode(word)),
+                )
             } else {
-                bits.get(b) == Some(0u16) && exact.get(b) == Some(0real)
+                bits.get(b) == Some(0u16) && exact.get(b) == Some(RealCut::point(0real))
             }
         }),
 {

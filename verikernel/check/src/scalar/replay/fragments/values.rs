@@ -13,6 +13,7 @@ use verikernel_model::warp::{
     rounds::{words::Packed, *},
 };
 use verimath_check::numerics::affine::{self, Cell};
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -82,7 +83,7 @@ pub proof fn lemma_source(
             &&& 0 <= l < 32 && 0 <= i < regs.len() && 0 <= h < 2
             &&& readable(r, l, id) && r[l][id as int] == Some(word)
             &&& spec_current_r(w.threads[l], regs[i]) == Ok(word as int)
-            &&& views[l].get(k) == Some(affine::eval(x.ideal, at))
+            &&& views[l].get(k) == Some(Cut::point(affine::eval(x.ideal, at)))
             &&& bf16_models(x, at, bf16_half(word, h), views[l][k])
         }),
 {
@@ -143,7 +144,7 @@ pub proof fn lemma_input(
 {
     let s = w.threads[l];
     let n = spec_current_f(s, r)->Ok_0;
-    assert(float::models(x, at, n, Some(affine::eval(x.ideal, at))));
+    assert(float::models(x, at, n, Some(Cut::point(affine::eval(x.ideal, at)))));
 }
 
 /// No chosen cast result: relate the computed pair to every actual step.

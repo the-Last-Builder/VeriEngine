@@ -3,6 +3,7 @@
 //! The ideal halves and two old C overrides deliberately differ from decoding.
 use super::*;
 use crate::launch::TargetArch;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -56,7 +57,10 @@ spec fn warp() -> WarpState {
         ..spec_initial_state_for_counts(0, 0, 2, 0, 5, Map::empty())
     };
     let v = IdealValues {
-        regs: Map::empty().insert(0u32, 17real).insert(1u32, 31real).insert(4u32, 100real),
+        regs: Map::empty().insert(0u32, Cut::point(17real)).insert(1u32, Cut::point(31real)).insert(
+            4u32,
+            Cut::point(100real),
+        ),
         words: Map::empty(),
     };
     WarpState {
@@ -66,15 +70,79 @@ spec fn warp() -> WarpState {
     }
 }
 
-spec fn halves() -> Seq<Map<(u32, int), real>> {
+spec fn half(l: int, id: u32, h: int) -> real {
+    if h == 0 {
+        1real
+    } else if id == 0 {
+        3real
+    } else {
+        (l + 2) as real
+    }
+}
+
+spec fn halves() -> Seq<Map<(u32, int), Cut>> {
     Seq::new(
         32,
         |l: int|
-            Map::empty().insert((0u32, 0int), 1real).insert((0u32, 1int), 3real).insert(
-                (1u32, 0int),
-                1real,
-            ).insert((1u32, 1int), (l + 2) as real),
+            Map::new(
+                set![(0u32, 0int), (0u32, 1int), (1u32, 0int), (1u32, 1int)],
+                |k: (u32, int)| Cut::point(half(l, k.0, k.1)),
+            ),
     )
+}
+
+spec fn sample_term(col: int, k: int) -> Number {
+    let (la, ia, ha) = a_slot(0, k);
+    let (lb, ib, hb) = b_slot(k, col);
+    exact(
+        half(la, inst()->MmaSyncBf16M16N8K16_a_r4[ia].id, ha) * half(
+            lb,
+            inst()->MmaSyncBf16M16N8K16_b_r2[ib].id,
+            hb,
+        ),
+    )
+}
+
+proof fn sample_dot(col: int)
+    requires
+        0 <= col < 2,
+        ideal_inputs(inst(), warp(), halves()),
+    ensures
+        ideal_dot(inst(), warp(), halves(), 0, col) == Cut::point(
+            (if col == 0 {
+                31real
+            } else {
+                17real
+            }) + sum(16, |k: int| sample_term(col, k)).x,
+        ),
+{
+    let f = |k: int| sample_term(col, k);
+    let g = |k: int| ideal_product(inst(), halves(), 0, col, k);
+    assert forall|k: int| 0 <= k < 16 implies #[trigger] g(k) == Cut::point(f(k).x) by {
+        lemma_term(inst(), warp(), halves(), 0, col, k, k);
+        let (la, ia, ha) = a_slot(0, k);
+        let (lb, ib, hb) = b_slot(k, col);
+        verimath_model::analysis::ring::lemma_mul_points(
+            half(la, inst()->MmaSyncBf16M16N8K16_a_r4[ia].id, ha),
+            half(lb, inst()->MmaSyncBf16M16N8K16_b_r2[ib].id, hb),
+        );
+    }
+    quantity::lemma_sum_points(
+        if col == 0 {
+            31real
+        } else {
+            17real
+        },
+        16,
+        f,
+        g,
+    );
+    assert(cd_slot(0, col) == (0, col));
+    if col == 0 {
+        assert(inst()->MmaSyncBf16M16N8K16_c_f4[0].id == 1);
+    } else {
+        assert(inst()->MmaSyncBf16M16N8K16_c_f4[1].id == 0);
+    }
 }
 
 proof fn sample_banks()
@@ -150,13 +218,16 @@ proof fn permuted_accumulators() {
     // Four (1 + 9) pairs, then four low ones and four lane-dependent
     // high products. D1 uses old F0 = 17, not newly installed D0 = 129.
     reveal(vstd::arithmetic::power::pow);
-    assert(ideal_dot(inst(), warp(), halves(), 0, 0) == 129real) by (compute);
-    assert(ideal_dot(inst(), warp(), halves(), 0, 1) == 171real) by (compute);
-    assert(post.ideals[0].regs.get(0) == Some(129real));
-    assert(post.ideals[0].regs.get(1) == Some(171real));
-    assert(post.ideals[0].regs.get(1) != Some(283real));
+    sample_dot(0);
+    sample_dot(1);
+    assert(31real + sum(16, |k: int| sample_term(0, k)).x == 129real) by (compute);
+    assert(17real + sum(16, |k: int| sample_term(1, k)).x == 171real) by (compute);
+    verimath_model::analysis::limits::lemma_point_order(171real, 283real);
+    assert(post.ideals[0].regs.get(0) == Some(Cut::point(129real)));
+    assert(post.ideals[0].regs.get(1) == Some(Cut::point(171real)));
+    assert(post.ideals[0].regs.get(1) != Some(Cut::point(283real)));
     lemma_frame(lines(), contexts(), pre, p, post, p, 0);
-    assert(post.ideals[0].regs.get(4) == Some(100real));
+    assert(post.ideals[0].regs.get(4) == Some(Cut::point(100real)));
     assert(post.threads[0].scalar_ordinal == 7 && post.threads[0].pc == 2);
 }
 
@@ -171,10 +242,13 @@ proof fn routing() {
     assert(dot.a[2] == 0x3f80 && dot.b[2] == 0x3f80);
     assert(dot.a[3] == 0x4000 && dot.b[3] == 0x4000);
     assert(dot.a[11] == 0x3f80 && dot.b[11] == 0x3f80);
-    assert(ideal_product(inst(), p, 9, 5, 2) == 1real);
-    assert(ideal_product(inst(), p, 9, 5, 3) == 9real);
+    verimath_model::analysis::ring::lemma_mul_points(1real, 1real);
+    verimath_model::analysis::ring::lemma_mul_points(3real, 3real);
+    verimath_model::analysis::ring::lemma_mul_points(7real, 23real);
+    assert(ideal_product(inst(), p, 9, 5, 2) == Cut::point(1real));
+    assert(ideal_product(inst(), p, 9, 5, 3) == Cut::point(9real));
     assert(a_slot(9, 11) == (5, 3, 1) && b_slot(11, 5) == (21, 1, 1));
-    assert(ideal_product(inst(), p, 9, 5, 11) == 7real * 23real);
+    assert(ideal_product(inst(), p, 9, 5, 11) == Cut::point(7real * 23real));
 }
 
 proof fn missing_half(post: WarpState) {

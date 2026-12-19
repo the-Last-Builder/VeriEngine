@@ -10,6 +10,7 @@ use verikernel_model::launch::CoreParamDecl;
 use verikernel_model::operational::*;
 use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::affine::Cell;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{BufferDecl, OpSpec, Storage};
@@ -34,7 +35,7 @@ pub open spec fn value(
                 old,
                 d,
                 bits,
-                Some(old(c)),
+                Some(Cut::point(old(c))),
             )
     }
 }
@@ -99,7 +100,7 @@ pub open spec fn original(
     let a = at(s, ctx, c.buffer, p);
     &&& spec_bytes_initialized(state.mem, a, width(d))
     &&& load(d, state.mem, a) == old_bits(inp, c.buffer as int, p)
-    &&& ideal_cell(state, v, d, a) == Some(old_at(s, inp)(c))
+    &&& ideal_cell(state, v, d, a) == Some(Cut::point(old_at(s, inp)(c)))
 }
 
 pub open spec fn represented(
@@ -161,7 +162,7 @@ pub proof fn lemma_empty(
         assert(load(d, initial, a) == bits);
         assert(empty_ideal().words.get(a) == None);
         assert(d.finite(bits));
-        assert(ideal_scalar(d, bits, None) == Some(d.decode(bits)));
+        assert(ideal_scalar(d, bits, None) == Some(Cut::point(d.decode(bits))));
     }
 }
 
@@ -246,7 +247,7 @@ pub proof fn lemma_store(
     c: Cell,
     x: Float,
     word: int,
-    source: Option<real>,
+    source: Option<Cut>,
 )
     requires
         represented(s, inp, ctx, pre, v, w, f),

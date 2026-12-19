@@ -19,6 +19,7 @@ use verikernel_model::satisfaction::grid::*;
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::{domain::*, formula};
 use verimath_check::numerics::affine::Cell;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{Access, OpSpec, Storage};
@@ -343,7 +344,7 @@ proof fn lemma_outputs(
     let lines = kernel_lines(p);
     let traces = isolated_traces(lines, contexts, init, ns);
     lemma_grid_ideal_exists(lines, contexts, init, ns);
-    let (actual, words) = choose|actual: Map<int, int>, words: Map<int, real>|
+    let (actual, words) = choose|actual: Map<int, int>, words: Map<int, Cut>|
         grid_ideal_completion(lines, contexts, init, ns, actual, words);
     lemma_grid_completion_unique(init.mem, actual, after, traces);
     lemma_merged_image(s, inp, l.params@, lines, contexts, init, ns, after, words, w, f);

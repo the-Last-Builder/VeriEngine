@@ -1,4 +1,5 @@
 use super::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -7,7 +8,11 @@ spec fn read(k: nat, a: int) -> Access {
 }
 
 spec fn write(k: nat, a: int, x: real) -> Access {
-    Access { generation: k, reads: Set::empty(), writes: Map::empty().insert(a, (0x3f80u16, x)) }
+    Access {
+        generation: k,
+        reads: Set::empty(),
+        writes: Map::empty().insert(a, (0x3f80u16, Cut::point(x))),
+    }
 }
 
 /// Identical physical writes can have different exact sources. Reusing the
@@ -61,6 +66,7 @@ proof fn reused() {
     assert(ys[j].writes.dom().contains(16));
     assert(source(ys, 5, 16) == Some(j));
     assert(bits(ys, 5)[16] == bits(ys, 4)[16]);
+    verimath_model::analysis::limits::lemma_point_order(1real, 1real + 1real / 2048real);
     assert(ideals(ys, 5)[16] != ideals(ys, 4)[16]);
     lemma_source(ys, 5, 18);
     assert(!bits(ys, 5).dom().contains(18));

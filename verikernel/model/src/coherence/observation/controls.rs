@@ -1,5 +1,6 @@
 //! Returned schedules, not proposed event sequences or shadow memories.
 use super::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -181,7 +182,7 @@ proof fn example_terminal_fold(ctx: ThreadContext) {
     assert(ideal_after(lines, ctx, init, 2) == Some(empty_ideal())) by {
         reveal(ideal_transfer);
         reveal_with_fuel(ideal_after, 3);
-        assert(Map::<int, real>::empty().remove(4) =~= Map::empty());
+        assert(Map::<int, Cut>::empty().remove(4) =~= Map::empty());
     }
     let done = lemma_complete_coherent_schedule(lines, contexts, init, ns);
     let states = spec_projection(done, 0);
@@ -196,7 +197,7 @@ proof fn example_terminal_fold(ctx: ThreadContext) {
     let after = lemma_projected_completion(lines, contexts, init, ns, done);
     lemma_projected_ideal_union(lines, contexts, init, ns, done, after);
     assert(projected_ideal_completion(lines, contexts, init, done, after, Map::empty()));
-    let invented = Map::empty().insert(4int, 0real);
+    let invented = Map::empty().insert(4int, Cut::point(0real));
     assert(invented.dom().contains(4));
     assert(!projected_ideal_completion(lines, contexts, init, done, after, invented));
 }

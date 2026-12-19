@@ -6,6 +6,7 @@ use crate::satisfaction::{self, grouped::realization};
 use crate::warp::rounds::words;
 use std::sync::Arc;
 use tile::binding::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::{semantics::*, Extent, Storage};
 
 mod elected;
@@ -175,7 +176,7 @@ proof fn placed(l: &CoreLaunch)
     lemma_lookup(l, memory(), 7, 0, 0);
 }
 
-proof fn reached(
+proof fn init_and_participation(
     l: &CoreLaunch,
     c: ThreadContext,
     q: Requests,
@@ -189,12 +190,12 @@ proof fn reached(
         ({
             let w = window(c, q, f, next, last);
             &&& initialized(l, placement(), w)
-            &&& preserves(l, placement(), w, w.initialized, w.intervening, w.fence)
             &&& fixed(w.cta)
         }),
 {
     hide(spec_exec_inst);
     hide(placement::binding);
+    hide(placement::static_shared);
     hide(descriptor);
     hide(packet::service);
     hide(realization::response);
@@ -232,6 +233,38 @@ proof fn reached(
     assert(lifted->Some_0.xs[0].group.warp.threads =~= local(2, 11).group.warp.threads);
     assert(w.before.xs.update(0, local(2, 11)) =~= w.initialized.xs);
     assert(initialized(l, p, w));
+}
+
+proof fn reached(
+    l: &CoreLaunch,
+    c: ThreadContext,
+    q: Requests,
+    f: FlatPtxLine,
+    next: FlatPtxLine,
+    last: FlatPtxLine,
+)
+    requires
+        example(l),
+    ensures
+        ({
+            let w = window(c, q, f, next, last);
+            &&& initialized(l, placement(), w)
+            &&& preserves(l, placement(), w, w.initialized, w.intervening, w.fence)
+            &&& fixed(w.cta)
+        }),
+{
+    hide(spec_exec_inst);
+    hide(placement::binding);
+    hide(descriptor);
+    hide(packet::service);
+    hide(realization::response);
+    hide(grouped::attempt);
+    hide(crate::ideal::ideal_transfer);
+    hide(initialized);
+    let p = placement();
+    init_and_participation(l, c, q, f, next, last);
+    let w = window(c, q, f, next, last);
+    let b = w.cta;
     let x = w.initialized.xs[0];
     let y = w.fence.xs[0];
     assert(rounds::ordinary(
@@ -494,7 +527,7 @@ proof fn stale(l: &CoreLaunch, c: ThreadContext, q: Requests)
     let event = Access {
         generation: 0,
         reads: Set::empty(),
-        writes: map![166int => (0u16, 0real)],
+        writes: map![166int => (0u16, Cut::point(0real))],
     };
     let alias = z.seen.insert((1int, 8nat), event);
     assert(alias[(1int, 8nat)].writes.dom().contains(166));

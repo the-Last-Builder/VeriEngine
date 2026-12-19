@@ -9,6 +9,7 @@ use crate::satisfaction::grouped::{
     realization::{self, dispatch::timeline, Live, Requests},
 };
 use crate::warp::rounds::WarpState;
+use verimath_model::analysis::Cut;
 
 pub mod memory;
 pub mod progress;
@@ -195,7 +196,7 @@ pub open spec fn completed(
     ns: Seq<nat>,
     after: Map<int, int>,
     ends: Seq<WarpState>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
 ) -> bool {
     &&& family(l, p, contexts, mem, e, blocks, ns, ends)
     &&& joint::observed(s, p, inp, contexts, mem, after, ends, words)
@@ -215,7 +216,7 @@ pub open spec fn execution(
         ns: Seq<nat>,
         after: Map<int, int>,
         ends: Seq<WarpState>,
-        words: Map<int, real>,
+        words: Map<int, Cut>,
     | #[trigger]
         completed(s, p, l, inp, contexts, mem, e, blocks, ns, after, ends, words)
 }
