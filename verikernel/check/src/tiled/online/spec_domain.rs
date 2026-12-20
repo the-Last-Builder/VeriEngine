@@ -1,7 +1,11 @@
 //! Domain, range, dimension, and non-emptiness helpers for `online::spec`.
 use crate::tiled::contraction_eval::*;
+use verimath_check::model_proofs::analysis::*;
+use verimath_check::model_proofs::number::*;
+use verimath_check::model_proofs::opspec::value::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::*;
-use verimath_model::analysis::{ring, *};
+use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::weighted::{self as expr_w, *};
 use verimath_model::opspec::expr::*;

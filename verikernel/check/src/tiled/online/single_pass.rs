@@ -22,6 +22,7 @@ use verikernel_model::operational::*;
 use verimath_model::analysis::Cut;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
+use verimath_check::model_proofs::rounding::*;
 use verimath_model::rounding::*;
 use verimath_model::CoreDy;
 use vstd::arithmetic::div_mod::*;
@@ -354,7 +355,7 @@ pub(super) proof fn lemma_exec_single_pass(
     } else {
         (pe + 3, s3)
     };
-    verimath_model::analysis::lemma_point(-16real);
+    verimath_check::model_proofs::analysis::lemma_point(-16real);
     let dots = view_dots(view, q_row, kv_head);
     let scores = view_scores(view, ctx.target_arch, q_row, kv_head);
     let active = view_active(view, mask_kind, i);
@@ -387,7 +388,7 @@ pub(super) proof fn lemma_exec_single_pass(
     ) == Some(Cut::point(0real)) && ideal_reg(s_out, v3, sp.mass_f) == Some(Cut::point(0real)));
     let f0 = view_samples(view, q_row, kv_head, mask_kind, i, comp).fold(0, 0, Cut::point(-16real));
     assert(f0.numerator == Cut::point(0real) && f0.mass == Cut::point(0real)) by {
-        verimath_model::analysis::lemma_point(0real);
+        verimath_check::model_proofs::analysis::lemma_point(0real);
     }
     assert(sp.outer_pc() + 3 <= sp.save_pc() && sp.save_pc() + 2 < sp.max_loop.end_pc()
         && sp.max_loop.end_pc() + 6 < sp.acc_loop.end_pc() && sp.acc_loop.end_pc() + 3

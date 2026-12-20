@@ -3,19 +3,21 @@
 use super::spec_types::*;
 use crate::tiled::contraction_eval::*;
 use verikernel_model::hardware::scalar::inner_product::scale;
-use verimath_model::analysis::exponential::weighted::{range, *};
-use verimath_model::analysis::{addition, exponential, limits, ring, root, *};
+use verimath_check::model_proofs::analysis::*;
+use verimath_check::model_proofs::opspec::*;
+use verimath_check::model_proofs::rounding::*;
+use verimath_model::analysis::exponential::weighted::*;
+use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::weighted::{self as expr_w, *};
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
-use verimath_model::opspec::value::quantity::{self, agreement, Quantity};
+use verimath_model::opspec::value::quantity::Quantity;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::{
     BinaryOp, Expr, OpSpec, Sort, Storage, TolerancePolicy, ToleranceScale, UnaryOp, ValueId,
 };
-use verimath_model::rounding::interval::completed::codes;
 use verimath_model::rounding::*;
 use verimath_model::CoreDy;
 use vstd::arithmetic::power2::*;
@@ -229,7 +231,7 @@ pub proof fn lemma_eval_scaled_exp(dot_val: Value)
     assert(r.above(0real) && r != Cut::point(0real));
 
     let d = eval_unary(UnaryOp::Sqrt, Value::Real(exact(128real)));
-    quantity::lemma_value(Quantity { x: r, mag: r });
+    verimath_check::model_proofs::opspec::quantity::lemma_value(Quantity { x: r, mag: r });
     assert(Quantity::read(d) == Some(Quantity { x: r, mag: r }));
     assert(value_valid(d));
 
@@ -241,16 +243,16 @@ pub proof fn lemma_eval_scaled_exp(dot_val: Value)
     assert(q_sc.valid());
     let sc = eval_binary(BinaryOp::Div, dot_val, d);
     agreement::lemma_binary(BinaryOp::Div, dot_val, d);
-    quantity::lemma_value(q_sc);
+    verimath_check::model_proofs::opspec::quantity::lemma_value(q_sc);
     assert(Quantity::read(sc) == Some(q_sc));
     assert(value_valid(sc));
 
     reveal(Cut::div);
     assert(x.div(r) == scale::ideal(n.x));
     let y = scale::ideal(n.x).exp();
-    exponential::lemma_exp(scale::ideal(n.x));
+    verimath_check::model_proofs::analysis::exponential::lemma_exp(scale::ideal(n.x));
     let ex = eval_unary(UnaryOp::Exp, sc);
-    quantity::lemma_value(Quantity::exact(y));
+    verimath_check::model_proofs::opspec::quantity::lemma_value(Quantity::exact(y));
     assert(Quantity::read(ex) == Some(Quantity::exact(y)));
     assert(value_valid(ex));
     ring::quotient::lemma_abs(y);

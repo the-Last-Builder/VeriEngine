@@ -6,7 +6,8 @@ use super::spec_flat::*;
 use super::spec_types::*;
 use crate::tiled::contraction_eval::*;
 use verimath_model::analysis::exponential::weighted::*;
-use verimath_model::analysis::*;
+use verimath_check::model_proofs::analysis::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::weighted::{self as expr_w, *};
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
@@ -505,7 +506,7 @@ pub(super) proof fn lemma_eval_flat1d(
             _ => {},
         }
     }
-    expr_w::lemma_quotient(
+    verimath_check::model_proofs::opspec::weighted::lemma_quotient(
         env,
         sums,
         xs,

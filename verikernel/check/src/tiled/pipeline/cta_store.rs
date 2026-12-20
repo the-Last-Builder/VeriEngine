@@ -20,7 +20,10 @@ use verikernel_model::launch::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::*;
-use verimath_model::analysis::{ring, Cut};
+use verimath_check::model_proofs::analysis::*;
+use verimath_check::model_proofs::opspec::value::*;
+use verimath_check::model_proofs::rounding::*;
+use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
@@ -980,7 +983,7 @@ proof fn lemma_store_value_ok(
             assert(abs(Storage::F32.decode(sb as int)) == real_dy(scale_abs)) by {
                 lemma_dy_scale(factor);
                 lemma_dy_scale(scale_abs);
-                lemma_scale(factor.e as int);
+                verimath_check::model_proofs::rounding::lemma_scale(factor.e as int);
                 let rf = real_dy(factor);
                 let rs = real_dy(scale_abs);
                 let pw = two(factor.e as int);

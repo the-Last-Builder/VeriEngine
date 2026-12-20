@@ -17,6 +17,7 @@ use verikernel_model::satisfaction::general::*;
 use verimath_model::analysis::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
+use verimath_check::model_proofs::rounding::*;
 use verimath_model::rounding::*;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;

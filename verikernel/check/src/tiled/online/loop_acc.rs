@@ -20,7 +20,9 @@ use verikernel_model::machine::*;
 use verikernel_model::operational::*;
 use verikernel_model::scalar::*;
 use verimath_model::analysis::exponential::weighted::*;
-use verimath_model::analysis::{addition, ring, Cut, *};
+use verimath_check::model_proofs::analysis::weighted::*;
+use verimath_check::model_proofs::analysis::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::Storage;
 use vstd::prelude::*;
 
@@ -240,7 +242,7 @@ proof fn lemma_exec_acc_iter(
         if act {
             assert(scale::scaled(dots[j_val], scores[j_val]));
             addition::lemma_sub(scale::ideal(dots[j_val]), m_ideal);
-            verimath_model::analysis::exponential::lemma_exp(
+            verimath_check::model_proofs::analysis::exponential::lemma_exp(
                 scale::ideal(dots[j_val]).sub(m_ideal),
             );
             ring::lemma_mul(wi, v_cut);

@@ -1,15 +1,17 @@
 //! Row-sample well-formedness and output storage tolerance bridge lemmas.
 use super::spec_types::*;
 use crate::tiled::contraction_eval::*;
+use verimath_check::model_proofs::analysis::*;
+use verimath_check::model_proofs::opspec::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_model::analysis::exponential::weighted::*;
-use verimath_model::analysis::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::weighted::{self as expr_w, *};
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
-use verimath_model::opspec::value::quantity::{self, agreement, Quantity};
+use verimath_model::opspec::value::quantity::Quantity;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::{OpSpec, Storage, TolerancePolicy, ToleranceScale};
-use verimath_model::rounding::interval::completed::codes;
 use verimath_model::rounding::*;
 use verimath_model::CoreDy;
 use vstd::arithmetic::power2::*;
@@ -105,7 +107,7 @@ pub proof fn lemma_row_samples_wf(
         ring::quotient::lemma_abs_point(Storage::Bf16.decode(bits));
         limits::lemma_point_order(abs(Storage::Bf16.decode(bits)), 1real);
     }
-    range::lemma_fold_bound(xs, 0, seq_len, Cut::point(0real), Cut::point(1real));
+    weighted_range::lemma_fold_bound(xs, 0, seq_len, Cut::point(0real), Cut::point(1real));
 }
 
 /// Prove `reference_value_defined(dtype, ref_v)` directly from `denotes(ref_v, y)`.
@@ -146,7 +148,7 @@ pub proof fn lemma_out_storable_and_within(
     ensures
         reference_value_defined(dtype, ref_v),
         reference_finite_storable(dtype, ref_v),
-        quantity::agrees(ref_v, Some(y)),
+        verimath_model::opspec::value::quantity::agrees(ref_v, Some(y)),
         value_within(&TolerancePolicy::Bounded { abs_tol, rel_tol, scale }, obs_val, ref_v),
 {
     lemma2_to64();
@@ -196,7 +198,7 @@ pub proof fn lemma_out_storable_and_within(
             assert(y.below(-1real));
         }
     }
-    assert(codes::castable(dtype, y));
+    assert(verimath_model::rounding::codes::castable(dtype, y));
     match ref_v {
         Value::Real(n) => {
             ring::quotient::lemma_abs_point(n.x);

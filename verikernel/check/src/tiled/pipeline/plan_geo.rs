@@ -12,6 +12,9 @@ use verikernel_model::ir::*;
 use verikernel_model::launch::placement;
 use verikernel_model::launch::*;
 use verikernel_model::operational::*;
+use verimath_check::model_proofs::number::*;
+use verimath_check::model_proofs::opspec::value::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::*;
 use verimath_model::number::*;
 use verimath_model::opspec::semantics::*;
@@ -554,7 +557,7 @@ fn check_epilogue_and_error(
             let sa = CoreDy { m: am, e: factor.e };
             proof {
                 lemma_dy_scale(sa);
-                lemma_scale(sa.e as int);
+                verimath_check::model_proofs::rounding::lemma_scale(sa.e as int);
                 assert(real_dy(sa) >= 0real) by (nonlinear_arith)
                     requires
                         real_dy(sa) == (sa.m as real) * two(sa.e as int),

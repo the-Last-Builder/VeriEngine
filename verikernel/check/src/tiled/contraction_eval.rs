@@ -1,7 +1,8 @@
 //! Rank-polymorphic Horner indexing, tensor contraction exact real/cut sums,
 //! and `OpSpec` expression evaluation lemmas supporting arbitrary `rank >= 2`,
 //! arbitrary buffer IDs, `Expr::Fold` / `Expr::Reduce(Sum)`, and composable epilogues.
-use verimath_model::analysis::{addition, ring, Cut};
+use verimath_check::model_proofs::analysis::*;
+use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;

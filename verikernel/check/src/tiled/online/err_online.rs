@@ -4,8 +4,11 @@ use super::err::*;
 use verikernel_model::hardware::scalar::inner_product::scale;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::launch::TargetArch;
-use verimath_model::analysis::exponential::weighted::{range, *};
-use verimath_model::analysis::{addition, exponential, limits, ring, *};
+use verimath_check::model_proofs::analysis::weighted::*;
+use verimath_check::model_proofs::analysis::*;
+use verimath_check::model_proofs::rounding::*;
+use verimath_model::analysis::exponential::weighted::*;
+use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
@@ -601,7 +604,7 @@ pub proof fn lemma_online_rescale_step(
         ring::quotient::lemma_abs_point(f32t.decode(v_words[j]));
         limits::lemma_point_order(abs(f32t.decode(v_words[j])), 1real);
     }
-    range::lemma_fold_bound(xs, 0, seq_len, Cut::point(0real), Cut::point(1real));
+    weighted_range::lemma_fold_bound(xs, 0, seq_len, Cut::point(0real), Cut::point(1real));
     lemma_fold(xs, 0, k, m_old);
     lemma_shift(xs, 0, k, m_old, m_cur);
     let exact0 = xs.fold(0, seq_len, Cut::point(0real));
@@ -614,10 +617,10 @@ pub proof fn lemma_online_rescale_step(
     addition::lemma_neg(m_cur);
     assert(m_old.sub(m_cur) == Cut::point(diff_m));
     let e_scale = Cut::point(diff_m).exp();
-    exponential::lemma_exp(Cut::point(diff_m));
-    exponential::lemma_exp_zero();
+    verimath_check::model_proofs::analysis::exponential::lemma_exp(Cut::point(diff_m));
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_zero();
     limits::lemma_point_order(diff_m, 0real);
-    exponential::lemma_exp_order(Cut::point(diff_m), Cut::point(0real));
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_order(Cut::point(diff_m), Cut::point(0real));
     let eps = 6real / 1024real + (t as real) / 4096real + (k as real) / 2097152real;
     let del = ((t + k) as real) / 1048576real;
     let a_err = av / 16384real + two(-123);

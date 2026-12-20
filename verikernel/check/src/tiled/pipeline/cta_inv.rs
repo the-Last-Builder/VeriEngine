@@ -20,6 +20,8 @@ use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::grouped::barrier::transaction::phase;
 use verikernel_model::satisfaction::*;
+use verimath_check::model_proofs::opspec::value::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 use verimath_model::opspec::semantics::*;
@@ -546,7 +548,7 @@ pub proof fn lemma_pipe_init_inv(
         store_ev_idx: Seq::new(n, |_: int| Map::empty()),
     };
     assert(Storage::F32.finite(0) && Storage::F32.decode(0) == 0real) by {
-        verimath_model::rounding::lemma_zero(false);
+        lemma_zero(false);
     }
     assert(pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, st, g)) by {
         reveal(pipe_ghost_ok);
@@ -668,7 +670,7 @@ pub proof fn lemma_pipe_thread_env_valid(
             assert(abs(Storage::F32.decode(sb as int)) == real_dy(scale_abs)) by {
                 lemma_dy_scale(factor);
                 lemma_dy_scale(scale_abs);
-                verimath_model::rounding::lemma_scale(factor.e as int);
+                verimath_check::model_proofs::rounding::lemma_scale(factor.e as int);
                 let tw = two(factor.e as int);
                 if factor.m < 0 {
                     assert((factor.m as real) * tw <= 0real) by (nonlinear_arith)
@@ -739,7 +741,7 @@ pub proof fn lemma_pipe_thread_env_valid(
                 let y = ec.scaled_words[i];
                 assert(set![y].contains(y) && set![y0].contains(y));
                 assert(y == y0);
-                verimath_model::rounding::lemma_layout(y0);
+                lemma_layout(y0);
             }
         },
     }

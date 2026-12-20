@@ -6,7 +6,9 @@ use super::spec_md::*;
 use super::spec_types::*;
 use crate::tiled::contraction_eval::*;
 use verimath_model::analysis::exponential::weighted::*;
-use verimath_model::analysis::*;
+use verimath_check::model_proofs::analysis::weighted::*;
+use verimath_check::model_proofs::analysis::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::weighted::{self as expr_w, *};
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
@@ -664,7 +666,7 @@ pub(super) proof fn lemma_eval_multidim(
     lemma_point(0real);
     assert(env.seeded(ast.mass_fold, ast.mass_step, 0, seq_len));
     assert(env.seeded(ast.num_fold, ast.num_step, 0, seq_len));
-    expr_w::lemma_quotient(
+    verimath_check::model_proofs::opspec::weighted::lemma_quotient(
         env,
         sums,
         xs,

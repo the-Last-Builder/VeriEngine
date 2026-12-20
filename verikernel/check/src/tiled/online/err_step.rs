@@ -11,8 +11,11 @@ use verikernel_model::hardware::scalar::rounding;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::hardware::*;
 use verikernel_model::launch::TargetArch;
-use verimath_model::analysis::exponential::weighted::{range, residual, *};
-use verimath_model::analysis::{addition, limits, ring, *};
+use verimath_check::model_proofs::analysis::weighted::*;
+use verimath_check::model_proofs::analysis::*;
+use verimath_check::model_proofs::rounding::*;
+use verimath_model::analysis::exponential::weighted::*;
+use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
@@ -189,7 +192,7 @@ proof fn lemma_key_algebra(
 
     ring::quotient::lemma_abs_point(v);
     limits::lemma_point_order(abs(v), 1real);
-    range::lemma_difference_bound(cv, y, Cut::point(1real));
+    weighted_range::lemma_difference_bound(cv, y, Cut::point(1real));
     ring::lemma_mul_points(2real, 1real);
     lemma_point(w_err);
     lemma_point(2real * w_err);
@@ -320,7 +323,7 @@ pub proof fn lemma_online_key_step(
         ring::quotient::lemma_abs_point(f32t.decode(v_words[j]));
         limits::lemma_point_order(abs(f32t.decode(v_words[j])), 1real);
     }
-    range::lemma_fold_bound(xs, 0, seq_len, Cut::point(0real), Cut::point(1real));
+    weighted_range::lemma_fold_bound(xs, 0, seq_len, Cut::point(0real), Cut::point(1real));
     lemma_fold(xs, 0, k, m_cut);
     lemma_term(xs, k, m_cut);
     let exact0 = xs.fold(0, seq_len, Cut::point(0real));
@@ -749,7 +752,7 @@ pub proof fn lemma_online_epilogue(
         ring::quotient::lemma_abs_point(f32t.decode(v_words[j]));
         limits::lemma_point_order(abs(f32t.decode(v_words[j])), 1real);
     }
-    range::lemma_fold_bound(xs, 0, seq_len, Cut::point(0real), Cut::point(1real));
+    weighted_range::lemma_fold_bound(xs, 0, seq_len, Cut::point(0real), Cut::point(1real));
     let exact0 = xs.fold(0, seq_len, Cut::point(0real));
     let exactm = xs.fold(0, seq_len, m_cut);
     let y = exact0.numerator.div(exact0.mass);
@@ -870,7 +873,7 @@ pub proof fn lemma_online_epilogue(
             addition::lemma_add_points(err_at_online(t, seq_len, mv), rad);
             limits::lemma_point_order(err_at_online(t, seq_len, mv) + rad, f32_tol * mv);
             ring::lemma_mul_points(f32_tol, mv);
-            residual::lemma_normalized_bound(xs, 0, seq_len, nv, mv, qv, Cut::point(f32_tol));
+            weighted_residual::lemma_normalized_bound(xs, 0, seq_len, nv, mv, qv, Cut::point(f32_tol));
             if out_dtype is F32 {
                 lemma_point(real_dy(abs_tol));
                 limits::lemma_point_order(f32_tol, real_dy(abs_tol));

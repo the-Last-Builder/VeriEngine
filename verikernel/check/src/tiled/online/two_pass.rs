@@ -22,6 +22,7 @@ use verikernel_model::operational::*;
 use verimath_model::analysis::Cut;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
+use verimath_check::model_proofs::rounding::*;
 use verimath_model::rounding::*;
 use verimath_model::CoreDy;
 use vstd::prelude::*;
@@ -426,7 +427,7 @@ pub(super) proof fn lemma_exec_two_pass(
     } else {
         (pe + 1, s_m0)
     };
-    verimath_model::analysis::lemma_point(-16real);
+    verimath_check::model_proofs::analysis::lemma_point(-16real);
     let (d_max, s_mid, v_mid, ev_mid, m_word, m_ideal) = lemma_exec_max_loop(
         lines,
         ctx,

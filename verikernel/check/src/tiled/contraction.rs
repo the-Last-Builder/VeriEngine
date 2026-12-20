@@ -3,6 +3,9 @@
 //! `Expr::Fold` or `Expr::Reduce(Sum)`, optional constant-scale epilogue).
 use super::contraction_eval::*;
 use verimath_check::numerics::policy::valid_policies;
+use verimath_check::model_proofs::number::*;
+use verimath_check::model_proofs::opspec::value::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::*;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::*;
