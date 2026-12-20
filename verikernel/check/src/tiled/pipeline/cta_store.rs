@@ -9,6 +9,7 @@ use super::sym_step::*;
 use super::sym_val::*;
 use crate::tiled::contraction_eval::*;
 use crate::tiled::cta_family::*;
+use crate::tiled::ctx::*;
 use crate::tiled::dot_error::*;
 use verikernel_model::effects::element;
 use verikernel_model::global_effects::*;
@@ -274,31 +275,19 @@ proof fn lemma_store_elem_eval_eq(
 }
 
 /// Extract scalar geometry, binding, and `GlobalOutAddr` facts for epilogue store site `si`.
-proof fn lemma_store_addr_facts(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    t: int,
-    si: int,
-)
+proof fn lemma_store_addr_facts(pctx: PipelineStepCtx, t: int, si: int)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        0 <= t < plan.rl.num_threads as int,
-        0 <= si < plan.kind.num_acc() as int,
+        pctx.valid_env(),
+        0 <= t < pctx.plan.rl.num_threads as int,
+        0 <= si < pctx.plan.kind.num_acc() as int,
     ensures
         ({
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
+            let s = &pctx.vc.s;
+            let l = &pctx.vc.l;
+            let inp = &pctx.vc.inp;
+            let base = pctx.vc.base;
+            let plan = &pctx.plan;
+            let members = pctx.members();
             let ctx = members[t];
             let ctx0 = members[0];
             let out_buf = plan.cs.out_buf;
@@ -365,12 +354,18 @@ proof fn lemma_store_addr_facts(
             }
         }),
 {
-    hide(eval_expr);
-    hide(contraction_exact_real);
-    hide(resolved_policy);
-    hide(value_within);
-    hide(reference_finite_storable);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
+    lemma_pipeline_ctx_elim(pctx);
+    let s = &pctx.vc.s;
+    let p = &pctx.vc.p;
+    let l = &pctx.vc.l;
+    let inp = &pctx.vc.inp;
+    let base = pctx.vc.base;
+    let mem = pctx.vc.mem;
+    let choices = pctx.vc.choices;
+    let svc = pctx.vc.svc;
+    let plan = &pctx.plan;
+    let c = pctx.c;
+    let members = pctx.members();
     let ctx = members[t];
     let ctx0 = members[0];
     let out_buf = plan.cs.out_buf;
@@ -458,11 +453,7 @@ proof fn lemma_store_elem_flat_pos(
     inp: &InputState,
     ctx0: ThreadContext,
     ctx: ThreadContext,
-    rl: RingLayout,
-    kind: PipelineKind,
-    m_dim: DimSource,
-    n_dim: DimSource,
-    out_dtype: Storage,
+    plan: &PipelinePlan,
     sh: Seq<int>,
     t: int,
     ai: nat,
@@ -470,65 +461,78 @@ proof fn lemma_store_elem_flat_pos(
     extra_bytes: u64,
 ) -> (flat_pos: int)
     requires
-        0 <= t < rl.num_threads as int,
-        ai < kind.num_acc(),
-        out_dtype is Bf16 || out_dtype is F32,
-        match kind {
-            PipelineKind::WgmmaSs { n_dim: nd, .. } => rl.num_threads == 128 && rl.tile_m == 64
-                && rl.tile_n == nd && (nd == 8 || nd == 16 || nd == 32 || nd == 64),
-            PipelineKind::MmaSync { m_panels, n_panels, .. } => rl.num_threads == 32 && (m_panels
-                == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
-                && rl.tile_m == 16 * m_panels && rl.tile_n == 8 * n_panels,
-        },
-        ctx.coords.tid_x as int == t && ctx.coords.lane_id as int == t % 32,
-        rl.m_axis.eval(ctx) == rl.m_axis.eval(ctx0),
-        rl.n_axis.eval(ctx) == rl.n_axis.eval(ctx0),
         ({
-            let m = m_dim.eval(inp);
-            let n = n_dim.eval(inp);
-            &&& match rl.batch_dim {
-                None => sh =~= seq![m, n] && elem.batch_axis is None,
-                Some((ba, bd)) => sh =~= seq![bd.eval(inp), m, n] && 0 <= ba.eval(ctx0) < bd.eval(
-                    inp,
-                ) && ba.eval(ctx) == ba.eval(ctx0) && elem.batch_axis == Some(ba),
+            let rl = plan.rl;
+            let kind = plan.kind;
+            let m_dim = plan.cs.m_dim;
+            let n_dim = plan.cs.n_dim;
+            let out_dtype = plan.cs.out_dtype;
+            &&& 0 <= t < rl.num_threads as int
+            &&& ai < kind.num_acc()
+            &&& (out_dtype is Bf16 || out_dtype is F32)
+            &&& match kind {
+                PipelineKind::WgmmaSs { n_dim: nd, .. } => rl.num_threads == 128 && rl.tile_m == 64
+                    && rl.tile_n == nd && (nd == 8 || nd == 16 || nd == 32 || nd == 64),
+                PipelineKind::MmaSync { m_panels, n_panels, .. } => rl.num_threads == 32 && (
+                m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
+                    && rl.tile_m == 16 * m_panels && rl.tile_n == 8 * n_panels,
             }
-            &&& 0 <= rl.m_axis.eval(ctx0)
-            &&& (rl.m_axis.eval(ctx0) + 1) * (rl.tile_m as int) <= m
-            &&& 0 <= rl.n_axis.eval(ctx0)
-            &&& (rl.n_axis.eval(ctx0) + 1) * (rl.tile_n as int) <= n
-        }),
-        elem.m_dim == m_dim && elem.n_dim == n_dim,
-        elem.row.axis == rl.m_axis && elem.row.tile == rl.tile_m && elem.row.use_quad,
-        elem.row.warp_mul == (match kind {
-            PipelineKind::WgmmaSs { .. } => 16u32,
-            PipelineKind::MmaSync { .. } => 0u32,
-        }),
-        elem.col.axis == rl.n_axis && elem.col.tile == rl.tile_n && elem.col.use_pair,
-        ({
-            let (want_r, want_c) = kind.acc_offset(ai);
-            let eb = element::width(out_dtype) as int;
-            let dr = want_r - (elem.row.extra_row as int);
-            let dc = want_c - (elem.col.extra_col as int);
-            &&& dr >= 0 && dc >= 0
-            &&& if dr == 0 {
-                extra_bytes as int == dc * eb
-            } else {
-                match n_dim {
-                    DimSource::Const(nv) => extra_bytes as int == (dr * (nv as int) + dc) * eb,
-                    _ => false,
+            &&& ctx.coords.tid_x as int == t && ctx.coords.lane_id as int == t % 32
+            &&& rl.m_axis.eval(ctx) == rl.m_axis.eval(ctx0)
+            &&& rl.n_axis.eval(ctx) == rl.n_axis.eval(ctx0)
+            &&& ({
+                let m = m_dim.eval(inp);
+                let n = n_dim.eval(inp);
+                &&& match rl.batch_dim {
+                    None => sh =~= seq![m, n] && elem.batch_axis is None,
+                    Some((ba, bd)) => sh =~= seq![bd.eval(inp), m, n] && 0 <= ba.eval(ctx0)
+                        < bd.eval(inp) && ba.eval(ctx) == ba.eval(ctx0) && elem.batch_axis == Some(
+                        ba,
+                    ),
                 }
-            }
+                &&& 0 <= rl.m_axis.eval(ctx0)
+                &&& (rl.m_axis.eval(ctx0) + 1) * (rl.tile_m as int) <= m
+                &&& 0 <= rl.n_axis.eval(ctx0)
+                &&& (rl.n_axis.eval(ctx0) + 1) * (rl.tile_n as int) <= n
+            })
+            &&& elem.m_dim == m_dim && elem.n_dim == n_dim
+            &&& elem.row.axis == rl.m_axis && elem.row.tile == rl.tile_m && elem.row.use_quad
+            &&& elem.row.warp_mul == (match kind {
+                PipelineKind::WgmmaSs { .. } => 16u32,
+                PipelineKind::MmaSync { .. } => 0u32,
+            })
+            &&& elem.col.axis == rl.n_axis && elem.col.tile == rl.tile_n && elem.col.use_pair
+            &&& ({
+                let (want_r, want_c) = kind.acc_offset(ai);
+                let eb = element::width(out_dtype) as int;
+                let dr = want_r - (elem.row.extra_row as int);
+                let dc = want_c - (elem.col.extra_col as int);
+                &&& dr >= 0 && dc >= 0
+                &&& if dr == 0 {
+                    extra_bytes as int == dc * eb
+                } else {
+                    match n_dim {
+                        DimSource::Const(nv) => extra_bytes as int == (dr * (nv as int) + dc) * eb,
+                        _ => false,
+                    }
+                }
+            })
         }),
     ensures
         ({
-            let pos = acc_global_pos(rl, kind, ctx0, t, ai);
-            let eb = element::width(out_dtype) as int;
+            let pos = acc_global_pos(plan.rl, plan.kind, ctx0, t, ai);
+            let eb = element::width(plan.cs.out_dtype) as int;
             &&& inside(sh, pos)
             &&& offset(sh, pos) == flat_pos
             &&& 0 <= flat_pos < size(sh) as int
             &&& elem.eval(inp, ctx) * eb + (extra_bytes as int) == flat_pos * eb
         }),
 {
+    let rl = plan.rl;
+    let kind = plan.kind;
+    let m_dim = plan.cs.m_dim;
+    let n_dim = plan.cs.n_dim;
+    let out_dtype = plan.cs.out_dtype;
     let eb = element::width(out_dtype) as int;
     let m = m_dim.eval(inp);
     let n = n_dim.eval(inp);
@@ -709,11 +713,6 @@ proof fn lemma_store_addr_eq_body(
             &&& 0 <= ga && ga + eb <= 18446744073709551616 && ga % eb == 0
         }),
 {
-    hide(eval_expr);
-    hide(contraction_exact_real);
-    hide(resolved_policy);
-    hide(value_within);
-    hide(reference_finite_storable);
     let out_buf = plan.cs.out_buf;
     let eb = element::width(plan.cs.out_dtype) as int;
     let sh = buffer_shape(s, inp, out_buf as int);
@@ -739,21 +738,7 @@ proof fn lemma_store_addr_eq_body(
             0u64,
         ),
     };
-    let flat_pos = lemma_store_elem_flat_pos(
-        inp,
-        ctx0,
-        ctx,
-        plan.rl,
-        plan.kind,
-        plan.cs.m_dim,
-        plan.cs.n_dim,
-        plan.cs.out_dtype,
-        sh,
-        t,
-        ai,
-        elem,
-        extra_bytes,
-    );
+    let flat_pos = lemma_store_elem_flat_pos(inp, ctx0, ctx, plan, sh, t, ai, elem, extra_bytes);
     let pos = acc_global_pos(plan.rl, plan.kind, ctx0, t, ai);
     assert(inside(sh, pos) && cell(s, inp, out_buf, pos));
     let b0 = base.params_u64[out_buf] as int;
@@ -793,33 +778,20 @@ proof fn lemma_store_addr_eq_body(
 
 /// Resolve an epilogue `OutStoreSite`'s `GlobalOutAddr` to the exact `cell_address` of
 /// `acc_global_pos(plan.rl, plan.kind, members[0], t, ai)` and verify bounds & alignment.
-proof fn lemma_store_addr_eq(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    t: int,
-    si: int,
-    ec: SymEvalCtx,
-)
+proof fn lemma_store_addr_eq(pctx: PipelineStepCtx, t: int, si: int, ec: SymEvalCtx)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        0 <= t < plan.rl.num_threads as int,
-        0 <= si < plan.kind.num_acc() as int,
+        pctx.valid_env(),
+        0 <= t < pctx.plan.rl.num_threads as int,
+        0 <= si < pctx.plan.kind.num_acc() as int,
     ensures
         ({
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
+            let s = &pctx.vc.s;
+            let l = &pctx.vc.l;
+            let inp = &pctx.vc.inp;
+            let base = pctx.vc.base;
+            let plan = &pctx.plan;
+            let members = pctx.members();
+            let place = pctx.place();
             let st = plan.store_sites@[si];
             let ai = st.acc_idx as nat;
             let pos = acc_global_pos(plan.rl, plan.kind, members[0], t, ai);
@@ -840,10 +812,22 @@ proof fn lemma_store_addr_eq(
             &&& 0 <= ga && ga + eb <= 18446744073709551616 && ga % eb == 0
         }),
 {
-    lemma_store_addr_facts(s, p, l, inp, base, mem, choices, svc, plan, c, t, si);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    lemma_store_addr_eq_body(s, l, inp, base, place, members[0], members[t], plan, t, si, ec);
+    lemma_store_addr_facts(pctx, t, si);
+    let members = pctx.members();
+    let place = pctx.place();
+    lemma_store_addr_eq_body(
+        &pctx.vc.s,
+        &pctx.vc.l,
+        &pctx.vc.inp,
+        pctx.vc.base,
+        place,
+        members[0],
+        members[t],
+        &pctx.plan,
+        t,
+        si,
+        ec,
+    );
 }
 
 /// Prove numerical tolerance, finite reference storability, and ideal agreement for one stored element.
@@ -1144,12 +1128,7 @@ proof fn lemma_store_value_ok(
 
 /// Execute one `StGlobalF32` or `StGlobalF32AsBf16` single-thread CTA step and extract its event.
 proof fn lemma_store_step_exec(
-    s: &OpSpec,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    members: Seq<ThreadContext>,
+    pctx: PipelineStepCtx,
     pre: CtaState,
     t: int,
     out_dtype: Storage,
@@ -1160,41 +1139,56 @@ proof fn lemma_store_step_exec(
     ideal_c: Cut,
 ) -> (res: (CtaState, MemoryEvent, int))
     requires
-        0 <= t < members.len(),
-        cta_state_shapes(pre, members.len()),
-        pre.threads[t].pc < lines.len(),
-        out_dtype is F32 || out_dtype is Bf16,
-        members[t].target_arch == l.target_arch,
-        spec_current_rd(pre.threads[t], addr_rd) == Ok(ga),
-        spec_current_f(pre.threads[t], val_f) == Ok(f_bits),
-        0 <= f_bits < 4294967296 && Storage::F32.finite(f_bits),
-        pre.ideal_regs[t].get(val_f.id) == Some(ideal_c),
-        ideal_reg(
-            pre.threads[t],
-            IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal },
-            val_f,
-        ) == Some(ideal_c),
         ({
-            let eb = element::width(out_dtype) as int;
-            0 <= ga && ga + eb <= 18446744073709551616 && ga % eb == 0
-        }),
-        match out_dtype {
-            Storage::F32 => lines[pre.threads[t].pc as int] == (FlatPtxLine::Inst {
-                inst: KernelInst::StGlobalF32 { addr_rd, val_f },
-            }),
-            Storage::Bf16 => match lines[pre.threads[t].pc as int] {
-                FlatPtxLine::Inst {
-                    inst: KernelInst::StGlobalF32AsBf16 { addr_rd: a2, val_f: v2, tmp_h },
-                } => a2 == addr_rd && v2 == val_f && (tmp_h.id as int) < pre.threads[t].h.len()
-                    && exists|b16: int| #[trigger]
-                    cvt_rn_bf16_f32(l.target_arch, f_bits).allows(b16),
+            let l = &pctx.vc.l;
+            let lines = pctx.lines();
+            let members = pctx.members();
+            &&& 0 <= t < members.len()
+            &&& cta_state_shapes(pre, members.len())
+            &&& pre.threads[t].pc < lines.len()
+            &&& (out_dtype is F32 || out_dtype is Bf16)
+            &&& members[t].target_arch == l.target_arch
+            &&& spec_current_rd(pre.threads[t], addr_rd) == Ok(ga)
+            &&& spec_current_f(pre.threads[t], val_f) == Ok(f_bits)
+            &&& 0 <= f_bits < 4294967296 && Storage::F32.finite(f_bits)
+            &&& pre.ideal_regs[t].get(val_f.id) == Some(ideal_c)
+            &&& ideal_reg(
+                pre.threads[t],
+                IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal },
+                val_f,
+            ) == Some(ideal_c)
+            &&& ({
+                let eb = element::width(out_dtype) as int;
+                0 <= ga && ga + eb <= 18446744073709551616 && ga % eb == 0
+            })
+            &&& match out_dtype {
+                Storage::F32 => lines[pre.threads[t].pc as int] == (FlatPtxLine::Inst {
+                    inst: KernelInst::StGlobalF32 { addr_rd, val_f },
+                }),
+                Storage::Bf16 => match lines[pre.threads[t].pc as int] {
+                    FlatPtxLine::Inst {
+                        inst: KernelInst::StGlobalF32AsBf16 { addr_rd: a2, val_f: v2, tmp_h },
+                    } => a2 == addr_rd && v2 == val_f && (tmp_h.id as int) < pre.threads[t].h.len()
+                        && exists|b16: int| #[trigger]
+                        cvt_rn_bf16_f32(l.target_arch, f_bits).allows(b16),
+                    _ => false,
+                },
                 _ => false,
-            },
-            _ => false,
-        },
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, lines[pre.threads[t].pc as int]->Inst_inst),
+            }
+            &&& wgmma_reg_hazard_free(
+                pre.pending_wgmmas,
+                t,
+                lines[pre.threads[t].pc as int]->Inst_inst,
+            )
+        }),
     ensures
         ({
+            let s = &pctx.vc.s;
+            let l = &pctx.vc.l;
+            let inp = &pctx.vc.inp;
+            let place = pctx.place();
+            let lines = pctx.lines();
+            let members = pctx.members();
             let (post, ev, stored_bits) = res;
             let th = pre.threads[t];
             &&& cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t)
@@ -1235,6 +1229,9 @@ proof fn lemma_store_step_exec(
             }
         }),
 {
+    let l = &pctx.vc.l;
+    let lines = pctx.lines();
+    let members = pctx.members();
     reveal(cta_step_single_thread);
     let th = pre.threads[t];
     let ctx = members[t];
@@ -1422,13 +1419,7 @@ proof fn lemma_acc_global_pos_ne(
 
 /// Update `pipe_stores_ok` after appending one epilogue store event for `(t, si)`.
 proof fn lemma_store_stores_ok_post(
-    s: &OpSpec,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    ctx0: ThreadContext,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
+    pctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
@@ -1440,78 +1431,91 @@ proof fn lemma_store_stores_ok_post(
     ideal_c: Cut,
 )
     requires
-        binding(s, l, inp, base, mem),
-        plan.rl.num_threads as nat == pre.events.len(),
-        plan.rl.num_threads as nat == post.events.len(),
-        plan.rl.num_threads as nat == g.store_done.len(),
-        plan.rl.num_threads as nat == g.store_ev_idx.len(),
-        match plan.kind {
-            PipelineKind::WgmmaSs { n_dim, .. } => plan.rl.num_threads == 128 && plan.rl.tile_m
-                == 64 && plan.rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16 || n_dim == 32
-                || n_dim == 64),
-            PipelineKind::MmaSync { m_panels, n_panels, .. } => plan.rl.num_threads == 32 && (
-            m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
-                && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels,
-        },
-        0 <= t < plan.rl.num_threads as int,
-        0 <= si < plan.kind.num_acc() as int,
-        plan.rl.num_threads > 0 && plan.rl.stages >= 2,
-        plan.store_sites@.len() == plan.kind.num_acc(),
-        plan.store_sites@[si].acc_idx < plan.kind.num_acc(),
-        forall|u: int|
-            0 <= u < plan.rl.num_threads as int && u != t ==> post.events[u] == pre.events[u],
-        post.events[t] == pre.events[t].push(ev),
         ({
-            let ai = plan.store_sites@[si].acc_idx as nat;
-            let pos = acc_global_pos(plan.rl, plan.kind, ctx0, t, ai);
-            let ga = cell_address(s, inp, base, plan.cs.out_buf, pos);
-            let ref_v = eval_expr(s, inp, pos, Seq::empty(), &s.math.outputs@[0].body);
-            let out_d = plan.cs.out_dtype;
-            let batch = cta_batch_prefix(plan.rl, ctx0);
-            let (r_loc, c_loc) = acc_local_coord(plan.kind, t, ai);
-            let row = plan.rl.m_axis.eval(ctx0) * (plan.rl.tile_m as int) + r_loc;
-            let col = plan.rl.n_axis.eval(ctx0) * (plan.rl.tile_n as int) + c_loc;
-            let raw = contraction_exact_real(
-                inp,
-                plan.cs.lhs_buf as int,
-                plan.cs.rhs_buf as int,
-                batch,
-                row,
-                col,
-                plan.cs.k_dim.eval(inp) as nat,
-            );
-            &&& g2 == (PipeGhost {
-                store_done: g.store_done.update(t, g.store_done[t].insert(ai)),
-                store_ev_idx: g.store_ev_idx.update(
-                    t,
-                    g.store_ev_idx[t].insert(ai, pre.events[t].len() as int),
-                ),
-                ..g
-            })
-            &&& post.global_ideal == pre.global_ideal.insert(ga, ideal_c)
-            &&& (out_d is Bf16 || out_d is F32)
-            &&& buffer_dtype_at(s, plan.cs.out_buf as int) == out_d
-            &&& cell(s, inp, plan.cs.out_buf, pos)
-            &&& ev.is_write && ev.addr == ga && ev.width == element::width(out_d)
-            &&& valid_event_data(ev) && le_bytes_to_bits(ev.bytes) == stored_bits
-            &&& out_d.finite(stored_bits)
-            &&& reference_finite_storable(out_d, ref_v)
-            &&& ideal_c == plan.cs.epilogue.apply_cut(Cut::point(raw))
-            &&& quantity::agrees(ref_v, Some(ideal_c))
-            &&& match resolved_policy(s, plan.cs.out_buf as int) {
-                Some(pol) => value_within(&pol, out_d.decode(stored_bits), ref_v),
-                None => false,
+            let s = &pctx.vc.s;
+            let l = &pctx.vc.l;
+            let inp = &pctx.vc.inp;
+            let base = pctx.vc.base;
+            let ctx0 = pctx.ctx0();
+            let mem = pctx.vc.mem;
+            let plan = &pctx.plan;
+            &&& binding(s, l, inp, base, mem)
+            &&& plan.rl.num_threads as nat == pre.events.len()
+            &&& plan.rl.num_threads as nat == post.events.len()
+            &&& plan.rl.num_threads as nat == g.store_done.len()
+            &&& plan.rl.num_threads as nat == g.store_ev_idx.len()
+            &&& match plan.kind {
+                PipelineKind::WgmmaSs { n_dim, .. } => plan.rl.num_threads == 128 && plan.rl.tile_m
+                    == 64 && plan.rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16 || n_dim == 32
+                    || n_dim == 64),
+                PipelineKind::MmaSync { m_panels, n_panels, .. } => plan.rl.num_threads == 32 && (
+                m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
+                    && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels,
             }
+            &&& 0 <= t < plan.rl.num_threads as int
+            &&& 0 <= si < plan.kind.num_acc() as int
+            &&& plan.rl.num_threads > 0 && plan.rl.stages >= 2
+            &&& plan.store_sites@.len() == plan.kind.num_acc()
+            &&& plan.store_sites@[si].acc_idx < plan.kind.num_acc()
+            &&& (forall|u: int|
+                0 <= u < plan.rl.num_threads as int && u != t ==> post.events[u] == pre.events[u])
+            &&& post.events[t] == pre.events[t].push(ev)
+            &&& ({
+                let ai = plan.store_sites@[si].acc_idx as nat;
+                let pos = acc_global_pos(plan.rl, plan.kind, ctx0, t, ai);
+                let ga = cell_address(s, inp, base, plan.cs.out_buf, pos);
+                let ref_v = eval_expr(s, inp, pos, Seq::empty(), &s.math.outputs@[0].body);
+                let out_d = plan.cs.out_dtype;
+                let batch = cta_batch_prefix(plan.rl, ctx0);
+                let (r_loc, c_loc) = acc_local_coord(plan.kind, t, ai);
+                let row = plan.rl.m_axis.eval(ctx0) * (plan.rl.tile_m as int) + r_loc;
+                let col = plan.rl.n_axis.eval(ctx0) * (plan.rl.tile_n as int) + c_loc;
+                let raw = contraction_exact_real(
+                    inp,
+                    plan.cs.lhs_buf as int,
+                    plan.cs.rhs_buf as int,
+                    batch,
+                    row,
+                    col,
+                    plan.cs.k_dim.eval(inp) as nat,
+                );
+                &&& g2 == (PipeGhost {
+                    store_done: g.store_done.update(t, g.store_done[t].insert(ai)),
+                    store_ev_idx: g.store_ev_idx.update(
+                        t,
+                        g.store_ev_idx[t].insert(ai, pre.events[t].len() as int),
+                    ),
+                    ..g
+                })
+                &&& post.global_ideal == pre.global_ideal.insert(ga, ideal_c)
+                &&& (out_d is Bf16 || out_d is F32)
+                &&& buffer_dtype_at(s, plan.cs.out_buf as int) == out_d
+                &&& cell(s, inp, plan.cs.out_buf, pos)
+                &&& ev.is_write && ev.addr == ga && ev.width == element::width(out_d)
+                &&& valid_event_data(ev) && le_bytes_to_bits(ev.bytes) == stored_bits
+                &&& out_d.finite(stored_bits)
+                &&& reference_finite_storable(out_d, ref_v)
+                &&& ideal_c == plan.cs.epilogue.apply_cut(Cut::point(raw))
+                &&& quantity::agrees(ref_v, Some(ideal_c))
+                &&& match resolved_policy(s, plan.cs.out_buf as int) {
+                    Some(pol) => value_within(&pol, out_d.decode(stored_bits), ref_v),
+                    None => false,
+                }
+            })
+            &&& pipe_stores_ok(s, inp, base, ctx0, plan, pre, g)
         }),
-        pipe_stores_ok(s, inp, base, ctx0, plan, pre, g),
     ensures
-        pipe_stores_ok(s, inp, base, ctx0, plan, post, g2),
+        pipe_stores_ok(&pctx.vc.s, &pctx.vc.inp, pctx.vc.base, pctx.ctx0(), &pctx.plan, post, g2),
 {
     hide(eval_expr);
     hide(contraction_exact_real);
-    hide(resolved_policy);
-    hide(value_within);
-    hide(reference_finite_storable);
+    let s = &pctx.vc.s;
+    let l = &pctx.vc.l;
+    let inp = &pctx.vc.inp;
+    let base = pctx.vc.base;
+    let ctx0 = pctx.ctx0();
+    let mem = pctx.vc.mem;
+    let plan = &pctx.plan;
     reveal(pipe_stores_ok);
     let n = plan.rl.num_threads as nat;
     let num_acc = plan.kind.num_acc();
@@ -1573,12 +1577,7 @@ proof fn lemma_store_stores_ok_post(
 
 /// Update `pipe_events_list_ok`, `pipe_global_ideal_dom_ok`, and `pipe_store_tail_ok`.
 proof fn lemma_store_events_post(
-    s: &OpSpec,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    ctx0: ThreadContext,
-    plan: &PipelinePlan,
+    pctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
@@ -1589,56 +1588,84 @@ proof fn lemma_store_events_post(
     ideal_c: Cut,
 )
     requires
-        plan.rl.num_threads as nat == pre.threads.len(),
-        plan.rl.num_threads as nat == post.threads.len(),
-        plan.rl.num_threads as nat == pre.events.len(),
-        plan.rl.num_threads as nat == post.events.len(),
-        plan.rl.num_threads as nat == g.store_done.len(),
-        plan.rl.num_threads as nat == g.store_ev_idx.len(),
-        0 <= t < plan.rl.num_threads as int,
-        0 <= si < plan.kind.num_acc() as int,
-        plan.rl.num_threads > 0 && plan.rl.stages >= 2,
-        plan.store_sites@.len() == plan.kind.num_acc(),
-        store_sites_sorted(plan.store_sites@),
-        forall|k: int|
-            0 <= k < plan.kind.num_acc() as int && k != si ==> (
-            #[trigger] plan.store_sites@[k]).acc_idx != plan.store_sites@[si].acc_idx,
-        plan.loop_exit_pc < plan.store_sites@[si].pc,
-        plan.store_sites@[si].acc_idx < plan.kind.num_acc(),
-        pre.threads[t].pc == plan.store_sites@[si].pc as nat,
-        post.threads[t].pc == pre.threads[t].pc + 1,
-        forall|u: int|
-            0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u]
-                && post.events[u] == pre.events[u],
-        post.events[t] == pre.events[t].push(ev),
         ({
-            let ai = plan.store_sites@[si].acc_idx as nat;
-            let pos = acc_global_pos(plan.rl, plan.kind, ctx0, t, ai);
-            let ga = cell_address(s, inp, base, plan.cs.out_buf, pos);
-            let out_d = plan.cs.out_dtype;
-            &&& g2 == (PipeGhost {
-                store_done: g.store_done.update(t, g.store_done[t].insert(ai)),
-                store_ev_idx: g.store_ev_idx.update(
-                    t,
-                    g.store_ev_idx[t].insert(ai, pre.events[t].len() as int),
-                ),
-                ..g
+            let s = &pctx.vc.s;
+            let inp = &pctx.vc.inp;
+            let base = pctx.vc.base;
+            let ctx0 = pctx.ctx0();
+            let plan = &pctx.plan;
+            &&& plan.rl.num_threads as nat == pre.threads.len()
+            &&& plan.rl.num_threads as nat == post.threads.len()
+            &&& plan.rl.num_threads as nat == pre.events.len()
+            &&& plan.rl.num_threads as nat == post.events.len()
+            &&& plan.rl.num_threads as nat == g.store_done.len()
+            &&& plan.rl.num_threads as nat == g.store_ev_idx.len()
+            &&& 0 <= t < plan.rl.num_threads as int
+            &&& 0 <= si < plan.kind.num_acc() as int
+            &&& plan.rl.num_threads > 0 && plan.rl.stages >= 2
+            &&& plan.store_sites@.len() == plan.kind.num_acc()
+            &&& store_sites_sorted(plan.store_sites@)
+            &&& (forall|k: int|
+                0 <= k < plan.kind.num_acc() as int && k != si ==> (
+                #[trigger] plan.store_sites@[k]).acc_idx != plan.store_sites@[si].acc_idx)
+            &&& plan.loop_exit_pc < plan.store_sites@[si].pc
+            &&& plan.store_sites@[si].acc_idx < plan.kind.num_acc()
+            &&& pre.threads[t].pc == plan.store_sites@[si].pc as nat
+            &&& post.threads[t].pc == pre.threads[t].pc + 1
+            &&& (forall|u: int|
+                0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u]
+                    && post.events[u] == pre.events[u])
+            &&& post.events[t] == pre.events[t].push(ev)
+            &&& ({
+                let ai = plan.store_sites@[si].acc_idx as nat;
+                let pos = acc_global_pos(plan.rl, plan.kind, ctx0, t, ai);
+                let ga = cell_address(s, inp, base, plan.cs.out_buf, pos);
+                let out_d = plan.cs.out_dtype;
+                &&& g2 == (PipeGhost {
+                    store_done: g.store_done.update(t, g.store_done[t].insert(ai)),
+                    store_ev_idx: g.store_ev_idx.update(
+                        t,
+                        g.store_ev_idx[t].insert(ai, pre.events[t].len() as int),
+                    ),
+                    ..g
+                })
+                &&& post.global_ideal == pre.global_ideal.insert(ga, ideal_c)
+                &&& (out_d is Bf16 || out_d is F32)
+                &&& buffer_dtype_at(s, plan.cs.out_buf as int) == out_d
+                &&& cell(s, inp, plan.cs.out_buf, pos)
+                &&& ev.is_write && ev.addr == ga && ev.width == element::width(out_d)
+                &&& valid_event_data(ev)
             })
-            &&& post.global_ideal == pre.global_ideal.insert(ga, ideal_c)
-            &&& (out_d is Bf16 || out_d is F32)
-            &&& buffer_dtype_at(s, plan.cs.out_buf as int) == out_d
-            &&& cell(s, inp, plan.cs.out_buf, pos)
-            &&& ev.is_write && ev.addr == ga && ev.width == element::width(out_d)
-            &&& valid_event_data(ev)
+            &&& pipe_events_list_ok(s, inp, base, ctx0, plan, pre, g)
+            &&& pipe_global_ideal_dom_ok(s, inp, base, ctx0, plan, pre, g)
+            &&& pipe_store_tail_ok(plan, pre, g)
         }),
-        pipe_events_list_ok(s, inp, base, ctx0, plan, pre, g),
-        pipe_global_ideal_dom_ok(s, inp, base, ctx0, plan, pre, g),
-        pipe_store_tail_ok(plan, pre, g),
     ensures
-        pipe_events_list_ok(s, inp, base, ctx0, plan, post, g2),
-        pipe_global_ideal_dom_ok(s, inp, base, ctx0, plan, post, g2),
-        pipe_store_tail_ok(plan, post, g2),
+        pipe_events_list_ok(
+            &pctx.vc.s,
+            &pctx.vc.inp,
+            pctx.vc.base,
+            pctx.ctx0(),
+            &pctx.plan,
+            post,
+            g2,
+        ),
+        pipe_global_ideal_dom_ok(
+            &pctx.vc.s,
+            &pctx.vc.inp,
+            pctx.vc.base,
+            pctx.ctx0(),
+            &pctx.plan,
+            post,
+            g2,
+        ),
+        pipe_store_tail_ok(&pctx.plan, post, g2),
 {
+    let s = &pctx.vc.s;
+    let inp = &pctx.vc.inp;
+    let base = pctx.vc.base;
+    let ctx0 = pctx.ctx0();
+    let plan = &pctx.plan;
     let n = plan.rl.num_threads as nat;
     let num_acc = plan.kind.num_acc();
     let out_buf = plan.cs.out_buf;
@@ -1782,15 +1809,7 @@ proof fn lemma_store_events_post(
 
 /// Update `pipe_ghost_ok` and `pipe_phase1_ok` after one epilogue store step.
 proof fn lemma_store_ghost_phase1_post(
-    s: &OpSpec,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    members: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    num_iters: nat,
+    pctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
@@ -1799,61 +1818,106 @@ proof fn lemma_store_ghost_phase1_post(
     si: int,
 )
     requires
-        0 <= t < plan.rl.num_threads as int,
-        0 <= si < plan.kind.num_acc() as int,
-        plan.rl.num_threads > 0 && plan.rl.stages >= 2,
-        plan.store_sites@.len() == plan.kind.num_acc(),
-        plan.sym_at@.len() == lines.len(),
-        plan.barsync_pc < plan.loop_hdr_pc && plan.loop_br_pc == plan.loop_hdr_pc + 2
-            && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_join_pc && plan.prod_join_pc + 1
-            < plan.wait_full_pc && plan.wait_full_pc + 1 < plan.arrive_empty_pc
-            && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_exit_pc == plan.loop_back_pc
-            + 1,
-        plan.loop_exit_pc < plan.store_sites@[si].pc < plan.ret_pc,
-        plan.ret_pc + 1 == lines.len(),
-        sym_subsumes(
-            plan.sym_at@[plan.store_sites@[si].pc as int],
-            plan.sym_at@[(plan.store_sites@[si].pc + 1) as int],
-        ),
-        g.phase == 1,
-        cta_state_shapes(post, plan.rl.num_threads as nat),
-        pre.threads[t].pc == plan.store_sites@[si].pc as nat,
-        post.threads[t].pc == pre.threads[t].pc + 1,
-        post.threads[t].r == pre.threads[t].r && post.threads[t].rd == pre.threads[t].rd
-            && post.threads[t].p == pre.threads[t].p && post.threads[t].f == pre.threads[t].f
-            && post.threads[t].h.len() == pre.threads[t].h.len(),
-        post.threads.len() == pre.threads.len() && post.events.len() == pre.events.len(),
-        forall|u: int|
-            0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u]
-                && post.events[u] == pre.events[u],
-        post.ideal_regs == pre.ideal_regs,
-        post.pending_loads == pre.pending_loads && post.pending_stores == pre.pending_stores
-            && post.pending_wgmmas == pre.pending_wgmmas,
-        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.smem_last_write
-            == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
-            && post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
-            == pre.smem_unpublished_generic && post.barriers == pre.barriers
-            && post.barrier_init_owner == pre.barrier_init_owner && post.barrier_released
-            == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock
-            && post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
-            == pre.barrier_phase_tma && post.vclock == pre.vclock && post.tma_acquired
-            == pre.tma_acquired && post.consumer_cursor == pre.consumer_cursor && post.bar_epoch
-            == pre.bar_epoch && post.block_branch_history == pre.block_branch_history
-            && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
-            == pre.wg_branch_history,
-        g2.phase == g.phase && g2.k_col == g.k_col && g2.ta == g.ta && g2.rem_arrive == g.rem_arrive
-            && g2.col_end_vc == g.col_end_vc && g2.t_iter == g.t_iter && g2.t_arrived == g.t_arrived
-            && g2.acc_words == g.acc_words && g2.acc_ideals == g.acc_ideals && g2.acc_steps
-            == g.acc_steps && g2.init_full == g.init_full && g2.init_empty == g.init_empty
-            && g2.init_fenced == g.init_fenced && g2.store_done.len() == g.store_done.len()
-            && g2.store_ev_idx.len() == g.store_ev_idx.len(),
-        pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, pre, g),
-        pipe_phase1_ok(s, l, inp, place, lines, members[0], mem, plan, num_iters, pre, g),
+        ({
+            let s = &pctx.vc.s;
+            let l = &pctx.vc.l;
+            let inp = &pctx.vc.inp;
+            let place = pctx.place();
+            let lines = pctx.lines();
+            let members = pctx.members();
+            let mem = pctx.vc.mem;
+            let plan = &pctx.plan;
+            let num_iters = pctx.num_iters();
+            &&& 0 <= t < plan.rl.num_threads as int
+            &&& 0 <= si < plan.kind.num_acc() as int
+            &&& plan.rl.num_threads > 0 && plan.rl.stages >= 2
+            &&& plan.store_sites@.len() == plan.kind.num_acc()
+            &&& plan.sym_at@.len() == lines.len()
+            &&& plan.barsync_pc < plan.loop_hdr_pc && plan.loop_br_pc == plan.loop_hdr_pc + 2
+                && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
+                && plan.wait_empty_pc + 1 < plan.prod_join_pc && plan.prod_join_pc + 1
+                < plan.wait_full_pc && plan.wait_full_pc + 1 < plan.arrive_empty_pc
+                && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_exit_pc
+                == plan.loop_back_pc + 1
+            &&& plan.loop_exit_pc < plan.store_sites@[si].pc < plan.ret_pc
+            &&& plan.ret_pc + 1 == lines.len()
+            &&& sym_subsumes(
+                plan.sym_at@[plan.store_sites@[si].pc as int],
+                plan.sym_at@[(plan.store_sites@[si].pc + 1) as int],
+            )
+            &&& g.phase == 1
+            &&& cta_state_shapes(post, plan.rl.num_threads as nat)
+            &&& pre.threads[t].pc == plan.store_sites@[si].pc as nat
+            &&& post.threads[t].pc == pre.threads[t].pc + 1
+            &&& post.threads[t].r == pre.threads[t].r && post.threads[t].rd == pre.threads[t].rd
+                && post.threads[t].p == pre.threads[t].p && post.threads[t].f == pre.threads[t].f
+                && post.threads[t].h.len() == pre.threads[t].h.len()
+            &&& post.threads.len() == pre.threads.len() && post.events.len() == pre.events.len()
+            &&& (forall|u: int|
+                0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u]
+                    && post.events[u] == pre.events[u])
+            &&& post.ideal_regs == pre.ideal_regs
+            &&& post.pending_loads == pre.pending_loads && post.pending_stores == pre.pending_stores
+                && post.pending_wgmmas == pre.pending_wgmmas
+            &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.smem_last_write
+                == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
+                && post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+                == pre.smem_unpublished_generic && post.barriers == pre.barriers
+                && post.barrier_init_owner == pre.barrier_init_owner && post.barrier_released
+                == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock
+                && post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
+                == pre.barrier_phase_tma && post.vclock == pre.vclock && post.tma_acquired
+                == pre.tma_acquired && post.consumer_cursor == pre.consumer_cursor && post.bar_epoch
+                == pre.bar_epoch && post.block_branch_history == pre.block_branch_history
+                && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+                == pre.wg_branch_history
+            &&& g2.phase == g.phase && g2.k_col == g.k_col && g2.ta == g.ta && g2.rem_arrive
+                == g.rem_arrive && g2.col_end_vc == g.col_end_vc && g2.t_iter == g.t_iter
+                && g2.t_arrived == g.t_arrived && g2.acc_words == g.acc_words && g2.acc_ideals
+                == g.acc_ideals && g2.acc_steps == g.acc_steps && g2.init_full == g.init_full
+                && g2.init_empty == g.init_empty && g2.init_fenced == g.init_fenced
+                && g2.store_done.len() == g.store_done.len() && g2.store_ev_idx.len()
+                == g.store_ev_idx.len()
+            &&& pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, pre, g)
+            &&& pipe_phase1_ok(s, l, inp, place, lines, members[0], mem, plan, num_iters, pre, g)
+        }),
     ensures
-        pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, post, g2),
-        pipe_phase1_ok(s, l, inp, place, lines, members[0], mem, plan, num_iters, post, g2),
+        pipe_ghost_ok(
+            &pctx.vc.s,
+            &pctx.vc.l,
+            &pctx.vc.inp,
+            pctx.place(),
+            pctx.lines(),
+            pctx.members(),
+            pctx.vc.mem,
+            &pctx.plan,
+            pctx.num_iters(),
+            post,
+            g2,
+        ),
+        pipe_phase1_ok(
+            &pctx.vc.s,
+            &pctx.vc.l,
+            &pctx.vc.inp,
+            pctx.place(),
+            pctx.lines(),
+            pctx.ctx0(),
+            pctx.vc.mem,
+            &pctx.plan,
+            pctx.num_iters(),
+            post,
+            g2,
+        ),
 {
+    let s = &pctx.vc.s;
+    let l = &pctx.vc.l;
+    let inp = &pctx.vc.inp;
+    let place = pctx.place();
+    let lines = pctx.lines();
+    let members = pctx.members();
+    let mem = pctx.vc.mem;
+    let plan = &pctx.plan;
+    let num_iters = pctx.num_iters();
     let n = plan.rl.num_threads as nat;
     let num_acc = plan.kind.num_acc();
     let pc = plan.store_sites@[si].pc;
@@ -1959,56 +2023,33 @@ proof fn lemma_store_ghost_phase1_post(
 
 /// Epilogue global output store step at `plan.store_sites@[si]` preserving `pipe_common_inv`.
 pub proof fn lemma_pipe_step_store(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    pctx: PipelineStepCtx,
     pre: CtaState,
     g: PipeGhost,
     t: int,
     si: int,
 ) -> (res: (CtaState, PipeGhost))
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        0 <= t < plan.rl.num_threads as int,
-        0 <= si < plan.kind.num_acc() as int,
-        pipe_common_inv(
-            s,
-            l,
-            inp,
-            base,
-            (svc.placements)(c),
-            kernel_lines(p),
-            cta_members(l, grid_contexts(l, inp, base, choices), c),
-            mem,
-            plan,
-            (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat,
-            pre,
-            g,
-        ),
-        pre.threads[t].pc == plan.store_sites@[si].pc as nat,
+        pctx.valid_env(),
+        0 <= t < pctx.plan.rl.num_threads as int,
+        0 <= si < pctx.plan.kind.num_acc() as int,
+        pctx.common_inv(pre, g),
+        pre.threads[t].pc == pctx.plan.store_sites@[si].pc as nat,
         wgmma_reg_hazard_free(
             pre.pending_wgmmas,
             t,
-            kernel_lines(p)[plan.store_sites@[si].pc as int]->Inst_inst,
+            pctx.lines()[pctx.plan.store_sites@[si].pc as int]->Inst_inst,
         ),
     ensures
         ({
+            let s = &pctx.vc.s;
+            let l = &pctx.vc.l;
+            let inp = &pctx.vc.inp;
+            let plan = &pctx.plan;
             let (post, g2) = res;
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+            let lines = pctx.lines();
+            let members = pctx.members();
+            let place = pctx.place();
             let ai = plan.store_sites@[si].acc_idx as nat;
             &&& cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t)
             &&& (forall|p2: CtaState| #[trigger]
@@ -2017,20 +2058,7 @@ pub proof fn lemma_pipe_step_store(
             &&& (forall|u: int|
                 0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u])
             &&& post.pending_loads == pre.pending_loads
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                post,
-                g2,
-            )
+            &&& pctx.common_inv(post, g2)
             &&& g2 == (PipeGhost {
                 store_done: g.store_done.update(t, g.store_done[t].insert(ai)),
                 store_ev_idx: g.store_ev_idx.update(
@@ -2043,10 +2071,21 @@ pub proof fn lemma_pipe_step_store(
                 == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
         }),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pctx);
+    let s = &pctx.vc.s;
+    let p = &pctx.vc.p;
+    let l = &pctx.vc.l;
+    let inp = &pctx.vc.inp;
+    let base = pctx.vc.base;
+    let mem = pctx.vc.mem;
+    let choices = pctx.vc.choices;
+    let svc = pctx.vc.svc;
+    let plan = &pctx.plan;
+    let c = pctx.c;
+    let lines = pctx.lines();
+    let members = pctx.members();
+    let place = pctx.place();
+    let num_iters = pctx.num_iters();
     let n = plan.rl.num_threads as nat;
     let num_acc = plan.kind.num_acc();
     let k_steps = plan.kind.k_steps();
@@ -2160,7 +2199,7 @@ pub proof fn lemma_pipe_step_store(
             g.acc_steps[t][ai as int] == num_iters * k_steps,
     ;
     assert(ect.acc_has_override[ai as int]);
-    lemma_store_addr_eq(s, p, l, inp, base, mem, choices, svc, plan, c, t, si, ect);
+    lemma_store_addr_eq(pctx, t, si, ect);
     lemma_agrees_rd(
         &plan.sym_at@[pc as int],
         s,
@@ -2193,12 +2232,7 @@ pub proof fn lemma_pipe_step_store(
     );
     lemma_store_value_ok(s, l, inp, members[0], plan, g, t, st.acc_idx, num_iters, f_bits, f_cut);
     let (post, ev, stored_bits) = lemma_store_step_exec(
-        s,
-        l,
-        inp,
-        place,
-        lines,
-        members,
+        pctx,
         pre,
         t,
         plan.cs.out_dtype,
@@ -2216,42 +2250,9 @@ pub proof fn lemma_pipe_step_store(
         ),
         ..g
     };
-    lemma_store_ghost_phase1_post(
-        s,
-        l,
-        inp,
-        place,
-        lines,
-        members,
-        mem,
-        plan,
-        num_iters,
-        pre,
-        post,
-        g,
-        g2,
-        t,
-        si,
-    );
-    lemma_store_stores_ok_post(
-        s,
-        l,
-        inp,
-        base,
-        members[0],
-        mem,
-        plan,
-        pre,
-        post,
-        g,
-        g2,
-        t,
-        si,
-        ev,
-        stored_bits,
-        f_cut,
-    );
-    lemma_store_events_post(s, l, inp, base, members[0], plan, pre, post, g, g2, t, si, ev, f_cut);
+    lemma_store_ghost_phase1_post(pctx, pre, post, g, g2, t, si);
+    lemma_store_stores_ok_post(pctx, pre, post, g, g2, t, si, ev, stored_bits, f_cut);
+    lemma_store_events_post(pctx, pre, post, g, g2, t, si, ev, f_cut);
     (post, g2)
 }
 

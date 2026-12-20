@@ -1,5 +1,7 @@
 //! O(1) inductive execution proofs for `DotBlock` (128-wide BF16 inner product,
-//! `1/sqrt(128)` scale, and `Full`/`Causal`/`SlidingWindow` mask predicate).
+//! `1/sqrt(128)` scale, and `Full`/`Causal`/`SlidingWindow` mask predicate),
+//! threaded through `OnlineStepCtx`, `OnlineRowCtx`, and opaque `online_trace_at`.
+use super::dot_loop::*;
 pub use super::dot_match::*;
 use super::spec_types::*;
 use super::steps::*;
@@ -7,8 +9,9 @@ use super::steps_mem::*;
 use crate::model_proofs::hardware::scalar::*;
 use crate::model_proofs::hardware_inner_product::inner_product as hw_ip_proof;
 use crate::model_proofs::hardware_inner_product::scale as hw_scale_proof;
+use crate::tiled::ctx::*;
 use verikernel_model::counted_loop::*;
-use verikernel_model::hardware::scalar::inner_product::{self as hw_ip, scale};
+use verikernel_model::hardware::scalar::inner_product::scale;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
@@ -23,10 +26,7 @@ use verimath_model::number::*;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
 use verimath_model::rounding::*;
-use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
-
-use super::dot_loop::*;
 
 verus! {
 
@@ -55,6 +55,7 @@ pub(super) proof fn lemma_canonical_dot_score(
             &&& abs(view.dot_real(q_row, k_row)) <= 128real
         }),
 {
+    reveal(ThreadMemView::valid);
     let xs = view.factors(q_row, k_row);
     let w = view.operands(q_row, k_row);
     assert(w.bounded(xs, 0, 128)) by {
@@ -86,49 +87,38 @@ pub(super) proof fn lemma_canonical_dot_score(
 }
 
 proof fn lemma_step_mask_prog(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
+    ec: OnlineExecCtx,
     mask: MaskProg,
     mask_kind: MaskKind,
     i_r: Reg32,
     j_r: Reg32,
     i_val: int,
     j_val: int,
-    k0: nat,
-    pre: ThreadState,
-    v0: IdealValues,
-    ev0: Seq<MemoryEvent>,
-) -> (out: (nat, ThreadState))
+    tr0: OnlineTraceAt,
+) -> (tr_end: OnlineTraceAt)
     requires
         mask.matches_mask_kind(mask_kind),
-        mask.lines_match(lines, pre.pc, i_r, j_r),
-        pre.pc + mask.len() <= lines.len(),
-        spec_state_well_formed(pre),
+        mask.lines_match(ec.lines, tr0.st.pc, i_r, j_r),
+        tr0.st.pc + mask.len() <= ec.lines.len(),
+        ec.trace_at(tr0),
         0 <= i_val < 65536 && 0 <= j_val < 65536,
-        i_r.id < pre.r.len() && j_r.id < pre.r.len(),
-        pre.r[i_r.id as int] == Some(i_val),
-        pre.r[j_r.id as int] == Some(j_val),
+        i_r.id < tr0.st.r.len() && j_r.id < tr0.st.r.len(),
+        tr0.st.r[i_r.id as int] == Some(i_val),
+        tr0.st.r[j_r.id as int] == Some(j_val),
         match mask {
             MaskProg::Full => true,
             MaskProg::CausalGt { mask_p } | MaskProg::CausalLt { mask_p } => mask_p.id
-                < pre.p.len(),
+                < tr0.st.p.len(),
             MaskProg::WindowGe { tmp_r, mask_p, .. } | MaskProg::WindowGt { tmp_r, mask_p, .. } => {
-                tmp_r.id < pre.r.len() && mask_p.id < pre.p.len()
+                tmp_r.id < tr0.st.r.len() && mask_p.id < tr0.st.p.len()
             },
         },
-        next_prefix(lines, ctx, init, k0, pre),
-        spec_trace_state_after(lines, ctx, init, k0) == pre,
-        ideal_after(lines, ctx, init, k0) == Some(v0),
-        spec_collect_trace_events(lines, ctx, init, k0) == ev0,
     ensures
         ({
-            let (dk, post) = out;
-            &&& next_prefix(lines, ctx, init, k0 + dk, post)
-            &&& spec_trace_state_after(lines, ctx, init, k0 + dk) == post
-            &&& ideal_after(lines, ctx, init, k0 + dk) == Some(v0)
-            &&& spec_collect_trace_events(lines, ctx, init, k0 + dk) == ev0
-            &&& spec_state_well_formed(post)
+            let pre = tr0.st;
+            let post = tr_end.st;
+            &&& ec.trace_at(tr_end)
+            &&& tr_end.iv == tr0.iv && tr_end.ev == tr0.ev
             &&& post.pc == pre.pc + mask.len()
             &&& post.rd == pre.rd && post.f == pre.f && post.h == pre.h && post.mem == pre.mem
             &&& post.r.len() == pre.r.len() && post.p.len() == pre.p.len()
@@ -142,78 +132,42 @@ proof fn lemma_step_mask_prog(
             }
         }),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(ideal_after);
-    hide(next_prefix);
     match mask {
-        MaskProg::Full => (0, pre),
+        MaskProg::Full => tr0,
         MaskProg::CausalGt { mask_p } => {
             lemma_step_setp_u32(
-                lines,
-                ctx,
-                init,
-                k0,
-                pre,
-                v0,
-                ev0,
+                ec,
+                tr0,
                 mask_p,
                 CmpOp::Gt,
                 j_r,
                 U32Operand::Reg { reg: i_r },
                 j_val,
                 i_val,
-            );
-            (1, spec_with_pc(spec_set_p(pre, mask_p.id, j_val > i_val), pre.pc + 1))
+            )
         },
         MaskProg::CausalLt { mask_p } => {
             lemma_step_setp_u32(
-                lines,
-                ctx,
-                init,
-                k0,
-                pre,
-                v0,
-                ev0,
+                ec,
+                tr0,
                 mask_p,
                 CmpOp::Lt,
                 i_r,
                 U32Operand::Reg { reg: j_r },
                 i_val,
                 j_val,
-            );
-            (1, spec_with_pc(spec_set_p(pre, mask_p.id, i_val < j_val), pre.pc + 1))
+            )
         },
         MaskProg::WindowGe { tmp_r, mask_p, window } => {
-            lemma_step_sub_u32_reg(
-                lines,
-                ctx,
-                init,
-                k0,
-                pre,
-                v0,
-                ev0,
-                tmp_r,
-                i_r,
-                j_r,
-                i_val,
-                j_val,
-            );
+            let tr1 = lemma_step_sub_u32_reg(ec, tr0, tmp_r, i_r, j_r, i_val, j_val);
             let diff = if i_val >= j_val {
                 i_val - j_val
             } else {
                 i_val - j_val + 4294967296
             };
-            let s1 = spec_with_pc(spec_set_r(pre, tmp_r.id, diff), pre.pc + 1);
-            lemma_step_setp_u32(
-                lines,
-                ctx,
-                init,
-                k0 + 1,
-                s1,
-                v0,
-                ev0,
+            let tr2 = lemma_step_setp_u32(
+                ec,
+                tr1,
                 mask_p,
                 CmpOp::Ge,
                 tmp_r,
@@ -221,39 +175,19 @@ proof fn lemma_step_mask_prog(
                 diff,
                 window as int,
             );
-            let b = diff >= window as int;
-            assert(b == !mask_kind.active(i_val, j_val));
-            (2, spec_with_pc(spec_set_p(s1, mask_p.id, b), pre.pc + 2))
+            assert((diff >= window as int) == !mask_kind.active(i_val, j_val));
+            tr2
         },
         MaskProg::WindowGt { tmp_r, mask_p, window } => {
-            lemma_step_sub_u32_reg(
-                lines,
-                ctx,
-                init,
-                k0,
-                pre,
-                v0,
-                ev0,
-                tmp_r,
-                i_r,
-                j_r,
-                i_val,
-                j_val,
-            );
+            let tr1 = lemma_step_sub_u32_reg(ec, tr0, tmp_r, i_r, j_r, i_val, j_val);
             let diff = if i_val >= j_val {
                 i_val - j_val
             } else {
                 i_val - j_val + 4294967296
             };
-            let s1 = spec_with_pc(spec_set_r(pre, tmp_r.id, diff), pre.pc + 1);
-            lemma_step_setp_u32(
-                lines,
-                ctx,
-                init,
-                k0 + 1,
-                s1,
-                v0,
-                ev0,
+            let tr2 = lemma_step_setp_u32(
+                ec,
+                tr1,
                 mask_p,
                 CmpOp::Gt,
                 tmp_r,
@@ -261,73 +195,63 @@ proof fn lemma_step_mask_prog(
                 diff,
                 (window - 1) as int,
             );
-            let b = diff > (window - 1) as int;
-            assert(b == !mask_kind.active(i_val, j_val));
-            (2, spec_with_pc(spec_set_p(s1, mask_p.id, b), pre.pc + 2))
+            assert((diff > (window - 1) as int) == !mask_kind.active(i_val, j_val));
+            tr2
         },
     }
 }
 
 proof fn lemma_dot_block_setup(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    view: ThreadMemView,
+    oc: OnlineStepCtx,
     db: DotBlock,
     mask_kind: MaskKind,
     kv_head: int,
     j_val: int,
-    k0: nat,
-    pre: ThreadState,
-    v0: IdealValues,
-    ev0: Seq<MemoryEvent>,
-) -> (out: (ThreadState, IdealValues))
+    tr0: OnlineTraceAt,
+) -> (tr5: OnlineTraceAt)
     requires
-        spec_labels_unique(lines),
-        db.valid_in(lines, mask_kind),
-        view.valid(),
-        0 <= kv_head < (view.batch_prod * view.kv_heads) as int,
-        0 <= j_val < view.seq_len as int,
-        spec_state_well_formed(pre),
-        pre.pc == db.start_pc as nat,
-        pre.mem == view.mem,
-        v0.words == Map::<int, Cut>::empty(),
-        db.row_r.id < pre.r.len() && db.d_r.id < pre.r.len() && db.j_r.id < pre.r.len(),
-        db.k_ptr_rd.id < pre.rd.len() && db.k_bytes_rd.id < pre.rd.len() && db.k_row_rd.id
-            < pre.rd.len(),
-        db.dot_f.id < pre.f.len(),
+        spec_labels_unique(oc.lines),
+        db.valid_in(oc.lines, mask_kind),
+        oc.view.valid(),
+        0 <= kv_head < (oc.view.batch_prod * oc.view.kv_heads) as int,
+        0 <= j_val < oc.view.seq_len as int,
+        oc.trace_at(tr0),
+        tr0.st.pc == db.start_pc as nat,
+        tr0.st.mem == oc.view.mem,
+        tr0.iv.words == Map::<int, Cut>::empty(),
+        db.row_r.id < tr0.st.r.len() && db.d_r.id < tr0.st.r.len() && db.j_r.id < tr0.st.r.len(),
+        db.k_ptr_rd.id < tr0.st.rd.len() && db.k_bytes_rd.id < tr0.st.rd.len() && db.k_row_rd.id
+            < tr0.st.rd.len(),
+        db.dot_f.id < tr0.st.f.len(),
         match db.key_row_calc {
-            KeyRowCalc::Mad { kv_head_r, seq_op } => kv_head_r.id < pre.r.len()
-                && pre.r[kv_head_r.id as int] == Some(kv_head) && seq_op.holds(
-                pre,
-                view.seq_len as int,
+            KeyRowCalc::Mad { kv_head_r, seq_op } => kv_head_r.id < tr0.st.r.len()
+                && tr0.st.r[kv_head_r.id as int] == Some(kv_head) && seq_op.holds(
+                tr0.st,
+                oc.view.seq_len as int,
             ),
-            KeyRowCalc::Add { kv_base_r } => kv_base_r.id < pre.r.len()
-                && pre.r[kv_base_r.id as int] == Some(kv_head * (view.seq_len as int)),
+            KeyRowCalc::Add { kv_base_r } => kv_base_r.id < tr0.st.r.len()
+                && tr0.st.r[kv_base_r.id as int] == Some(kv_head * (oc.view.seq_len as int)),
         },
-        pre.r[db.j_r.id as int] == Some(j_val),
-        pre.rd[db.k_ptr_rd.id as int] == Some(view.k_base),
-        next_prefix(lines, ctx, init, k0, pre),
-        ideal_after(lines, ctx, init, k0) == Some(v0),
-        spec_collect_trace_events(lines, ctx, init, k0) == ev0,
+        tr0.st.r[db.j_r.id as int] == Some(j_val),
+        tr0.st.rd[db.k_ptr_rd.id as int] == Some(oc.view.k_base),
     ensures
         ({
-            let (s5, v5) = out;
-            let k_row = kv_head * (view.seq_len as int) + j_val;
-            &&& 0 <= k_row < (view.batch_prod * view.kv_heads * view.seq_len) as int
-            &&& next_prefix(lines, ctx, init, k0 + 5, s5)
-            &&& spec_trace_state_after(lines, ctx, init, k0 + 5) == s5
-            &&& ideal_after(lines, ctx, init, k0 + 5) == Some(v5)
-            &&& spec_collect_trace_events(lines, ctx, init, k0 + 5) == ev0
-            &&& spec_state_well_formed(s5)
+            let pre = tr0.st;
+            let v0 = tr0.iv;
+            let s5 = tr5.st;
+            let v5 = tr5.iv;
+            let k_row = kv_head * (oc.view.seq_len as int) + j_val;
+            &&& 0 <= k_row < (oc.view.batch_prod * oc.view.kv_heads * oc.view.seq_len) as int
+            &&& tr5.k == tr0.k + 5 && tr5.ev == tr0.ev
+            &&& oc.trace_at(tr5)
             &&& s5.pc == db.start_pc as nat + 5
-            &&& s5.mem == view.mem && s5.h == pre.h && s5.p == pre.p
+            &&& s5.mem == oc.view.mem && s5.h == pre.h && s5.p == pre.p
             &&& v5.words == Map::<int, Cut>::empty()
             &&& s5.r.len() == pre.r.len() && s5.rd.len() == pre.rd.len() && s5.f.len()
                 == pre.f.len()
             &&& s5.r[db.row_r.id as int] == Some(k_row)
             &&& s5.r[db.d_r.id as int] == Some(0)
-            &&& s5.rd[db.k_row_rd.id as int] == Some(view.k_base + 2 * (k_row * 128))
+            &&& s5.rd[db.k_row_rd.id as int] == Some(oc.view.k_base + 2 * (k_row * 128))
             &&& s5.f[db.dot_f.id as int] == Some(0)
             &&& ideal_reg(s5, v5, db.dot_f) == Some(Cut::point(0real))
             &&& (forall|id: int|
@@ -341,12 +265,10 @@ proof fn lemma_dot_block_setup(
                 !db.clobbers_f(id) ==> #[trigger] v5.regs.get(id) == v0.regs.get(id))
         }),
 {
-    hide(spec_labels_unique);
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(ideal_after);
-    hide(next_prefix);
+    reveal(DotBlock::valid_in);
+    reveal(ThreadMemView::valid);
+    let view = oc.view;
+    let ec = oc.exec();
     let pc = db.start_pc as nat;
     let k_row = kv_head * (view.seq_len as int) + j_val;
     assert(0 <= k_row < (view.batch_prod * view.kv_heads * view.seq_len) as int && k_row
@@ -359,16 +281,11 @@ proof fn lemma_dot_block_setup(
             view.batch_prod * view.heads * view.seq_len <= 16_777_216,
             k_row == kv_head * (view.seq_len as int) + j_val,
     ;
-    match db.key_row_calc {
+    let tr1 = match db.key_row_calc {
         KeyRowCalc::Mad { kv_head_r, seq_op } => {
             lemma_step_mad_lo_u32(
-                lines,
-                ctx,
-                init,
-                k0,
-                pre,
-                v0,
-                ev0,
+                ec,
+                tr0,
                 db.row_r,
                 kv_head_r,
                 seq_op.to_u32_op(),
@@ -376,20 +293,19 @@ proof fn lemma_dot_block_setup(
                 kv_head,
                 view.seq_len as int,
                 j_val,
-            );
+            )
         },
         KeyRowCalc::Add { kv_base_r } => {
-            let post0 = spec_with_pc(spec_set_r(pre, db.row_r.id, k_row), pc + 1);
-            assert(spec_step(lines, ctx, pre) == StepOutcome::Next(post0)) by {
+            lemma_trace_at_wf(ec, tr0);
+            let post0 = spec_with_pc(spec_set_r(tr0.st, db.row_r.id, k_row), pc + 1);
+            assert(spec_step(ec.lines, ec.ctx, tr0.st) == StepOutcome::Next(post0)) by {
                 reveal(spec_step);
                 assert(spec_wrap32(k_row) == k_row);
             }
-            lemma_silent_step(lines, ctx, init, k0, pre, v0, ev0, post0);
+            lemma_silent_step(ec, tr0, post0)
         },
-    }
-    let s1 = spec_with_pc(spec_set_r(pre, db.row_r.id, k_row), pc + 1);
-    lemma_step_mul_wide(lines, ctx, init, k0 + 1, s1, v0, ev0, db.k_bytes_rd, db.row_r, 256, k_row);
-    let s2 = spec_with_pc(spec_set_rd(s1, db.k_bytes_rd.id, k_row * 256), pc + 2);
+    };
+    let tr2 = lemma_step_mul_wide(ec, tr1, db.k_bytes_rd, db.row_r, 256, k_row);
     let kl = if db.k_add_comm {
         db.k_bytes_rd
     } else {
@@ -417,93 +333,66 @@ proof fn lemma_dot_block_setup(
             view.kv_elems() == view.batch_prod * view.kv_heads * view.seq_len * 128,
             view.k_base + 2 * (view.kv_elems() as int) <= 18446744073709551616,
     ;
-    lemma_step_add_u64(lines, ctx, init, k0 + 2, s2, v0, ev0, db.k_row_rd, kl, kr, klv, krv);
-    let s3 = spec_with_pc(spec_set_rd(s2, db.k_row_rd.id, view.k_base + 2 * (k_row * 128)), pc + 3);
-
-    lemma_step_mov_u32(
-        lines,
-        ctx,
-        init,
-        k0 + 3,
-        s3,
-        v0,
-        ev0,
-        db.d_r,
-        U32Operand::Imm { val: 0 },
-        0,
-    );
-    let s4 = spec_with_pc(spec_set_r(s3, db.d_r.id, 0), pc + 4);
+    let tr3 = lemma_step_add_u64(ec, tr2, db.k_row_rd, kl, kr, klv, krv);
+    let tr4 = lemma_step_mov_u32(ec, tr3, db.d_r, U32Operand::Imm { val: 0 }, 0);
     assert(Storage::F32.finite(0) && Storage::F32.decode(0) == 0real) by {
         lemma_zero(false);
     }
-    lemma_step_mov_f32_bits(lines, ctx, init, k0 + 4, s4, v0, ev0, db.dot_f, 0);
-    let s5 = spec_with_pc(spec_set_f(s4, db.dot_f.id, 0), pc + 5);
-    let v5 = write_ideal_reg(v0, db.dot_f, None);
-    (s5, v5)
+    lemma_step_mov_f32_bits(ec, tr4, db.dot_f, 0)
 }
 
 proof fn lemma_dot_block_scale(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    view: ThreadMemView,
+    oc: OnlineStepCtx,
     db: DotBlock,
     mask_kind: MaskKind,
     q_row: int,
     k_row: int,
-    k7: nat,
-    s7: ThreadState,
-    v6: IdealValues,
-    ev6: Seq<MemoryEvent>,
-) -> (out: (ThreadState, IdealValues))
+    tr7: OnlineTraceAt,
+) -> (tr8: OnlineTraceAt)
     requires
-        spec_labels_unique(lines),
-        db.valid_in(lines, mask_kind),
-        view.valid(),
-        0 <= q_row < (view.batch_prod * view.heads * view.seq_len) as int,
-        0 <= k_row < (view.batch_prod * view.kv_heads * view.seq_len) as int,
-        spec_state_well_formed(s7),
-        s7.pc == db.start_pc as nat + 17,
-        db.dot_f.id < s7.f.len() && db.score_f.id < s7.f.len(),
-        s7.f[db.dot_f.id as int] == Some(view.dot_history(ctx.target_arch, q_row, k_row)[128]),
-        ideal_reg(s7, v6, db.dot_f) == Some(Cut::point(view.dot_real(q_row, k_row))),
-        next_prefix(lines, ctx, init, k7, s7),
-        ideal_after(lines, ctx, init, k7) == Some(v6),
-        spec_collect_trace_events(lines, ctx, init, k7) == ev6,
+        spec_labels_unique(oc.lines),
+        db.valid_in(oc.lines, mask_kind),
+        oc.view.valid(),
+        0 <= q_row < (oc.view.batch_prod * oc.view.heads * oc.view.seq_len) as int,
+        0 <= k_row < (oc.view.batch_prod * oc.view.kv_heads * oc.view.seq_len) as int,
+        oc.trace_at(tr7),
+        tr7.st.pc == db.start_pc as nat + 17,
+        db.dot_f.id < tr7.st.f.len() && db.score_f.id < tr7.st.f.len(),
+        tr7.st.f[db.dot_f.id as int] == Some(
+            oc.view.dot_history(oc.ctx.target_arch, q_row, k_row)[128],
+        ),
+        ideal_reg(tr7.st, tr7.iv, db.dot_f) == Some(Cut::point(oc.view.dot_real(q_row, k_row))),
     ensures
         ({
-            let (s8, v8) = out;
-            let y = view.score_word(ctx.target_arch, q_row, k_row);
-            &&& next_prefix(lines, ctx, init, k7 + 1, s8)
-            &&& spec_trace_state_after(lines, ctx, init, k7 + 1) == s8
-            &&& ideal_after(lines, ctx, init, k7 + 1) == Some(v8)
-            &&& spec_collect_trace_events(lines, ctx, init, k7 + 1) == ev6
-            &&& spec_state_well_formed(s8)
+            let s7 = tr7.st;
+            let v6 = tr7.iv;
+            let s8 = tr8.st;
+            let v8 = tr8.iv;
+            let y = oc.view.score_word(oc.ctx.target_arch, q_row, k_row);
+            &&& tr8.k == tr7.k + 1 && tr8.ev == tr7.ev
+            &&& oc.trace_at(tr8)
             &&& s8.pc == db.start_pc as nat + 18
             &&& s8.r == s7.r && s8.rd == s7.rd && s8.h == s7.h && s8.p == s7.p && s8.mem == s7.mem
             &&& s8.f.len() == s7.f.len() && v8.words == v6.words
             &&& s8.f[db.score_f.id as int] == Some(y)
-            &&& ideal_reg(s8, v8, db.score_f) == Some(scale::ideal(view.dot_real(q_row, k_row)))
-            &&& scale::scaled(view.dot_real(q_row, k_row), y)
+            &&& ideal_reg(s8, v8, db.score_f) == Some(scale::ideal(oc.view.dot_real(q_row, k_row)))
+            &&& scale::scaled(oc.view.dot_real(q_row, k_row), y)
             &&& (forall|id: int|
                 0 <= id < s7.f.len() && id != db.score_f.id as int ==> s8.f[id] == s7.f[id])
             &&& (forall|id: u32|
                 id != db.score_f.id ==> #[trigger] v8.regs.get(id) == v6.regs.get(id))
         }),
 {
-    hide(spec_labels_unique);
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(ideal_after);
-    hide(next_prefix);
-    hide(ThreadMemView::valid);
+    reveal(DotBlock::valid_in);
+    let view = oc.view;
     let pc = db.start_pc as nat;
-    let arch = ctx.target_arch;
+    let arch = oc.ctx.target_arch;
+    let s7 = tr7.st;
+    let v6 = tr7.iv;
     lemma_canonical_dot_score(view, arch, q_row, k_row);
     let h = view.dot_history(arch, q_row, k_row);
     let y = view.score_word(arch, q_row, k_row);
-    let mul_inst = lines[pc as int + 17]->Inst_inst;
+    let mul_inst = oc.lines[pc as int + 17]->Inst_inst;
     let mul_res = mul_rn_f32(arch, h[128], 0x3db5_04f3);
     assert(h.last() == h[128]);
     assert(mul_res.allows(y));
@@ -519,116 +408,89 @@ proof fn lemma_dot_block_scale(
         }
         assert(Constant::InvSqrt { n: 128 }.exact() == Cut::point(128real).sqrt().reciprocal());
     }
-    let v8 = write_ideal_reg(v6, db.score_f, Some(sc_cut));
-    lemma_step_scalar_arith(
-        lines,
-        ctx,
-        init,
-        k7,
-        s7,
-        v6,
-        ev6,
-        mul_inst,
-        db.score_f,
-        mul_res,
-        sc_cut,
-    );
-    let w8 = spec_scalar_word(mul_inst, ctx, s7)->Ok_0;
+    let tr8 = lemma_step_scalar_arith(oc.exec(), tr7, mul_inst, db.score_f, mul_res, sc_cut);
+    let w8 = spec_scalar_word(mul_inst, oc.ctx, s7)->Ok_0;
     assert(w8 == y);
-    let s8 = spec_with_pc(
-        ThreadState { scalar_ordinal: s7.scalar_ordinal + 1, ..spec_set_f(s7, db.score_f.id, y) },
-        pc + 18,
-    );
-    (s8, v8)
+    tr8
 }
 
 /// Complete O(1) execution lemma for `DotBlock`: executes key-row address,
 /// 128-wide BF16 inner product, `1/sqrt(128)` scale, and mask predicate.
 pub(super) proof fn lemma_exec_dot_block(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    view: ThreadMemView,
+    oc: OnlineStepCtx,
     db: DotBlock,
-    mask_kind: MaskKind,
-    q_row: int,
-    kv_head: int,
-    i_val: int,
+    rc: OnlineRowCtx,
     j_val: int,
-    k0: nat,
-    pre: ThreadState,
-    v0: IdealValues,
-    ev0: Seq<MemoryEvent>,
-) -> (out: (nat, ThreadState, IdealValues, Seq<MemoryEvent>))
+    tr0: OnlineTraceAt,
+) -> (tr_end: OnlineTraceAt)
     requires
-        spec_labels_unique(lines),
-        db.valid_in(lines, mask_kind),
-        view.valid(),
-        0 <= q_row < (view.batch_prod * view.heads * view.seq_len) as int,
-        0 <= kv_head < (view.batch_prod * view.kv_heads) as int,
-        0 <= i_val < view.seq_len as int,
-        0 <= j_val < view.seq_len as int,
-        spec_state_well_formed(pre),
-        pre.pc == db.start_pc as nat,
-        pre.mem == view.mem,
-        v0.words == Map::<int, Cut>::empty(),
-        db.row_r.id < pre.r.len() && db.d_r.id < pre.r.len() && db.width_r.id < pre.r.len()
-            && db.i_r.id < pre.r.len() && db.j_r.id < pre.r.len(),
-        db.k_ptr_rd.id < pre.rd.len() && db.q_row_rd.id < pre.rd.len() && db.k_bytes_rd.id
-            < pre.rd.len() && db.k_row_rd.id < pre.rd.len() && db.off_rd.id < pre.rd.len()
-            && db.q_addr_rd.id < pre.rd.len() && db.k_addr_rd.id < pre.rd.len(),
-        db.dot_f.id < pre.f.len() && db.q_f.id < pre.f.len() && db.k_f.id < pre.f.len()
-            && db.score_f.id < pre.f.len(),
-        db.q_tmp_h.id < pre.h.len() && db.k_tmp_h.id < pre.h.len(),
-        db.loop_p.id < pre.p.len(),
+        spec_labels_unique(oc.lines),
+        db.valid_in(oc.lines, rc.mask_kind),
+        oc.view.valid(),
+        0 <= rc.q_row < (oc.view.batch_prod * oc.view.heads * oc.view.seq_len) as int,
+        0 <= rc.kv_head < (oc.view.batch_prod * oc.view.kv_heads) as int,
+        0 <= rc.i_val < oc.view.seq_len as int,
+        0 <= j_val < oc.view.seq_len as int,
+        oc.trace_at(tr0),
+        tr0.st.pc == db.start_pc as nat,
+        tr0.st.mem == oc.view.mem,
+        tr0.iv.words == Map::<int, Cut>::empty(),
+        db.row_r.id < tr0.st.r.len() && db.d_r.id < tr0.st.r.len() && db.width_r.id < tr0.st.r.len()
+            && db.i_r.id < tr0.st.r.len() && db.j_r.id < tr0.st.r.len(),
+        db.k_ptr_rd.id < tr0.st.rd.len() && db.q_row_rd.id < tr0.st.rd.len() && db.k_bytes_rd.id
+            < tr0.st.rd.len() && db.k_row_rd.id < tr0.st.rd.len() && db.off_rd.id < tr0.st.rd.len()
+            && db.q_addr_rd.id < tr0.st.rd.len() && db.k_addr_rd.id < tr0.st.rd.len(),
+        db.dot_f.id < tr0.st.f.len() && db.q_f.id < tr0.st.f.len() && db.k_f.id < tr0.st.f.len()
+            && db.score_f.id < tr0.st.f.len(),
+        db.q_tmp_h.id < tr0.st.h.len() && db.k_tmp_h.id < tr0.st.h.len(),
+        db.loop_p.id < tr0.st.p.len(),
         match db.mask {
             MaskProg::Full => true,
             MaskProg::CausalGt { mask_p } | MaskProg::CausalLt { mask_p } => mask_p.id
-                < pre.p.len(),
+                < tr0.st.p.len(),
             MaskProg::WindowGe { tmp_r, mask_p, .. } | MaskProg::WindowGt { tmp_r, mask_p, .. } => {
-                tmp_r.id < pre.r.len() && mask_p.id < pre.p.len()
+                tmp_r.id < tr0.st.r.len() && mask_p.id < tr0.st.p.len()
             },
         },
         match db.key_row_calc {
-            KeyRowCalc::Mad { kv_head_r, seq_op } => kv_head_r.id < pre.r.len()
-                && pre.r[kv_head_r.id as int] == Some(kv_head) && seq_op.holds(
-                pre,
-                view.seq_len as int,
+            KeyRowCalc::Mad { kv_head_r, seq_op } => kv_head_r.id < tr0.st.r.len()
+                && tr0.st.r[kv_head_r.id as int] == Some(rc.kv_head) && seq_op.holds(
+                tr0.st,
+                oc.view.seq_len as int,
             ),
-            KeyRowCalc::Add { kv_base_r } => kv_base_r.id < pre.r.len()
-                && pre.r[kv_base_r.id as int] == Some(kv_head * (view.seq_len as int)),
+            KeyRowCalc::Add { kv_base_r } => kv_base_r.id < tr0.st.r.len()
+                && tr0.st.r[kv_base_r.id as int] == Some(rc.kv_head * (oc.view.seq_len as int)),
         },
-        pre.r[db.width_r.id as int] == Some(128),
-        pre.r[db.i_r.id as int] == Some(i_val),
-        pre.r[db.j_r.id as int] == Some(j_val),
-        pre.rd[db.k_ptr_rd.id as int] == Some(view.k_base),
-        pre.rd[db.q_row_rd.id as int] == Some(view.q_base + 2 * (q_row * 128)),
-        next_prefix(lines, ctx, init, k0, pre),
-        ideal_after(lines, ctx, init, k0) == Some(v0),
-        spec_collect_trace_events(lines, ctx, init, k0) == ev0,
-        view.all_reads_valid(ev0),
+        tr0.st.r[db.width_r.id as int] == Some(128),
+        tr0.st.r[db.i_r.id as int] == Some(rc.i_val),
+        tr0.st.r[db.j_r.id as int] == Some(j_val),
+        tr0.st.rd[db.k_ptr_rd.id as int] == Some(oc.view.k_base),
+        tr0.st.rd[db.q_row_rd.id as int] == Some(oc.view.q_base + 2 * (rc.q_row * 128)),
+        oc.view.all_reads_valid(tr0.ev),
     ensures
         ({
-            let (dk, end, vend, evend) = out;
-            let k_row = kv_head * (view.seq_len as int) + j_val;
-            let y = view.score_word(ctx.target_arch, q_row, k_row);
-            &&& next_prefix(lines, ctx, init, k0 + dk, end)
-            &&& spec_trace_state_after(lines, ctx, init, k0 + dk) == end
-            &&& ideal_after(lines, ctx, init, k0 + dk) == Some(vend)
-            &&& spec_collect_trace_events(lines, ctx, init, k0 + dk) == evend
-            &&& spec_state_well_formed(end)
+            let pre = tr0.st;
+            let v0 = tr0.iv;
+            let end = tr_end.st;
+            let vend = tr_end.iv;
+            let evend = tr_end.ev;
+            let k_row = rc.kv_head * (oc.view.seq_len as int) + j_val;
+            let y = oc.view.score_word(oc.ctx.target_arch, rc.q_row, k_row);
+            &&& oc.trace_at(tr_end)
             &&& end.pc == db.end_pc()
-            &&& end.mem == view.mem && end.h.len() == pre.h.len()
+            &&& end.mem == oc.view.mem && end.h.len() == pre.h.len()
             &&& vend.words == Map::<int, Cut>::empty()
             &&& end.r.len() == pre.r.len() && end.rd.len() == pre.rd.len() && end.f.len()
                 == pre.f.len() && end.p.len() == pre.p.len()
             &&& end.r[db.row_r.id as int] == Some(k_row)
             &&& end.f[db.score_f.id as int] == Some(y)
-            &&& ideal_reg(end, vend, db.score_f) == Some(scale::ideal(view.dot_real(q_row, k_row)))
-            &&& scale::scaled(view.dot_real(q_row, k_row), y)
+            &&& ideal_reg(end, vend, db.score_f) == Some(
+                scale::ideal(oc.view.dot_real(rc.q_row, k_row)),
+            )
+            &&& scale::scaled(oc.view.dot_real(rc.q_row, k_row), y)
             &&& match db.mask.mask_pred() {
-                Some(mp) => end.p[mp.id as int] == Some(!mask_kind.active(i_val, j_val)),
-                None => mask_kind.active(i_val, j_val),
+                Some(mp) => end.p[mp.id as int] == Some(!rc.mask_kind.active(rc.i_val, j_val)),
+                None => rc.mask_kind.active(rc.i_val, j_val),
             }
             &&& (forall|id: int|
                 0 <= id < pre.r.len() && !db.clobbers_r(id as u32) ==> end.r[id] == pre.r[id])
@@ -640,60 +502,24 @@ pub(super) proof fn lemma_exec_dot_block(
                 0 <= id < pre.p.len() && !db.clobbers_p(id as u32) ==> end.p[id] == pre.p[id])
             &&& (forall|id: u32|
                 !db.clobbers_f(id) ==> #[trigger] vend.regs.get(id) == v0.regs.get(id))
-            &&& view.all_reads_valid(evend)
+            &&& oc.view.all_reads_valid(evend)
         }),
 {
-    hide(spec_labels_unique);
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(ideal_after);
-    hide(next_prefix);
-    hide(ThreadMemView::valid);
-    hide(DotBlock::valid_in);
     let pc = db.start_pc as nat;
-    let k_row = kv_head * (view.seq_len as int) + j_val;
-    let (s5, v5) = lemma_dot_block_setup(
-        lines,
-        ctx,
-        init,
-        view,
-        db,
-        mask_kind,
-        kv_head,
-        j_val,
-        k0,
-        pre,
-        v0,
-        ev0,
-    );
+    let k_row = rc.kv_head * (oc.view.seq_len as int) + j_val;
+    let tr5 = lemma_dot_block_setup(oc, db, rc.mask_kind, rc.kv_head, j_val, tr0);
     assert(db.d_r.id != db.width_r.id && db.row_r.id != db.width_r.id && db.row_r.id != db.i_r.id
         && db.row_r.id != db.j_r.id && db.d_r.id != db.i_r.id && db.d_r.id != db.j_r.id && db.d_r.id
         != db.row_r.id && !db.mask.clobbers_r(db.row_r.id) && !db.clobbers_rd(db.q_row_rd.id)
-        && db.mask.matches_mask_kind(mask_kind) && db.mask.lines_match(
-        lines,
+        && db.mask.matches_mask_kind(rc.mask_kind) && db.mask.lines_match(
+        oc.lines,
         pc + 18,
         db.i_r,
         db.j_r,
-    ) && pc + 18 + db.mask.len() <= lines.len()) by {
+    ) && pc + 18 + db.mask.len() <= oc.lines.len()) by {
         reveal(DotBlock::valid_in);
     }
-    let (s6, v6, ev6) = lemma_dot_inner_loop(
-        lines,
-        ctx,
-        init,
-        view,
-        db,
-        mask_kind,
-        q_row,
-        k_row,
-        128,
-        k0 + 5,
-        s5,
-        v5,
-        ev0,
-    );
-    let k6 = k0 + 5 + 11 * 128;
+    let tr6 = lemma_dot_inner_loop(oc, db, rc.mask_kind, rc.q_row, k_row, 128, tr5);
     let cl = CountedLoop {
         header: pc + 5,
         latch: pc + 14,
@@ -703,45 +529,16 @@ pub(super) proof fn lemma_exec_dot_block(
         cond_pred: db.loop_p,
         step: 1,
     };
-    assert(verikernel_model::counted_loop::loop_layout(lines, cl) && lines[pc as int + 16] == (
-    FlatPtxLine::Label { id: db.l_exit }) && db.l_exit == (db.l_head + 1) as u32) by {
+    assert(verikernel_model::counted_loop::loop_layout(oc.lines, cl) && oc.lines[pc as int + 16]
+        == (FlatPtxLine::Label { id: db.l_exit }) && db.l_exit == (db.l_head + 1) as u32) by {
         reveal(DotBlock::valid_in);
     }
-    lemma_header_exit(lines, ctx, cl, init, k6, s6, v6, ev6, 128, 128);
-    let s7 = spec_with_pc(spec_set_p(s6, db.loop_p.id, false), pc + 17);
-    let (s8, v8) = lemma_dot_block_scale(
-        lines,
-        ctx,
-        init,
-        view,
-        db,
-        mask_kind,
-        q_row,
-        k_row,
-        k6 + 4,
-        s7,
-        v6,
-        ev6,
-    );
-    assert(0 <= i_val < 65536 && 0 <= j_val < 65536) by {
+    let tr7 = lemma_header_exit(oc.exec(), cl, tr6, 128, 128);
+    let tr8 = lemma_dot_block_scale(oc, db, rc.mask_kind, rc.q_row, k_row, tr7);
+    assert(0 <= rc.i_val < 65536 && 0 <= j_val < 65536) by {
         reveal(ThreadMemView::valid);
     }
-    let (dm, s9) = lemma_step_mask_prog(
-        lines,
-        ctx,
-        init,
-        db.mask,
-        mask_kind,
-        db.i_r,
-        db.j_r,
-        i_val,
-        j_val,
-        k6 + 5,
-        s8,
-        v8,
-        ev6,
-    );
-    (5 + 11 * 128 + 5 + dm, s9, v8, ev6)
+    lemma_step_mask_prog(oc.exec(), db.mask, rc.mask_kind, db.i_r, db.j_r, rc.i_val, j_val, tr8)
 }
 
 } // verus!

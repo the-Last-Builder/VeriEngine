@@ -12,6 +12,7 @@ use super::plan_extract::*;
 use super::plan_lemmas::*;
 use super::ring_layout::*;
 use crate::tiled::contraction::*;
+use crate::tiled::ctx::*;
 use crate::tiled::prelude::*;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::encoding::*;
@@ -90,33 +91,10 @@ proof fn lemma_pipeline_cta_service_exec(
         &&& exists|ext: Seq<CtaState>| #[trigger]
             cta_extension(s, l, inp, svc, c, place, lines, members, run.last(), ext)
     } by {
+        let pc = lemma_pipeline_ctx_intro(s, p, l, inp, base, mem, choices, svc, plan, c);
         let _ = match plan.kind {
-            PipelineKind::WgmmaSs { .. } => lemma_wgmma_cta_prefix_ok(
-                s,
-                p,
-                l,
-                inp,
-                base,
-                mem,
-                choices,
-                svc,
-                plan,
-                c,
-                run,
-            ),
-            PipelineKind::MmaSync { .. } => lemma_mma_cta_prefix_ok(
-                s,
-                p,
-                l,
-                inp,
-                base,
-                mem,
-                choices,
-                svc,
-                plan,
-                c,
-                run,
-            ),
+            PipelineKind::WgmmaSs { .. } => lemma_wgmma_cta_prefix_ok(pc, run),
+            PipelineKind::MmaSync { .. } => lemma_mma_cta_prefix_ok(pc, run),
         };
     }
     assert forall|cta_runs: Seq<Seq<CtaState>>| #[trigger]
@@ -160,33 +138,10 @@ proof fn lemma_pipeline_cta_service_exec(
                 &&& pipe_events_ok(s, l, inp, base, members[0], plan, run.last(), g)
             } by {
             let run = cta_runs[c];
+            let pc = lemma_pipeline_ctx_intro(s, p, l, inp, base, mem, choices, svc, plan, c);
             let g = match plan.kind {
-                PipelineKind::WgmmaSs { .. } => lemma_wgmma_cta_prefix_ok(
-                    s,
-                    p,
-                    l,
-                    inp,
-                    base,
-                    mem,
-                    choices,
-                    svc,
-                    plan,
-                    c,
-                    run,
-                ),
-                PipelineKind::MmaSync { .. } => lemma_mma_cta_prefix_ok(
-                    s,
-                    p,
-                    l,
-                    inp,
-                    base,
-                    mem,
-                    choices,
-                    svc,
-                    plan,
-                    c,
-                    run,
-                ),
+                PipelineKind::WgmmaSs { .. } => lemma_wgmma_cta_prefix_ok(pc, run),
+                PipelineKind::MmaSync { .. } => lemma_mma_cta_prefix_ok(pc, run),
             };
             assert(pipe_events_ok(
                 s,
@@ -215,7 +170,43 @@ proof fn lemma_pipeline_cta_service_exec(
                         &&& pipe_events_ok(s, l, inp, base, members[0], plan, run.last(), g)
                     },
         );
-        lemma_pipe_terminal_family(s, p, l, inp, base, mem, choices, svc, plan, cta_runs, ghosts);
+        let vc = TiledVerifyCtx { s: *s, p: *p, l: *l, inp: *inp, base, mem, choices, svc };
+        assert(vc.wf() && vc.contexts() == contexts) by {
+            reveal(TiledVerifyCtx::wf);
+        }
+        lemma_pipe_terminal_family(vc, plan, cta_runs, ghosts);
+        let traces = cta_family_traces(l, inp, cta_runs);
+        assert(traces == cta_family_traces(&vc.l, &vc.inp, cta_runs));
+        assert forall|t: int| 0 <= t < traces.len() implies accesses_allowed(
+            s,
+            inp,
+            contexts[t],
+            #[trigger] traces[t],
+        ) by {
+            assert(traces[t] == cta_family_traces(&vc.l, &vc.inp, cta_runs)[t]);
+        }
+        assert forall|after: Map<int, int>| #[trigger] grid_completion(mem, after, traces) implies {
+            let init = spec_initial_state_for_program(p, mem);
+            let words = merged_cta_global_ideal(cta_runs);
+            &&& ideal_image_matches(
+                s,
+                inp,
+                contexts[0],
+                ThreadState { mem: after, ..init },
+                IdealValues { words, ..verikernel_model::ideal::empty_ideal() },
+            )
+            &&& run_obligations(
+                s,
+                inp,
+                &observation(s, inp, contexts[0], after, traces, Storage::F32),
+            )
+        } by {
+            assert(grid_completion(vc.mem, after, cta_family_traces(&vc.l, &vc.inp, cta_runs)));
+            assert(spec_initial_state_for_program(&vc.p, vc.mem) == spec_initial_state_for_program(
+                p,
+                mem,
+            ));
+        }
     }
     reveal(cta_service_execution);
 }

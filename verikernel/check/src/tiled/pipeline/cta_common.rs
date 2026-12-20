@@ -14,6 +14,7 @@ use crate::tiled::contraction_eval::*;
 use crate::tiled::cta_family::*;
 use crate::tiled::dot_error::*;
 use crate::tiled::pipeline_ring::*;
+use crate::tiled::tc_step::TcKTileAccCtx;
 use verikernel_model::effects::element;
 use verikernel_model::fragments::warpgroup as wg;
 use verikernel_model::global_effects::*;
@@ -245,6 +246,33 @@ pub open spec fn thread_eval_ctx(
         },
         scaled_words: sw,
         scaled_ideals: si,
+    }
+}
+
+/// Pack `PipelinePlan` numerical error parameters into `TcKTileAccCtx`.
+pub open spec fn plan_tc_acc_ctx(l: &CoreLaunch, plan: &PipelinePlan) -> TcKTileAccCtx {
+    let has_scale = matches!(plan.cs.epilogue, EpilogueOp::Scale { .. });
+    let scale_abs = match plan.cs.epilogue {
+        EpilogueOp::Identity => verimath_model::CoreDy { m: 1, e: 0 },
+        EpilogueOp::Scale { factor } => verimath_model::CoreDy {
+            m: if factor.m < 0 {
+                (-factor.m) as i128
+            } else {
+                factor.m
+            },
+            e: factor.e,
+        },
+    };
+    TcKTileAccCtx {
+        err: plan.err,
+        arch: l.target_arch,
+        bound_a: plan.cs.bound_lhs,
+        bound_b: plan.cs.bound_rhs,
+        out_dtype: plan.cs.out_dtype,
+        k_max: plan.cs.k_dim.max_val(),
+        abs_tol: plan.cs.abs_tol,
+        has_scale,
+        scale_abs,
     }
 }
 

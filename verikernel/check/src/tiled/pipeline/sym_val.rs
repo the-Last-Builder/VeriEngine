@@ -538,6 +538,16 @@ pub open spec fn eval_sym_f32(ec: SymEvalCtx, f: SymF32) -> Option<(int, Cut)> {
     }
 }
 
+/// Shared environment for symbolic register agreement predicates and lemmas.
+pub ghost struct SymAgreeCtx {
+    pub s: OpSpec,
+    pub l: CoreLaunch,
+    pub inp: InputState,
+    pub place: Placement,
+    pub ctx: ThreadContext,
+    pub ec: SymEvalCtx,
+}
+
 /// Abstract symbolic register file for one PC in a straight-line PTX basic block.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SymRegFile {
@@ -629,6 +639,10 @@ impl SymRegFile {
             p: vec![SymPred::Unknown; n_p],
             f: vec![SymF32::Unknown; n_f],
         }
+    }
+
+    pub open spec fn agrees_ctx(&self, a: SymAgreeCtx, th: ThreadState, iv: IdealValues) -> bool {
+        self.agrees(&a.s, &a.l, &a.inp, a.place, a.ctx, a.ec, th, iv)
     }
 
     #[verifier::opaque]

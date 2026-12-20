@@ -1,6 +1,7 @@
 //! O(1) outer-tile inductive proof for `SinglePassProg`, calling `prologue`,
 //! `single_pass_tile`, and `loop_epilogue::lemma_exec_epilogue` to establish
-//! unified `thread_run_ok`.
+//! unified `thread_run_ok`, threaded through `OnlineStepCtx`, `OnlineRowCtx`,
+//! `AccState`, and `OnlineTraceAt`.
 use super::dot_match::*;
 use super::err::*;
 use super::err_online::*;
@@ -13,6 +14,7 @@ pub use super::single_pass_match::*;
 use super::single_pass_tile::*;
 use super::spec_types::*;
 use super::steps::*;
+use crate::tiled::ctx::*;
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::element;
 use verikernel_model::ideal::*;
@@ -31,164 +33,56 @@ use vstd::prelude::*;
 verus! {
 
 proof fn lemma_single_pass_tiles(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    view: ThreadMemView,
+    oc: OnlineStepCtx,
     sp: &SinglePassProg,
-    mask_kind: MaskKind,
+    rc: OnlineRowCtx,
     seq_mult: u64,
-    q_row: int,
-    kv_head: int,
-    i_val: int,
-    comp: int,
-    t: int,
-    m0: int,
-    mi0: Cut,
-    num0: int,
-    mass0: int,
-    k0: nat,
-    pre: ThreadState,
-    v0: IdealValues,
-    ev0: Seq<MemoryEvent>,
-) -> (out: (nat, ThreadState, IdealValues, Seq<MemoryEvent>, int, int, Cut, int, int))
+    acc: AccState,
+    tr0: OnlineTraceAt,
+) -> (out: (OnlineTraceAt, AccState))
     requires
-        spec_labels_unique(lines),
-        view.valid(),
-        mask_kind.well_formed(),
-        seq_mult > 0 && (view.seq_len as int) % (seq_mult as int) == 0,
-        (view.seq_len as int + sp.bc as int - 1) / (sp.bc as int) <= sp.t_max as int,
+        spec_labels_unique(oc.lines),
+        oc.view.valid(),
+        rc.in_bounds(oc.view),
+        seq_mult > 0 && (oc.view.seq_len as int) % (seq_mult as int) == 0,
+        (oc.view.seq_len as int + sp.bc as int - 1) / (sp.bc as int) <= sp.t_max as int,
         sp.valid_in(
-            lines,
-            mask_kind,
+            oc.lines,
+            rc.mask_kind,
             seq_mult,
-            init.r.len(),
-            init.rd.len(),
-            init.f.len(),
-            init.h.len(),
-            init.p.len(),
+            oc.init.r.len(),
+            oc.init.rd.len(),
+            oc.init.f.len(),
+            oc.init.h.len(),
+            oc.init.p.len(),
         ),
-        0 <= q_row < (view.batch_prod * view.heads * view.seq_len) as int,
-        0 <= kv_head < (view.batch_prod * view.kv_heads) as int,
-        0 <= i_val < view.seq_len as int && 0 <= comp < 128,
-        tile_inv(
-            lines,
-            ctx,
-            init,
-            view,
-            sp,
-            mask_kind,
-            q_row,
-            kv_head,
-            i_val,
-            comp,
-            t,
-            m0,
-            mi0,
-            num0,
-            mass0,
-            k0,
-            pre,
-            v0,
-            ev0,
-        ),
+        tile_inv(oc, sp, rc, acc, tr0),
     ensures
         ({
-            let (dk, end, vend, evend, t_end, m_end, mi_end, num_end, mass_end) = out;
-            &&& t_end * (sp.bc as int) >= view.seq_len as int
-            &&& tile_inv(
-                lines,
-                ctx,
-                init,
-                view,
-                sp,
-                mask_kind,
-                q_row,
-                kv_head,
-                i_val,
-                comp,
-                t_end,
-                m_end,
-                mi_end,
-                num_end,
-                mass_end,
-                k0 + dk,
-                end,
-                vend,
-                evend,
-            )
+            let (tr_end, acc_end) = out;
+            &&& acc_end.t * (sp.bc as int) >= oc.view.seq_len as int
+            &&& tile_inv(oc, sp, rc, acc_end, tr_end)
         }),
-    decreases sp.t_max as int - t,
+    decreases sp.t_max as int - acc.t,
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(ideal_after);
-    hide(next_prefix);
-    hide(spec_state_well_formed);
-    hide(online_acc_inv);
     let bc = sp.bc as int;
-    let seq_len = view.seq_len as int;
-    if t * bc >= seq_len {
-        (0, pre, v0, ev0, t, m0, mi0, num0, mass0)
+    let seq_len = oc.view.seq_len as int;
+    if acc.t * bc >= seq_len {
+        (tr0, acc)
     } else {
-        assert(t < sp.t_max as int) by {
+        assert(acc.t < sp.t_max as int) by {
             lemma_fundamental_div_mod(seq_len + bc - 1, bc);
             lemma_mod_bound(seq_len + bc - 1, bc);
-            assert(t < (seq_len + bc - 1) / bc) by (nonlinear_arith)
+            assert(acc.t < (seq_len + bc - 1) / bc) by (nonlinear_arith)
                 requires
-                    t * bc < seq_len,
+                    acc.t * bc < seq_len,
                     bc > 0,
                     seq_len + bc - 1 == bc * ((seq_len + bc - 1) / bc) + (seq_len + bc - 1) % bc,
                     0 <= (seq_len + bc - 1) % bc < bc,
             ;
         }
-        let (d1, mid, vmid, evmid, m1, mi1, num1, mass1) = lemma_single_pass_tile_step(
-            lines,
-            ctx,
-            init,
-            view,
-            sp,
-            mask_kind,
-            seq_mult,
-            q_row,
-            kv_head,
-            i_val,
-            comp,
-            t,
-            m0,
-            mi0,
-            num0,
-            mass0,
-            k0,
-            pre,
-            v0,
-            ev0,
-        );
-        let (d2, end, vend, evend, t_end, m_end, mi_end, num_end, mass_end) =
-            lemma_single_pass_tiles(
-            lines,
-            ctx,
-            init,
-            view,
-            sp,
-            mask_kind,
-            seq_mult,
-            q_row,
-            kv_head,
-            i_val,
-            comp,
-            t + 1,
-            m1,
-            mi1,
-            num1,
-            mass1,
-            k0 + d1,
-            mid,
-            vmid,
-            evmid,
-        );
-        (d1 + d2, end, vend, evend, t_end, m_end, mi_end, num_end, mass_end)
+        let (tr_mid, acc_mid) = lemma_single_pass_tile_step(oc, sp, rc, seq_mult, acc, tr0);
+        lemma_single_pass_tiles(oc, sp, rc, seq_mult, acc_mid, tr_mid)
     }
 }
 
@@ -245,31 +139,18 @@ pub(super) proof fn lemma_exec_single_pass(
             )
         }),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(next_prefix);
-    hide(spec_state_well_formed);
-    hide(online_acc_inv);
-    hide(DotBlock::valid_in);
-    hide(MaxLoopProg::valid_in);
-    hide(RescaleProg::valid_in);
-    hide(AccLoopProg::valid_in);
-    hide(EpilogueProg::valid_in);
-    hide(ThreadMemView::valid);
     hide(PrologueEnv::matches_view);
-    hide(view_samples);
+    let oc = OnlineStepCtx { lines, ctx, init, view };
+    let ec = oc.exec();
     let (b, h, i, comp) = sp.env.layout.thread_coords_tuple(view, ctx);
     let g = h / (view.per_group as int);
     let q_row = (b * (view.heads as int) + h) * (view.seq_len as int) + i;
     let kv_head = b * (view.kv_heads as int) + g;
+    let rc = OnlineRowCtx { mask_kind, q_row, kv_head, i_val: i, comp };
     let pe = sp.p_end as nat;
-    let ev0 = Seq::<MemoryEvent>::empty();
-    let v0 = empty_ideal();
 
-    let s_p = lemma_exec_prologue(lines, ctx, init, view, sp.env, pe, sp.sym_r@, sp.sym_rd@);
+    let tr_p = lemma_exec_prologue(oc, sp.env, pe, sp.sym_r@, sp.sym_rd@);
+    let s_p = tr_p.st;
     lemma_prologue_coords_and_key_calc(
         view,
         sp.env,
@@ -329,48 +210,21 @@ pub(super) proof fn lemma_exec_single_pass(
     assert(Storage::F32.finite(0) && Storage::F32.decode(0) == 0real) by {
         lemma_zero(false);
     }
-    lemma_step_mov_f32_bits(lines, ctx, init, pe, s_p, v0, ev0, sp.m_f, 0xc180_0000);
-    let s1 = spec_with_pc(spec_set_f(s_p, sp.m_f.id, 0xc180_0000), pe + 1);
-    let v1 = write_ideal_reg(v0, sp.m_f, None);
-    lemma_step_mov_f32_bits(lines, ctx, init, pe + 1, s1, v1, ev0, sp.num_f, 0);
-    let s2 = spec_with_pc(spec_set_f(s1, sp.num_f.id, 0), pe + 2);
-    let v2 = write_ideal_reg(v1, sp.num_f, None);
-    lemma_step_mov_f32_bits(lines, ctx, init, pe + 2, s2, v2, ev0, sp.mass_f, 0);
-    let s3 = spec_with_pc(spec_set_f(s2, sp.mass_f.id, 0), pe + 3);
-    let v3 = write_ideal_reg(v2, sp.mass_f, None);
-    let (k_out, s_out) = if sp.init_tj_after_f {
-        lemma_step_mov_u32(
-            lines,
-            ctx,
-            init,
-            pe + 3,
-            s3,
-            v3,
-            ev0,
-            sp.tile_j_r,
-            U32Operand::Imm { val: 0 },
-            0,
-        );
-        (pe + 4, spec_with_pc(spec_set_r(s3, sp.tile_j_r.id, 0), pe + 4))
+    let tr1 = lemma_step_mov_f32_bits(ec, tr_p, sp.m_f, 0xc180_0000);
+    let tr2 = lemma_step_mov_f32_bits(ec, tr1, sp.num_f, 0);
+    let tr3 = lemma_step_mov_f32_bits(ec, tr2, sp.mass_f, 0);
+    let tr_out = if sp.init_tj_after_f {
+        lemma_step_mov_u32(ec, tr3, sp.tile_j_r, U32Operand::Imm { val: 0 }, 0)
     } else {
-        (pe + 3, s3)
+        tr3
     };
     verimath_check::model_proofs::analysis::lemma_point(-16real);
     let dots = view_dots(view, q_row, kv_head);
-    let scores = view_scores(view, ctx.target_arch, q_row, kv_head);
     let active = view_active(view, mask_kind, i);
     let v_words = view_v_words(view, kv_head, comp);
     lemma_view_row_ready(view, ctx.target_arch, mask_kind, q_row, kv_head, i, comp);
-    lemma_online_init(
-        ctx.target_arch,
-        view.seq_len as int,
-        sp.t_max,
-        dots,
-        scores,
-        active,
-        v_words,
-        0xc180_0000,
-    );
+    let rv = view_row_vecs(view, ctx.target_arch, sp.t_max, mask_kind, q_row, kv_head, i, comp);
+    lemma_online_init(rv, 0xc180_0000);
     assert(make_samples(dots, active, v_words) == view_samples(
         view,
         q_row,
@@ -381,11 +235,13 @@ pub(super) proof fn lemma_exec_single_pass(
     )) by {
         reveal(view_samples);
     }
-    assert(ideal_reg(s_out, v3, sp.m_f) == Some(Cut::point(-16real)) && ideal_reg(
-        s_out,
-        v3,
+    assert(ideal_reg(tr_out.st, tr_out.iv, sp.m_f) == Some(Cut::point(-16real)) && ideal_reg(
+        tr_out.st,
+        tr_out.iv,
         sp.num_f,
-    ) == Some(Cut::point(0real)) && ideal_reg(s_out, v3, sp.mass_f) == Some(Cut::point(0real)));
+    ) == Some(Cut::point(0real)) && ideal_reg(tr_out.st, tr_out.iv, sp.mass_f) == Some(
+        Cut::point(0real),
+    ));
     let f0 = view_samples(view, q_row, kv_head, mask_kind, i, comp).fold(0, 0, Cut::point(-16real));
     assert(f0.numerator == Cut::point(0real) && f0.mass == Cut::point(0real)) by {
         verimath_check::model_proofs::analysis::lemma_point(0real);
@@ -405,29 +261,15 @@ pub(super) proof fn lemma_exec_single_pass(
         );
     }
 
-    let (dt, s_done, v_done, ev_done, t_end, m_end, mi_end, num_end, mass_end) =
-        lemma_single_pass_tiles(
-        lines,
-        ctx,
-        init,
-        view,
-        sp,
-        mask_kind,
-        seq_mult,
-        q_row,
-        kv_head,
-        i,
-        comp,
-        0,
-        0xc180_0000,
-        Cut::point(-16real),
-        0,
-        0,
-        k_out,
-        s_out,
-        v3,
-        ev0,
-    );
+    let acc0 = AccState {
+        t: 0,
+        m_word: 0xc180_0000,
+        m_ideal: Cut::point(-16real),
+        num: 0,
+        mass: 0,
+        mg: false,
+    };
+    let (tr_done, acc_end) = lemma_single_pass_tiles(oc, sp, rc, seq_mult, acc0, tr_out);
     let cl = CountedLoop {
         header: sp.outer_pc(),
         latch: sp.acc_loop.end_pc(),
@@ -437,46 +279,11 @@ pub(super) proof fn lemma_exec_single_pass(
         cond_pred: sp.outer_p,
         step: sp.bc,
     };
-    lemma_header_exit(
-        lines,
-        ctx,
-        cl,
-        init,
-        k_out + dt,
-        s_done,
-        v_done,
-        ev_done,
-        t_end * (sp.bc as int),
-        view.seq_len as int,
-    );
-    let s_ep = spec_with_pc(spec_set_p(s_done, sp.outer_p.id, false), sp.acc_loop.end_pc() + 3);
+    let tr_ep = lemma_header_exit(ec, cl, tr_done, acc_end.t * (sp.bc as int), view.seq_len as int);
     assert(exists|j: int| 0 <= j < view.seq_len as int && mask_kind.active(i, j)) by {
         assert(mask_kind.active(i, i));
     }
-    lemma_exec_epilogue(
-        lines,
-        ctx,
-        init,
-        view,
-        sp.epilogue,
-        mask_kind,
-        s_max,
-        sp.t_max,
-        abs_tol,
-        q_row,
-        kv_head,
-        i,
-        comp,
-        t_end,
-        m_end,
-        mi_end,
-        num_end,
-        mass_end,
-        k_out + dt + 4,
-        s_ep,
-        v_done,
-        ev_done,
-    )
+    lemma_exec_epilogue(oc, sp.epilogue, rc, s_max, sp.t_max, abs_tol, acc_end, tr_ep)
 }
 
 } // verus!

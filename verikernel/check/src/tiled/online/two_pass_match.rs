@@ -256,6 +256,10 @@ pub(super) fn match_two_pass(
         end1_r,
         m_f,
     )?;
+    proof {
+        reveal(MaxLoopProg::valid_in);
+        reveal(DotBlock::valid_in);
+    }
     let mid_pc = max_loop.end_pc_exec();
     if mid_pc > lines.len() || lines.len() - mid_pc < 6 {
         return None;
@@ -322,6 +326,9 @@ pub(super) fn match_two_pass(
         num_f,
         mass_f,
     )?;
+    proof {
+        reveal(AccLoopProg::valid_in);
+    }
     let ep_pc = acc_loop.end_pc_exec();
     let epilogue = match_epilogue(lines, ep_pc, num_f, mass_f, out_rd, env.out_dtype)?;
     // Verify register bounds & preservation across max_loop / acc_loop

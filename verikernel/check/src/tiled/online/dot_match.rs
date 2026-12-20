@@ -49,6 +49,7 @@ impl ThreadMemView {
         self.batch_prod * self.kv_heads * self.seq_len * 128
     }
 
+    #[verifier::opaque]
     pub(super) open spec fn valid(&self) -> bool {
         let out_w = element::width(self.out_dtype) as int;
         &&& (self.out_dtype is Bf16 || self.out_dtype is F32)
@@ -368,6 +369,7 @@ impl DotBlock {
         id == self.loop_p.id || self.mask.clobbers_p(id)
     }
 
+    #[verifier::opaque]
     pub(super) open spec fn valid_in(self, lines: Seq<FlatPtxLine>, mask_kind: MaskKind) -> bool {
         let pc = self.start_pc as nat;
         &&& pc + 18 + self.mask.len() <= lines.len()
@@ -833,38 +835,40 @@ pub(super) fn match_dot_block(
         },
         _ => {},
     }
-    Some(
-        DotBlock {
-            start_pc: pc,
-            key_row_calc,
-            row_r,
-            k_ptr_rd,
-            q_row_rd,
-            width_r,
-            i_r,
-            j_r,
-            k_bytes_rd,
-            k_row_rd,
-            k_add_comm,
-            d_r,
-            dot_f,
-            loop_p,
-            l_head,
-            l_exit,
-            off_rd,
-            q_addr_rd,
-            q_add_comm,
-            q_tmp_h,
-            q_f,
-            k_addr_rd,
-            k_add2_comm,
-            k_tmp_h,
-            k_f,
-            fma_comm,
-            score_f,
-            mask,
-        },
-    )
+    let db = DotBlock {
+        start_pc: pc,
+        key_row_calc,
+        row_r,
+        k_ptr_rd,
+        q_row_rd,
+        width_r,
+        i_r,
+        j_r,
+        k_bytes_rd,
+        k_row_rd,
+        k_add_comm,
+        d_r,
+        dot_f,
+        loop_p,
+        l_head,
+        l_exit,
+        off_rd,
+        q_addr_rd,
+        q_add_comm,
+        q_tmp_h,
+        q_f,
+        k_addr_rd,
+        k_add2_comm,
+        k_tmp_h,
+        k_f,
+        fma_comm,
+        score_f,
+        mask,
+    };
+    proof {
+        reveal(DotBlock::valid_in);
+    }
+    Some(db)
 }
 
 } // verus!

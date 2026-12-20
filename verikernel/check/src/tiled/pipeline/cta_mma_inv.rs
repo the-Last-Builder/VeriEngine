@@ -6,6 +6,7 @@ use super::cta_inv::*;
 use super::plan::*;
 use super::ring_layout::*;
 use super::ring_state::*;
+use crate::tiled::ctx::*;
 use verikernel_model::effects::element;
 use verikernel_model::ideal::IdealValues;
 use verikernel_model::ir::*;
@@ -37,6 +38,7 @@ pub open spec fn mma_warp0_ws(st: CtaState) -> rounds::WarpState {
 
 /// Intra-tile `(line, kk)` coordinate loaded by `LdMatrixX4B16` for data lane `lane`,
 /// register index `i in 0..4`, and half `h in 0..2`.
+#[verifier::opaque]
 pub open spec fn mma_load_elem(n_panels: u32, ld: MmaLoadSite, lane: int, i: int, h: int) -> (
     int,
     int,
@@ -359,6 +361,22 @@ pub open spec fn mma_extra_inv(
     &&& mma_acc_steps_ok(plan, st, g)
 }
 
+/// `PipelineStepCtx` wrapper for `mma_extra_inv`.
+pub open spec fn mma_extra(pc: PipelineStepCtx, st: CtaState, g: PipeGhost) -> bool {
+    mma_extra_inv(
+        &pc.vc.s,
+        &pc.vc.l,
+        &pc.vc.inp,
+        pc.place(),
+        pc.lines(),
+        pc.ctx0(),
+        pc.vc.mem,
+        &pc.plan,
+        st,
+        g,
+    )
+}
+
 /// Named trigger predicate: some site in `steps[0..k]` has `(mp, np, ks)` with `pc < limit`.
 pub open spec fn has_panel_step_before(
     steps: Seq<MmaStepSite>,
@@ -545,30 +563,20 @@ pub proof fn lemma_panel_steps_count_exact(
 }
 
 /// Establish `mma_extra_inv` at `cta_initial`.
-pub proof fn lemma_mma_extra_init(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx0: ThreadContext,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    st: CtaState,
-    g: PipeGhost,
-)
+pub proof fn lemma_mma_extra_init(pc: PipelineStepCtx, st: CtaState, g: PipeGhost)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        st == cta_initial(p, mem, 32),
+        pc.plan.valid(&pc.vc.s, &pc.vc.p, &pc.vc.l, pc.lines()),
+        pc.plan.kind is MmaSync,
+        st == cta_initial(&pc.vc.p, pc.vc.mem, 32),
         g.phase == 0,
         g.t_iter.len() == 32 && g.acc_steps.len() == 32,
         forall|t: int|
-            0 <= t < 32 ==> g.t_iter[t] == 0 && g.acc_steps[t].len() == plan.kind.num_acc() && (
-            forall|ai: int| 0 <= ai < plan.kind.num_acc() ==> g.acc_steps[t][ai] == 0),
+            0 <= t < 32 ==> g.t_iter[t] == 0 && g.acc_steps[t].len() == pc.plan.kind.num_acc() && (
+            forall|ai: int| 0 <= ai < pc.plan.kind.num_acc() ==> g.acc_steps[t][ai] == 0),
     ensures
-        mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, st, g),
+        mma_extra(pc, st, g),
 {
+    let plan = &pc.plan;
     reveal(PipelinePlan::sites_valid);
     reveal(PipelinePlan::compute_valid);
     reveal(mma_compute_sites_ok);
@@ -595,35 +603,29 @@ pub proof fn lemma_mma_extra_init(
 
 /// Preserve `mma_extra_inv` across `BarSync` (`phase 0 -> 1`, `k_col == 0`).
 pub proof fn lemma_mma_extra_barsync(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx0: ThreadContext,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
+    pc: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
     g2: PipeGhost,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
+        pc.plan.valid(&pc.vc.s, &pc.vc.p, &pc.vc.l, pc.lines()),
+        pc.plan.kind is MmaSync,
         g.phase == 0 && g2.phase == 1 && g2.k_col == 0,
-        mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, pre, g),
+        mma_extra(pc, pre, g),
         post.pending_wgmmas.len() == 0,
         post.threads.len() == 32 && g2.t_iter.len() == 32 && g2.acc_steps.len() == 32,
         forall|t: int|
-            0 <= t < 32 ==> (#[trigger] post.threads[t]).pc == plan.barsync_pc as nat + 1
-                && g2.t_iter[t] == 0 && g2.acc_steps[t].len() == plan.kind.num_acc() && (forall|
+            0 <= t < 32 ==> (#[trigger] post.threads[t]).pc == pc.plan.barsync_pc as nat + 1
+                && g2.t_iter[t] == 0 && g2.acc_steps[t].len() == pc.plan.kind.num_acc() && (forall|
                 ai: int,
             |
-                0 <= ai < plan.kind.num_acc() ==> g2.acc_steps[t][ai] == 0),
+                0 <= ai < pc.plan.kind.num_acc() ==> g2.acc_steps[t][ai] == 0),
     ensures
-        mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, post, g2),
+        mma_extra(pc, post, g2),
 {
+    let plan = &pc.plan;
     reveal(PipelinePlan::sites_valid);
     reveal(PipelinePlan::compute_valid);
     reveal(mma_compute_sites_ok);
@@ -659,42 +661,50 @@ pub proof fn lemma_mma_extra_barsync(
 /// `g.t_iter[t] == g.k_col - 1`, then every lane `u` has `g.t_iter[u] == g.k_col - 1`,
 /// `loads[0].pc < u.pc <= c_pc`, and any lane `u` with `u.pc < c_pc` is not at any compute PC.
 pub proof fn lemma_mma_lockstep_converge(
-    plan: &PipelinePlan,
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx0: ThreadContext,
-    mem: Map<int, int>,
-    num_iters: nat,
+    pc: PipelineStepCtx,
     st: CtaState,
     g: PipeGhost,
     t: int,
     c_pc: usize,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
+        pc.plan.valid(&pc.vc.s, &pc.vc.p, &pc.vc.l, pc.lines()),
+        pc.plan.kind is MmaSync,
         0 <= t < 32,
         g.phase == 1,
-        pipe_phase1_ok(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, num_iters, st, g),
-        mma_lockstep_ok(plan, st, g),
+        pipe_phase1_ok(
+            &pc.vc.s,
+            &pc.vc.l,
+            &pc.vc.inp,
+            pc.place(),
+            pc.lines(),
+            pc.ctx0(),
+            pc.vc.mem,
+            &pc.plan,
+            pc.num_iters(),
+            st,
+            g,
+        ),
+        mma_lockstep_ok(&pc.plan, st, g),
         st.threads[t].pc == c_pc as nat,
-        is_compute_pc(&plan.compute, c_pc),
-        c_pc > plan.compute->Mma_loads@[0].pc,
+        is_compute_pc(&pc.plan.compute, c_pc),
+        c_pc > pc.plan.compute->Mma_loads@[0].pc,
     ensures
         g.k_col > 0,
         forall|u: int|
             #![trigger st.threads[u]]
             0 <= u < 32 ==> g.t_iter[u] == (g.k_col - 1) as nat && (
-            plan.compute->Mma_loads@[0].pc as nat) < st.threads[u].pc && st.threads[u].pc
+            pc.plan.compute->Mma_loads@[0].pc as nat) < st.threads[u].pc && st.threads[u].pc
                 <= c_pc as nat && (st.threads[u].pc < c_pc as nat ==> !is_compute_pc(
-                &plan.compute,
+                &pc.plan.compute,
                 st.threads[u].pc as usize,
             )),
 {
-    let lines = kernel_lines(p);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let plan = &pc.plan;
+    let lines = pc.lines();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     assert(plan.compute is Mma && plan.compute->Mma_loads@.len() > 0) by {
         reveal(PipelinePlan::compute_valid);

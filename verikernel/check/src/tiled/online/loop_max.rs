@@ -1,5 +1,5 @@
-//! O(1) proofs for `MaxLoopProg` plus row-vector specs, hardware F32
-//! commutativity helper, and unified `thread_run_ok` postcondition.
+//! O(1) proofs for `MaxLoopProg` plus row-vector specs, `AccState` bundle,
+//! hardware F32 commutativity helper, and unified `thread_run_ok` postcondition.
 use super::dot::*;
 use super::dot_match::*;
 use super::err::*;
@@ -8,6 +8,7 @@ use super::spec_types::*;
 use super::steps::*;
 use super::steps_mem::*;
 use crate::model_proofs::hardware_rounding::rounding::*;
+use crate::tiled::ctx::*;
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::element;
 use verikernel_model::hardware::scalar::inner_product::scale;
@@ -28,6 +29,18 @@ use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {
+
+/// Bundled online accumulator state `(t, m_word, m_ideal, num, mass, mg)` shared
+/// across `loop_acc_weight`, `loop_acc`, `loop_epilogue`, `single_pass_tile`,
+/// `single_pass`, and `two_pass`.
+pub ghost struct AccState {
+    pub t: int,
+    pub m_word: int,
+    pub m_ideal: Cut,
+    pub num: int,
+    pub mass: int,
+    pub mg: bool,
+}
 
 /// Per-row sequence projections derived purely from `ThreadMemView`.
 pub(super) open spec fn view_dots(view: ThreadMemView, q_row: int, kv_head: int) -> Seq<real> {
@@ -57,6 +70,28 @@ pub(super) open spec fn view_v_words(view: ThreadMemView, kv_head: int, comp: in
     )
 }
 
+pub(super) open spec fn view_row_vecs(
+    view: ThreadMemView,
+    arch: TargetArch,
+    t_max: u32,
+    mask: MaskKind,
+    q_row: int,
+    kv_head: int,
+    i_val: int,
+    comp: int,
+) -> OnlineRowVecs {
+    OnlineRowVecs {
+        arch,
+        seq_len: view.seq_len as int,
+        t_max,
+        dots: view_dots(view, q_row, kv_head),
+        scores: view_scores(view, arch, q_row, kv_head),
+        active: view_active(view, mask, i_val),
+        v_words: view_v_words(view, kv_head, comp),
+    }
+}
+
+#[verifier::opaque]
 pub(super) open spec fn view_samples(
     view: ThreadMemView,
     q_row: int,
@@ -73,6 +108,7 @@ pub(super) open spec fn view_samples(
 }
 
 /// Unified postcondition produced by BOTH `two_pass` and `single_pass` thread runs.
+#[verifier::opaque]
 pub(super) open spec fn thread_run_ok(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -142,8 +178,20 @@ pub(super) proof fn lemma_view_row_ready(
                 0 <= j < view.seq_len as int ==> Storage::F32.finite(#[trigger] v_words[j]) && abs(
                     Storage::F32.decode(v_words[j]),
                 ) <= 1real
+            &&& forall|t_max: u32|
+                t_max <= 64 ==> (#[trigger] view_row_vecs(
+                    view,
+                    arch,
+                    t_max,
+                    mask,
+                    q_row,
+                    kv_head,
+                    i_val,
+                    comp,
+                )).valid()
         }),
 {
+    reveal(ThreadMemView::valid);
     let dots = view_dots(view, q_row, kv_head);
     let scores = view_scores(view, arch, q_row, kv_head);
     let active = view_active(view, mask, i_val);
@@ -177,6 +225,18 @@ pub(super) proof fn lemma_view_row_ready(
         ;
         crate::model_proofs::hardware::scalar::lemma_widen_value((view.v_bits)(k_row * 128 + comp));
     }
+    assert forall|t_max: u32| t_max <= 64 implies (#[trigger] view_row_vecs(
+        view,
+        arch,
+        t_max,
+        mask,
+        q_row,
+        kv_head,
+        i_val,
+        comp,
+    )).valid() by {
+        reveal(OnlineRowVecs::valid);
+    }
 }
 
 /// Commutativity of hardware `mul_rn_f32`, `add_rn_f32`, and `fma_rn_f32`.
@@ -201,93 +261,82 @@ pub(super) proof fn lemma_f32_ops_comm(arch: TargetArch, a: int, b: int, c: int)
 }
 
 proof fn lemma_exec_max_iter(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    view: ThreadMemView,
+    oc: OnlineStepCtx,
     ml: MaxLoopProg,
-    mask_kind: MaskKind,
-    q_row: int,
-    kv_head: int,
-    i_val: int,
+    rc: OnlineRowCtx,
     j_val: int,
     hi: int,
     m0: int,
     m_ideal0: Cut,
-    k0: nat,
-    pre: ThreadState,
-    v0: IdealValues,
-    ev0: Seq<MemoryEvent>,
-) -> (out: (nat, ThreadState, IdealValues, Seq<MemoryEvent>, int, Cut))
+    tr0: OnlineTraceAt,
+) -> (out: (OnlineTraceAt, int, Cut))
     requires
-        spec_labels_unique(lines),
-        ml.valid_in(lines, mask_kind),
-        view.valid(),
-        mask_kind.well_formed(),
-        0 <= q_row < (view.batch_prod * view.heads * view.seq_len) as int,
-        0 <= kv_head < (view.batch_prod * view.kv_heads) as int,
-        0 <= i_val < view.seq_len as int,
-        0 <= j_val < hi <= view.seq_len as int,
+        spec_labels_unique(oc.lines),
+        ml.valid_in(oc.lines, rc.mask_kind),
+        oc.view.valid(),
+        rc.mask_kind.well_formed(),
+        0 <= rc.q_row < (oc.view.batch_prod * oc.view.heads * oc.view.seq_len) as int,
+        0 <= rc.kv_head < (oc.view.batch_prod * oc.view.kv_heads) as int,
+        0 <= rc.i_val < oc.view.seq_len as int,
+        0 <= j_val < hi <= oc.view.seq_len as int,
         Storage::F32.finite(m0) && -16real <= Storage::F32.decode(m0) <= 16real,
         m_ideal0.wf(),
-        spec_state_well_formed(pre),
-        pre.pc == ml.start_pc as nat && pre.mem == view.mem,
-        v0.words == Map::<int, Cut>::empty(),
-        ml.j_r.id < pre.r.len() && ml.end_r.id < pre.r.len() && ml.dot.row_r.id < pre.r.len()
-            && ml.dot.d_r.id < pre.r.len() && ml.dot.width_r.id < pre.r.len() && ml.dot.i_r.id
-            < pre.r.len(),
-        ml.dot.k_ptr_rd.id < pre.rd.len() && ml.dot.q_row_rd.id < pre.rd.len()
-            && ml.dot.k_bytes_rd.id < pre.rd.len() && ml.dot.k_row_rd.id < pre.rd.len()
-            && ml.dot.off_rd.id < pre.rd.len() && ml.dot.q_addr_rd.id < pre.rd.len()
-            && ml.dot.k_addr_rd.id < pre.rd.len(),
-        ml.m_f.id < pre.f.len() && ml.dot.dot_f.id < pre.f.len() && ml.dot.q_f.id < pre.f.len()
-            && ml.dot.k_f.id < pre.f.len() && ml.dot.score_f.id < pre.f.len(),
-        ml.dot.q_tmp_h.id < pre.h.len() && ml.dot.k_tmp_h.id < pre.h.len(),
-        ml.loop_p.id < pre.p.len() && ml.dot.loop_p.id < pre.p.len(),
+        oc.trace_at(tr0),
+        tr0.st.pc == ml.start_pc as nat && tr0.st.mem == oc.view.mem,
+        tr0.iv.words == Map::<int, Cut>::empty(),
+        ml.j_r.id < tr0.st.r.len() && ml.end_r.id < tr0.st.r.len() && ml.dot.row_r.id
+            < tr0.st.r.len() && ml.dot.d_r.id < tr0.st.r.len() && ml.dot.width_r.id < tr0.st.r.len()
+            && ml.dot.i_r.id < tr0.st.r.len(),
+        ml.dot.k_ptr_rd.id < tr0.st.rd.len() && ml.dot.q_row_rd.id < tr0.st.rd.len()
+            && ml.dot.k_bytes_rd.id < tr0.st.rd.len() && ml.dot.k_row_rd.id < tr0.st.rd.len()
+            && ml.dot.off_rd.id < tr0.st.rd.len() && ml.dot.q_addr_rd.id < tr0.st.rd.len()
+            && ml.dot.k_addr_rd.id < tr0.st.rd.len(),
+        ml.m_f.id < tr0.st.f.len() && ml.dot.dot_f.id < tr0.st.f.len() && ml.dot.q_f.id
+            < tr0.st.f.len() && ml.dot.k_f.id < tr0.st.f.len() && ml.dot.score_f.id
+            < tr0.st.f.len(),
+        ml.dot.q_tmp_h.id < tr0.st.h.len() && ml.dot.k_tmp_h.id < tr0.st.h.len(),
+        ml.loop_p.id < tr0.st.p.len() && ml.dot.loop_p.id < tr0.st.p.len(),
         match ml.selp_dst {
-            Some(sf) => sf.id < pre.f.len(),
+            Some(sf) => sf.id < tr0.st.f.len(),
             None => true,
         },
         match ml.dot.mask {
             MaskProg::Full => true,
             MaskProg::CausalGt { mask_p } | MaskProg::CausalLt { mask_p } => mask_p.id
-                < pre.p.len(),
+                < tr0.st.p.len(),
             MaskProg::WindowGe { tmp_r, mask_p, .. } | MaskProg::WindowGt { tmp_r, mask_p, .. } => {
-                tmp_r.id < pre.r.len() && mask_p.id < pre.p.len()
+                tmp_r.id < tr0.st.r.len() && mask_p.id < tr0.st.p.len()
             },
         },
         match ml.dot.key_row_calc {
-            KeyRowCalc::Mad { kv_head_r, seq_op } => kv_head_r.id < pre.r.len()
-                && pre.r[kv_head_r.id as int] == Some(kv_head) && seq_op.holds(
-                pre,
-                view.seq_len as int,
+            KeyRowCalc::Mad { kv_head_r, seq_op } => kv_head_r.id < tr0.st.r.len()
+                && tr0.st.r[kv_head_r.id as int] == Some(rc.kv_head) && seq_op.holds(
+                tr0.st,
+                oc.view.seq_len as int,
             ),
-            KeyRowCalc::Add { kv_base_r } => kv_base_r.id < pre.r.len()
-                && pre.r[kv_base_r.id as int] == Some(kv_head * (view.seq_len as int)),
+            KeyRowCalc::Add { kv_base_r } => kv_base_r.id < tr0.st.r.len()
+                && tr0.st.r[kv_base_r.id as int] == Some(rc.kv_head * (oc.view.seq_len as int)),
         },
-        pre.r[ml.j_r.id as int] == Some(j_val),
-        pre.r[ml.end_r.id as int] == Some(hi),
-        pre.r[ml.dot.width_r.id as int] == Some(128),
-        pre.r[ml.dot.i_r.id as int] == Some(i_val),
-        pre.rd[ml.dot.k_ptr_rd.id as int] == Some(view.k_base),
-        pre.rd[ml.dot.q_row_rd.id as int] == Some(view.q_base + 2 * (q_row * 128)),
-        pre.f[ml.m_f.id as int] == Some(m0),
-        ideal_reg(pre, v0, ml.m_f) == Some(m_ideal0),
-        next_prefix(lines, ctx, init, k0, pre),
-        ideal_after(lines, ctx, init, k0) == Some(v0),
-        spec_collect_trace_events(lines, ctx, init, k0) == ev0,
-        view.all_reads_valid(ev0),
+        tr0.st.r[ml.j_r.id as int] == Some(j_val),
+        tr0.st.r[ml.end_r.id as int] == Some(hi),
+        tr0.st.r[ml.dot.width_r.id as int] == Some(128),
+        tr0.st.r[ml.dot.i_r.id as int] == Some(rc.i_val),
+        tr0.st.rd[ml.dot.k_ptr_rd.id as int] == Some(oc.view.k_base),
+        tr0.st.rd[ml.dot.q_row_rd.id as int] == Some(oc.view.q_base + 2 * (rc.q_row * 128)),
+        tr0.st.f[ml.m_f.id as int] == Some(m0),
+        ideal_reg(tr0.st, tr0.iv, ml.m_f) == Some(m_ideal0),
+        oc.view.all_reads_valid(tr0.ev),
     ensures
         ({
-            let (dk, end, vend, evend, m1, m_ideal1) = out;
-            let sc = view_scores(view, ctx.target_arch, q_row, kv_head)[j_val];
-            let act = mask_kind.active(i_val, j_val);
-            &&& next_prefix(lines, ctx, init, k0 + dk, end)
-            &&& spec_trace_state_after(lines, ctx, init, k0 + dk) == end
-            &&& ideal_after(lines, ctx, init, k0 + dk) == Some(vend)
-            &&& spec_collect_trace_events(lines, ctx, init, k0 + dk) == evend
-            &&& spec_state_well_formed(end)
-            &&& end.pc == ml.start_pc as nat && end.mem == view.mem && end.h.len() == pre.h.len()
+            let (tr_end, m1, m_ideal1) = out;
+            let pre = tr0.st;
+            let v0 = tr0.iv;
+            let end = tr_end.st;
+            let vend = tr_end.iv;
+            let evend = tr_end.ev;
+            let sc = view_scores(oc.view, oc.ctx.target_arch, rc.q_row, rc.kv_head)[j_val];
+            &&& oc.trace_at(tr_end)
+            &&& end.pc == ml.start_pc as nat && end.mem == oc.view.mem && end.h.len() == pre.h.len()
             &&& vend.words == Map::<int, Cut>::empty()
             &&& end.r.len() == pre.r.len() && end.rd.len() == pre.rd.len() && end.f.len()
                 == pre.f.len() && end.p.len() == pre.p.len()
@@ -297,10 +346,12 @@ proof fn lemma_exec_max_iter(
             &&& m_ideal1.wf()
             &&& Storage::F32.finite(m1)
             &&& Storage::F32.decode(m0) <= Storage::F32.decode(m1) <= 16real
-            &&& (act ==> Storage::F32.decode(sc) <= Storage::F32.decode(m1))
-            &&& (Storage::F32.decode(m1) == Storage::F32.decode(m0) || (act && Storage::F32.decode(
-                m1,
-            ) == Storage::F32.decode(sc)))
+            &&& (rc.mask_kind.active(rc.i_val, j_val) ==> Storage::F32.decode(sc)
+                <= Storage::F32.decode(m1))
+            &&& (Storage::F32.decode(m1) == Storage::F32.decode(m0) || (rc.mask_kind.active(
+                rc.i_val,
+                j_val,
+            ) && Storage::F32.decode(m1) == Storage::F32.decode(sc)))
             &&& (forall|id: int|
                 0 <= id < pre.r.len() && !ml.clobbers_r(id as u32) ==> end.r[id] == pre.r[id])
             &&& (forall|id: int|
@@ -311,23 +362,17 @@ proof fn lemma_exec_max_iter(
                 0 <= id < pre.p.len() && !ml.clobbers_p(id as u32) ==> end.p[id] == pre.p[id])
             &&& (forall|id: u32|
                 !ml.clobbers_f(id) ==> #[trigger] vend.regs.get(id) == v0.regs.get(id))
-            &&& view.all_reads_valid(evend)
+            &&& oc.view.all_reads_valid(evend)
         }),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(ideal_after);
-    hide(ideal_step);
     hide(ideal_transfer);
-    hide(next_prefix);
-    hide(spec_state_well_formed);
     hide(max_f32);
-    hide(DotBlock::valid_in);
-    hide(ThreadMemView::valid);
+    let view = oc.view;
+    let ec = oc.exec();
     assert(0 < view.seq_len <= 65536) by {
         reveal(ThreadMemView::valid);
     }
+    reveal(MaxLoopProg::valid_in);
     let pc = ml.start_pc as nat;
     let d_end = ml.dot.end_pc();
     let max_pc = d_end + ml.selp_len();
@@ -340,48 +385,29 @@ proof fn lemma_exec_max_iter(
         cond_pred: ml.loop_p,
         step: 1,
     };
-    lemma_header_enter(lines, ctx, cl, init, k0, pre, v0, ev0, j_val, hi);
-    let s1 = spec_with_pc(spec_set_p(pre, ml.loop_p.id, true), pc + 3);
-    let (dd, s2, v2, ev2) = lemma_exec_dot_block(
-        lines,
-        ctx,
-        init,
-        view,
-        ml.dot,
-        mask_kind,
-        q_row,
-        kv_head,
-        i_val,
-        j_val,
-        k0 + 3,
-        s1,
-        v0,
-        ev0,
-    );
-    let k_row = kv_head * (view.seq_len as int) + j_val;
-    lemma_view_row_ready(view, ctx.target_arch, mask_kind, q_row, kv_head, i_val, 0);
-    let scores = view_scores(view, ctx.target_arch, q_row, kv_head);
-    let dots = view_dots(view, q_row, kv_head);
-    let sc = view.score_word(ctx.target_arch, q_row, k_row);
-    let sc_ideal = scale::ideal(view.dot_real(q_row, k_row));
-    assert(scores[j_val] == sc && dots[j_val] == view.dot_real(q_row, k_row));
+    let tr1 = lemma_header_enter(ec, cl, tr0, j_val, hi);
+    let tr2 = lemma_exec_dot_block(oc, ml.dot, rc, j_val, tr1);
+    let s2 = tr2.st;
+    let v2 = tr2.iv;
+    let k_row = rc.kv_head * (view.seq_len as int) + j_val;
+    lemma_view_row_ready(view, oc.ctx.target_arch, rc.mask_kind, rc.q_row, rc.kv_head, rc.i_val, 0);
+    let scores = view_scores(view, oc.ctx.target_arch, rc.q_row, rc.kv_head);
+    let dots = view_dots(view, rc.q_row, rc.kv_head);
+    let sc = view.score_word(oc.ctx.target_arch, rc.q_row, k_row);
+    let sc_ideal = scale::ideal(view.dot_real(rc.q_row, k_row));
+    assert(scores[j_val] == sc && dots[j_val] == view.dot_real(rc.q_row, k_row));
     assert(scale::scaled(dots[j_val], scores[j_val]));
     assert(sc_ideal.wf() && Storage::F32.finite(sc) && -12real < Storage::F32.decode(sc) <= 12real);
-    let act = mask_kind.active(i_val, j_val);
+    let act = rc.mask_kind.active(rc.i_val, j_val);
     assert(!ml.dot.clobbers_f(ml.m_f.id));
-    assert(v2.regs.get(ml.m_f.id) == v0.regs.get(ml.m_f.id));
+    assert(v2.regs.get(ml.m_f.id) == tr0.iv.regs.get(ml.m_f.id));
     assert(ideal_reg(s2, v2, ml.m_f) == Some(m_ideal0));
-    let (ds, s3, v3, val_f, val_w, val_ideal) = match ml.selp_dst {
+    let (tr3, val_f, val_w, val_ideal) = match ml.selp_dst {
         Some(sf) => {
             let mp = ml.dot.mask.mask_pred()->Some_0;
-            lemma_step_selp_reg(
-                lines,
-                ctx,
-                init,
-                k0 + 3 + dd,
-                s2,
-                v2,
-                ev2,
+            let tr_s = lemma_step_selp_reg(
+                ec,
+                tr2,
                 sf,
                 ml.m_f,
                 ml.dot.score_f,
@@ -402,13 +428,13 @@ proof fn lemma_exec_max_iter(
             } else {
                 sc_ideal
             };
-            let s_next = spec_with_pc(spec_set_f(s2, sf.id, vw), d_end + 1);
-            let v_next = ideal_step(lines, ctx, s2, v2)->Some_0;
-            (1nat, s_next, v_next, sf, vw, vi)
+            (tr_s, sf, vw, vi)
         },
-        None => (0nat, s2, v2, ml.dot.score_f, sc, sc_ideal),
+        None => (tr2, ml.dot.score_f, sc, sc_ideal),
     };
-    let arch = ctx.target_arch;
+    let s3 = tr3.st;
+    let v3 = tr3.iv;
+    let arch = oc.ctx.target_arch;
     let lhs_w = if ml.max_comm {
         val_w
     } else {
@@ -430,7 +456,7 @@ proof fn lemma_exec_max_iter(
         val_ideal
     };
     let m1 = lemma_max_singleton(arch, lhs_w, rhs_w);
-    let max_inst = lines[max_pc as int]->Inst_inst;
+    let max_inst = oc.lines[max_pc as int]->Inst_inst;
     let max_res = max_f32(arch, lhs_w, rhs_w);
     assert(max_res.allows(m1));
     assert(spec_scalar_result(max_inst, arch, s3) == Ok(max_res)) by {
@@ -445,125 +471,96 @@ proof fn lemma_exec_max_iter(
         by {
         reveal(ideal_transfer);
     }
-    lemma_step_scalar_arith(
-        lines,
-        ctx,
-        init,
-        k0 + 3 + dd + ds,
-        s3,
-        v3,
-        ev2,
-        max_inst,
-        ml.m_f,
-        max_res,
-        m_ideal1,
-    );
-    let w_got = spec_scalar_word(max_inst, ctx, s3)->Ok_0;
+    let tr4 = lemma_step_scalar_arith(ec, tr3, max_inst, ml.m_f, max_res, m_ideal1);
+    let w_got = spec_scalar_word(max_inst, oc.ctx, s3)->Ok_0;
     assert(w_got == m1);
-    let s4 = spec_with_pc(
-        ThreadState { scalar_ordinal: s3.scalar_ordinal + 1, ..spec_set_f(s3, ml.m_f.id, m1) },
-        max_pc + 1,
-    );
-    let v4 = write_ideal_reg(v3, ml.m_f, Some(m_ideal1));
-    lemma_latch_back(lines, ctx, cl, init, k0 + 3 + dd + ds + 1, s4, v4, ev2, j_val, hi);
-    let s5 = spec_with_pc(spec_set_r(s4, ml.j_r.id, j_val + 1), pc);
-    assert forall|id: u32| !ml.clobbers_f(id) implies #[trigger] v4.regs.get(id) == v0.regs.get(
-        id,
-    ) by {
-        assert(v2.regs.get(id) == v0.regs.get(id));
+    let tr5 = lemma_latch_back(ec, cl, tr4, j_val, hi);
+    assert forall|id: u32| !ml.clobbers_f(id) implies #[trigger] tr5.iv.regs.get(id)
+        == tr0.iv.regs.get(id) by {
+        assert(v2.regs.get(id) == tr0.iv.regs.get(id));
         assert(v3.regs.get(id) == v2.regs.get(id));
     }
-    (3 + dd + ds + 3, s5, v4, ev2, m1, m_ideal1)
+    (tr5, m1, m_ideal1)
 }
 
 /// O(1) inductive execution of `MaxLoopProg` over `lo..hi` (including loop exit).
 pub(super) proof fn lemma_exec_max_loop(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    view: ThreadMemView,
+    oc: OnlineStepCtx,
     ml: MaxLoopProg,
-    mask_kind: MaskKind,
-    q_row: int,
-    kv_head: int,
-    i_val: int,
+    rc: OnlineRowCtx,
     lo: int,
     hi: int,
     m0: int,
     m_ideal0: Cut,
-    k0: nat,
-    pre: ThreadState,
-    v0: IdealValues,
-    ev0: Seq<MemoryEvent>,
-) -> (out: (nat, ThreadState, IdealValues, Seq<MemoryEvent>, int, Cut))
+    tr0: OnlineTraceAt,
+) -> (out: (OnlineTraceAt, int, Cut))
     requires
-        spec_labels_unique(lines),
-        ml.valid_in(lines, mask_kind),
-        view.valid(),
-        mask_kind.well_formed(),
-        0 <= q_row < (view.batch_prod * view.heads * view.seq_len) as int,
-        0 <= kv_head < (view.batch_prod * view.kv_heads) as int,
-        0 <= i_val < view.seq_len as int,
-        0 <= lo <= hi <= view.seq_len as int,
+        spec_labels_unique(oc.lines),
+        ml.valid_in(oc.lines, rc.mask_kind),
+        oc.view.valid(),
+        rc.mask_kind.well_formed(),
+        0 <= rc.q_row < (oc.view.batch_prod * oc.view.heads * oc.view.seq_len) as int,
+        0 <= rc.kv_head < (oc.view.batch_prod * oc.view.kv_heads) as int,
+        0 <= rc.i_val < oc.view.seq_len as int,
+        0 <= lo <= hi <= oc.view.seq_len as int,
         Storage::F32.finite(m0) && -16real <= Storage::F32.decode(m0) <= 16real,
         m_ideal0.wf(),
-        spec_state_well_formed(pre),
-        pre.pc == ml.start_pc as nat && pre.mem == view.mem,
-        v0.words == Map::<int, Cut>::empty(),
-        ml.j_r.id < pre.r.len() && ml.end_r.id < pre.r.len() && ml.dot.row_r.id < pre.r.len()
-            && ml.dot.d_r.id < pre.r.len() && ml.dot.width_r.id < pre.r.len() && ml.dot.i_r.id
-            < pre.r.len(),
-        ml.dot.k_ptr_rd.id < pre.rd.len() && ml.dot.q_row_rd.id < pre.rd.len()
-            && ml.dot.k_bytes_rd.id < pre.rd.len() && ml.dot.k_row_rd.id < pre.rd.len()
-            && ml.dot.off_rd.id < pre.rd.len() && ml.dot.q_addr_rd.id < pre.rd.len()
-            && ml.dot.k_addr_rd.id < pre.rd.len(),
-        ml.m_f.id < pre.f.len() && ml.dot.dot_f.id < pre.f.len() && ml.dot.q_f.id < pre.f.len()
-            && ml.dot.k_f.id < pre.f.len() && ml.dot.score_f.id < pre.f.len(),
-        ml.dot.q_tmp_h.id < pre.h.len() && ml.dot.k_tmp_h.id < pre.h.len(),
-        ml.loop_p.id < pre.p.len() && ml.dot.loop_p.id < pre.p.len(),
+        oc.trace_at(tr0),
+        tr0.st.pc == ml.start_pc as nat && tr0.st.mem == oc.view.mem,
+        tr0.iv.words == Map::<int, Cut>::empty(),
+        ml.j_r.id < tr0.st.r.len() && ml.end_r.id < tr0.st.r.len() && ml.dot.row_r.id
+            < tr0.st.r.len() && ml.dot.d_r.id < tr0.st.r.len() && ml.dot.width_r.id < tr0.st.r.len()
+            && ml.dot.i_r.id < tr0.st.r.len(),
+        ml.dot.k_ptr_rd.id < tr0.st.rd.len() && ml.dot.q_row_rd.id < tr0.st.rd.len()
+            && ml.dot.k_bytes_rd.id < tr0.st.rd.len() && ml.dot.k_row_rd.id < tr0.st.rd.len()
+            && ml.dot.off_rd.id < tr0.st.rd.len() && ml.dot.q_addr_rd.id < tr0.st.rd.len()
+            && ml.dot.k_addr_rd.id < tr0.st.rd.len(),
+        ml.m_f.id < tr0.st.f.len() && ml.dot.dot_f.id < tr0.st.f.len() && ml.dot.q_f.id
+            < tr0.st.f.len() && ml.dot.k_f.id < tr0.st.f.len() && ml.dot.score_f.id
+            < tr0.st.f.len(),
+        ml.dot.q_tmp_h.id < tr0.st.h.len() && ml.dot.k_tmp_h.id < tr0.st.h.len(),
+        ml.loop_p.id < tr0.st.p.len() && ml.dot.loop_p.id < tr0.st.p.len(),
         match ml.selp_dst {
-            Some(sf) => sf.id < pre.f.len(),
+            Some(sf) => sf.id < tr0.st.f.len(),
             None => true,
         },
         match ml.dot.mask {
             MaskProg::Full => true,
             MaskProg::CausalGt { mask_p } | MaskProg::CausalLt { mask_p } => mask_p.id
-                < pre.p.len(),
+                < tr0.st.p.len(),
             MaskProg::WindowGe { tmp_r, mask_p, .. } | MaskProg::WindowGt { tmp_r, mask_p, .. } => {
-                tmp_r.id < pre.r.len() && mask_p.id < pre.p.len()
+                tmp_r.id < tr0.st.r.len() && mask_p.id < tr0.st.p.len()
             },
         },
         match ml.dot.key_row_calc {
-            KeyRowCalc::Mad { kv_head_r, seq_op } => kv_head_r.id < pre.r.len()
-                && pre.r[kv_head_r.id as int] == Some(kv_head) && seq_op.holds(
-                pre,
-                view.seq_len as int,
+            KeyRowCalc::Mad { kv_head_r, seq_op } => kv_head_r.id < tr0.st.r.len()
+                && tr0.st.r[kv_head_r.id as int] == Some(rc.kv_head) && seq_op.holds(
+                tr0.st,
+                oc.view.seq_len as int,
             ),
-            KeyRowCalc::Add { kv_base_r } => kv_base_r.id < pre.r.len()
-                && pre.r[kv_base_r.id as int] == Some(kv_head * (view.seq_len as int)),
+            KeyRowCalc::Add { kv_base_r } => kv_base_r.id < tr0.st.r.len()
+                && tr0.st.r[kv_base_r.id as int] == Some(rc.kv_head * (oc.view.seq_len as int)),
         },
-        pre.r[ml.j_r.id as int] == Some(lo),
-        pre.r[ml.end_r.id as int] == Some(hi),
-        pre.r[ml.dot.width_r.id as int] == Some(128),
-        pre.r[ml.dot.i_r.id as int] == Some(i_val),
-        pre.rd[ml.dot.k_ptr_rd.id as int] == Some(view.k_base),
-        pre.rd[ml.dot.q_row_rd.id as int] == Some(view.q_base + 2 * (q_row * 128)),
-        pre.f[ml.m_f.id as int] == Some(m0),
-        ideal_reg(pre, v0, ml.m_f) == Some(m_ideal0),
-        next_prefix(lines, ctx, init, k0, pre),
-        ideal_after(lines, ctx, init, k0) == Some(v0),
-        spec_collect_trace_events(lines, ctx, init, k0) == ev0,
-        view.all_reads_valid(ev0),
+        tr0.st.r[ml.j_r.id as int] == Some(lo),
+        tr0.st.r[ml.end_r.id as int] == Some(hi),
+        tr0.st.r[ml.dot.width_r.id as int] == Some(128),
+        tr0.st.r[ml.dot.i_r.id as int] == Some(rc.i_val),
+        tr0.st.rd[ml.dot.k_ptr_rd.id as int] == Some(oc.view.k_base),
+        tr0.st.rd[ml.dot.q_row_rd.id as int] == Some(oc.view.q_base + 2 * (rc.q_row * 128)),
+        tr0.st.f[ml.m_f.id as int] == Some(m0),
+        ideal_reg(tr0.st, tr0.iv, ml.m_f) == Some(m_ideal0),
+        oc.view.all_reads_valid(tr0.ev),
     ensures
         ({
-            let (dk, end, vend, evend, m_end, m_ideal_end) = out;
-            let scores = view_scores(view, ctx.target_arch, q_row, kv_head);
-            &&& next_prefix(lines, ctx, init, k0 + dk, end)
-            &&& spec_trace_state_after(lines, ctx, init, k0 + dk) == end
-            &&& ideal_after(lines, ctx, init, k0 + dk) == Some(vend)
-            &&& spec_collect_trace_events(lines, ctx, init, k0 + dk) == evend
-            &&& spec_state_well_formed(end)
-            &&& end.pc == ml.end_pc() && end.mem == view.mem && end.h.len() == pre.h.len()
+            let (tr_end, m_end, m_ideal_end) = out;
+            let pre = tr0.st;
+            let v0 = tr0.iv;
+            let end = tr_end.st;
+            let vend = tr_end.iv;
+            let evend = tr_end.ev;
+            let scores = view_scores(oc.view, oc.ctx.target_arch, rc.q_row, rc.kv_head);
+            &&& oc.trace_at(tr_end)
+            &&& end.pc == ml.end_pc() && end.mem == oc.view.mem && end.h.len() == pre.h.len()
             &&& vend.words == Map::<int, Cut>::empty()
             &&& end.r.len() == pre.r.len() && end.rd.len() == pre.rd.len() && end.f.len()
                 == pre.f.len() && end.p.len() == pre.p.len()
@@ -573,11 +570,11 @@ pub(super) proof fn lemma_exec_max_loop(
             &&& Storage::F32.finite(m_end)
             &&& Storage::F32.decode(m0) <= Storage::F32.decode(m_end) <= 16real
             &&& (forall|j: int|
-                lo <= j < hi && mask_kind.active(i_val, j) ==> Storage::F32.decode(
+                lo <= j < hi && rc.mask_kind.active(rc.i_val, j) ==> Storage::F32.decode(
                     #[trigger] scores[j],
                 ) <= Storage::F32.decode(m_end))
             &&& (Storage::F32.decode(m_end) == Storage::F32.decode(m0) || exists|j: int|
-                lo <= j < hi && mask_kind.active(i_val, j) && Storage::F32.decode(
+                lo <= j < hi && rc.mask_kind.active(rc.i_val, j) && Storage::F32.decode(
                     #[trigger] scores[j],
                 ) == Storage::F32.decode(m_end))
             &&& (forall|id: int|
@@ -590,16 +587,11 @@ pub(super) proof fn lemma_exec_max_loop(
                 0 <= id < pre.p.len() && !ml.clobbers_p(id as u32) ==> end.p[id] == pre.p[id])
             &&& (forall|id: u32|
                 !ml.clobbers_f(id) ==> #[trigger] vend.regs.get(id) == v0.regs.get(id))
-            &&& view.all_reads_valid(evend)
+            &&& oc.view.all_reads_valid(evend)
         }),
     decreases hi - lo,
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(ideal_after);
-    hide(next_prefix);
-    hide(spec_state_well_formed);
+    reveal(MaxLoopProg::valid_in);
     let pc = ml.start_pc as nat;
     let max_pc = ml.dot.end_pc() + ml.selp_len();
     let cl = CountedLoop {
@@ -612,49 +604,11 @@ pub(super) proof fn lemma_exec_max_loop(
         step: 1,
     };
     if lo == hi {
-        lemma_header_exit(lines, ctx, cl, init, k0, pre, v0, ev0, hi, hi);
-        let post = spec_with_pc(spec_set_p(pre, ml.loop_p.id, false), ml.end_pc());
-        (4, post, v0, ev0, m0, m_ideal0)
+        let tr_exit = lemma_header_exit(oc.exec(), cl, tr0, hi, hi);
+        (tr_exit, m0, m_ideal0)
     } else {
-        let (d1, mid, vmid, evmid, m1, mi1) = lemma_exec_max_iter(
-            lines,
-            ctx,
-            init,
-            view,
-            ml,
-            mask_kind,
-            q_row,
-            kv_head,
-            i_val,
-            lo,
-            hi,
-            m0,
-            m_ideal0,
-            k0,
-            pre,
-            v0,
-            ev0,
-        );
-        let (d2, end, vend, evend, m_end, mi_end) = lemma_exec_max_loop(
-            lines,
-            ctx,
-            init,
-            view,
-            ml,
-            mask_kind,
-            q_row,
-            kv_head,
-            i_val,
-            lo + 1,
-            hi,
-            m1,
-            mi1,
-            k0 + d1,
-            mid,
-            vmid,
-            evmid,
-        );
-        (d1 + d2, end, vend, evend, m_end, mi_end)
+        let (tr_mid, m1, mi1) = lemma_exec_max_iter(oc, ml, rc, lo, hi, m0, m_ideal0, tr0);
+        lemma_exec_max_loop(oc, ml, rc, lo + 1, hi, m1, mi1, tr_mid)
     }
 }
 

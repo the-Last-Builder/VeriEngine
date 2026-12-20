@@ -1,6 +1,7 @@
 //! Unified O(1) inductive accumulator invariant, initialization, and
 //! once-per-tile rescaling transfer for online rescaled-monoid reductions.
 use super::err::*;
+use crate::tiled::ctx::OnlineRowVecs;
 use verikernel_model::hardware::scalar::inner_product::scale;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::launch::TargetArch;
@@ -18,6 +19,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Unified inductive invariant after `t` tile rescalings and `k` keys.
+#[verifier::opaque]
 pub open spec fn online_acc_inv(
     arch: TargetArch,
     seq_len: int,
@@ -54,44 +56,33 @@ pub open spec fn online_acc_inv(
     &&& rk.abs().le(Cut::point(err_at_online(t, k, mv)))
 }
 
+/// Real-valued pre/post accumulator state and rounding deltas shared by
+/// `lemma_rescale_algebra` and `err_step::lemma_key_algebra`.
+pub ghost struct OnlineAccumStep {
+    pub nv: real,
+    pub mv: real,
+    pub nv2: real,
+    pub mv2: real,
+    pub dn: real,
+    pub dm: real,
+}
+
 /// Base case at `t = 0, k = 0, num = 0, mass = 0, mass_ge_one = false` for any
 /// finite `m_word` in `[-16, 16]`.
-pub proof fn lemma_online_init(
-    arch: TargetArch,
-    seq_len: int,
-    t_max: u32,
-    dots: Seq<real>,
-    scores: Seq<int>,
-    active: Seq<bool>,
-    v_words: Seq<int>,
-    m_word: int,
-)
+pub proof fn lemma_online_init(rv: OnlineRowVecs, m_word: int)
     requires
-        0 < seq_len <= 65536,
-        t_max <= 64,
-        dots.len() == seq_len && scores.len() == seq_len && active.len() == seq_len && v_words.len()
-            == seq_len,
-        exists|j: int| 0 <= j < seq_len && active[j],
-        forall|j: int| 0 <= j < seq_len ==> #[trigger] scale::scaled(dots[j], scores[j]),
-        forall|j: int|
-            0 <= j < seq_len ==> Storage::F32.finite(#[trigger] v_words[j]) && abs(
-                Storage::F32.decode(v_words[j]),
-            ) <= 1real,
+        rv.valid(),
         Storage::F32.finite(m_word) && -16real <= Storage::F32.decode(m_word) <= 16real,
     ensures
-        online_acc_inv(
-            arch,
-            seq_len,
-            t_max,
-            make_samples(dots, active, v_words),
-            0,
-            0,
-            m_word,
-            0,
-            0,
-            false,
-        ),
+        rv.inv(0, 0, m_word, 0, 0, false),
 {
+    reveal(OnlineRowVecs::valid);
+    reveal(online_acc_inv);
+    let seq_len = rv.seq_len;
+    let dots = rv.dots;
+    let scores = rv.scores;
+    let active = rv.active;
+    let v_words = rv.v_words;
     lemma_f32_overflow_margin();
     let xs = make_samples(dots, active, v_words);
     let zero = Cut::point(0real);
@@ -119,16 +110,11 @@ pub proof fn lemma_online_init(
 
 proof fn lemma_rescale_algebra(
     y: Cut,
-    nv: real,
-    mv: real,
-    nv2: real,
-    mv2: real,
+    st: OnlineAccumStep,
     p_num: Cut,
     p_mass: Cut,
     e_scale: Cut,
     alpha: real,
-    dn: real,
-    dm: real,
     prev_bound: real,
     a_err: real,
 )
@@ -136,11 +122,11 @@ proof fn lemma_rescale_algebra(
         y.wf() && y.abs().le(Cut::point(1real)),
         p_num.wf() && p_mass.wf(),
         e_scale.wf() && e_scale.above(0real) && e_scale.le(Cut::point(1real)),
-        mv >= 0real && alpha >= 0real,
-        nv2 == alpha * nv + dn,
-        mv2 == alpha * mv + dm,
+        st.mv >= 0real && alpha >= 0real,
+        st.nv2 == alpha * st.nv + st.dn,
+        st.mv2 == alpha * st.mv + st.dm,
         prev_bound >= 0real && a_err >= 0real,
-        Cut::point(nv).sub(p_num).sub(y.mul(Cut::point(mv).sub(p_mass))).abs().le(
+        Cut::point(st.nv).sub(p_num).sub(y.mul(Cut::point(st.mv).sub(p_mass))).abs().le(
             Cut::point(prev_bound),
         ),
         Cut::point(alpha).sub(e_scale).abs().le(Cut::point(a_err)),
@@ -148,15 +134,23 @@ proof fn lemma_rescale_algebra(
         ({
             let next_num = e_scale.mul(p_num);
             let next_mass = e_scale.mul(p_mass);
-            let rk2 = Cut::point(nv2).sub(next_num).sub(y.mul(Cut::point(mv2).sub(next_mass)));
+            let rk2 = Cut::point(st.nv2).sub(next_num).sub(
+                y.mul(Cut::point(st.mv2).sub(next_mass)),
+            );
             &&& rk2.wf()
             &&& rk2.abs().le(
                 e_scale.mul(Cut::point(prev_bound)).add(
-                    Cut::point(a_err * (abs(nv) + mv) + abs(dn) + abs(dm)),
+                    Cut::point(a_err * (abs(st.nv) + st.mv) + abs(st.dn) + abs(st.dm)),
                 ),
             )
         }),
 {
+    let nv = st.nv;
+    let mv = st.mv;
+    let nv2 = st.nv2;
+    let mv2 = st.mv2;
+    let dn = st.dn;
+    let dm = st.dm;
     let ca = Cut::point(alpha);
     let cnv = Cut::point(nv);
     let cmv = Cut::point(mv);
@@ -397,13 +391,7 @@ proof fn lemma_rescale_algebra(
 /// Rescale step `(t, k, m_prev) -> (t + 1, k, m_new)`: proves `mul.rn(num, alpha)` and
 /// `mul.rn(mass, alpha)` non-faulting and preserves `online_acc_inv` with tight `+1/4096` slope.
 pub proof fn lemma_online_rescale_step(
-    arch: TargetArch,
-    seq_len: int,
-    t_max: u32,
-    dots: Seq<real>,
-    scores: Seq<int>,
-    active: Seq<bool>,
-    v_words: Seq<int>,
+    rv: OnlineRowVecs,
     t: int,
     k: int,
     m_prev: int,
@@ -414,17 +402,9 @@ pub proof fn lemma_online_rescale_step(
     mass_ge_one: bool,
 )
     requires
-        0 < seq_len <= 65536,
-        0 <= t < t_max as int <= 64,
-        0 <= k <= seq_len,
-        dots.len() == seq_len && scores.len() == seq_len && active.len() == seq_len && v_words.len()
-            == seq_len,
-        exists|j: int| 0 <= j < seq_len && active[j],
-        forall|j: int| 0 <= j < seq_len ==> #[trigger] scale::scaled(dots[j], scores[j]),
-        forall|j: int|
-            0 <= j < seq_len ==> Storage::F32.finite(#[trigger] v_words[j]) && abs(
-                Storage::F32.decode(v_words[j]),
-            ) <= 1real,
+        rv.valid(),
+        0 <= t < rv.t_max as int <= 64,
+        0 <= k <= rv.seq_len,
         Storage::F32.finite(m_prev) && Storage::F32.finite(m_new),
         -16real <= Storage::F32.decode(m_prev) <= Storage::F32.decode(m_new) <= 16real,
         Storage::F32.finite(alpha),
@@ -434,31 +414,16 @@ pub proof fn lemma_online_rescale_step(
         Cut::point(Storage::F32.decode(alpha)).sub(
             Cut::point(Storage::F32.decode(m_prev) - Storage::F32.decode(m_new)).exp(),
         ).abs().le(Cut::point(Storage::F32.decode(alpha) / 16384real + two(-123))),
-        online_acc_inv(
-            arch,
-            seq_len,
-            t_max,
-            make_samples(dots, active, v_words),
-            t,
-            k,
-            m_prev,
-            num,
-            mass,
-            mass_ge_one,
-        ),
+        rv.inv(t, k, m_prev, num, mass, mass_ge_one),
     ensures
-        exists|n2: int| #[trigger] mul_rn_f32(arch, num, alpha).allows(n2),
-        exists|m2: int| #[trigger] mul_rn_f32(arch, mass, alpha).allows(m2),
+        exists|n2: int| #[trigger] mul_rn_f32(rv.arch, num, alpha).allows(n2),
+        exists|m2: int| #[trigger] mul_rn_f32(rv.arch, mass, alpha).allows(m2),
         forall|n2: int, m2: int| #[trigger]
-            mul_rn_f32(arch, num, alpha).allows(n2) && #[trigger] mul_rn_f32(
-                arch,
+            mul_rn_f32(rv.arch, num, alpha).allows(n2) && #[trigger] mul_rn_f32(
+                rv.arch,
                 mass,
                 alpha,
-            ).allows(m2) ==> online_acc_inv(
-                arch,
-                seq_len,
-                t_max,
-                make_samples(dots, active, v_words),
+            ).allows(m2) ==> rv.inv(
                 t + 1,
                 k,
                 m_new,
@@ -467,6 +432,15 @@ pub proof fn lemma_online_rescale_step(
                 mass_ge_one && Storage::F32.decode(m_prev) == Storage::F32.decode(m_new),
             ),
 {
+    reveal(OnlineRowVecs::valid);
+    reveal(online_acc_inv);
+    let arch = rv.arch;
+    let seq_len = rv.seq_len;
+    let t_max = rv.t_max;
+    let dots = rv.dots;
+    let scores = rv.scores;
+    let active = rv.active;
+    let v_words = rv.v_words;
     let f32t = Storage::F32;
     let xs = make_samples(dots, active, v_words);
     lemma_f32_overflow_margin();
@@ -635,18 +609,18 @@ pub proof fn lemma_online_rescale_step(
             0real <= mv,
     ;
     assert(prev_b >= 0real);
+    assert(nv2 == av * nv + dn && mv2 == av * mv + dm) by (nonlinear_arith)
+        requires
+            dn == nv2 - nv * av,
+            dm == mv2 - mv * av,
+    ;
     lemma_rescale_algebra(
         y,
-        nv,
-        mv,
-        nv2,
-        mv2,
+        OnlineAccumStep { nv, mv, nv2, mv2, dn, dm },
         pk_old.numerator,
         pk_old.mass,
         e_scale,
         av,
-        dn,
-        dm,
         prev_b,
         a_err,
     );

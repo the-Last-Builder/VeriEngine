@@ -16,6 +16,8 @@ use super::ring_complete::*;
 use super::ring_layout::*;
 use super::ring_state::*;
 use super::sym_step::*;
+use crate::tiled::ctx::*;
+use crate::tiled::tc_step::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::placement::Placement;
 use verikernel_model::launch::*;
@@ -88,46 +90,58 @@ proof fn lemma_wgmma_retire_threads_len_only(
 /// Pure model helper: `cta_step_single_thread` cannot fire on `Ret`, `BarSync`, or WGMMA
 /// collective instructions, and a valid `WgmmaSs` program has zero `CollectiveScope::Warp` lines.
 proof fn lemma_wgmma_line_kinds(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    members: Seq<ThreadContext>,
-    plan: &PipelinePlan,
+    ctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     t: int,
     pc: nat,
 )
     requires
-        plan.valid(s, p, l, lines),
-        plan.kind is WgmmaSs,
-        lines == kernel_lines(p),
-        pc < lines.len(),
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
+        pc < ctx.lines().len(),
     ensures
-        !line_in_scope(lines[pc as int], CollectiveScope::Warp),
-        (pc == plan.ret_pc || pc == plan.barsync_pc || is_compute_pc(&plan.compute, pc as usize))
-            && 0 <= t < members.len() && pre.threads.len() == members.len() && pre.threads[t].pc
-            == pc ==> !cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t),
-        !(pc == plan.ret_pc || pc == plan.barsync_pc || is_compute_pc(&plan.compute, pc as usize))
-            ==> !line_in_scope(lines[pc as int], CollectiveScope::Block) && !line_in_scope(
-            lines[pc as int],
+        !line_in_scope(ctx.lines()[pc as int], CollectiveScope::Warp),
+        (pc == ctx.plan.ret_pc || pc == ctx.plan.barsync_pc || is_compute_pc(
+            &ctx.plan.compute,
+            pc as usize,
+        )) && 0 <= t < ctx.members().len() && pre.threads.len() == ctx.members().len()
+            && pre.threads[t].pc == pc ==> !cta_step_single_thread(
+            &ctx.vc.s,
+            &ctx.vc.l,
+            &ctx.vc.inp,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members(),
+            pre,
+            post,
+            t,
+        ),
+        !(pc == ctx.plan.ret_pc || pc == ctx.plan.barsync_pc || is_compute_pc(
+            &ctx.plan.compute,
+            pc as usize,
+        )) ==> !line_in_scope(ctx.lines()[pc as int], CollectiveScope::Block) && !line_in_scope(
+            ctx.lines()[pc as int],
             CollectiveScope::Warpgroup,
         ),
-        line_in_scope(lines[pc as int], CollectiveScope::Warpgroup) ==> is_compute_pc(
-            &plan.compute,
+        line_in_scope(ctx.lines()[pc as int], CollectiveScope::Warpgroup) ==> is_compute_pc(
+            &ctx.plan.compute,
             pc as usize,
         ),
-        lines[pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync }) ==> pc
-            == plan.barsync_pc as nat,
-        lines[pc as int] is Ret ==> pc == plan.ret_pc as nat,
-        !(pc == plan.ret_pc || pc == plan.barsync_pc || is_compute_pc(&plan.compute, pc as usize))
-            ==> !(lines[pc as int] matches FlatPtxLine::Inst {
+        ctx.lines()[pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync }) ==> pc
+            == ctx.plan.barsync_pc as nat,
+        ctx.lines()[pc as int] is Ret ==> pc == ctx.plan.ret_pc as nat,
+        !(pc == ctx.plan.ret_pc || pc == ctx.plan.barsync_pc || is_compute_pc(
+            &ctx.plan.compute,
+            pc as usize,
+        )) ==> !(ctx.lines()[pc as int] matches FlatPtxLine::Inst {
             inst: KernelInst::BulkWaitGroup { .. },
         }),
 {
+    lemma_pipeline_ctx_elim(ctx);
+    let l = &ctx.vc.l;
+    let lines = ctx.lines();
+    let plan = &ctx.plan;
     reveal(PipelinePlan::sites_valid);
     reveal(PipelinePlan::compute_valid);
     reveal(PipelinePlan::pure_lines_valid);
@@ -207,32 +221,21 @@ proof fn lemma_wgmma_line_kinds(
 /// Preserve `wgmma_extra_inv` when a pure instruction advances one thread `t` strictly
 /// inside `(fence_pc, wait_pc)` (leaving all collective/pending state intact).
 pub(super) proof fn lemma_wgmma_extra_preserve_pure_inside(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    members: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    num_iters: nat,
+    ctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
     t: int,
 )
     requires
-        plan.valid(s, p, l, lines),
-        plan.kind is WgmmaSs,
-        lines == kernel_lines(p),
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
         0 <= t < 128,
-        pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g),
-        pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g),
-        wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, pre, g),
-        plan.is_pure_pc(pre.threads[t].pc as usize),
-        match &plan.compute {
+        ctx.common_inv(pre, g),
+        ctx.common_inv(post, g),
+        wgmma_extra(ctx, pre, g),
+        ctx.plan.is_pure_pc(pre.threads[t].pc as usize),
+        match &ctx.plan.compute {
             ComputeSites::Wgmma { fence_pc, wait_pc, .. } => *fence_pc < pre.threads[t].pc
                 && pre.threads[t].pc < *wait_pc,
             _ => false,
@@ -243,13 +246,17 @@ pub(super) proof fn lemma_wgmma_extra_preserve_pure_inside(
             && post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f
             == pre.wgmma_unfenced_f,
     ensures
-        wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g),
+        wgmma_extra(ctx, post, g),
 {
-    hide(wgmma_pending_entry_ok);
-    hide(pipe_common_inv);
+    lemma_pipeline_ctx_elim(ctx);
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let place = ctx.place();
+    let members = ctx.members();
+    let plan = &ctx.plan;
+    let num_iters = ctx.num_iters();
     assert(plan.compute is Wgmma && pre.threads.len() == 128 && post.threads.len() == 128) by {
         reveal(PipelinePlan::compute_valid);
-        reveal(pipe_common_inv);
         reveal(pipe_ghost_ok);
     }
     reveal(wgmma_extra_inv);
@@ -366,38 +373,33 @@ pub(super) proof fn lemma_wgmma_extra_preserve_pure_inside(
 /// If ANY thread `t` lies outside `(fence_pc, wait_pc]`, then `pending_wgmmas` is empty and
 /// EVERY thread lies outside `(fence_pc, wait_pc]`.
 pub(super) proof fn lemma_wgmma_outside_no_pending(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx0: ThreadContext,
-    plan: &PipelinePlan,
-    num_iters: nat,
+    ctx: PipelineStepCtx,
     st: CtaState,
     g: PipeGhost,
     t: int,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
         0 <= t < 128,
         st.threads.len() == 128,
-        wgmma_extra_inv(l, inp, place, ctx0, plan, num_iters, st, g),
-        match &plan.compute {
+        wgmma_extra(ctx, st, g),
+        match &ctx.plan.compute {
             ComputeSites::Wgmma { fence_pc, wait_pc, .. } => !(*fence_pc < st.threads[t].pc
                 && st.threads[t].pc <= *wait_pc),
             _ => false,
         },
     ensures
         st.pending_wgmmas.len() == 0,
-        match &plan.compute {
+        match &ctx.plan.compute {
             ComputeSites::Wgmma { fence_pc, wait_pc, .. } => forall|u: int|
                 0 <= u < 128 ==> !(*fence_pc < (#[trigger] st.threads[u]).pc && st.threads[u].pc
                     <= *wait_pc),
             _ => false,
         },
 {
+    lemma_pipeline_ctx_elim(ctx);
+    let plan = &ctx.plan;
     reveal(PipelinePlan::compute_valid);
     reveal(wgmma_extra_inv);
     reveal(wgmma_pcs_sorted);
@@ -437,78 +439,48 @@ pub(super) proof fn lemma_wgmma_outside_no_pending(
 
 /// Preservation of `pipe_common_inv && wgmma_extra_inv` across any `cta_step_single_thread`.
 proof fn lemma_wgmma_step_single_preserves(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    ctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
     t: int,
 ) -> (g2: PipeGhost)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
         0 <= t < 128,
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                g,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, pre, g)
-            &&& cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t)
-        }),
+        ctx.common_inv(pre, g),
+        wgmma_extra(ctx, pre, g),
+        cta_step_single_thread(
+            &ctx.vc.s,
+            &ctx.vc.l,
+            &ctx.vc.inp,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members(),
+            pre,
+            post,
+            t,
+        ),
     ensures
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                post,
-                g2,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g2)
-        }),
+        ctx.common_inv(post, g2),
+        wgmma_extra(ctx, post, g2),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(ctx);
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let base = ctx.vc.base;
+    let mem = ctx.vc.mem;
+    let choices = ctx.vc.choices;
+    let svc = ctx.vc.svc;
+    let plan = &ctx.plan;
+    let c = ctx.c;
+    let lines = ctx.lines();
+    let members = ctx.members();
+    let place = ctx.place();
+    let num_iters = ctx.num_iters();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, t);
     assert(pre.threads.len() == 128 && pre.threads[t].pc < lines.len() && lines.len()
@@ -520,7 +492,7 @@ proof fn lemma_wgmma_step_single_preserves(
     let pc = pre.threads[t].pc;
     let pcu = pc as usize;
     assert(pcu as nat == pc);
-    lemma_wgmma_line_kinds(s, p, l, inp, place, lines, members, plan, pre, post, t, pc);
+    lemma_wgmma_line_kinds(ctx, pre, post, t, pc);
     assert(pc != plan.ret_pc && pc != plan.barsync_pc && !is_compute_pc(&plan.compute, pcu));
     let (fence_pc, step0_pc, wait_pc) = match &plan.compute {
         ComputeSites::Wgmma { fence_pc, step_pcs, wait_pc, .. } => (
@@ -553,7 +525,7 @@ proof fn lemma_wgmma_step_single_preserves(
     }
     let outside_region = !(fence_pc < pc && pc <= wait_pc);
     if outside_region {
-        lemma_wgmma_outside_no_pending(s, p, l, inp, place, members[0], plan, num_iters, pre, g, t);
+        lemma_wgmma_outside_no_pending(ctx, pre, g, t);
     }
     assert(g.phase == 0 || g.phase == 1) by {
         reveal(pipe_ghost_ok);
@@ -562,40 +534,10 @@ proof fn lemma_wgmma_step_single_preserves(
         == plan.loop_br_pc || pc == plan.prod_br_pc || pc == plan.wait_empty_pc - 1 || pc
         == plan.wait_empty_pc + 1 || pc == plan.prod_join_pc || pc == plan.wait_full_pc - 1 || pc
         == plan.wait_full_pc + 1 || pc == plan.loop_back_pc || pc == plan.loop_exit_pc {
-        let (p2, g2) = lemma_pipe_step_ctrl(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            g,
-            t,
-        );
+        let (p2, g2) = lemma_pipe_step_ctrl(ctx, pre, g, t);
         assert(post == p2);
         assert(!(fence_pc < post.threads[t].pc && post.threads[t].pc <= wait_pc));
-        lemma_wgmma_extra_preserve_outside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            post,
-            g,
-            g2,
-        );
+        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
         g2
     } else if exists|i: int|
         0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).pc == pcu {
@@ -608,39 +550,9 @@ proof fn lemma_wgmma_step_single_preserves(
             let _ = plan.init_sites@[i];
             let _ = pre.threads[t];
         }
-        let (p2, g2) = lemma_pipe_step_init_bar(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            g,
-            i,
-        );
+        let (p2, g2) = lemma_pipe_step_init_bar(ctx, pre, g, i);
         assert(post == p2);
-        lemma_wgmma_extra_preserve_outside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            post,
-            g,
-            g2,
-        );
+        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
         g2
     } else if pc == plan.init_fence_pc as nat {
         assert(g.phase == 0 && t == 0) by {
@@ -648,38 +560,9 @@ proof fn lemma_wgmma_step_single_preserves(
             reveal(pipe_phase1_ok);
             let _ = pre.threads[t];
         }
-        let (p2, g2) = lemma_pipe_step_init_fence(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            g,
-        );
+        let (p2, g2) = lemma_pipe_step_init_fence(ctx, pre, g);
         assert(post == p2);
-        lemma_wgmma_extra_preserve_outside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            post,
-            g,
-            g2,
-        );
+        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
         g2
     } else if pc == plan.wait_empty_pc as nat {
         assert(g.phase == 1 && t == 0) by {
@@ -687,42 +570,13 @@ proof fn lemma_wgmma_step_single_preserves(
             reveal(pipe_phase1_ok);
             let _ = pre.threads[t];
         }
-        let (p_spin, p_ready, g_ready) = lemma_pipe_step_wait_empty(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            g,
-        );
+        let (p_spin, p_ready, g_ready) = lemma_pipe_step_wait_empty(ctx, pre, g);
         let g2 = if post == p_ready {
             g_ready
         } else {
             g
         };
-        lemma_wgmma_extra_preserve_outside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            post,
-            g,
-            g2,
-        );
+        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
         g2
     } else if pc == plan.prod_sites[0].pc as nat || pc == plan.prod_sites[1].pc as nat || pc
         == plan.prod_sites[2].pc as nat {
@@ -738,117 +592,27 @@ proof fn lemma_wgmma_step_single_preserves(
             reveal(pipe_phase1_ok);
             let _ = pre.threads[t];
         }
-        let (p2, g2) = lemma_pipe_step_prod_site(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            g,
-            pidx,
-        );
+        let (p2, g2) = lemma_pipe_step_prod_site(ctx, pre, g, pidx);
         assert(post == p2);
-        lemma_wgmma_extra_preserve_outside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            post,
-            g,
-            g2,
-        );
+        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
         g2
     } else if pc == plan.wait_full_pc as nat {
         assert(g.phase == 1) by {
             reveal(pipe_phase0_threads_ok);
             let _ = pre.threads[t];
         }
-        let (p_spin, p_ready) = lemma_pipe_step_wait_full(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            g,
-            t,
-        );
+        let (p_spin, p_ready) = lemma_pipe_step_wait_full(ctx, pre, g, t);
         assert(post == p_spin || (tma_active_done(g.ta) && post == p_ready));
-        lemma_wgmma_extra_preserve_outside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            post,
-            g,
-            g,
-        );
+        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g);
         g
     } else if pc == plan.arrive_empty_pc as nat {
         assert(g.phase == 1) by {
             reveal(pipe_phase0_threads_ok);
             let _ = pre.threads[t];
         }
-        let (p2, g2) = lemma_pipe_step_arrive_empty(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            g,
-            t,
-        );
+        let (p2, g2) = lemma_pipe_step_arrive_empty(ctx, pre, g, t);
         assert(post == p2);
-        lemma_wgmma_extra_preserve_outside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            post,
-            g,
-            g2,
-        );
+        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
         g2
     } else if exists|i: int|
         0 <= i < plan.store_sites@.len() && (#[trigger] plan.store_sites@[i]).pc == pcu {
@@ -860,180 +624,65 @@ proof fn lemma_wgmma_step_single_preserves(
             let _ = plan.store_sites@[si];
             assert(pc > wait_pc && outside_region);
         }
-        let (p2, g2) = lemma_pipe_step_store(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            g,
-            t,
-            si,
-        );
+        let (p2, g2) = lemma_pipe_step_store(ctx, pre, g, t, si);
         assert(post == p2);
-        lemma_wgmma_extra_preserve_outside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            post,
-            g,
-            g2,
-        );
+        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
         g2
     } else {
         assert(plan.is_pure_pc(pcu));
-        lemma_wgmma_pure_inside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            g,
-            t,
-        );
-        let p2 = lemma_pipe_step_pure(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, t);
+        lemma_wgmma_pure_inside(ctx, pre, g, t);
+        let p2 = lemma_pipe_step_pure(ctx, pre, g, t);
         assert(post == p2);
         if outside_region {
-            lemma_wgmma_extra_preserve_outside(
-                s,
-                p,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                post,
-                g,
-                g,
-            );
+            lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g);
         } else {
-            lemma_wgmma_extra_preserve_pure_inside(
-                s,
-                p,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                post,
-                g,
-                t,
-            );
+            lemma_wgmma_extra_preserve_pure_inside(ctx, pre, post, g, t);
         }
         g
     }
 }
 
-/// Preservation of `pipe_common_inv && wgmma_extra_inv` across any `cta_step`.
+/// Preservation of `pipe_common_inv && wgmma_extra_inv && cta_threads_well_formed` across any `cta_step`.
 proof fn lemma_wgmma_step_preserves(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    ctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
 ) -> (g2: PipeGhost)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                g,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, pre, g)
-            &&& cta_step(s, l, inp, svc, c, place, lines, members, pre, post)
-        }),
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
+        cta_threads_well_formed(pre),
+        ctx.common_inv(pre, g),
+        wgmma_extra(ctx, pre, g),
+        ctx.cta_step(pre, post),
     ensures
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                post,
-                g2,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g2)
-        }),
+        ctx.common_inv(post, g2),
+        wgmma_extra(ctx, post, g2),
+        cta_threads_well_formed(post),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(ctx);
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let base = ctx.vc.base;
+    let mem = ctx.vc.mem;
+    let choices = ctx.vc.choices;
+    let svc = ctx.vc.svc;
+    let plan = &ctx.plan;
+    let c = ctx.c;
+    let lines = ctx.lines();
+    let members = ctx.members();
+    let place = ctx.place();
+    let num_iters = ctx.num_iters();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
-    assert(pre.threads.len() == 128 && pre.pending_stores.len() == 0 && (g.phase == 0 || g.phase
-        == 1)) by {
+    assert(cta_state_shapes(pre, 128) && pre.threads.len() == 128 && pre.pending_stores.len() == 0
+        && (g.phase == 0 || g.phase == 1)) by {
         reveal(pipe_ghost_ok);
     }
+    lemma_cta_step_preserves_well_formed(s, l, inp, svc, c, place, lines, members, pre, post);
     reveal(cta_step);
     if exists|t: int|
         0 <= t < 128 && #[trigger] cta_step_single_thread(
@@ -1059,22 +708,7 @@ proof fn lemma_wgmma_step_preserves(
                 post,
                 t,
             );
-        lemma_wgmma_step_single_preserves(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            post,
-            g,
-            t,
-        )
+        lemma_wgmma_step_single_preserves(ctx, pre, post, g, t)
     } else if exists|idx: int, chunk: u32, reads: Seq<MemoryEvent>| #[trigger]
         cta_step_tma_service(s, l, inp, members, pre, post, idx, chunk, reads) {
         let (idx, chunk, reads) = choose|idx: int, chunk: u32, reads: Seq<MemoryEvent>| #[trigger]
@@ -1086,24 +720,7 @@ proof fn lemma_wgmma_step_preserves(
                 assert(pre.pending_loads.len() == 0);
             }
         }
-        let g2 = lemma_pipe_step_tma_service(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            post,
-            g,
-            idx,
-            chunk,
-            reads,
-        );
+        let g2 = lemma_pipe_step_tma_service(ctx, pre, post, g, idx, chunk, reads);
         assert(post.pending_wgmmas.len() == 0 && match &plan.compute {
             ComputeSites::Wgmma { fence_pc, wait_pc, .. } => forall|u: int|
                 0 <= u < 128 ==> !(*fence_pc < (#[trigger] post.threads[u]).pc && post.threads[u].pc
@@ -1115,23 +732,7 @@ proof fn lemma_wgmma_step_preserves(
             reveal(ring_active_tiles);
             assert(!tma_active_done(g.ta));
         }
-        lemma_wgmma_extra_preserve_outside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            post,
-            g,
-            g2,
-        );
+        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
         g2
     } else if exists|idx: int, snap_b: Seq<Seq<int>>, snap_i: Seq<Cut>| #[trigger]
         cta_step_tma_store_read(s, l, pre, post, idx, snap_b, snap_i) {
@@ -1150,7 +751,7 @@ proof fn lemma_wgmma_step_preserves(
         assert(pc < lines.len() && line_in_scope(lines[pc as int], CollectiveScope::Warp)) by {
             reveal(cta_step_warp);
         }
-        lemma_wgmma_line_kinds(s, p, l, inp, place, lines, members, plan, pre, post, 0, pc);
+        lemma_wgmma_line_kinds(ctx, pre, post, 0, pc);
         assert(false);
         g
     } else if exists|wg_i: int, pc: nat| #[trigger]
@@ -1166,7 +767,7 @@ proof fn lemma_wgmma_step_preserves(
         }
         let pcu = pc as usize;
         assert(pcu as nat == pc);
-        lemma_wgmma_line_kinds(s, p, l, inp, place, lines, members, plan, pre, post, 0, pc);
+        lemma_wgmma_line_kinds(ctx, pre, post, 0, pc);
         assert(is_compute_pc(&plan.compute, pcu));
         lemma_cta_step_warpgroup_pc_frame(l, svc, c, place, lines, pre, post, pc);
         assert(plan.compute is Wgmma) by {
@@ -1178,20 +779,7 @@ proof fn lemma_wgmma_step_preserves(
                 ComputeSites::Wgmma { fence_pc, step_pcs, commit_pc, wait_pc },
             ) => {
                 if pc == *fence_pc as nat {
-                    let p2 = lemma_wgmma_step_fence(
-                        s,
-                        p,
-                        l,
-                        inp,
-                        base,
-                        mem,
-                        choices,
-                        svc,
-                        plan,
-                        c,
-                        pre,
-                        g,
-                    );
+                    let p2 = lemma_wgmma_step_fence(ctx, pre, g);
                     let fpc_m = match &plan.compute {
                         ComputeSites::Wgmma { fence_pc: f, .. } => *f,
                         _ => 0usize,
@@ -1210,20 +798,7 @@ proof fn lemma_wgmma_step_preserves(
                     assert(post == p2);
                     g
                 } else if pc == *commit_pc as nat {
-                    let p2 = lemma_wgmma_step_commit(
-                        s,
-                        p,
-                        l,
-                        inp,
-                        base,
-                        mem,
-                        choices,
-                        svc,
-                        plan,
-                        c,
-                        pre,
-                        g,
-                    );
+                    let p2 = lemma_wgmma_step_commit(ctx, pre, g);
                     let cpc_m = match &plan.compute {
                         ComputeSites::Wgmma { commit_pc: cp, .. } => *cp,
                         _ => 0usize,
@@ -1242,20 +817,7 @@ proof fn lemma_wgmma_step_preserves(
                     assert(post == p2);
                     g
                 } else if pc == *wait_pc as nat {
-                    let (p2, g2) = lemma_wgmma_step_wait(
-                        s,
-                        p,
-                        l,
-                        inp,
-                        base,
-                        mem,
-                        choices,
-                        svc,
-                        plan,
-                        c,
-                        pre,
-                        g,
-                    );
+                    let (p2, g2) = lemma_wgmma_step_wait(ctx, pre, g);
                     let wpc_m = match &plan.compute {
                         ComputeSites::Wgmma { wait_pc: wp, .. } => *wp,
                         _ => 0usize,
@@ -1304,22 +866,7 @@ proof fn lemma_wgmma_step_preserves(
                         0,
                         step_pcs@[ks] as nat,
                     ));
-                    lemma_wgmma_step_issue_post(
-                        s,
-                        p,
-                        l,
-                        inp,
-                        base,
-                        mem,
-                        choices,
-                        svc,
-                        plan,
-                        c,
-                        pre,
-                        post,
-                        g,
-                        ks,
-                    );
+                    lemma_wgmma_step_issue_post(ctx, pre, post, g, ks);
                     g
                 }
             },
@@ -1333,7 +880,7 @@ proof fn lemma_wgmma_step_preserves(
             pc < lines.len() && (#[trigger] lines[pc as int]) == (FlatPtxLine::Inst {
                 inst: KernelInst::BarSync,
             }) && (forall|u: int| 0 <= u < 128 ==> (#[trigger] pre.threads[u]).pc == pc);
-        lemma_wgmma_line_kinds(s, p, l, inp, place, lines, members, plan, pre, post, 0, pc);
+        lemma_wgmma_line_kinds(ctx, pre, post, 0, pc);
         assert(pc == plan.barsync_pc as nat && g.phase == 0) by {
             reveal(PipelinePlan::sites_valid);
             reveal(pipe_phase1_ok);
@@ -1347,21 +894,8 @@ proof fn lemma_wgmma_step_preserves(
             reveal(PipelinePlan::sites_valid);
             reveal(PipelinePlan::compute_valid);
         }
-        lemma_wgmma_outside_no_pending(s, p, l, inp, place, members[0], plan, num_iters, pre, g, 0);
-        let (p2, g2) = lemma_pipe_step_barsync(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            g,
-        );
+        lemma_wgmma_outside_no_pending(ctx, pre, g, 0);
+        let (p2, g2) = lemma_pipe_step_barsync(ctx, pre, g);
         assert(post == p2);
         assert(post.pending_wgmmas.len() == 0 && match &plan.compute {
             ComputeSites::Wgmma { fence_pc, wait_pc, .. } => forall|u: int|
@@ -1372,185 +906,25 @@ proof fn lemma_wgmma_step_preserves(
             reveal(PipelinePlan::sites_valid);
             reveal(PipelinePlan::compute_valid);
         }
-        lemma_wgmma_extra_preserve_outside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            post,
-            g,
-            g2,
-        );
-        g2
-    }
-}
-
-/// Induction over `cta_prefix` establishing `pipe_common_inv`, `wgmma_extra_inv`, and
-/// `cta_threads_well_formed` at `run.last()`.
-proof fn lemma_wgmma_prefix_inv(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    run: Seq<CtaState>,
-) -> (g: PipeGhost)
-    requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        cta_prefix(
-            s,
-            p,
-            l,
-            inp,
-            svc,
-            c,
-            cta_members(l, grid_contexts(l, inp, base, choices), c),
-            mem,
-            run,
-        ),
-    ensures
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& run.len() >= 1
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                run.last(),
-                g,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, run.last(), g)
-            &&& cta_threads_well_formed(run.last())
-        }),
-    decreases run.len(),
-{
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    lemma_plan_rl_kind_valid(plan, s, p, l, lines);
-    lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
-    reveal(cta_prefix);
-    if run.len() == 1 {
-        assert(run[0] == cta_initial(p, mem, 128) && run.last() == run[0]);
-        let g = lemma_pipe_init_inv(s, p, l, inp, base, mem, choices, svc, plan, c);
-        lemma_wgmma_extra_init(s, p, l, inp, base, mem, choices, svc, plan, c, g);
-        assert(spec_mem_well_formed(mem)) by {
-            reveal(binding);
-        }
-        lemma_cta_initial_well_formed(p, mem, 128);
-        g
-    } else {
-        let prev = run.drop_last();
-        assert(cta_prefix(s, p, l, inp, svc, c, members, mem, prev)) by {
-            assert forall|k: int| 0 <= k && k + 1 < prev.len() implies cta_step(
-                s,
-                l,
-                inp,
-                svc,
-                c,
-                place,
-                lines,
-                members,
-                #[trigger] prev[k],
-                prev[k + 1],
-            ) by {
-                assert(prev[k] == run[k] && prev[k + 1] == run[k + 1]);
-            }
-        }
-        let g_prev = lemma_wgmma_prefix_inv(s, p, l, inp, base, mem, choices, svc, plan, c, prev);
-        let pre = prev.last();
-        let post = run.last();
-        assert(pre == run[run.len() - 2] && post == run[run.len() - 1]);
-        assert(cta_step(s, l, inp, svc, c, place, lines, members, pre, post));
-        let g2 = lemma_wgmma_step_preserves(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            pre,
-            post,
-            g_prev,
-        );
-        assert(cta_state_shapes(pre, 128) && pre.pending_stores.len() == 0) by {
-            reveal(pipe_ghost_ok);
-        }
-        lemma_cta_step_preserves_well_formed(s, l, inp, svc, c, place, lines, members, pre, post);
+        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
         g2
     }
 }
 
 /// Per-thread safety helper extracted from `lemma_wgmma_state_safe`.
-proof fn lemma_wgmma_thread_safe_one(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    st: CtaState,
-    g: PipeGhost,
-    t: int,
-)
+proof fn lemma_wgmma_thread_safe_one(ctx: PipelineStepCtx, st: CtaState, g: PipeGhost, t: int)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
         0 <= t < 128,
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, st, g)
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, st, g)
-            &&& cta_threads_well_formed(st)
-        }),
+        ctx.common_inv(st, g),
+        wgmma_extra(ctx, st, g),
+        cta_threads_well_formed(st),
     ensures
         ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
+            let lines = ctx.lines();
+            let members = ctx.members();
+            let place = ctx.place();
             let th = st.threads[t];
             &&& th.pc < lines.len()
             &&& spec_state_well_formed(th)
@@ -1564,14 +938,35 @@ proof fn lemma_wgmma_thread_safe_one(
                     max_pending <= 7
                 },
                 _ => exists|next: CtaState| #[trigger]
-                    cta_step_single_thread(s, l, inp, place, lines, members, st, next, t),
+                    cta_step_single_thread(
+                        &ctx.vc.s,
+                        &ctx.vc.l,
+                        &ctx.vc.inp,
+                        place,
+                        lines,
+                        members,
+                        st,
+                        next,
+                        t,
+                    ),
             }
         }),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(ctx);
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let base = ctx.vc.base;
+    let mem = ctx.vc.mem;
+    let choices = ctx.vc.choices;
+    let svc = ctx.vc.svc;
+    let plan = &ctx.plan;
+    let c = ctx.c;
+    let lines = ctx.lines();
+    let members = ctx.members();
+    let place = ctx.place();
+    let num_iters = ctx.num_iters();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
     assert(cta_state_shapes(st, 128) && st.threads[t].pc < lines.len() && lines.len()
@@ -1610,9 +1005,9 @@ proof fn lemma_wgmma_thread_safe_one(
     let pcu = pc as usize;
     assert(pcu as nat == pc);
     if !(fence_pc < pc && pc <= wait_pc) {
-        lemma_wgmma_outside_no_pending(s, p, l, inp, place, members[0], plan, num_iters, st, g, t);
+        lemma_wgmma_outside_no_pending(ctx, st, g, t);
     }
-    lemma_wgmma_line_kinds(s, p, l, inp, place, lines, members, plan, st, st, t, pc);
+    lemma_wgmma_line_kinds(ctx, st, st, t, pc);
     if pc == plan.ret_pc as nat {
         assert(lines[pc as int] is Ret) by {
             reveal(PipelinePlan::sites_valid);
@@ -1643,7 +1038,7 @@ proof fn lemma_wgmma_thread_safe_one(
         == plan.loop_br_pc || pc == plan.prod_br_pc || pc == plan.wait_empty_pc - 1 || pc
         == plan.wait_empty_pc + 1 || pc == plan.prod_join_pc || pc == plan.wait_full_pc - 1 || pc
         == plan.wait_full_pc + 1 || pc == plan.loop_back_pc || pc == plan.loop_exit_pc {
-        let _ = lemma_pipe_step_ctrl(s, p, l, inp, base, mem, choices, svc, plan, c, st, g, t);
+        let _ = lemma_pipe_step_ctrl(ctx, st, g, t);
     } else if exists|i: int|
         0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).pc == pcu {
         let i = choose|i: int|
@@ -1655,21 +1050,21 @@ proof fn lemma_wgmma_thread_safe_one(
             let _ = plan.init_sites@[i];
             let _ = st.threads[t];
         }
-        let _ = lemma_pipe_step_init_bar(s, p, l, inp, base, mem, choices, svc, plan, c, st, g, i);
+        let _ = lemma_pipe_step_init_bar(ctx, st, g, i);
     } else if pc == plan.init_fence_pc as nat {
         assert(g.phase == 0 && t == 0) by {
             reveal(pipe_phase0_threads_ok);
             reveal(pipe_phase1_ok);
             let _ = st.threads[t];
         }
-        let _ = lemma_pipe_step_init_fence(s, p, l, inp, base, mem, choices, svc, plan, c, st, g);
+        let _ = lemma_pipe_step_init_fence(ctx, st, g);
     } else if pc == plan.wait_empty_pc as nat {
         assert(g.phase == 1 && t == 0) by {
             reveal(pipe_phase0_threads_ok);
             reveal(pipe_phase1_ok);
             let _ = st.threads[t];
         }
-        let _ = lemma_pipe_step_wait_empty(s, p, l, inp, base, mem, choices, svc, plan, c, st, g);
+        let _ = lemma_pipe_step_wait_empty(ctx, st, g);
     } else if pc == plan.prod_sites[0].pc as nat || pc == plan.prod_sites[1].pc as nat || pc
         == plan.prod_sites[2].pc as nat {
         let pidx: int = if pc == plan.prod_sites[0].pc as nat {
@@ -1684,47 +1079,19 @@ proof fn lemma_wgmma_thread_safe_one(
             reveal(pipe_phase1_ok);
             let _ = st.threads[t];
         }
-        let _ = lemma_pipe_step_prod_site(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            st,
-            g,
-            pidx,
-        );
+        let _ = lemma_pipe_step_prod_site(ctx, st, g, pidx);
     } else if pc == plan.wait_full_pc as nat {
         assert(g.phase == 1) by {
             reveal(pipe_phase0_threads_ok);
             let _ = st.threads[t];
         }
-        let _ = lemma_pipe_step_wait_full(s, p, l, inp, base, mem, choices, svc, plan, c, st, g, t);
+        let _ = lemma_pipe_step_wait_full(ctx, st, g, t);
     } else if pc == plan.arrive_empty_pc as nat {
         assert(g.phase == 1) by {
             reveal(pipe_phase0_threads_ok);
             let _ = st.threads[t];
         }
-        let _ = lemma_pipe_step_arrive_empty(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            st,
-            g,
-            t,
-        );
+        let _ = lemma_pipe_step_arrive_empty(ctx, st, g, t);
     } else if exists|i: int|
         0 <= i < plan.store_sites@.len() && (#[trigger] plan.store_sites@[i]).pc == pcu {
         let si = choose|i: int|
@@ -1734,78 +1101,41 @@ proof fn lemma_wgmma_thread_safe_one(
             reveal(PipelinePlan::sites_valid);
             let _ = plan.store_sites@[si];
         }
-        lemma_wgmma_outside_no_pending(s, p, l, inp, place, members[0], plan, num_iters, st, g, t);
-        let _ = lemma_pipe_step_store(s, p, l, inp, base, mem, choices, svc, plan, c, st, g, t, si);
+        lemma_wgmma_outside_no_pending(ctx, st, g, t);
+        let _ = lemma_pipe_step_store(ctx, st, g, t, si);
     } else {
         assert(plan.is_pure_pc(pcu));
-        lemma_wgmma_pure_inside(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            place,
-            lines,
-            members,
-            mem,
-            plan,
-            num_iters,
-            st,
-            g,
-            t,
-        );
-        let _ = lemma_pipe_step_pure(s, p, l, inp, base, mem, choices, svc, plan, c, st, g, t);
+        lemma_wgmma_pure_inside(ctx, st, g, t);
+        let _ = lemma_pipe_step_pure(ctx, st, g, t);
     }
 }
 
 /// Prove `cta_state_safe` at any reachable state satisfying `pipe_common_inv`,
 /// `wgmma_extra_inv`, and `cta_threads_well_formed`.
-proof fn lemma_wgmma_state_safe(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    st: CtaState,
-    g: PipeGhost,
-)
+proof fn lemma_wgmma_state_safe(ctx: PipelineStepCtx, st: CtaState, g: PipeGhost)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, st, g)
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, st, g)
-            &&& cta_threads_well_formed(st)
-        }),
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
+        ctx.common_inv(st, g),
+        wgmma_extra(ctx, st, g),
+        cta_threads_well_formed(st),
     ensures
-        cta_state_safe(
-            s,
-            l,
-            inp,
-            svc,
-            c,
-            (svc.placements)(c),
-            kernel_lines(p),
-            cta_members(l, grid_contexts(l, inp, base, choices), c),
-            st,
-        ),
+        ctx.cta_safe(st),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
+    lemma_pipeline_ctx_elim(ctx);
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let base = ctx.vc.base;
+    let mem = ctx.vc.mem;
+    let choices = ctx.vc.choices;
+    let svc = ctx.vc.svc;
+    let plan = &ctx.plan;
+    let c = ctx.c;
+    let lines = ctx.lines();
+    let members = ctx.members();
+    let place = ctx.place();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
     assert(cta_state_shapes(st, 128) && plan.ret_pc + 1 == lines.len()) by {
@@ -1830,7 +1160,7 @@ proof fn lemma_wgmma_state_safe(
                 cta_step_single_thread(s, l, inp, place, lines, members, st, next, t),
         }
     } by {
-        lemma_wgmma_thread_safe_one(s, p, l, inp, base, mem, choices, svc, plan, c, st, g, t);
+        lemma_wgmma_thread_safe_one(ctx, st, g, t);
     }
     assert forall|wg_i: int| 0 <= wg_i && 32 * wg_i + 32 <= 128 implies {
         let pc = (#[trigger] st.threads[32 * wg_i]).pc;
@@ -1844,7 +1174,7 @@ proof fn lemma_wgmma_state_safe(
     } by {
         let pc = st.threads[32 * wg_i].pc;
         if pc < lines.len() {
-            lemma_wgmma_line_kinds(s, p, l, inp, place, lines, members, plan, st, st, 0, pc);
+            lemma_wgmma_line_kinds(ctx, st, st, 0, pc);
         }
     }
     assert forall|wg_i: int| 0 <= wg_i && 128 * wg_i + 128 <= 128 implies {
@@ -1866,7 +1196,7 @@ proof fn lemma_wgmma_state_safe(
             }
             let pcu = pc as usize;
             assert(pcu as nat == pc);
-            lemma_wgmma_line_kinds(s, p, l, inp, place, lines, members, plan, st, st, 0, pc);
+            lemma_wgmma_line_kinds(ctx, st, st, 0, pc);
             assert(is_compute_pc(&plan.compute, pcu));
             assert(plan.compute is Wgmma) by {
                 reveal(PipelinePlan::compute_valid);
@@ -1877,52 +1207,13 @@ proof fn lemma_wgmma_state_safe(
                     ComputeSites::Wgmma { fence_pc: fpc, step_pcs, commit_pc, wait_pc: wpc },
                 ) => {
                     if pc == *fpc as nat {
-                        let next = lemma_wgmma_step_fence(
-                            s,
-                            p,
-                            l,
-                            inp,
-                            base,
-                            mem,
-                            choices,
-                            svc,
-                            plan,
-                            c,
-                            st,
-                            g,
-                        );
+                        let next = lemma_wgmma_step_fence(ctx, st, g);
                         assert(cta_step_warpgroup(l, svc, c, place, lines, st, next, wg_i, pc));
                     } else if pc == *commit_pc as nat {
-                        let next = lemma_wgmma_step_commit(
-                            s,
-                            p,
-                            l,
-                            inp,
-                            base,
-                            mem,
-                            choices,
-                            svc,
-                            plan,
-                            c,
-                            st,
-                            g,
-                        );
+                        let next = lemma_wgmma_step_commit(ctx, st, g);
                         assert(cta_step_warpgroup(l, svc, c, place, lines, st, next, wg_i, pc));
                     } else if pc == *wpc as nat {
-                        let (next, _) = lemma_wgmma_step_wait(
-                            s,
-                            p,
-                            l,
-                            inp,
-                            base,
-                            mem,
-                            choices,
-                            svc,
-                            plan,
-                            c,
-                            st,
-                            g,
-                        );
+                        let (next, _) = lemma_wgmma_step_wait(ctx, st, g);
                         assert(cta_step_warpgroup(l, svc, c, place, lines, st, next, wg_i, pc));
                     } else {
                         let ks = choose|i: int|
@@ -1945,21 +1236,7 @@ proof fn lemma_wgmma_state_safe(
                                 assert(false);
                             }
                         }
-                        let next = lemma_wgmma_step_issue_exists(
-                            s,
-                            p,
-                            l,
-                            inp,
-                            base,
-                            mem,
-                            choices,
-                            svc,
-                            plan,
-                            c,
-                            st,
-                            g,
-                            ks,
-                        );
+                        let next = lemma_wgmma_step_issue_exists(ctx, st, g, ks);
                         assert(cta_step_warpgroup(l, svc, c, place, lines, st, next, wg_i, pc));
                     }
                 },
@@ -1972,7 +1249,7 @@ proof fn lemma_wgmma_state_safe(
     let pc0 = st.threads[0].pc;
     if pc0 < lines.len() && lines[pc0 as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
         && (forall|t: int| 0 <= t < 128 ==> (#[trigger] st.threads[t]).pc == pc0) {
-        lemma_wgmma_line_kinds(s, p, l, inp, place, lines, members, plan, st, st, 0, pc0);
+        lemma_wgmma_line_kinds(ctx, st, st, 0, pc0);
         assert(pc0 == plan.barsync_pc as nat && g.phase == 0) by {
             reveal(PipelinePlan::sites_valid);
             reveal(pipe_ghost_ok);
@@ -1990,48 +1267,35 @@ proof fn lemma_wgmma_state_safe(
 
 /// Terminal characterization: all threads at `ret_pc` with empty `pending_loads` implies
 /// `cta_terminal`, and conversely `cta_terminal` implies all threads are at `ret_pc`.
-pub(super) proof fn lemma_wgmma_terminal_equiv(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    st: CtaState,
-    g: PipeGhost,
-)
+pub(super) proof fn lemma_wgmma_terminal_equiv(ctx: PipelineStepCtx, st: CtaState, g: PipeGhost)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, st, g)
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, st, g)
-        }),
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
+        ctx.common_inv(st, g),
+        wgmma_extra(ctx, st, g),
     ensures
-        cta_terminal(kernel_lines(p), st) ==> (forall|t: int|
-            0 <= t < 128 ==> st.threads[t].pc == plan.ret_pc as nat),
+        cta_terminal(ctx.lines(), st) ==> (forall|t: int|
+            0 <= t < 128 ==> st.threads[t].pc == ctx.plan.ret_pc as nat),
         (g.phase == 1 && st.pending_loads.len() == 0 && forall|t: int|
-            0 <= t < 128 ==> st.threads[t].pc == plan.ret_pc as nat) ==> cta_terminal(
-            kernel_lines(p),
+            0 <= t < 128 ==> st.threads[t].pc == ctx.plan.ret_pc as nat) ==> cta_terminal(
+            ctx.lines(),
             st,
         ),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(ctx);
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let base = ctx.vc.base;
+    let mem = ctx.vc.mem;
+    let choices = ctx.vc.choices;
+    let svc = ctx.vc.svc;
+    let plan = &ctx.plan;
+    let c = ctx.c;
+    let lines = ctx.lines();
+    let place = ctx.place();
+    let num_iters = ctx.num_iters();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
     assert(st.threads.len() == 128) by {
@@ -2130,78 +1394,76 @@ pub(super) proof fn lemma_wgmma_terminal_equiv(
     }
 }
 
-/// Top-level per-CTA verification theorem for `PipelineKind::WgmmaSs` pipelines.
-pub proof fn lemma_wgmma_cta_prefix_ok(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    run: Seq<CtaState>,
-) -> (g: PipeGhost)
+/// Top-level per-CTA verification theorem for `PipelineKind::WgmmaSs` pipelines,
+/// instantiated directly over `crate::tiled::tc_step::lemma_tc_cta_prefix_induction`.
+pub proof fn lemma_wgmma_cta_prefix_ok(pc: PipelineStepCtx, run: Seq<CtaState>) -> (g: PipeGhost)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        cta_prefix(
-            s,
-            p,
-            l,
-            inp,
-            svc,
-            c,
-            cta_members(l, grid_contexts(l, inp, base, choices), c),
-            mem,
-            run,
-        ),
+        pc.valid_env(),
+        pc.plan.kind is WgmmaSs,
+        pc.cta_prefix(run),
     ensures
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& run.len() >= 1
-            &&& cta_state_shapes(run.last(), plan.rl.num_threads as nat)
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                run.last(),
-                g,
-            )
-            &&& cta_state_safe(s, l, inp, svc, c, place, lines, members, run.last())
-            &&& (cta_terminal(lines, run.last()) ==> forall|t: int|
-                0 <= t < plan.rl.num_threads as int ==> run.last().threads[t].pc
-                    == plan.ret_pc as nat)
-            &&& exists|ext: Seq<CtaState>| #[trigger]
-                cta_extension(s, l, inp, svc, c, place, lines, members, run.last(), ext)
-        }),
+        run.len() >= 1,
+        cta_state_shapes(run.last(), pc.plan.rl.num_threads as nat),
+        pc.common_inv(run.last(), g),
+        pc.cta_safe(run.last()),
+        cta_terminal(pc.lines(), run.last()) ==> forall|t: int|
+            0 <= t < pc.plan.rl.num_threads as int ==> run.last().threads[t].pc
+                == pc.plan.ret_pc as nat,
+        exists|ext: Seq<CtaState>| #[trigger] pc.cta_ext(run.last(), ext),
 {
-    let lines = kernel_lines(p);
-    lemma_plan_rl_kind_valid(plan, s, p, l, lines);
-    let g = lemma_wgmma_prefix_inv(s, p, l, inp, base, mem, choices, svc, plan, c, run);
-    assert(cta_state_shapes(run.last(), 128)) by {
-        reveal(pipe_ghost_ok);
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    lemma_plan_rl_kind_valid(plan, s, p, l, pc.lines());
+    lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
+    let extra_inv = |st: CtaState, g: PipeGhost|
+        wgmma_extra(pc, st, g) && cta_threads_well_formed(st);
+    let init_st = cta_initial(p, mem, pc.members().len());
+    assert(pc.members().len() == 128 && init_st == cta_initial(p, mem, 128));
+    let g0 = lemma_pipe_init_inv(pc);
+    lemma_wgmma_extra_init(pc, g0);
+    assert(spec_mem_well_formed(mem)) by {
+        reveal(binding);
     }
-    lemma_wgmma_state_safe(s, p, l, inp, base, mem, choices, svc, plan, c, run.last(), g);
-    lemma_wgmma_terminal_equiv(s, p, l, inp, base, mem, choices, svc, plan, c, run.last(), g);
-    let _ext = lemma_wgmma_progress(s, p, l, inp, base, mem, choices, svc, plan, c, run.last(), g);
-    g
+    lemma_cta_initial_well_formed(p, mem, 128);
+    assert(pc.common_inv(init_st, g0) && extra_inv(init_st, g0));
+    assert forall|pre: CtaState, post: CtaState, g1: PipeGhost|
+        pc.common_inv(pre, g1) && #[trigger] extra_inv(pre, g1) && #[trigger] pc.cta_step(
+            pre,
+            post,
+        ) implies exists|g2: PipeGhost|
+        pc.common_inv(post, g2) && #[trigger] extra_inv(post, g2) by {
+        let g2 = lemma_wgmma_step_preserves(pc, pre, post, g1);
+        assert(pc.common_inv(post, g2) && extra_inv(post, g2));
+    }
+    assert forall|st: CtaState, g1: PipeGhost|
+        pc.common_inv(st, g1) && #[trigger] extra_inv(st, g1) implies pc.cta_safe(st) by {
+        lemma_wgmma_state_safe(pc, st, g1);
+    }
+    assert forall|st: CtaState, g1: PipeGhost|
+        pc.common_inv(st, g1) && #[trigger] extra_inv(st, g1) && cta_terminal(
+            pc.lines(),
+            st,
+        ) implies forall|t: int|
+        0 <= t < pc.plan.rl.num_threads as int ==> st.threads[t].pc == pc.plan.ret_pc as nat by {
+        lemma_wgmma_terminal_equiv(pc, st, g1);
+    }
+    assert forall|st: CtaState, g1: PipeGhost|
+        pc.common_inv(st, g1) && #[trigger] extra_inv(st, g1) implies exists|ext: Seq<CtaState>|
+     #[trigger]
+        pc.cta_ext(st, ext) by {
+        let ext = lemma_wgmma_progress(pc, st, g1);
+        assert(pc.cta_ext(st, ext));
+    }
+    lemma_tc_cta_prefix_induction(pc, extra_inv, run)
 }
 
 } // verus!

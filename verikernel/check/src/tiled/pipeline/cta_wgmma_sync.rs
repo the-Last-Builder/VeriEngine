@@ -12,6 +12,7 @@ use super::ring_state::*;
 use super::sym_val::*;
 use crate::tiled::contraction_eval::*;
 use crate::tiled::cta_family::*;
+use crate::tiled::ctx::*;
 use crate::tiled::pipeline_ring::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
@@ -32,6 +33,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Per-entry invariant for an in-flight `WgmmaMmaAsyncSsBf16` pending record.
+#[verifier::opaque]
 pub open spec fn wgmma_pending_entry_ok(
     l: &CoreLaunch,
     inp: &InputState,
@@ -171,49 +173,36 @@ pub open spec fn wgmma_extra_inv(
     }
 }
 
+/// Convenience projection of `wgmma_extra_inv` onto a `PipelineStepCtx`.
+pub open spec fn wgmma_extra(pc: PipelineStepCtx, st: CtaState, g: PipeGhost) -> bool {
+    wgmma_extra_inv(&pc.vc.l, &pc.vc.inp, pc.place(), pc.ctx0(), &pc.plan, pc.num_iters(), st, g)
+}
+
 /// Initial state satisfies `wgmma_extra_inv`.
-pub proof fn lemma_wgmma_extra_init(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    g: PipeGhost,
-)
+pub proof fn lemma_wgmma_extra_init(pc: PipelineStepCtx, g: PipeGhost)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            let st = cta_initial(p, mem, members.len());
-            pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, st, g)
-                && g.phase == 0
-        }),
+        pc.valid_env(),
+        pc.plan.kind is WgmmaSs,
+        pc.common_inv(cta_initial(&pc.vc.p, pc.vc.mem, pc.members().len()), g),
+        g.phase == 0,
     ensures
-        ({
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            let st = cta_initial(p, mem, members.len());
-            wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, st, g)
-        }),
+        wgmma_extra(pc, cta_initial(&pc.vc.p, pc.vc.mem, pc.members().len()), g),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
+    let num_iters = pc.num_iters();
     let st = cta_initial(p, mem, members.len());
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
@@ -243,46 +232,38 @@ pub proof fn lemma_wgmma_extra_init(
 /// Preserve `wgmma_extra_inv` across any step where `pending_wgmmas` is empty and no thread
 /// is inside `(fence_pc ..= wait_pc]` in `post` (covers all non-WGMMA steps outside the region).
 pub proof fn lemma_wgmma_extra_preserve_outside(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    members: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    num_iters: nat,
+    pc: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
     g2: PipeGhost,
 )
     requires
-        plan.valid(s, p, l, lines),
-        plan.kind is WgmmaSs,
-        lines == kernel_lines(p),
-        pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g),
-        pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2),
-        wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, pre, g),
+        pc.valid_env(),
+        pc.plan.kind is WgmmaSs,
+        pc.common_inv(pre, g),
+        pc.common_inv(post, g2),
+        wgmma_extra(pc, pre, g),
         post.pending_wgmmas.len() == 0,
-        match &plan.compute {
+        match &pc.plan.compute {
             ComputeSites::Wgmma { fence_pc, wait_pc, .. } => forall|t: int|
                 0 <= t < 128 ==> !(*fence_pc < (#[trigger] post.threads[t]).pc && post.threads[t].pc
                     <= *wait_pc),
             _ => false,
         },
         forall|t: int|
-            0 <= t < 128 ==> post.threads[t].pc <= plan.wait_full_pc + 1 || match &plan.compute {
+            0 <= t < 128 ==> post.threads[t].pc <= pc.plan.wait_full_pc + 1
+                || match &pc.plan.compute {
                 ComputeSites::Wgmma { wait_pc, .. } => post.threads[t].pc > *wait_pc,
                 _ => false,
             } || (g2.acc_steps[t] == g.acc_steps[t] && g2.t_iter[t] == g.t_iter[t] && (
             post.threads[t].pc == pre.threads[t].pc || pre.threads[t].pc + 1
                 == post.threads[t].pc)),
     ensures
-        wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g2),
+        wgmma_extra(pc, post, g2),
 {
+    lemma_pipeline_ctx_elim(pc);
+    let plan = &pc.plan;
     reveal(PipelinePlan::compute_valid);
     reveal(PipelinePlan::sites_valid);
     reveal(pipe_ghost_ok);
@@ -317,77 +298,72 @@ pub proof fn lemma_wgmma_extra_preserve_outside(
 }
 
 /// Establish `wgmma_reg_hazard_free` and `mark_unfenced_f` invariance for a pure step.
-pub proof fn lemma_wgmma_pure_inside(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    members: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    num_iters: nat,
-    pre: CtaState,
-    g: PipeGhost,
-    t: int,
-)
+pub proof fn lemma_wgmma_pure_inside(pc: PipelineStepCtx, pre: CtaState, g: PipeGhost, t: int)
     requires
-        plan.valid(s, p, l, lines),
-        plan.kind is WgmmaSs,
-        lines == kernel_lines(p),
+        pc.valid_env(),
+        pc.plan.kind is WgmmaSs,
         0 <= t < 128,
-        pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g),
-        wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, pre, g),
-        plan.is_pure_pc(pre.threads[t].pc as usize),
+        pc.common_inv(pre, g),
+        wgmma_extra(pc, pre, g),
+        pc.plan.is_pure_pc(pre.threads[t].pc as usize),
     ensures
-        lines[pre.threads[t].pc as int] is Inst,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, lines[pre.threads[t].pc as int]->Inst_inst),
-        match &plan.compute {
+        pc.lines()[pre.threads[t].pc as int] is Inst,
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            pc.lines()[pre.threads[t].pc as int]->Inst_inst,
+        ),
+        match &pc.plan.compute {
             ComputeSites::Wgmma { fence_pc, wait_pc, .. } => *fence_pc < pre.threads[t].pc
                 && pre.threads[t].pc < *wait_pc ==> mark_unfenced_f(
                 pre.wgmma_unfenced_f,
                 t,
-                lines[pre.threads[t].pc as int]->Inst_inst,
+                pc.lines()[pre.threads[t].pc as int]->Inst_inst,
             ) =~= pre.wgmma_unfenced_f,
             _ => false,
         },
 {
+    lemma_pipeline_ctx_elim(pc);
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let place = pc.place();
+    let lines = pc.lines();
+    let members = pc.members();
+    let plan = &pc.plan;
     reveal(PipelinePlan::compute_valid);
     reveal(PipelinePlan::sites_valid);
     reveal(PipelinePlan::pure_lines_valid);
     reveal(pipe_ghost_ok);
     reveal(wgmma_extra_inv);
     let _ = pre.threads[t];
-    let pc = pre.threads[t].pc as usize;
+    let step_pc = pre.threads[t].pc as usize;
     assert(pure_line_at(
         l,
         plan.env,
-        lines[pc as int],
-        plan.sym_at@[pc as int],
-        plan.next_sym_after(pc),
-        (pc as int) >= (plan.loop_exit_pc as int),
+        lines[step_pc as int],
+        plan.sym_at@[step_pc as int],
+        plan.next_sym_after(step_pc),
+        (step_pc as int) >= (plan.loop_exit_pc as int),
     ));
-    assert(lines[pc as int] is Inst) by {
+    assert(lines[step_pc as int] is Inst) by {
         reveal(pure_line_at);
     }
-    let inst = lines[pc as int]->Inst_inst;
+    let inst = lines[step_pc as int]->Inst_inst;
     match (plan.kind, &plan.compute) {
         (
             PipelineKind::WgmmaSs { n_dim, k_steps },
             ComputeSites::Wgmma { fence_pc, step_pcs, commit_pc, wait_pc },
         ) => {
-            if *fence_pc < pc && pc < *wait_pc {
-                assert((pc as int) < (plan.loop_exit_pc as int));
-                assert(!is_compute_pc(&plan.compute, pc));
-                assert(!line_is_mov_f32(lines[pc as int]));
+            if *fence_pc < step_pc && step_pc < *wait_pc {
+                assert((step_pc as int) < (plan.loop_exit_pc as int));
+                assert(!is_compute_pc(&plan.compute, step_pc));
+                assert(!line_is_mov_f32(lines[step_pc as int]));
                 lemma_pure_line_no_touch_f(
                     l,
                     plan.env,
-                    lines[pc as int],
-                    plan.sym_at@[pc as int],
-                    plan.next_sym_after(pc),
+                    lines[step_pc as int],
+                    plan.sym_at@[step_pc as int],
+                    plan.next_sym_after(step_pc),
                 );
                 assert(all_u32_set().filter(|id: u32| inst_touches_f(inst, id)) =~= Set::empty());
                 assert(pre.wgmma_unfenced_f[0].union(
@@ -417,15 +393,16 @@ pub proof fn lemma_wgmma_pure_inside(
                             pre,
                             pi,
                         ));
+                        reveal(wgmma_pending_entry_ok);
                     }
                 }
             } else {
                 assert(pre.pending_wgmmas.len() == 0) by {
                     reveal(wgmma_pcs_sorted);
                     if pre.pending_wgmmas.len() > 0 {
-                        assert(pc <= *wait_pc && pc != *wait_pc);
+                        assert(step_pc <= *wait_pc && step_pc != *wait_pc);
                         assert(*fence_pc < (*step_pcs)[0]);
-                        assert(*fence_pc < pc && pc < *wait_pc);
+                        assert(*fence_pc < step_pc && step_pc < *wait_pc);
                     }
                 }
             }
@@ -435,33 +412,22 @@ pub proof fn lemma_wgmma_pure_inside(
 }
 
 /// Shared preservation of `pipe_common_inv` across any warpgroup collective step that advances
-/// all 128 threads from `pc` to `pc + 1` with `sym_subsumes(sym_at[pc], sym_at[pc + 1])`
+/// all 128 threads from `step_pc` to `step_pc + 1` with `sym_subsumes(sym_at[step_pc], sym_at[step_pc + 1])`
 /// without altering `smem`, `barriers`, `events`, or thread registers (`WgmmaFence`, `MmaAsync`, `Commit`).
 pub proof fn lemma_wgmma_adv_common_inv(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    members: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    num_iters: nat,
+    ctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
     pc: usize,
 )
     requires
-        plan.valid(s, p, l, lines),
-        plan.kind is WgmmaSs,
-        lines == kernel_lines(p),
-        plan.wait_full_pc + 1 < pc && pc < col_advance_pc(plan),
-        sym_subsumes(plan.sym_at@[pc as int], plan.sym_at@[(pc + 1) as int]),
-        pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g),
-        g.phase == 1 && g.k_col < num_iters && tma_active_done(g.ta),
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
+        ctx.plan.wait_full_pc + 1 < pc && pc < col_advance_pc(&ctx.plan),
+        sym_subsumes(ctx.plan.sym_at@[pc as int], ctx.plan.sym_at@[(pc + 1) as int]),
+        ctx.common_inv(pre, g),
+        g.phase == 1 && g.k_col < ctx.num_iters() && tma_active_done(g.ta),
         cta_state_shapes(post, 128),
         forall|t: int|
             0 <= t < 128 ==> pre.threads[t].pc == pc as nat && g.t_iter[t] == g.k_col
@@ -489,8 +455,20 @@ pub proof fn lemma_wgmma_adv_common_inv(
                 ==> post.tma_acquired[u].dom().contains(mb) && post.tma_acquired[u][mb]
                 >= pre.tma_acquired[u][mb],
     ensures
-        pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g),
+        ctx.common_inv(post, g),
 {
+    lemma_pipeline_ctx_elim(ctx);
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let base = ctx.vc.base;
+    let place = ctx.place();
+    let lines = ctx.lines();
+    let members = ctx.members();
+    let mem = ctx.vc.mem;
+    let plan = &ctx.plan;
+    let num_iters = ctx.num_iters();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     reveal(PipelinePlan::geo_valid);
     reveal(PipelinePlan::sites_valid);
@@ -616,97 +594,66 @@ pub proof fn lemma_wgmma_adv_common_inv(
 }
 
 /// Warpgroup `WgmmaFence` transition at `fence_pc`: existence, determinism, and invariant preservation.
-pub proof fn lemma_wgmma_step_fence(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    pre: CtaState,
-    g: PipeGhost,
-) -> (post: CtaState)
+pub proof fn lemma_wgmma_step_fence(pc: PipelineStepCtx, pre: CtaState, g: PipeGhost) -> (post:
+    CtaState)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                g,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, pre, g)
-            &&& match &plan.compute {
-                ComputeSites::Wgmma { fence_pc, .. } => forall|t: int|
-                    0 <= t < 128 ==> pre.threads[t].pc == *fence_pc as nat,
-                _ => false,
-            }
-        }),
+        pc.valid_env(),
+        pc.plan.kind is WgmmaSs,
+        pc.common_inv(pre, g),
+        wgmma_extra(pc, pre, g),
+        match &pc.plan.compute {
+            ComputeSites::Wgmma { fence_pc, .. } => forall|t: int|
+                0 <= t < 128 ==> pre.threads[t].pc == *fence_pc as nat,
+            _ => false,
+        },
     ensures
         ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            let fence_pc = match &plan.compute {
+            let fence_pc = match &pc.plan.compute {
                 ComputeSites::Wgmma { fence_pc, .. } => *fence_pc,
                 _ => 0usize,
             };
-            &&& cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, fence_pc as nat)
+            &&& cta_step_warpgroup(
+                &pc.vc.l,
+                pc.vc.svc,
+                pc.c,
+                pc.place(),
+                pc.lines(),
+                pre,
+                post,
+                0,
+                fence_pc as nat,
+            )
             &&& (forall|p2: CtaState, pc_any: nat|
                 pc_any == fence_pc as nat && #[trigger] cta_step_warpgroup(
-                    l,
-                    svc,
-                    c,
-                    place,
-                    lines,
+                    &pc.vc.l,
+                    pc.vc.svc,
+                    pc.c,
+                    pc.place(),
+                    pc.lines(),
                     pre,
                     p2,
                     0,
                     pc_any,
                 ) ==> p2 == post)
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                post,
-                g,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g)
+            &&& pc.common_inv(post, g)
+            &&& wgmma_extra(pc, post, g)
         }),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
+    let num_iters = pc.num_iters();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
     reveal(PipelinePlan::compute_valid);
@@ -823,23 +770,7 @@ pub proof fn lemma_wgmma_step_fence(
         >= pre.tma_acquired[u][mb] by {
         lemma_tma_acq_join_dom_ge(pre.tma_acquired, 0, 128, u, mb);
     }
-    lemma_wgmma_adv_common_inv(
-        s,
-        p,
-        l,
-        inp,
-        base,
-        place,
-        lines,
-        members,
-        mem,
-        plan,
-        num_iters,
-        pre,
-        post,
-        g,
-        fence_pc,
-    );
+    lemma_wgmma_adv_common_inv(pc, pre, post, g, fence_pc);
     assert(wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g)) by {
         reveal(wgmma_extra_inv);
         reveal(wgmma_pcs_sorted);
@@ -858,97 +789,66 @@ pub proof fn lemma_wgmma_step_fence(
 }
 
 /// Warpgroup `WgmmaCommitGroup` transition at `commit_pc`: existence, determinism, and preservation.
-pub proof fn lemma_wgmma_step_commit(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    pre: CtaState,
-    g: PipeGhost,
-) -> (post: CtaState)
+pub proof fn lemma_wgmma_step_commit(pc: PipelineStepCtx, pre: CtaState, g: PipeGhost) -> (post:
+    CtaState)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                g,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, pre, g)
-            &&& match &plan.compute {
-                ComputeSites::Wgmma { commit_pc, .. } => forall|t: int|
-                    0 <= t < 128 ==> pre.threads[t].pc == *commit_pc as nat,
-                _ => false,
-            }
-        }),
+        pc.valid_env(),
+        pc.plan.kind is WgmmaSs,
+        pc.common_inv(pre, g),
+        wgmma_extra(pc, pre, g),
+        match &pc.plan.compute {
+            ComputeSites::Wgmma { commit_pc, .. } => forall|t: int|
+                0 <= t < 128 ==> pre.threads[t].pc == *commit_pc as nat,
+            _ => false,
+        },
     ensures
         ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            let commit_pc = match &plan.compute {
+            let commit_pc = match &pc.plan.compute {
                 ComputeSites::Wgmma { commit_pc, .. } => *commit_pc,
                 _ => 0usize,
             };
-            &&& cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, commit_pc as nat)
+            &&& cta_step_warpgroup(
+                &pc.vc.l,
+                pc.vc.svc,
+                pc.c,
+                pc.place(),
+                pc.lines(),
+                pre,
+                post,
+                0,
+                commit_pc as nat,
+            )
             &&& (forall|p2: CtaState, pc_any: nat|
                 pc_any == commit_pc as nat && #[trigger] cta_step_warpgroup(
-                    l,
-                    svc,
-                    c,
-                    place,
-                    lines,
+                    &pc.vc.l,
+                    pc.vc.svc,
+                    pc.c,
+                    pc.place(),
+                    pc.lines(),
                     pre,
                     p2,
                     0,
                     pc_any,
                 ) ==> p2 == post)
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                post,
-                g,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g)
+            &&& pc.common_inv(post, g)
+            &&& wgmma_extra(pc, post, g)
         }),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
+    let num_iters = pc.num_iters();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
     reveal(PipelinePlan::compute_valid);
@@ -1070,24 +970,9 @@ pub proof fn lemma_wgmma_step_commit(
         >= pre.tma_acquired[u][mb] by {
         lemma_tma_acq_join_dom_ge(pre.tma_acquired, 0, 128, u, mb);
     }
-    lemma_wgmma_adv_common_inv(
-        s,
-        p,
-        l,
-        inp,
-        base,
-        place,
-        lines,
-        members,
-        mem,
-        plan,
-        num_iters,
-        pre,
-        post,
-        g,
-        commit_pc,
-    );
-    assert(wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g)) by {
+    lemma_wgmma_adv_common_inv(pc, pre, post, g, commit_pc);
+    assert(pc.ctx0() == members[0]);
+    assert(wgmma_extra_inv(l, inp, place, pc.ctx0(), plan, num_iters, post, g)) by {
         reveal(wgmma_extra_inv);
         reveal(wgmma_pcs_sorted);
         let wait_pc = match &plan.compute {
@@ -1101,7 +986,7 @@ pub proof fn lemma_wgmma_step_commit(
             l,
             inp,
             place,
-            members[0],
+            pc.ctx0(),
             plan,
             g,
             n_dim,
@@ -1111,7 +996,10 @@ pub proof fn lemma_wgmma_step_commit(
             0,
         ));
         assert(post.pending_wgmmas.len() == k_steps as nat && k_steps >= 1
-            && post.pending_wgmmas[0].group_id == Some(gid) && post.next_wgmma_group[0] == gid + 1);
+            && post.pending_wgmmas[0].group_id == Some(gid) && post.next_wgmma_group[0] == gid + 1)
+            by {
+            reveal(wgmma_pending_entry_ok);
+        }
         assert forall|u: int| 0 <= u < 128 implies (#[trigger] post.threads[u]).pc == (commit_pc
             + 1) as nat by {
             let _ = pre.threads[u];
@@ -1126,7 +1014,7 @@ pub proof fn lemma_wgmma_step_commit(
             l,
             inp,
             place,
-            members[0],
+            pc.ctx0(),
             plan,
             g,
             n_dim,
@@ -1139,7 +1027,7 @@ pub proof fn lemma_wgmma_step_commit(
                 l,
                 inp,
                 place,
-                members[0],
+                pc.ctx0(),
                 plan,
                 g,
                 n_dim,
@@ -1148,6 +1036,11 @@ pub proof fn lemma_wgmma_step_commit(
                 pre,
                 pi,
             ));
+            reveal(wgmma_pending_entry_ok);
+            assert(post.pending_wgmmas[pi] == (PendingWgmma {
+                group_id: Some(gid),
+                ..pre.pending_wgmmas[pi]
+            }));
         }
     }
     post
@@ -1155,12 +1048,8 @@ pub proof fn lemma_wgmma_step_commit(
 
 /// Isolated per-thread `sym_at[wait_pc + 1].agrees` proof after `WgmmaWaitGroup(0)`.
 proof fn lemma_wgmma_wait_agrees_one(
-    s: &OpSpec,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx: ThreadContext,
-    plan: &PipelinePlan,
+    pc: PipelineStepCtx,
+    t: int,
     pre_ec: SymEvalCtx,
     post_ec: SymEvalCtx,
     pre_th: ThreadState,
@@ -1170,32 +1059,57 @@ proof fn lemma_wgmma_wait_agrees_one(
     wait_pc: usize,
 )
     requires
-        (wait_pc as int) + 1 < plan.sym_at@.len(),
-        f_slots_exact_acc(plan.sym_at@[wait_pc as int], plan.acc_regs@),
-        sym_subsumes(plan.sym_at@[wait_pc as int], plan.sym_at@[(wait_pc + 1) as int]),
-        plan.sym_at@[wait_pc as int].agrees(s, l, inp, place, ctx, pre_ec, pre_th, pre_iv),
+        0 <= t < pc.members().len(),
+        (wait_pc as int) + 1 < pc.plan.sym_at@.len(),
+        f_slots_exact_acc(pc.plan.sym_at@[wait_pc as int], pc.plan.acc_regs@),
+        sym_subsumes(pc.plan.sym_at@[wait_pc as int], pc.plan.sym_at@[(wait_pc + 1) as int]),
+        pc.plan.sym_at@[wait_pc as int].agrees(
+            &pc.vc.s,
+            &pc.vc.l,
+            &pc.vc.inp,
+            pc.place(),
+            pc.members()[t],
+            pre_ec,
+            pre_th,
+            pre_iv,
+        ),
         post_ec.stages == pre_ec.stages && post_ec.tile_k == pre_ec.tile_k && post_ec.k_limit
             == pre_ec.k_limit && post_ec.iter == pre_ec.iter && post_ec.scale_bits
             == pre_ec.scale_bits,
-        post_ec.acc_words.len() == plan.acc_regs@.len(),
-        post_ec.acc_ideals.len() == plan.acc_regs@.len(),
-        post_ec.acc_has_override.len() == plan.acc_regs@.len(),
-        forall|ai: int| 0 <= ai < plan.acc_regs@.len() ==> post_ec.acc_has_override[ai],
+        post_ec.acc_words.len() == pc.plan.acc_regs@.len(),
+        post_ec.acc_ideals.len() == pc.plan.acc_regs@.len(),
+        post_ec.acc_has_override.len() == pc.plan.acc_regs@.len(),
+        forall|ai: int| 0 <= ai < pc.plan.acc_regs@.len() ==> post_ec.acc_has_override[ai],
         post_th.pc == (wait_pc + 1) as nat,
         post_th.mem == pre_th.mem && post_th.r == pre_th.r && post_th.rd == pre_th.rd && post_th.p
             == pre_th.p && post_th.h == pre_th.h && post_th.f.len() == pre_th.f.len(),
         post_iv.words == pre_iv.words,
         forall|ai: int|
-            0 <= ai < plan.acc_regs@.len() ==> {
-                let rid = (#[trigger] plan.acc_regs@[ai]).id;
+            0 <= ai < pc.plan.acc_regs@.len() ==> {
+                let rid = (#[trigger] pc.plan.acc_regs@[ai]).id;
                 &&& 0 <= post_ec.acc_words[ai] < 4294967296
                 &&& Storage::F32.finite(post_ec.acc_words[ai])
                 &&& post_th.f[rid as int] == Some(post_ec.acc_words[ai])
                 &&& post_iv.regs.get(rid) == Some(post_ec.acc_ideals[ai])
             },
     ensures
-        plan.sym_at@[(wait_pc + 1) as int].agrees(s, l, inp, place, ctx, post_ec, post_th, post_iv),
+        pc.plan.sym_at@[(wait_pc + 1) as int].agrees(
+            &pc.vc.s,
+            &pc.vc.l,
+            &pc.vc.inp,
+            pc.place(),
+            pc.members()[t],
+            post_ec,
+            post_th,
+            post_iv,
+        ),
 {
+    let s = &pc.vc.s;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let place = pc.place();
+    let ctx = pc.members()[t];
+    let plan = &pc.plan;
     let sym = plan.sym_at@[wait_pc as int];
     assert(sym.agrees(s, l, inp, place, ctx, post_ec, post_th, post_iv)) by {
         reveal(SymRegFile::agrees);
@@ -1291,100 +1205,71 @@ proof fn lemma_wgmma_wait_agrees_one(
 /// Warpgroup `WgmmaWaitGroup { max_pending: 0 }` transition at `wait_pc`: retires all `k_steps`
 /// pending WGMMA records, updates `g.acc_words`/`g.acc_ideals`/`g.acc_steps`, advances
 /// `g.k_col -> g.k_col + 1` via `cta_common::lemma_ring_advance_col`, and clears `pending_wgmmas`.
-pub proof fn lemma_wgmma_step_wait(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    pre: CtaState,
-    g: PipeGhost,
-) -> (res: (CtaState, PipeGhost))
+pub proof fn lemma_wgmma_step_wait(pc: PipelineStepCtx, pre: CtaState, g: PipeGhost) -> (res: (
+    CtaState,
+    PipeGhost,
+))
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                g,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, pre, g)
-            &&& match &plan.compute {
-                ComputeSites::Wgmma { wait_pc, .. } => forall|t: int|
-                    0 <= t < 128 ==> pre.threads[t].pc == *wait_pc as nat,
-                _ => false,
-            }
-        }),
+        pc.valid_env(),
+        pc.plan.kind is WgmmaSs,
+        pc.common_inv(pre, g),
+        wgmma_extra(pc, pre, g),
+        match &pc.plan.compute {
+            ComputeSites::Wgmma { wait_pc, .. } => forall|t: int|
+                0 <= t < 128 ==> pre.threads[t].pc == *wait_pc as nat,
+            _ => false,
+        },
     ensures
         ({
             let (post, g2) = res;
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            let wait_pc = match &plan.compute {
+            let wait_pc = match &pc.plan.compute {
                 ComputeSites::Wgmma { wait_pc, .. } => *wait_pc,
                 _ => 0usize,
             };
-            &&& cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, wait_pc as nat)
+            &&& cta_step_warpgroup(
+                &pc.vc.l,
+                pc.vc.svc,
+                pc.c,
+                pc.place(),
+                pc.lines(),
+                pre,
+                post,
+                0,
+                wait_pc as nat,
+            )
             &&& (forall|p2: CtaState, pc_any: nat|
                 pc_any == wait_pc as nat && #[trigger] cta_step_warpgroup(
-                    l,
-                    svc,
-                    c,
-                    place,
-                    lines,
+                    &pc.vc.l,
+                    pc.vc.svc,
+                    pc.c,
+                    pc.place(),
+                    pc.lines(),
                     pre,
                     p2,
                     0,
                     pc_any,
                 ) ==> p2 == post)
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                post,
-                g2,
-            )
-            &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g2)
+            &&& pc.common_inv(post, g2)
+            &&& wgmma_extra(pc, post, g2)
             &&& g2.phase == 1 && g2.t_iter == g.t_iter
         }),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
     let ctx0 = members[0];
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    let num_iters = pc.num_iters();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
     reveal(PipelinePlan::compute_valid);
@@ -1456,6 +1341,7 @@ pub proof fn lemma_wgmma_step_wait(
                 <= r && r + 16 <= sb + (plan.rl.b_bytes as int)))
     } by {
         reveal(wgmma_extra_inv);
+        reveal(wgmma_pending_entry_ok);
         assert(wgmma_pending_entry_ok(l, inp, place, ctx0, plan, g, n_dim, k_steps, true, pre, pi));
     }
     lemma_wgmma_retire_all_facts(
@@ -1613,49 +1499,8 @@ pub proof fn lemma_wgmma_step_wait(
         let _ = rt0[t].f[id];
         assert(post.threads[t] == spec_with_pc(rt0[t], (wait_pc + 1) as nat));
     }
-    lemma_wgmma_wait_ghost(
-        s,
-        p,
-        l,
-        inp,
-        base,
-        place,
-        lines,
-        members,
-        mem,
-        plan,
-        num_iters,
-        pre,
-        post,
-        g,
-        g2,
-        last_pw,
-        n_dim,
-        k_steps,
-        wait_pc,
-        new_stp,
-    );
-    lemma_wgmma_wait_phase1(
-        s,
-        p,
-        l,
-        inp,
-        base,
-        place,
-        lines,
-        members,
-        mem,
-        plan,
-        num_iters,
-        pre,
-        post,
-        g,
-        g2,
-        rows,
-        vc_after,
-        clk_wg,
-        wait_pc,
-    );
+    lemma_wgmma_wait_ghost(pc, pre, post, g, g2, last_pw, wait_pc, new_stp);
+    lemma_wgmma_wait_phase1(pc, pre, post, g, g2, rows, vc_after, clk_wg, wait_pc);
     assert(pre.threads.len() == 128) by {
         reveal(pipe_ghost_ok);
     }
@@ -1683,51 +1528,45 @@ pub proof fn lemma_wgmma_step_wait(
 
 /// Isolated `pipe_ghost_ok` post-state proof for `WgmmaWaitGroup(0)`.
 proof fn lemma_wgmma_wait_ghost(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    members: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    num_iters: nat,
+    pc: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
     g2: PipeGhost,
     last_pw: PendingWgmma,
-    n_dim: u32,
-    k_steps: u32,
     wait_pc: usize,
     new_stp: nat,
 )
     requires
-        plan.valid(s, p, l, lines),
-        plan.kind == (PipelineKind::WgmmaSs { n_dim, k_steps }),
-        lines == kernel_lines(p),
-        members.len() == 128,
-        pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g),
-        g.phase == 1 && g.k_col < num_iters,
-        wait_pc == col_advance_pc(plan),
-        new_stp == (g.k_col + 1) * (k_steps as nat) && new_stp <= plan.err.steps_max as nat,
-        pre.pending_wgmmas.len() == k_steps as nat && last_pw == pre.pending_wgmmas[(k_steps
-            - 1) as int],
-        wgmma_pending_entry_ok(
-            l,
-            inp,
-            place,
-            members[0],
-            plan,
-            g,
-            n_dim,
-            k_steps,
-            true,
-            pre,
-            (k_steps - 1) as int,
-        ),
+        pc.valid_env(),
+        pc.plan.kind is WgmmaSs,
+        pc.members().len() == 128,
+        pc.common_inv(pre, g),
+        g.phase == 1 && g.k_col < pc.num_iters(),
+        wait_pc == col_advance_pc(&pc.plan),
+        ({
+            let (n_dim, k_steps) = match pc.plan.kind {
+                PipelineKind::WgmmaSs { n_dim, k_steps } => (n_dim, k_steps),
+                _ => (0u32, 0u32),
+            };
+            &&& new_stp == (g.k_col + 1) * (k_steps as nat) && new_stp
+                <= pc.plan.err.steps_max as nat
+            &&& pre.pending_wgmmas.len() == k_steps as nat && last_pw == pre.pending_wgmmas[(k_steps
+                - 1) as int]
+            &&& wgmma_pending_entry_ok(
+                &pc.vc.l,
+                &pc.vc.inp,
+                pc.place(),
+                pc.ctx0(),
+                &pc.plan,
+                g,
+                n_dim,
+                k_steps,
+                true,
+                pre,
+                (k_steps - 1) as int,
+            )
+        }),
         post.threads.len() == 128 && post.ideal_regs.len() == 128 && post.packed_regs
             == pre.packed_regs,
         post.events == pre.events && post.global_ideal == pre.global_ideal,
@@ -1754,39 +1593,75 @@ proof fn lemma_wgmma_wait_ghost(
             },
         forall|t: int, id: int|
             0 <= t < 128 && 0 <= id < pre.threads[t].f.len() ==> (#[trigger] post.threads[t].f[id])
-                == (if regf32_seq_set(plan.acc_regs@).contains(id as u32) {
+                == (if regf32_seq_set(pc.plan.acc_regs@).contains(id as u32) {
                 Some(last_pw.result_words[t][id as u32])
             } else {
                 pre.threads[t].f[id]
             }),
         forall|t: int, id: u32|
             0 <= t < 128 ==> #[trigger] post.ideal_regs[t].get(id) == (if regf32_seq_set(
-                plan.acc_regs@,
+                pc.plan.acc_regs@,
             ).contains(id) {
                 Some(last_pw.result_ideals[t][id])
             } else {
                 pre.ideal_regs[t].get(id)
             }),
-        g2.phase == 1 && g2.k_col == g.k_col + 1 && g2.col_end_vc.len() == 128 && g2.t_iter
-            == g.t_iter && g2.t_arrived.len() == 128 && g2.store_done == g.store_done
-            && g2.store_ev_idx == g.store_ev_idx && g2.acc_words.len() == 128 && g2.acc_ideals.len()
-            == 128 && g2.acc_steps.len() == 128 && (forall|lt: int|
-            0 <= lt < 128 ==> g2.acc_words[lt].len() == (n_dim / 2) as nat
-                && g2.acc_ideals[lt].len() == (n_dim / 2) as nat && g2.acc_steps[lt].len() == (n_dim
-                / 2) as nat) && (forall|lt: int, ai: int|
-            0 <= lt < 128 && 0 <= ai < (n_dim / 2) as int ==> g2.acc_words[lt][ai]
-                == last_pw.result_words[lt][plan.acc_regs@[ai].id] && g2.acc_ideals[lt][ai]
-                == last_pw.result_ideals[lt][plan.acc_regs@[ai].id] && g2.acc_steps[lt][ai]
-                == new_stp),
+        ({
+            let n_dim = match pc.plan.kind {
+                PipelineKind::WgmmaSs { n_dim, .. } => n_dim,
+                _ => 0u32,
+            };
+            &&& g2.phase == 1 && g2.k_col == g.k_col + 1 && g2.col_end_vc.len() == 128 && g2.t_iter
+                == g.t_iter && g2.t_arrived.len() == 128 && g2.store_done == g.store_done
+                && g2.store_ev_idx == g.store_ev_idx && g2.acc_words.len() == 128
+                && g2.acc_ideals.len() == 128 && g2.acc_steps.len() == 128
+            &&& (forall|lt: int|
+                0 <= lt < 128 ==> g2.acc_words[lt].len() == (n_dim / 2) as nat
+                    && g2.acc_ideals[lt].len() == (n_dim / 2) as nat && g2.acc_steps[lt].len() == (
+                n_dim / 2) as nat)
+            &&& (forall|lt: int, ai: int|
+                0 <= lt < 128 && 0 <= ai < (n_dim / 2) as int ==> g2.acc_words[lt][ai]
+                    == last_pw.result_words[lt][pc.plan.acc_regs@[ai].id] && g2.acc_ideals[lt][ai]
+                    == last_pw.result_ideals[lt][pc.plan.acc_regs@[ai].id] && g2.acc_steps[lt][ai]
+                    == new_stp)
+        }),
     ensures
-        pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, post, g2),
+        pipe_ghost_ok(
+            &pc.vc.s,
+            &pc.vc.l,
+            &pc.vc.inp,
+            pc.place(),
+            pc.lines(),
+            pc.members(),
+            pc.vc.mem,
+            &pc.plan,
+            pc.num_iters(),
+            post,
+            g2,
+        ),
 {
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let place = pc.place();
+    let lines = pc.lines();
+    let members = pc.members();
+    let mem = pc.vc.mem;
+    let plan = &pc.plan;
+    let num_iters = pc.num_iters();
+    let (n_dim, k_steps) = match plan.kind {
+        PipelineKind::WgmmaSs { n_dim, k_steps } => (n_dim, k_steps),
+        _ => (0u32, 0u32),
+    };
     let num_acc = (n_dim / 2) as nat;
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     reveal(PipelinePlan::geo_valid);
     reveal(PipelinePlan::sites_valid);
     reveal(PipelinePlan::compute_valid);
     reveal(pipe_ghost_ok);
+    reveal(wgmma_pending_entry_ok);
     assert(cta_state_shapes(post, 128));
     assert(wait_pc == compute_last_pc(plan) && plan.wait_full_pc + 1 < wait_pc && wait_pc
         < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc && plan.loop_exit_pc
@@ -1841,12 +1716,8 @@ proof fn lemma_wgmma_wait_ghost(
             }
         }
         lemma_wgmma_wait_agrees_one(
-            s,
-            l,
-            inp,
-            place,
-            members[t],
-            plan,
+            pc,
+            t,
             pre_ec,
             post_ec,
             pre.threads[t],
@@ -1877,17 +1748,7 @@ proof fn lemma_wgmma_wait_ghost(
 
 /// Isolated `pipe_phase1_ok` post-state proof for `WgmmaWaitGroup(0)`.
 proof fn lemma_wgmma_wait_phase1(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    members: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    num_iters: nat,
+    pc: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
@@ -1898,16 +1759,26 @@ proof fn lemma_wgmma_wait_phase1(
     wait_pc: usize,
 )
     requires
-        plan.valid(s, p, l, lines),
-        plan.kind is WgmmaSs,
-        lines == kernel_lines(p),
-        binding(s, l, inp, base, mem),
-        placement::general_admissible(l, place),
-        members.len() == 128,
-        pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g),
-        pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, post, g2),
-        g.phase == 1 && g.k_col < num_iters && tma_active_done(g.ta),
-        wait_pc == col_advance_pc(plan),
+        pc.valid_env(),
+        pc.plan.kind is WgmmaSs,
+        placement::general_admissible(&pc.vc.l, pc.place()),
+        pc.members().len() == 128,
+        pc.common_inv(pre, g),
+        pipe_ghost_ok(
+            &pc.vc.s,
+            &pc.vc.l,
+            &pc.vc.inp,
+            pc.place(),
+            pc.lines(),
+            pc.members(),
+            pc.vc.mem,
+            &pc.plan,
+            pc.num_iters(),
+            post,
+            g2,
+        ),
+        g.phase == 1 && g.k_col < pc.num_iters() && tma_active_done(g.ta),
+        wait_pc == col_advance_pc(&pc.plan),
         forall|t: int|
             0 <= t < 128 ==> pre.threads[t].pc == wait_pc as nat && g.t_iter[t] == g.k_col
                 && post.threads[t].pc == (wait_pc + 1) as nat,
@@ -1933,19 +1804,42 @@ proof fn lemma_wgmma_wait_phase1(
         post.block_branch_history == pre.block_branch_history && post.warp_branch_history
             == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history,
         ({
-            let s_cur = g.k_col % (plan.rl.stages as nat);
-            let sa = slot_a_addr(l, place, plan.rl, s_cur);
-            let sb = slot_b_addr(l, place, plan.rl, s_cur);
+            let s_cur = g.k_col % (pc.plan.rl.stages as nat);
+            let sa = slot_a_addr(&pc.vc.l, pc.place(), pc.plan.rl, s_cur);
+            let sb = slot_b_addr(&pc.vc.l, pc.place(), pc.plan.rl, s_cur);
             forall|r: int| #[trigger]
-                rows.contains(r) ==> (sa <= r && r + 16 <= sa + (plan.rl.a_bytes as int)) || (sb
-                    <= r && r + 16 <= sb + (plan.rl.b_bytes as int))
+                rows.contains(r) ==> (sa <= r && r + 16 <= sa + (pc.plan.rl.a_bytes as int)) || (sb
+                    <= r && r + 16 <= sb + (pc.plan.rl.b_bytes as int))
         }),
         g2.phase == 1 && g2.k_col == g.k_col + 1 && g2.ta == tma_active_idle() && g2.rem_arrive
             == 128nat && g2.col_end_vc == vc_after && g2.t_arrived == Seq::new(128, |_: int| false)
             && g2.t_iter == g.t_iter,
     ensures
-        pipe_phase1_ok(s, l, inp, place, lines, members[0], mem, plan, num_iters, post, g2),
+        pipe_phase1_ok(
+            &pc.vc.s,
+            &pc.vc.l,
+            &pc.vc.inp,
+            pc.place(),
+            pc.lines(),
+            pc.ctx0(),
+            pc.vc.mem,
+            &pc.plan,
+            pc.num_iters(),
+            post,
+            g2,
+        ),
 {
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let place = pc.place();
+    let lines = pc.lines();
+    let members = pc.members();
+    let mem = pc.vc.mem;
+    let plan = &pc.plan;
+    let num_iters = pc.num_iters();
     let ctx0 = members[0];
     let s_cur = g.k_col % (plan.rl.stages as nat);
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);

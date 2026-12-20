@@ -7,6 +7,7 @@ use super::ring_layout::*;
 use crate::model_proofs::fragments::core as frag_laws;
 use crate::tiled::contraction_eval::*;
 use crate::tiled::dot_error::*;
+use crate::tiled::tc_step::*;
 use verikernel_model::fragments;
 use verikernel_model::hardware::tensor::Bf16Dot;
 use verikernel_model::ideal::*;
@@ -29,7 +30,92 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Inductive exact real sum and ideal-cut sum equality for a `<= 16`-element BF16 dot slice.
+/// Read-only per-warp operand context for single-cell `MmaSyncBf16M16N8K16` soundness proofs.
+pub ghost struct MmaSyncCellCtx {
+    pub inp: InputState,
+    pub ctx0: ThreadContext,
+    pub rl: RingLayout,
+    pub n_panels: u32,
+    pub k_steps: u32,
+    pub inst: KernelInst,
+    pub a_ld: MmaLoadSite,
+    pub b_ld: MmaLoadSite,
+    pub st: MmaStepSite,
+    pub w_pre: Seq<ThreadState>,
+    pub w_iv_pre: Seq<IdealValues>,
+    pub w_packed: Seq<Map<(u32, int), Cut>>,
+    pub k_prev: nat,
+}
+
+/// Extensionality for `quantity::sum_cuts`.
+proof fn lemma_mma_sum_cuts_ext(n: nat, f: spec_fn(int) -> Cut, g: spec_fn(int) -> Cut)
+    requires
+        forall|j: int| 0 <= j < n ==> #[trigger] f(j) == #[trigger] g(j),
+    ensures
+        quantity::sum_cuts(n, f) == quantity::sum_cuts(n, g),
+    decreases n,
+{
+    if n > 0 {
+        lemma_mma_sum_cuts_ext((n - 1) as nat, f, g);
+        assert(f((n - 1) as int) == g((n - 1) as int));
+    }
+}
+
+/// Inductive exact real difference for a `<= 16`-element BF16 dot slice.
+proof fn lemma_contraction_exact_slice_diff(
+    inp: &InputState,
+    lhs_buf: int,
+    rhs_buf: int,
+    batch: Shape,
+    row: int,
+    col: int,
+    k_base: nat,
+    dot: Bf16Dot,
+    n: nat,
+)
+    requires
+        n <= 16,
+        dot.a.len() == 16 && dot.b.len() == 16,
+        forall|k: int|
+            #![trigger dot.a[k]]
+            0 <= k < n ==> {
+                let a_bits = old_bits(
+                    inp,
+                    lhs_buf,
+                    batch.push(row).push((k_base + k as nat) as int),
+                );
+                let b_bits = old_bits(
+                    inp,
+                    rhs_buf,
+                    batch.push(col).push((k_base + k as nat) as int),
+                );
+                dot.a[k] as int == a_bits && dot.b[k] as int == b_bits
+            },
+    ensures
+        contraction_exact_real(inp, lhs_buf, rhs_buf, batch, row, col, k_base + n)
+            == contraction_exact_real(inp, lhs_buf, rhs_buf, batch, row, col, k_base) + (
+        dot.decoded(n).x - Storage::F32.decode(dot.c as int)),
+    decreases n,
+{
+    if n > 0 {
+        let prev = (n - 1) as nat;
+        lemma_contraction_exact_slice_diff(
+            inp,
+            lhs_buf,
+            rhs_buf,
+            batch,
+            row,
+            col,
+            k_base,
+            dot,
+            prev,
+        );
+        let _ = dot.a[prev as int];
+    }
+}
+
+/// Exact real sum and ideal-cut sum equality for a `<= 16`-element BF16 dot slice,
+/// delegated directly to `crate::tiled::tc_step::lemma_tc_ktile_slice_sum`.
 pub proof fn lemma_dot_exact_and_cut(
     inp: &InputState,
     lhs_buf: int,
@@ -45,6 +131,7 @@ pub proof fn lemma_dot_exact_and_cut(
     requires
         n <= 16,
         dot.a.len() == 16 && dot.b.len() == 16,
+        Storage::F32.finite(dot.c as int),
         forall|k: int|
             #![trigger dot.a[k]]
             0 <= k < 16 ==> {
@@ -60,6 +147,8 @@ pub proof fn lemma_dot_exact_and_cut(
                 );
                 &&& dot.a[k] as int == a_bits
                 &&& dot.b[k] as int == b_bits
+                &&& Storage::Bf16.finite(a_bits)
+                &&& Storage::Bf16.finite(b_bits)
                 &&& prod_fn(k) == Cut::point(Storage::Bf16.decode(a_bits)).mul(
                     Cut::point(Storage::Bf16.decode(b_bits)),
                 )
@@ -75,35 +164,28 @@ pub proof fn lemma_dot_exact_and_cut(
                 (forall|j: int| 0 <= j < n ==> #[trigger] f(j) == prod_fn(j))
                     ==> #[trigger] quantity::sum_cuts(n, f) == Cut::point(next_r - prev_r))
         }),
-    decreases n,
 {
     let prev_r = contraction_exact_real(inp, lhs_buf, rhs_buf, batch, row, col, k_base);
-    if n == 0 {
-        addition::lemma_add_points(prev_r, 0real);
-    } else {
-        let prev = (n - 1) as nat;
-        lemma_dot_exact_and_cut(inp, lhs_buf, rhs_buf, batch, row, col, k_base, dot, prev, prod_fn);
-        let k = prev as int;
+    lemma_contraction_exact_slice_diff(inp, lhs_buf, rhs_buf, batch, row, col, k_base, dot, n);
+    assert forall|k: int|
+        #![trigger prod_fn(k)]
+        #![trigger dot.a[k]]
+        #![trigger dot.b[k]]
+        0 <= k < n implies Storage::Bf16.finite(dot.a[k] as int) && Storage::Bf16.finite(
+        dot.b[k] as int,
+    ) && prod_fn(k) == Cut::point(Storage::Bf16.decode(dot.a[k] as int)).mul(
+        Cut::point(Storage::Bf16.decode(dot.b[k] as int)),
+    ) by {
         let _ = dot.a[k];
-        let a_bits = old_bits(inp, lhs_buf, batch.push(row).push((k_base + prev) as int));
-        let b_bits = old_bits(inp, rhs_buf, batch.push(col).push((k_base + prev) as int));
-        let a_val = Storage::Bf16.decode(a_bits);
-        let b_val = Storage::Bf16.decode(b_bits);
-        let mid_r = contraction_exact_real(inp, lhs_buf, rhs_buf, batch, row, col, k_base + prev);
-        let next_r = contraction_exact_real(inp, lhs_buf, rhs_buf, batch, row, col, k_base + n);
-        ring::lemma_mul_points(a_val, b_val);
-        addition::lemma_add_points(mid_r - prev_r, a_val * b_val);
-        addition::lemma_add_points(prev_r, next_r - prev_r);
-        assert forall|f: spec_fn(int) -> Cut|
-            (forall|j: int|
-                0 <= j < n ==> #[trigger] f(j) == prod_fn(j)) implies #[trigger] quantity::sum_cuts(
-            n,
-            f,
-        ) == Cut::point(next_r - prev_r) by {
-            assert(forall|j: int| 0 <= j < prev ==> #[trigger] f(j) == prod_fn(j));
-            assert(quantity::sum_cuts(prev, f) == Cut::point(mid_r - prev_r));
-            assert(f(k) == prod_fn(k));
-        }
+    }
+    let _ = lemma_tc_ktile_slice_sum(dot, n, prev_r, prod_fn);
+    assert forall|f: spec_fn(int) -> Cut|
+        (forall|j: int|
+            0 <= j < n ==> #[trigger] f(j) == prod_fn(j)) implies #[trigger] quantity::sum_cuts(
+        n,
+        f,
+    ) == quantity::sum_cuts(n, prod_fn) by {
+        lemma_mma_sum_cuts_ext(n, f, prod_fn);
     }
 }
 
@@ -178,112 +260,123 @@ proof fn lemma_mma_slot_elem_match(
             )
         }),
 {
+    reveal(mma_load_elem);
     frag_laws::lemma_fragment_coverage(row, col, k);
 }
 
 /// Single `k in 0..16` fragment-slot alignment and packed-BF16 extraction lemma.
-proof fn lemma_mma_sync_cell_k(
-    inp: &InputState,
-    ctx0: ThreadContext,
-    rl: RingLayout,
-    n_panels: u32,
-    k_steps: u32,
-    inst: KernelInst,
-    a_ld: MmaLoadSite,
-    b_ld: MmaLoadSite,
-    st: MmaStepSite,
-    w_pre: Seq<ThreadState>,
-    w_packed: Seq<Map<(u32, int), Cut>>,
-    k_prev: nat,
-    row: int,
-    col: int,
-    k: int,
-)
+proof fn lemma_mma_sync_cell_k(mc: MmaSyncCellCtx, row: int, col: int, k: int)
     requires
-        rl.tile_k == 16 * k_steps,
-        n_panels == 1 || n_panels == 2 || n_panels == 4,
-        k_steps == 1 || k_steps == 2 || k_steps == 4,
+        mc.rl.tile_k == 16 * mc.k_steps,
+        mc.n_panels == 1 || mc.n_panels == 2 || mc.n_panels == 4,
+        mc.k_steps == 1 || mc.k_steps == 2 || mc.k_steps == 4,
         0 <= row < 16 && 0 <= col < 8 && 0 <= k < 16,
-        (st.np as nat) < n_panels as nat,
-        (st.ks as nat) < k_steps as nat,
-        w_pre.len() == 32 && w_packed.len() == 32,
-        a_ld.is_a && a_ld.panel == st.mp && a_ld.ks == st.ks,
-        !b_ld.is_a && b_ld.ks == st.ks && (if n_panels == 1 {
-            b_ld.panel == 0 && st.b_half == 0
+        (mc.st.np as nat) < mc.n_panels as nat,
+        (mc.st.ks as nat) < mc.k_steps as nat,
+        mc.w_pre.len() == 32 && mc.w_packed.len() == 32,
+        mc.a_ld.is_a && mc.a_ld.panel == mc.st.mp && mc.a_ld.ks == mc.st.ks,
+        !mc.b_ld.is_a && mc.b_ld.ks == mc.st.ks && (if mc.n_panels == 1 {
+            mc.b_ld.panel == 0 && mc.st.b_half == 0
         } else {
-            b_ld.panel == st.np / 2 && st.b_half == st.np % 2
+            mc.b_ld.panel == mc.st.np / 2 && mc.st.b_half == mc.st.np % 2
         }),
-        match inst {
+        match mc.inst {
             KernelInst::MmaSyncBf16M16N8K16 { d_f4, a_r4, b_r2, c_f4 } => {
-                let exp_b = if st.b_half == 0 {
-                    [b_ld.dst_r4[0], b_ld.dst_r4[2]]
+                let exp_b = if mc.st.b_half == 0 {
+                    [mc.b_ld.dst_r4[0], mc.b_ld.dst_r4[2]]
                 } else {
-                    [b_ld.dst_r4[1], b_ld.dst_r4[3]]
+                    [mc.b_ld.dst_r4[1], mc.b_ld.dst_r4[3]]
                 };
-                c_f4@ == d_f4@ && a_r4@ == a_ld.dst_r4@ && b_r2@ == exp_b@
+                c_f4@ == d_f4@ && a_r4@ == mc.a_ld.dst_r4@ && b_r2@ == exp_b@
             },
             _ => false,
         },
         forall|lane: int, j: int|
-            #![trigger w_pre[lane], a_ld.dst_r4[j]]
+            #![trigger mc.w_pre[lane], mc.a_ld.dst_r4[j]]
             0 <= lane < 32 && 0 <= j < 4 ==> {
-                let rid = a_ld.dst_r4[j].id;
-                let (l0, k0) = mma_load_elem(n_panels, a_ld, lane, j, 0);
-                let (l1, k1) = mma_load_elem(n_panels, a_ld, lane, j, 1);
-                let b0 = old_bits(inp, rl.lhs_buf as int, lhs_global_pos(ctx0, rl, k_prev, l0, k0));
-                let b1 = old_bits(inp, rl.lhs_buf as int, lhs_global_pos(ctx0, rl, k_prev, l1, k1));
+                let rid = mc.a_ld.dst_r4[j].id;
+                let (l0, k0) = mma_load_elem(mc.n_panels, mc.a_ld, lane, j, 0);
+                let (l1, k1) = mma_load_elem(mc.n_panels, mc.a_ld, lane, j, 1);
+                let b0 = old_bits(
+                    &mc.inp,
+                    mc.rl.lhs_buf as int,
+                    lhs_global_pos(mc.ctx0, mc.rl, mc.k_prev, l0, k0),
+                );
+                let b1 = old_bits(
+                    &mc.inp,
+                    mc.rl.lhs_buf as int,
+                    lhs_global_pos(mc.ctx0, mc.rl, mc.k_prev, l1, k1),
+                );
                 &&& 0 <= b0 < 65536 && 0 <= b1 < 65536
-                &&& (rid as int) < w_pre[lane].r.len()
-                &&& w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
-                &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
-                &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
+                &&& (rid as int) < mc.w_pre[lane].r.len()
+                &&& mc.w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
+                &&& mc.w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
+                &&& mc.w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
             },
         forall|lane: int, idx: int|
-            #![trigger w_pre[lane], b_ld.dst_r4[idx]]
-            0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == st.b_half as int ==> {
-                let rid = b_ld.dst_r4[idx].id;
-                let (l0, k0) = mma_load_elem(n_panels, b_ld, lane, idx, 0);
-                let (l1, k1) = mma_load_elem(n_panels, b_ld, lane, idx, 1);
-                let b0 = old_bits(inp, rl.rhs_buf as int, rhs_global_pos(ctx0, rl, k_prev, l0, k0));
-                let b1 = old_bits(inp, rl.rhs_buf as int, rhs_global_pos(ctx0, rl, k_prev, l1, k1));
+            #![trigger mc.w_pre[lane], mc.b_ld.dst_r4[idx]]
+            0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == mc.st.b_half as int ==> {
+                let rid = mc.b_ld.dst_r4[idx].id;
+                let (l0, k0) = mma_load_elem(mc.n_panels, mc.b_ld, lane, idx, 0);
+                let (l1, k1) = mma_load_elem(mc.n_panels, mc.b_ld, lane, idx, 1);
+                let b0 = old_bits(
+                    &mc.inp,
+                    mc.rl.rhs_buf as int,
+                    rhs_global_pos(mc.ctx0, mc.rl, mc.k_prev, l0, k0),
+                );
+                let b1 = old_bits(
+                    &mc.inp,
+                    mc.rl.rhs_buf as int,
+                    rhs_global_pos(mc.ctx0, mc.rl, mc.k_prev, l1, k1),
+                );
                 &&& 0 <= b0 < 65536 && 0 <= b1 < 65536
-                &&& (rid as int) < w_pre[lane].r.len()
-                &&& w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
-                &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
-                &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
+                &&& (rid as int) < mc.w_pre[lane].r.len()
+                &&& mc.w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
+                &&& mc.w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
+                &&& mc.w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
             },
     ensures
         ({
-            let r = warp::r_bank(w_pre);
-            let f = warp::f_bank(w_pre);
-            let dot = fragments::mma_dot(inst, r, f, row, col);
-            let r_loc = 16 * (st.mp as int) + row;
-            let c_loc = 8 * (st.np as int) + col;
-            let g_row = rl.m_axis.eval(ctx0) * (rl.tile_m as int) + r_loc;
-            let g_col = rl.n_axis.eval(ctx0) * (rl.tile_n as int) + c_loc;
-            let batch = cta_batch_prefix(rl, ctx0);
-            let k_base = 16 * (k_prev * (k_steps as nat) + (st.ks as nat));
+            let r = warp::r_bank(mc.w_pre);
+            let f = warp::f_bank(mc.w_pre);
+            let dot = fragments::mma_dot(mc.inst, r, f, row, col);
+            let r_loc = 16 * (mc.st.mp as int) + row;
+            let c_loc = 8 * (mc.st.np as int) + col;
+            let g_row = mc.rl.m_axis.eval(mc.ctx0) * (mc.rl.tile_m as int) + r_loc;
+            let g_col = mc.rl.n_axis.eval(mc.ctx0) * (mc.rl.tile_n as int) + c_loc;
+            let batch = cta_batch_prefix(mc.rl, mc.ctx0);
+            let k_base = 16 * (mc.k_prev * (mc.k_steps as nat) + (mc.st.ks as nat));
             let a_bits = old_bits(
-                inp,
-                rl.lhs_buf as int,
+                &mc.inp,
+                mc.rl.lhs_buf as int,
                 batch.push(g_row).push((k_base + k as nat) as int),
             );
             let b_bits = old_bits(
-                inp,
-                rl.rhs_buf as int,
+                &mc.inp,
+                mc.rl.rhs_buf as int,
                 batch.push(g_col).push((k_base + k as nat) as int),
             );
             &&& dot.a[k] as int == a_bits
             &&& dot.b[k] as int == b_bits
-            &&& warp_mma::ideal_product(inst, w_packed, row, col, k) == Cut::point(
+            &&& warp_mma::ideal_product(mc.inst, mc.w_packed, row, col, k) == Cut::point(
                 Storage::Bf16.decode(a_bits),
             ).mul(Cut::point(Storage::Bf16.decode(b_bits)))
         }),
 {
-    hide(mma_load_elem);
     hide(Storage::decode);
     hide(Cut::point);
     hide(old_bits);
+    let inp = &mc.inp;
+    let ctx0 = mc.ctx0;
+    let rl = mc.rl;
+    let n_panels = mc.n_panels;
+    let k_steps = mc.k_steps;
+    let inst = mc.inst;
+    let a_ld = mc.a_ld;
+    let b_ld = mc.b_ld;
+    let st = mc.st;
+    let w_pre = mc.w_pre;
+    let k_prev = mc.k_prev;
     let r_loc = 16 * (st.mp as int) + row;
     let c_loc = 8 * (st.np as int) + col;
     let g_row = rl.m_axis.eval(ctx0) * (rl.tile_m as int) + r_loc;
@@ -343,165 +436,170 @@ proof fn lemma_mma_sync_cell_k(
     assert(r[lb][b_ld.dst_r4[b_idx].id as int] == Some((bb0 + 65536 * bb1) as u32));
 }
 
-/// Isolated per-cell numerical and ideal soundness for one `(row, col)` cell of `MmaSyncBf16M16N8K16`.
+/// Isolated per-cell numerical and ideal soundness for one `(row, col)` cell of `MmaSyncBf16M16N8K16`,
+/// delegated directly to `crate::tiled::tc_step::lemma_tc_ktile_accum_step`.
 pub proof fn lemma_mma_sync_cell_ok(
-    inp: &InputState,
-    ctx0: ThreadContext,
-    rl: RingLayout,
-    err: &DotLoopErrorPlan,
-    arch: TargetArch,
-    bound_lhs: CoreDy,
-    bound_rhs: CoreDy,
-    out_dtype: Storage,
-    k_max: u64,
-    abs_tol: CoreDy,
-    has_scale: bool,
-    scale_abs: CoreDy,
-    n_panels: u32,
-    k_steps: u32,
-    inst: KernelInst,
-    a_ld: MmaLoadSite,
-    b_ld: MmaLoadSite,
-    st: MmaStepSite,
-    w_pre: Seq<ThreadState>,
-    w_iv_pre: Seq<IdealValues>,
-    w_packed: Seq<Map<(u32, int), Cut>>,
-    k_prev: nat,
+    mc: MmaSyncCellCtx,
+    ac: TcKTileAccCtx,
     prev_word: int,
     req_word: u32,
     row: int,
     col: int,
 ) -> (d_word: u32)
     requires
-        err.sound(arch, bound_lhs, bound_rhs, out_dtype, k_max, abs_tol, has_scale, scale_abs),
-        rl.tile_k == 16 * k_steps,
-        n_panels == 1 || n_panels == 2 || n_panels == 4,
-        k_steps == 1 || k_steps == 2 || k_steps == 4,
+        ac.sound(),
+        mc.rl.tile_k == 16 * mc.k_steps,
+        mc.n_panels == 1 || mc.n_panels == 2 || mc.n_panels == 4,
+        mc.k_steps == 1 || mc.k_steps == 2 || mc.k_steps == 4,
         0 <= row < 16 && 0 <= col < 8,
-        (st.np as nat) < n_panels as nat,
-        (st.ks as nat) < k_steps as nat,
-        k_prev * (k_steps as nat) + (st.ks as nat) < err.steps_max as nat,
-        w_pre.len() == 32 && w_iv_pre.len() == 32 && w_packed.len() == 32,
-        a_ld.is_a && a_ld.panel == st.mp && a_ld.ks == st.ks,
-        !b_ld.is_a && b_ld.ks == st.ks && (if n_panels == 1 {
-            b_ld.panel == 0 && st.b_half == 0
+        (mc.st.np as nat) < mc.n_panels as nat,
+        (mc.st.ks as nat) < mc.k_steps as nat,
+        mc.k_prev * (mc.k_steps as nat) + (mc.st.ks as nat) < ac.err.steps_max as nat,
+        mc.w_pre.len() == 32 && mc.w_iv_pre.len() == 32 && mc.w_packed.len() == 32,
+        mc.a_ld.is_a && mc.a_ld.panel == mc.st.mp && mc.a_ld.ks == mc.st.ks,
+        !mc.b_ld.is_a && mc.b_ld.ks == mc.st.ks && (if mc.n_panels == 1 {
+            mc.b_ld.panel == 0 && mc.st.b_half == 0
         } else {
-            b_ld.panel == st.np / 2 && st.b_half == st.np % 2
+            mc.b_ld.panel == mc.st.np / 2 && mc.st.b_half == mc.st.np % 2
         }),
-        match inst {
+        match mc.inst {
             KernelInst::MmaSyncBf16M16N8K16 { d_f4, a_r4, b_r2, c_f4 } => {
-                let exp_b = if st.b_half == 0 {
-                    [b_ld.dst_r4[0], b_ld.dst_r4[2]]
+                let exp_b = if mc.st.b_half == 0 {
+                    [mc.b_ld.dst_r4[0], mc.b_ld.dst_r4[2]]
                 } else {
-                    [b_ld.dst_r4[1], b_ld.dst_r4[3]]
+                    [mc.b_ld.dst_r4[1], mc.b_ld.dst_r4[3]]
                 };
-                &&& c_f4@ == d_f4@ && a_r4@ == a_ld.dst_r4@ && b_r2@ == exp_b@
+                &&& c_f4@ == d_f4@ && a_r4@ == mc.a_ld.dst_r4@ && b_r2@ == exp_b@
                 &&& {
                     let (lc, ic) = fragments::cd_slot(row, col);
-                    let r_loc = 16 * (st.mp as int) + row;
-                    let c_loc = 8 * (st.np as int) + col;
-                    let g_row = rl.m_axis.eval(ctx0) * (rl.tile_m as int) + r_loc;
-                    let g_col = rl.n_axis.eval(ctx0) * (rl.tile_n as int) + c_loc;
-                    let batch = cta_batch_prefix(rl, ctx0);
-                    let step_idx = k_prev * (k_steps as nat) + (st.ks as nat);
+                    let r_loc = 16 * (mc.st.mp as int) + row;
+                    let c_loc = 8 * (mc.st.np as int) + col;
+                    let g_row = mc.rl.m_axis.eval(mc.ctx0) * (mc.rl.tile_m as int) + r_loc;
+                    let g_col = mc.rl.n_axis.eval(mc.ctx0) * (mc.rl.tile_n as int) + c_loc;
+                    let batch = cta_batch_prefix(mc.rl, mc.ctx0);
+                    let step_idx = mc.k_prev * (mc.k_steps as nat) + (mc.st.ks as nat);
                     let prev_exact = contraction_exact_real(
-                        inp,
-                        rl.lhs_buf as int,
-                        rl.rhs_buf as int,
+                        &mc.inp,
+                        mc.rl.lhs_buf as int,
+                        mc.rl.rhs_buf as int,
                         batch,
                         g_row,
                         g_col,
                         16 * step_idx,
                     );
                     &&& 0 <= prev_word < 4294967296 && Storage::F32.finite(prev_word)
-                    &&& (c_f4[ic].id as int) < w_pre[lc].f.len()
-                    &&& w_pre[lc].f[c_f4[ic].id as int] == Some(prev_word)
-                    &&& ideal_reg(w_pre[lc], w_iv_pre[lc], c_f4[ic]) == Some(Cut::point(prev_exact))
-                    &&& abs(prev_exact) <= (step_idx as real) * real_dy(err.block_mag)
+                    &&& (c_f4[ic].id as int) < mc.w_pre[lc].f.len()
+                    &&& mc.w_pre[lc].f[c_f4[ic].id as int] == Some(prev_word)
+                    &&& ideal_reg(mc.w_pre[lc], mc.w_iv_pre[lc], c_f4[ic]) == Some(
+                        Cut::point(prev_exact),
+                    )
+                    &&& abs(prev_exact) <= (step_idx as real) * real_dy(ac.err.block_mag)
                     &&& abs(Storage::F32.decode(prev_word) - prev_exact) <= (step_idx as real)
-                        * real_dy(err.eps_step)
+                        * real_dy(ac.err.eps_step)
                 }
             },
             _ => false,
         },
         forall|lane: int, j: int|
-            #![trigger w_pre[lane], a_ld.dst_r4[j]]
+            #![trigger mc.w_pre[lane], mc.a_ld.dst_r4[j]]
             0 <= lane < 32 && 0 <= j < 4 ==> {
-                let rid = a_ld.dst_r4[j].id;
-                let (l0, k0) = mma_load_elem(n_panels, a_ld, lane, j, 0);
-                let (l1, k1) = mma_load_elem(n_panels, a_ld, lane, j, 1);
-                let b0 = old_bits(inp, rl.lhs_buf as int, lhs_global_pos(ctx0, rl, k_prev, l0, k0));
-                let b1 = old_bits(inp, rl.lhs_buf as int, lhs_global_pos(ctx0, rl, k_prev, l1, k1));
+                let rid = mc.a_ld.dst_r4[j].id;
+                let (l0, k0) = mma_load_elem(mc.n_panels, mc.a_ld, lane, j, 0);
+                let (l1, k1) = mma_load_elem(mc.n_panels, mc.a_ld, lane, j, 1);
+                let b0 = old_bits(
+                    &mc.inp,
+                    mc.rl.lhs_buf as int,
+                    lhs_global_pos(mc.ctx0, mc.rl, mc.k_prev, l0, k0),
+                );
+                let b1 = old_bits(
+                    &mc.inp,
+                    mc.rl.lhs_buf as int,
+                    lhs_global_pos(mc.ctx0, mc.rl, mc.k_prev, l1, k1),
+                );
                 &&& 0 <= b0 < 65536 && 0 <= b1 < 65536
-                &&& (rid as int) < w_pre[lane].r.len()
-                &&& w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
-                &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
-                &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
+                &&& (rid as int) < mc.w_pre[lane].r.len()
+                &&& mc.w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
+                &&& mc.w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
+                &&& mc.w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
             },
         forall|lane: int, idx: int|
-            #![trigger w_pre[lane], b_ld.dst_r4[idx]]
-            0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == st.b_half as int ==> {
-                let rid = b_ld.dst_r4[idx].id;
-                let (l0, k0) = mma_load_elem(n_panels, b_ld, lane, idx, 0);
-                let (l1, k1) = mma_load_elem(n_panels, b_ld, lane, idx, 1);
-                let b0 = old_bits(inp, rl.rhs_buf as int, rhs_global_pos(ctx0, rl, k_prev, l0, k0));
-                let b1 = old_bits(inp, rl.rhs_buf as int, rhs_global_pos(ctx0, rl, k_prev, l1, k1));
+            #![trigger mc.w_pre[lane], mc.b_ld.dst_r4[idx]]
+            0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == mc.st.b_half as int ==> {
+                let rid = mc.b_ld.dst_r4[idx].id;
+                let (l0, k0) = mma_load_elem(mc.n_panels, mc.b_ld, lane, idx, 0);
+                let (l1, k1) = mma_load_elem(mc.n_panels, mc.b_ld, lane, idx, 1);
+                let b0 = old_bits(
+                    &mc.inp,
+                    mc.rl.rhs_buf as int,
+                    rhs_global_pos(mc.ctx0, mc.rl, mc.k_prev, l0, k0),
+                );
+                let b1 = old_bits(
+                    &mc.inp,
+                    mc.rl.rhs_buf as int,
+                    rhs_global_pos(mc.ctx0, mc.rl, mc.k_prev, l1, k1),
+                );
                 &&& 0 <= b0 < 65536 && 0 <= b1 < 65536
-                &&& (rid as int) < w_pre[lane].r.len()
-                &&& w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
-                &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
-                &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
+                &&& (rid as int) < mc.w_pre[lane].r.len()
+                &&& mc.w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
+                &&& mc.w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
+                &&& mc.w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
             },
         forall|k: int|
             0 <= k < 16 ==> #[trigger] mma_k_slice_bounds_ok(
-                inp,
-                rl,
-                ctx0,
-                st,
-                k_prev,
-                k_steps,
+                &mc.inp,
+                mc.rl,
+                mc.ctx0,
+                mc.st,
+                mc.k_prev,
+                mc.k_steps,
                 row,
                 col,
-                bound_lhs,
-                bound_rhs,
+                ac.bound_a,
+                ac.bound_b,
                 k,
             ),
     ensures
         ({
-            let r = warp::r_bank(w_pre);
-            let f = warp::f_bank(w_pre);
-            let dot = fragments::mma_dot(inst, r, f, row, col);
-            let r_loc = 16 * (st.mp as int) + row;
-            let c_loc = 8 * (st.np as int) + col;
-            let g_row = rl.m_axis.eval(ctx0) * (rl.tile_m as int) + r_loc;
-            let g_col = rl.n_axis.eval(ctx0) * (rl.tile_n as int) + c_loc;
-            let batch = cta_batch_prefix(rl, ctx0);
-            let step_idx = k_prev * (k_steps as nat) + (st.ks as nat);
+            let r = warp::r_bank(mc.w_pre);
+            let f = warp::f_bank(mc.w_pre);
+            let dot = fragments::mma_dot(mc.inst, r, f, row, col);
+            let r_loc = 16 * (mc.st.mp as int) + row;
+            let c_loc = 8 * (mc.st.np as int) + col;
+            let g_row = mc.rl.m_axis.eval(mc.ctx0) * (mc.rl.tile_m as int) + r_loc;
+            let g_col = mc.rl.n_axis.eval(mc.ctx0) * (mc.rl.tile_n as int) + c_loc;
+            let batch = cta_batch_prefix(mc.rl, mc.ctx0);
+            let step_idx = mc.k_prev * (mc.k_steps as nat) + (mc.st.ks as nat);
             let next_exact = contraction_exact_real(
-                inp,
-                rl.lhs_buf as int,
-                rl.rhs_buf as int,
+                &mc.inp,
+                mc.rl.lhs_buf as int,
+                mc.rl.rhs_buf as int,
                 batch,
                 g_row,
                 g_col,
                 16 * (step_idx + 1),
             );
             let w_ws = rounds::WarpState {
-                threads: w_pre,
-                ideals: w_iv_pre,
+                threads: mc.w_pre,
+                ideals: mc.w_iv_pre,
                 traces: Seq::new(32, |_: int| Seq::empty()),
             };
-            &&& resolve_bf16_dot(dot, arch, req_word) == Some(d_word)
+            &&& resolve_bf16_dot(dot, ac.arch, req_word) == Some(d_word)
             &&& Storage::F32.finite(d_word as int)
-            &&& abs(next_exact) <= ((step_idx + 1) as real) * real_dy(err.block_mag)
+            &&& abs(next_exact) <= ((step_idx + 1) as real) * real_dy(ac.err.block_mag)
             &&& abs(Storage::F32.decode(d_word as int) - next_exact) <= ((step_idx + 1) as real)
-                * real_dy(err.eps_step)
-            &&& warp_mma::ideal_dot(inst, w_ws, w_packed, row, col) == Cut::point(next_exact)
+                * real_dy(ac.err.eps_step)
+            &&& warp_mma::ideal_dot(mc.inst, w_ws, mc.w_packed, row, col) == Cut::point(next_exact)
         }),
 {
-    hide(mma_load_elem);
-    hide(lhs_global_pos);
-    hide(rhs_global_pos);
+    let inp = &mc.inp;
+    let ctx0 = mc.ctx0;
+    let rl = mc.rl;
+    let k_steps = mc.k_steps;
+    let inst = mc.inst;
+    let st = mc.st;
+    let w_pre = mc.w_pre;
+    let w_packed = mc.w_packed;
+    let k_prev = mc.k_prev;
     let r = warp::r_bank(w_pre);
     let f = warp::f_bank(w_pre);
     let dot = fragments::mma_dot(inst, r, f, row, col);
@@ -514,7 +612,12 @@ pub proof fn lemma_mma_sync_cell_ok(
     let k_base = 16 * step_idx;
     frag_laws::lemma_fragment_coverage(row, col, 0);
     assert(dot.c as int == prev_word);
-    assert forall|k: int| #![trigger dot.a[k]] #![trigger dot.b[k]] 0 <= k < 16 implies {
+    let prod_fn = |k: int| warp_mma::ideal_product(inst, w_packed, row, col, k);
+    assert forall|k: int|
+        #![trigger prod_fn(k)]
+        #![trigger dot.a[k]]
+        #![trigger dot.b[k]]
+        0 <= k < 16 implies {
         let a_bits = old_bits(
             inp,
             rl.lhs_buf as int,
@@ -528,12 +631,12 @@ pub proof fn lemma_mma_sync_cell_ok(
         &&& dot.a[k] as int == a_bits
         &&& dot.b[k] as int == b_bits
         &&& Storage::Bf16.finite(dot.a[k] as int)
-        &&& abs(Storage::Bf16.decode(dot.a[k] as int)) <= real_dy(bound_lhs)
+        &&& abs(Storage::Bf16.decode(dot.a[k] as int)) <= real_dy(ac.bound_a)
         &&& Storage::Bf16.finite(dot.b[k] as int)
-        &&& abs(Storage::Bf16.decode(dot.b[k] as int)) <= real_dy(bound_rhs)
-        &&& warp_mma::ideal_product(inst, w_packed, row, col, k) == Cut::point(
-            Storage::Bf16.decode(a_bits),
-        ).mul(Cut::point(Storage::Bf16.decode(b_bits)))
+        &&& abs(Storage::Bf16.decode(dot.b[k] as int)) <= real_dy(ac.bound_b)
+        &&& prod_fn(k) == Cut::point(Storage::Bf16.decode(a_bits)).mul(
+            Cut::point(Storage::Bf16.decode(b_bits)),
+        )
     } by {
         assert(mma_k_slice_bounds_ok(
             inp,
@@ -544,29 +647,12 @@ pub proof fn lemma_mma_sync_cell_ok(
             k_steps,
             row,
             col,
-            bound_lhs,
-            bound_rhs,
+            ac.bound_a,
+            ac.bound_b,
             k,
         ));
-        lemma_mma_sync_cell_k(
-            inp,
-            ctx0,
-            rl,
-            n_panels,
-            k_steps,
-            inst,
-            a_ld,
-            b_ld,
-            st,
-            w_pre,
-            w_packed,
-            k_prev,
-            row,
-            col,
-            k,
-        );
+        lemma_mma_sync_cell_k(mc, row, col, k);
     }
-    let prod_fn = |k: int| warp_mma::ideal_product(inst, w_packed, row, col, k);
     lemma_dot_exact_and_cut(
         inp,
         rl.lhs_buf as int,
@@ -599,24 +685,9 @@ pub proof fn lemma_mma_sync_cell_ok(
     );
     assert(quantity::sum_cuts(16, |k: int| warp_mma::ideal_product(inst, w_packed, row, col, k))
         == Cut::point(next_exact - prev_exact));
-    addition::lemma_add_points(prev_exact, next_exact - prev_exact);
     assert(16 * (step_idx + 1) == k_base + 16);
-    lemma_dot_loop_step(
-        err,
-        arch,
-        bound_lhs,
-        bound_rhs,
-        out_dtype,
-        k_max,
-        abs_tol,
-        has_scale,
-        scale_abs,
-        dot,
-        step_idx,
-        prev_exact,
-        next_exact,
-    );
-    resolve_bf16_dot(dot, arch, req_word)->Some_0
+    let (d_word, _) = lemma_tc_ktile_accum_step(ac, dot, step_idx, prev_exact, prod_fn, req_word);
+    d_word
 }
 
 } // verus!

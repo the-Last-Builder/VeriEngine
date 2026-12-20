@@ -88,7 +88,7 @@ proof fn lemma_static_view_valid(
                 )
         }),
 {
-    hide(spec_valid);
+    reveal(OnlineReduceSpec::valid);
     crate::model_proofs::satisfaction::bridge::lemma_static_general_contexts_eq(
         l,
         inp,
@@ -345,6 +345,7 @@ proof fn lemma_flat1d_batch_prod_one(s: &OpSpec, sp: &OnlineReduceSpec, inp: &In
     ensures
         batch_prod_spec(sp, inp) == 1nat,
 {
+    reveal(OnlineReduceSpec::valid);
     assert(sp.batch_dims@ =~= Seq::empty());
     assert(eval_dims(sp.batch_dims@, inp) =~= Seq::empty());
 }
@@ -411,15 +412,6 @@ proof fn lemma_static_access(
                 ),
             ),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(view_samples);
-    hide(OnlineReduceSpec::valid);
-    hide(input_valid);
-    hide(thread_run_ok);
     hide(cells::accesses_allowed);
     lemma_spec_basic_facts(s, sp, inp);
     lemma_shape_sizes_and_offset(s, sp, inp);
@@ -575,15 +567,6 @@ proof fn lemma_static_coverage(
             ),
         ),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(view_samples);
-    hide(OnlineReduceSpec::valid);
-    hide(input_valid);
-    hide(thread_run_ok);
     hide(split_out_coord);
     lemma_spec_basic_facts(s, sp, inp);
     lemma_shape_sizes_and_offset(s, sp, inp);
@@ -667,7 +650,6 @@ proof fn lemma_cells_binding_transfer(
     ensures
         cells::binding(s, inp, params, ctx, mem),
 {
-    hide(input_valid);
     assert forall|b: u32| b < params.len() implies #[trigger] binding::interval(s, inp, ctx, b)
         && buffer_shape(s, inp, b as int)[0] > 0 by {
         assert(binding::interval(s, inp, base, b));
@@ -740,28 +722,31 @@ pub(super) proof fn lemma_grid_static_return(
                 after,
             ),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(ThreadMemView::valid);
-    hide(OnlineReduceSpec::valid);
-    hide(input_valid);
     hide(cells::binding);
     hide(static_geom::grid_geometry);
-    hide(thread_run_ok);
     crate::model_proofs::satisfaction::bridge::lemma_static_general_contexts_eq(
         l,
         inp,
         base,
         choices,
     );
+    let gc = OnlineGridCtx {
+        s: *s,
+        sp: *sp,
+        p: *p,
+        l: *l,
+        env,
+        inp: *inp,
+        base,
+        mem,
+        choices,
+        b_prod: 1,
+    };
     lemma_static_view_valid(s, sp, l, env, inp, base, mem, choices);
     lemma_spec_basic_facts(s, sp, inp);
-    let ns = lemma_run_all_threads(s, sp, p, l, prog, env, inp, base, mem, choices, 1, s_max);
-    let lines = kernel_lines(p);
-    let init = spec_initial_state_for_program(p, mem);
+    let ns = lemma_run_all_threads(gc, prog, s_max);
+    let lines = gc.lines();
+    let init = gc.init();
     let ctxs = static_geom::grid_contexts(l, base, choices);
     assert(base.params_u64.dom().contains(sp.out_buf) && base.params_u64[sp.out_buf] as int % (
     element::width(sp.out_dtype) as int) == 0) by {
@@ -772,13 +757,14 @@ pub(super) proof fn lemma_grid_static_return(
     lemma_grid_ideal_exists(lines, ctxs, init, ns);
     let (after, words) = choose|after: Map<int, int>, words: Map<int, Cut>|
         grid_ideal_completion(lines, ctxs, init, ns, after, words);
+    let res = OnlineGridResult { ns, after, words };
     lemma_flat1d_batch_prod_one(s, sp, inp);
     lemma_static_access(s, sp, p, l, env, inp, base, mem, choices, 1, ns);
     lemma_flat_static_accesses(s, inp, ctxs, traces);
     lemma_static_coverage(s, sp, p, l, env, inp, base, mem, choices, 1, ns);
     lemma_cells_binding_transfer(s, inp, l.params@, base, ctxs[0], mem);
     static_effects::lemma_effects(s, inp, l.params@, ctxs[0], mem, after, traces, Storage::F32);
-    lemma_static_image(s, sp, p, l, env, inp, base, mem, choices, 1, ns, after, words);
+    lemma_static_image(gc, res);
     assert(static_grid::grid_return(s, p, inp, ctxs, mem, ns, after));
 }
 
@@ -825,8 +811,6 @@ pub(super) proof fn lemma_finish_static(
     ensures
         kernel_satisfies_spec(s, p, l),
 {
-    hide(OnlineReduceSpec::valid);
-    hide(spec_step);
     assert(sp.heads > 0) by {
         reveal(OnlineReduceSpec::valid);
     }

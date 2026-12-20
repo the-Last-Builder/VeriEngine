@@ -11,6 +11,7 @@ use super::sym_step::*;
 use super::sym_val::*;
 use crate::tiled::contraction_eval::*;
 use crate::tiled::cta_family::*;
+use crate::tiled::ctx::*;
 use crate::tiled::dot_error::*;
 use crate::tiled::pipeline_ring::*;
 use verikernel_model::effects::element;
@@ -297,41 +298,274 @@ pub open spec fn pipe_ideal_of(inp: &InputState, plan: &PipelinePlan, pos: Shape
     )
 }
 
-proof fn lemma_terminal_owner_one(
+/// Isolated extraction of one stored output cell's obligations from `pipe_stores_ok`,
+/// avoiding `cta_runs` / `grid_contexts` / `geo_valid` / `sites_valid` quantifier clutter.
+proof fn lemma_pipe_stores_ok_extract(
     s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
     inp: &InputState,
     base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
+    ctx0: ThreadContext,
+    plan: &PipelinePlan,
+    last: CtaState,
+    g: PipeGhost,
+    lt: int,
+    ai: nat,
+    i: int,
+)
+    requires
+        0 <= lt < plan.rl.num_threads as int,
+        ai < plan.kind.num_acc(),
+        g.store_done[lt].contains(ai),
+        g.store_ev_idx[lt][ai] == i,
+        buffer_dtype_at(s, plan.cs.out_buf as int) == plan.cs.out_dtype,
+        pipe_stores_ok(s, inp, base, ctx0, plan, last, g),
+    ensures
+        ({
+            let out_buf = plan.cs.out_buf;
+            let pos = acc_global_pos(plan.rl, plan.kind, ctx0, lt, ai);
+            let d = buffer_dtype_at(s, out_buf as int);
+            let is_3d = plan.rl.batch_dim is Some;
+            let r = if is_3d {
+                1int
+            } else {
+                0int
+            };
+            &&& 0 <= i < last.events[lt].len()
+            &&& {
+                let e = last.events[lt][i];
+                let bits = le_bytes_to_bits(e.bytes);
+                let ref_v = eval_expr(s, inp, pos, Seq::empty(), &s.math.outputs@[0].body);
+                &&& e.is_write
+                &&& event_at(s, inp, base, e, out_buf, pos)
+                &&& valid_event_data(e)
+                &&& d.finite(bits)
+                &&& (!s.numerics.require_finite || reference_finite_storable(d, ref_v))
+                &&& match resolved_policy(s, out_buf as int) {
+                    Some(pol) => value_within(&pol, d.decode(bits), ref_v),
+                    None => false,
+                }
+                &&& (cta_batch_prefix(plan.rl, ctx0) == pos.subrange(0, r) ==> {
+                    &&& last.global_ideal.get(cell_address(s, inp, base, out_buf, pos)) == Some(
+                        pipe_ideal_of(inp, plan, pos),
+                    )
+                    &&& quantity::agrees(ref_v, Some(pipe_ideal_of(inp, plan, pos)))
+                })
+            }
+        }),
+{
+    reveal(pipe_stores_ok);
+}
+
+/// Isolated coordinate-to-owner locator for `lemma_terminal_owner_one`: resolves `(c, lt, ai, si)`
+/// and proves `acc_global_pos == pos` without `cta_runs`, `eval_expr`, or `Cut` in scope.
+proof fn lemma_terminal_owner_locate(vc: TiledVerifyCtx, plan: &PipelinePlan, pos: Shape) -> (res: (
+    int,
+    int,
+    nat,
+    int,
+))
+    requires
+        plan.valid(&vc.s, &vc.p, &vc.l, kernel_lines(&vc.p)),
+        vc.wf(),
+        inside(buffer_shape(&vc.s, &vc.inp, plan.cs.out_buf as int), pos),
+    ensures
+        ({
+            let s = &vc.s;
+            let l = &vc.l;
+            let inp = &vc.inp;
+            let (c, lt, ai, si) = res;
+            let num_acc = plan.kind.num_acc();
+            let is_3d = plan.rl.batch_dim is Some;
+            let r = if is_3d {
+                1int
+            } else {
+                0int
+            };
+            let b_v = if is_3d {
+                pos[0]
+            } else {
+                0int
+            };
+            let row = pos[r];
+            let col = pos[r + 1];
+            let members = cta_members(l, vc.contexts(), c);
+            &&& c == cta_of_tile(
+                l,
+                inp,
+                plan.rl,
+                row / (plan.rl.tile_m as int),
+                col / (plan.rl.tile_n as int),
+                b_v,
+            )
+            &&& (lt, ai) == local_coord_owner(
+                plan.kind,
+                row % (plan.rl.tile_m as int),
+                col % (plan.rl.tile_n as int),
+            )
+            &&& 0 <= c < grid_ctas(l, inp) as int
+            &&& 0 <= lt < block_threads(l) as int
+            &&& 0 <= lt < plan.rl.num_threads as int
+            &&& ai < num_acc
+            &&& 0 <= si < num_acc as int
+            &&& plan.store_sites@.len() == num_acc
+            &&& plan.loop_exit_pc < plan.ret_pc
+            &&& (forall|k: int|
+                0 <= k < num_acc ==> (#[trigger] plan.store_sites@[k]).pc < plan.ret_pc)
+            &&& plan.store_sites@[si].acc_idx == ai as u32
+            &&& plan.store_sites@[si].acc_idx as nat == ai
+            &&& si == (choose|k: int| 0 <= k < num_acc && plan.store_sites@[k].acc_idx == ai as u32)
+            &&& members.len() > 0
+            &&& buffer_dtype_at(s, plan.cs.out_buf as int) == plan.cs.out_dtype
+            &&& acc_global_pos(plan.rl, plan.kind, members[0], lt, ai) == pos
+            &&& cta_batch_prefix(plan.rl, members[0]) == pos.subrange(0, r)
+        }),
+{
+    let s = &vc.s;
+    let p = &vc.p;
+    let l = &vc.l;
+    let inp = &vc.inp;
+    let base = vc.base;
+    let mem = vc.mem;
+    let choices = vc.choices;
+    let svc = vc.svc;
+    assert(binding(s, l, inp, base, mem) && grid_geometry(s, l, inp) && async_service_configured(
+        l,
+        inp,
+        svc,
+    )) by {
+        reveal(TiledVerifyCtx::wf);
+    }
+    lemma_plan_rl_kind_valid(plan, s, p, l, kernel_lines(p));
+    let contexts = vc.contexts();
+    let num_acc = plan.kind.num_acc();
+    let is_3d = plan.rl.batch_dim is Some;
+    let r = if is_3d {
+        1int
+    } else {
+        0int
+    };
+    let b_v = if is_3d {
+        pos[0]
+    } else {
+        0int
+    };
+    let row = pos[r];
+    let col = pos[r + 1];
+    assert(plan.rl.tile_m > 0 && plan.rl.tile_n > 0 && block_threads(l) == plan.rl.num_threads
+        && buffer_dtype_at(s, plan.cs.out_buf as int) == plan.cs.out_dtype && pos.len() == (
+    if is_3d {
+        3int
+    } else {
+        2int
+    }) && 0 <= row < plan.cs.m_dim.eval(inp) && 0 <= col < plan.cs.n_dim.eval(inp)
+        && match plan.rl.batch_dim {
+        None => b_v == 0,
+        Some((_, bd)) => 0 <= b_v < bd.eval(inp),
+    }) by {
+        reveal(PipelinePlan::geo_valid);
+        reveal(binding);
+        let sh = buffer_shape(s, inp, plan.cs.out_buf as int);
+        match plan.rl.batch_dim {
+            None => {
+                assert(plan.cs.batch_dims@.len() == 0);
+                assert(eval_dims(plan.cs.batch_dims@, inp) =~= Seq::<int>::empty());
+                assert(sh =~= seq![plan.cs.m_dim.eval(inp), plan.cs.n_dim.eval(inp)]);
+            },
+            Some((_, bd)) => {
+                assert(plan.cs.batch_dims@.len() == 1 && plan.cs.batch_dims@[0] == bd);
+                assert(eval_dims(plan.cs.batch_dims@, inp) =~= seq![bd.eval(inp)]);
+                assert(sh =~= seq![bd.eval(inp), plan.cs.m_dim.eval(inp), plan.cs.n_dim.eval(inp)]);
+            },
+        }
+    }
+    let cm = row / (plan.rl.tile_m as int);
+    let cn = col / (plan.rl.tile_n as int);
+    let rl_m = row % (plan.rl.tile_m as int);
+    let rl_n = col % (plan.rl.tile_n as int);
+    lemma_fundamental_div_mod(row, plan.rl.tile_m as int);
+    lemma_mod_bound(row, plan.rl.tile_m as int);
+    lemma_fundamental_div_mod(col, plan.rl.tile_n as int);
+    lemma_mod_bound(col, plan.rl.tile_n as int);
+    assert(0 <= cm && cm * (plan.rl.tile_m as int) < plan.cs.m_dim.eval(inp) && 0 <= cn && cn * (
+    plan.rl.tile_n as int) < plan.cs.n_dim.eval(inp)) by (nonlinear_arith)
+        requires
+            0 <= row < plan.cs.m_dim.eval(inp),
+            0 <= col < plan.cs.n_dim.eval(inp),
+            plan.rl.tile_m > 0 && plan.rl.tile_n > 0,
+            row == (plan.rl.tile_m as int) * cm + rl_m,
+            0 <= rl_m < plan.rl.tile_m as int,
+            col == (plan.rl.tile_n as int) * cn + rl_n,
+            0 <= rl_n < plan.rl.tile_n as int,
+    ;
+    lemma_local_coord_bijection(plan.kind, plan.rl, rl_m, rl_n);
+    let (lt, ai) = local_coord_owner(plan.kind, rl_m, rl_n);
+    let c = cta_of_tile(l, inp, plan.rl, cm, cn, b_v);
+    assert(0 <= c < grid_ctas(l, inp) as int) by {
+        reveal(binding);
+        lemma_cta_of_tile_bounds(s, p, l, inp, plan, cm, cn, b_v);
+    }
+    lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, lt);
+    let members = cta_members(l, contexts, c);
+    assert(plan.rl.m_axis.eval(members[0]) == cm && plan.rl.n_axis.eval(members[0]) == cn
+        && match plan.rl.batch_dim {
+        None => true,
+        Some((ba, _)) => ba.eval(members[0]) == b_v,
+    }) by {
+        reveal(binding);
+        lemma_cta_of_tile_eval(s, p, l, inp, plan, members[0], c, cm, cn, b_v);
+    }
+    assert(acc_global_pos(plan.rl, plan.kind, members[0], lt, ai) =~= pos);
+    assert(cta_batch_prefix(plan.rl, members[0]) =~= pos.subrange(0, r));
+    assert(plan.store_sites@.len() == num_acc && plan.loop_exit_pc < plan.ret_pc && (forall|k: int|
+        0 <= k < num_acc ==> (#[trigger] plan.store_sites@[k]).pc < plan.ret_pc) && exists|si: int|
+        0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).acc_idx == ai as u32) by {
+        reveal(PipelinePlan::sites_valid);
+        assert(has_store_site(plan.store_sites@, ai as u32));
+        reveal(has_store_site);
+    }
+    let si = choose|k: int| 0 <= k < num_acc && plan.store_sites@[k].acc_idx == ai as u32;
+    (c, lt, ai, si)
+}
+
+proof fn lemma_terminal_owner_one(
+    vc: TiledVerifyCtx,
     plan: &PipelinePlan,
     cta_runs: Seq<Seq<CtaState>>,
     ghosts: Seq<PipeGhost>,
     pos: Shape,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        cta_runs.len() == grid_ctas(l, inp),
-        ghosts.len() == grid_ctas(l, inp),
+        plan.valid(&vc.s, &vc.p, &vc.l, kernel_lines(&vc.p)),
+        vc.wf(),
+        cta_runs.len() == grid_ctas(&vc.l, &vc.inp),
+        ghosts.len() == grid_ctas(&vc.l, &vc.inp),
         forall|c: int|
             0 <= c < cta_runs.len() ==> {
                 let run = #[trigger] cta_runs[c];
-                let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
+                let members = cta_members(&vc.l, vc.contexts(), c);
                 &&& run.len() >= 1
                 &&& cta_state_shapes(run.last(), plan.rl.num_threads as nat)
                 &&& (forall|t: int|
                     0 <= t < plan.rl.num_threads as int ==> run.last().threads[t].pc
                         == plan.ret_pc as nat)
-                &&& pipe_events_ok(s, l, inp, base, members[0], plan, run.last(), ghosts[c])
+                &&& pipe_events_ok(
+                    &vc.s,
+                    &vc.l,
+                    &vc.inp,
+                    vc.base,
+                    members[0],
+                    plan,
+                    run.last(),
+                    ghosts[c],
+                )
             },
-        inside(buffer_shape(s, inp, plan.cs.out_buf as int), pos),
+        inside(buffer_shape(&vc.s, &vc.inp, plan.cs.out_buf as int), pos),
     ensures
         ({
+            let s = &vc.s;
+            let l = &vc.l;
+            let inp = &vc.inp;
+            let base = vc.base;
             let out_buf = plan.cs.out_buf;
             let (c, lt, i) = pipe_owner_of(l, inp, plan, cta_runs, pos);
             let d = buffer_dtype_at(s, out_buf as int);
@@ -357,81 +591,39 @@ proof fn lemma_terminal_owner_one(
             }
         }),
 {
-    reveal(PipelinePlan::geo_valid);
-    reveal(PipelinePlan::sites_valid);
-    assert(input_valid(s, inp)) by {
-        reveal(binding);
-    }
-    lemma_plan_rl_kind_valid(plan, s, p, l, kernel_lines(p));
-    let contexts = grid_contexts(l, inp, base, choices);
+    let (c, lt, ai, si) = lemma_terminal_owner_locate(vc, plan, pos);
     let num_acc = plan.kind.num_acc();
-    let is_3d = plan.rl.batch_dim is Some;
-    let r = if is_3d {
-        1int
-    } else {
-        0int
-    };
-    let b_v = if is_3d {
-        pos[0]
-    } else {
-        0int
-    };
-    let row = pos[r];
-    let col = pos[r + 1];
-    let cm = row / (plan.rl.tile_m as int);
-    let cn = col / (plan.rl.tile_n as int);
-    let rl_m = row % (plan.rl.tile_m as int);
-    let rl_n = col % (plan.rl.tile_n as int);
-    lemma_fundamental_div_mod(row, plan.rl.tile_m as int);
-    lemma_mod_bound(row, plan.rl.tile_m as int);
-    lemma_fundamental_div_mod(col, plan.rl.tile_n as int);
-    lemma_mod_bound(col, plan.rl.tile_n as int);
-    assert(0 <= cm && cm * (plan.rl.tile_m as int) < plan.cs.m_dim.eval(inp) && 0 <= cn && cn * (
-    plan.rl.tile_n as int) < plan.cs.n_dim.eval(inp)) by (nonlinear_arith)
-        requires
-            0 <= row < plan.cs.m_dim.eval(inp),
-            0 <= col < plan.cs.n_dim.eval(inp),
-            plan.rl.tile_m > 0 && plan.rl.tile_n > 0,
-            row == (plan.rl.tile_m as int) * cm + rl_m,
-            0 <= rl_m < plan.rl.tile_m as int,
-            col == (plan.rl.tile_n as int) * cn + rl_n,
-            0 <= rl_n < plan.rl.tile_n as int,
-    ;
-    lemma_local_coord_bijection(plan.kind, plan.rl, rl_m, rl_n);
-    let (lt, ai) = local_coord_owner(plan.kind, rl_m, rl_n);
-    let c = cta_of_tile(l, inp, plan.rl, cm, cn, b_v);
-    lemma_cta_of_tile_bounds(s, p, l, inp, plan, cm, cn, b_v);
-    lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, lt);
-    let members = cta_members(l, contexts, c);
-    lemma_cta_of_tile_eval(s, p, l, inp, plan, members[0], c, cm, cn, b_v);
-    assert(acc_global_pos(plan.rl, plan.kind, members[0], lt, ai) =~= pos);
-    assert(exists|si: int|
-        0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).acc_idx == ai as u32) by {
-        assert(has_store_site(plan.store_sites@, ai as u32));
-        reveal(has_store_site);
-    }
-    let si = choose|si: int|
-        0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).acc_idx == ai as u32;
+    let run = cta_runs[c];
+    let members = cta_members(&vc.l, vc.contexts(), c);
+    assert(run.len() >= 1 && run.last().threads[lt].pc == plan.ret_pc as nat && pipe_store_tail_ok(
+        plan,
+        run.last(),
+        ghosts[c],
+    ) && pipe_stores_ok(&vc.s, &vc.inp, vc.base, members[0], plan, run.last(), ghosts[c]));
     assert(plan.store_sites@[si].pc < plan.ret_pc);
     lemma_stores_before_all(plan.store_sites@, num_acc as int, plan.ret_pc as nat);
-    assert(ghosts[c].store_done[lt].contains(ai) && ghosts[c].store_ev_idx[lt][ai] == (
-    cta_runs[c].last().events[lt].len() as int) - (num_acc as int) + si) by {
+    let i = (run.last().events[lt].len() as int) - (num_acc as int) + si;
+    assert(ghosts[c].store_done[lt].contains(ai) && ghosts[c].store_ev_idx[lt][ai] == i) by {
         reveal(pipe_store_tail_ok);
-        let _ = cta_runs[c].last().threads[lt];
+        let _ = run.last().threads[lt];
+        let _ = plan.store_sites@[si];
     }
-    assert(cta_batch_prefix(plan.rl, members[0]) =~= pos.subrange(0, r));
-    reveal(pipe_stores_ok);
+    lemma_pipe_stores_ok_extract(
+        &vc.s,
+        &vc.inp,
+        vc.base,
+        members[0],
+        plan,
+        run.last(),
+        ghosts[c],
+        lt,
+        ai,
+        i,
+    );
 }
 
 proof fn lemma_terminal_event_one(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
+    vc: TiledVerifyCtx,
     plan: &PipelinePlan,
     cta_runs: Seq<Seq<CtaState>>,
     ghosts: Seq<PipeGhost>,
@@ -440,25 +632,23 @@ proof fn lemma_terminal_event_one(
     i: int,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        cta_runs.len() == grid_ctas(l, inp),
-        ghosts.len() == grid_ctas(l, inp),
+        plan.valid(&vc.s, &vc.p, &vc.l, kernel_lines(&vc.p)),
+        vc.wf(),
+        cta_runs.len() == grid_ctas(&vc.l, &vc.inp),
+        ghosts.len() == grid_ctas(&vc.l, &vc.inp),
         0 <= c < cta_runs.len(),
-        0 <= lt < block_threads(l) as int,
+        0 <= lt < block_threads(&vc.l) as int,
         cta_runs[c].len() >= 1,
         cta_state_shapes(cta_runs[c].last(), plan.rl.num_threads as nat),
         forall|t: int|
             0 <= t < plan.rl.num_threads as int ==> cta_runs[c].last().threads[t].pc
                 == plan.ret_pc as nat,
         pipe_events_ok(
-            s,
-            l,
-            inp,
-            base,
-            cta_members(l, grid_contexts(l, inp, base, choices), c)[0],
+            &vc.s,
+            &vc.l,
+            &vc.inp,
+            vc.base,
+            cta_members(&vc.l, vc.contexts(), c)[0],
             plan,
             cta_runs[c].last(),
             ghosts[c],
@@ -466,6 +656,10 @@ proof fn lemma_terminal_event_one(
         0 <= i < cta_runs[c].last().events[lt].len(),
     ensures
         ({
+            let s = &vc.s;
+            let l = &vc.l;
+            let inp = &vc.inp;
+            let base = vc.base;
             let out_buf = plan.cs.out_buf;
             let e = cta_runs[c].last().events[lt][i];
             &&& valid_event_data(e)
@@ -491,10 +685,22 @@ proof fn lemma_terminal_event_one(
             }
         }),
 {
-    assert(input_valid(s, inp)) by {
-        reveal(binding);
+    let s = &vc.s;
+    let p = &vc.p;
+    let l = &vc.l;
+    let inp = &vc.inp;
+    let base = vc.base;
+    let mem = vc.mem;
+    let choices = vc.choices;
+    let svc = vc.svc;
+    assert(binding(s, l, inp, base, mem) && grid_geometry(s, l, inp) && async_service_configured(
+        l,
+        inp,
+        svc,
+    )) by {
+        reveal(TiledVerifyCtx::wf);
     }
-    assert(plan.rl.valid(s, l, &plan.cs) && plan.cs.valid(s)) by {
+    assert(block_threads(l) == plan.rl.num_threads) by {
         reveal(PipelinePlan::geo_valid);
     }
     lemma_plan_rl_kind_valid(plan, s, p, l, kernel_lines(p));
@@ -504,8 +710,26 @@ proof fn lemma_terminal_event_one(
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, lt);
     let members = cta_members(l, contexts, c);
     let e = cta_runs[c].last().events[lt][i];
-    reveal(pipe_events_list_ok);
-    if e.is_write {
+    if !e.is_write {
+        assert(valid_event_data(e) && exists|rb: u32, rp: Shape|
+            rb != out_buf && readable_buffer(s, rb as int) && event_at(s, inp, base, e, rb, rp))
+            by {
+            reveal(pipe_events_list_ok);
+        }
+    } else {
+        assert(valid_event_data(e) && exists|ai: nat|
+            ai < num_acc && ghosts[c].store_done[lt].contains(ai)
+                && ghosts[c].store_ev_idx[lt].dom().contains(ai) && ghosts[c].store_ev_idx[lt][ai]
+                == i && event_at(
+                s,
+                inp,
+                base,
+                e,
+                out_buf,
+                acc_global_pos(plan.rl, plan.kind, members[0], lt, ai),
+            )) by {
+            reveal(pipe_events_list_ok);
+        }
         let ai = choose|ai: nat|
             ai < num_acc && ghosts[c].store_done[lt].contains(ai)
                 && ghosts[c].store_ev_idx[lt].dom().contains(ai) && ghosts[c].store_ev_idx[lt][ai]
@@ -519,7 +743,20 @@ proof fn lemma_terminal_event_one(
             );
         let pos = acc_global_pos(plan.rl, plan.kind, members[0], lt, ai);
         lemma_local_coord_injective(plan.kind, plan.rl, lt, ai);
-        lemma_cta_of_tile_inv(s, p, l, inp, plan, members[0], c);
+        assert(cta_of_tile(
+            l,
+            inp,
+            plan.rl,
+            plan.rl.m_axis.eval(members[0]),
+            plan.rl.n_axis.eval(members[0]),
+            match plan.rl.batch_dim {
+                None => 0int,
+                Some((ba, _)) => ba.eval(members[0]),
+            },
+        ) == c) by {
+            reveal(binding);
+            lemma_cta_of_tile_inv(s, p, l, inp, plan, members[0], c);
+        }
         assert(plan.store_sites@.len() == num_acc && plan.loop_exit_pc < plan.ret_pc && (forall|
             k: int,
         |
@@ -566,19 +803,15 @@ proof fn lemma_terminal_event_one(
             let _ = cta_runs[c].last().threads[lt];
         }
         assert(pipe_owner_of(l, inp, plan, cta_runs, pos) == (c, lt, i));
-        assert(inside(buffer_shape(s, inp, out_buf as int), pos));
+        assert(inside(buffer_shape(s, inp, out_buf as int), pos)) by {
+            reveal(PipelinePlan::geo_valid);
+            reveal(binding);
+        }
     }
 }
 
 proof fn lemma_terminal_global_ideal_one(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
+    vc: TiledVerifyCtx,
     plan: &PipelinePlan,
     cta_runs: Seq<Seq<CtaState>>,
     ghosts: Seq<PipeGhost>,
@@ -586,21 +819,19 @@ proof fn lemma_terminal_global_ideal_one(
     a: int,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        cta_runs.len() == grid_ctas(l, inp),
-        ghosts.len() == grid_ctas(l, inp),
+        plan.valid(&vc.s, &vc.p, &vc.l, kernel_lines(&vc.p)),
+        vc.wf(),
+        cta_runs.len() == grid_ctas(&vc.l, &vc.inp),
+        ghosts.len() == grid_ctas(&vc.l, &vc.inp),
         0 <= c < cta_runs.len(),
         cta_runs[c].len() >= 1,
         cta_state_shapes(cta_runs[c].last(), plan.rl.num_threads as nat),
         pipe_events_ok(
-            s,
-            l,
-            inp,
-            base,
-            cta_members(l, grid_contexts(l, inp, base, choices), c)[0],
+            &vc.s,
+            &vc.l,
+            &vc.inp,
+            vc.base,
+            cta_members(&vc.l, vc.contexts(), c)[0],
             plan,
             cta_runs[c].last(),
             ghosts[c],
@@ -608,17 +839,34 @@ proof fn lemma_terminal_global_ideal_one(
         cta_runs[c].last().global_ideal.dom().contains(a),
     ensures
         exists|pos: Shape|
-            inside(buffer_shape(s, inp, plan.cs.out_buf as int), pos) && pipe_owner_of(
-                l,
-                inp,
+            inside(buffer_shape(&vc.s, &vc.inp, plan.cs.out_buf as int), pos) && pipe_owner_of(
+                &vc.l,
+                &vc.inp,
                 plan,
                 cta_runs,
                 pos,
-            ).0 == c && a == cell_address(s, inp, base, plan.cs.out_buf, pos),
+            ).0 == c && a == cell_address(&vc.s, &vc.inp, vc.base, plan.cs.out_buf, pos),
 {
+    let s = &vc.s;
+    let p = &vc.p;
+    let l = &vc.l;
+    let inp = &vc.inp;
+    let base = vc.base;
+    let mem = vc.mem;
+    let choices = vc.choices;
+    let svc = vc.svc;
+    reveal(TiledVerifyCtx::wf);
     reveal(PipelinePlan::geo_valid);
-    assert(input_valid(s, inp)) by {
+    assert(binding(s, l, inp, base, mem) && grid_geometry(s, l, inp) && async_service_configured(
+        l,
+        inp,
+        svc,
+    ) && input_valid(s, inp)) by {
+        reveal(TiledVerifyCtx::wf);
         reveal(binding);
+    }
+    assert(block_threads(l) == plan.rl.num_threads) by {
+        reveal(PipelinePlan::geo_valid);
     }
     lemma_plan_rl_kind_valid(plan, s, p, l, kernel_lines(p));
     let contexts = grid_contexts(l, inp, base, choices);
@@ -698,39 +946,44 @@ proof fn lemma_terminal_global_ideal_one(
 
 /// Shared terminal CTA family obligation assembly invoking `cta_family::lemma_cta_family_to_obligations`.
 pub proof fn lemma_pipe_terminal_family(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
+    vc: TiledVerifyCtx,
     plan: &PipelinePlan,
     cta_runs: Seq<Seq<CtaState>>,
     ghosts: Seq<PipeGhost>,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        cta_runs.len() == grid_ctas(l, inp),
-        ghosts.len() == grid_ctas(l, inp),
+        plan.valid(&vc.s, &vc.p, &vc.l, kernel_lines(&vc.p)),
+        vc.wf(),
+        cta_runs.len() == grid_ctas(&vc.l, &vc.inp),
+        ghosts.len() == grid_ctas(&vc.l, &vc.inp),
         forall|c: int|
             0 <= c < cta_runs.len() ==> {
                 let run = #[trigger] cta_runs[c];
-                let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
+                let members = cta_members(&vc.l, vc.contexts(), c);
                 &&& run.len() >= 1
                 &&& cta_state_shapes(run.last(), plan.rl.num_threads as nat)
                 &&& (forall|t: int|
                     0 <= t < plan.rl.num_threads as int ==> run.last().threads[t].pc
                         == plan.ret_pc as nat)
-                &&& pipe_events_ok(s, l, inp, base, members[0], plan, run.last(), ghosts[c])
+                &&& pipe_events_ok(
+                    &vc.s,
+                    &vc.l,
+                    &vc.inp,
+                    vc.base,
+                    members[0],
+                    plan,
+                    run.last(),
+                    ghosts[c],
+                )
             },
     ensures
         ({
-            let contexts = grid_contexts(l, inp, base, choices);
+            let s = &vc.s;
+            let p = &vc.p;
+            let l = &vc.l;
+            let inp = &vc.inp;
+            let mem = vc.mem;
+            let contexts = vc.contexts();
             let traces = cta_family_traces(l, inp, cta_runs);
             let words = merged_cta_global_ideal(cta_runs);
             let init = spec_initial_state_for_program(p, mem);
@@ -762,8 +1015,17 @@ pub proof fn lemma_pipe_terminal_family(
                 })
         }),
 {
+    let s = &vc.s;
+    let p = &vc.p;
+    let l = &vc.l;
+    let inp = &vc.inp;
+    let base = vc.base;
+    let mem = vc.mem;
+    let choices = vc.choices;
+    let svc = vc.svc;
+    reveal(TiledVerifyCtx::wf);
     reveal(PipelinePlan::geo_valid);
-    let contexts = grid_contexts(l, inp, base, choices);
+    let contexts = vc.contexts();
     let out_buf = plan.cs.out_buf;
     let owner_of = |pos: Shape| pipe_owner_of(l, inp, plan, cta_runs, pos);
     let ideal_of = |pos: Shape| pipe_ideal_of(inp, plan, pos);
@@ -802,20 +1064,7 @@ pub proof fn lemma_pipe_terminal_family(
             &&& quantity::agrees(ref_v, Some(ideal_of(pos)))
         }
     } by {
-        lemma_terminal_owner_one(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            cta_runs,
-            ghosts,
-            pos,
-        );
+        lemma_terminal_owner_one(vc, plan, cta_runs, ghosts, pos);
     }
     assert forall|c: int, lt: int, i: int|
         0 <= c < cta_runs.len() && 0 <= lt < block_threads(l) as int && 0 <= i
@@ -831,22 +1080,7 @@ pub proof fn lemma_pipe_terminal_family(
                     && event_at(s, inp, base, e, out_buf, pos)
         }
     } by {
-        lemma_terminal_event_one(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            cta_runs,
-            ghosts,
-            c,
-            lt,
-            i,
-        );
+        lemma_terminal_event_one(vc, plan, cta_runs, ghosts, c, lt, i);
     }
     assert forall|c: int, a: int|
         0 <= c < cta_runs.len() && #[trigger] cta_runs[c].last().global_ideal.dom().contains(
@@ -854,21 +1088,7 @@ pub proof fn lemma_pipe_terminal_family(
         ) implies exists|pos: Shape|
         inside(buffer_shape(s, inp, out_buf as int), pos) && owner_of(pos).0 == c && a
             == cell_address(s, inp, base, out_buf, pos) by {
-        lemma_terminal_global_ideal_one(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            cta_runs,
-            ghosts,
-            c,
-            a,
-        );
+        lemma_terminal_global_ideal_one(vc, plan, cta_runs, ghosts, c, a);
     }
     lemma_cta_family_to_obligations(
         s,

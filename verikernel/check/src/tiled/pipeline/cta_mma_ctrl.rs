@@ -6,6 +6,7 @@ use super::cta_mma_inv::*;
 use super::plan::*;
 use super::ring_state::*;
 use super::sym_val::*;
+use crate::tiled::ctx::*;
 use verikernel_model::ideal::IdealValues;
 use verikernel_model::ir::*;
 use verikernel_model::launch::placement::Placement;
@@ -178,28 +179,28 @@ pub proof fn lemma_mma_single_thread_forbidden(
 }
 
 /// Frame and branch-target characterization for any control-flow landmark step.
-pub proof fn lemma_ctrl_step_frame(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    members: Seq<ThreadContext>,
-    plan: &PipelinePlan,
-    pre: CtaState,
-    post: CtaState,
-    t: int,
-)
+pub proof fn lemma_ctrl_step_frame(ctx: PipelineStepCtx, pre: CtaState, post: CtaState, t: int)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        0 <= t < 32 && members.len() == 32,
+        ctx.plan.valid(&ctx.vc.s, &ctx.vc.p, &ctx.vc.l, ctx.lines()),
+        ctx.plan.kind is MmaSync,
+        0 <= t < 32 && ctx.members().len() == 32,
         cta_state_shapes(pre, 32),
-        is_ctrl_pc(plan, pre.threads[t].pc),
-        cta_step_single_thread(s, l, inp, place, kernel_lines(p), members, pre, post, t),
+        is_ctrl_pc(&ctx.plan, pre.threads[t].pc),
+        cta_step_single_thread(
+            &ctx.vc.s,
+            &ctx.vc.l,
+            &ctx.vc.inp,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members(),
+            pre,
+            post,
+            t,
+        ),
     ensures
         ({
-            let lines = kernel_lines(p);
+            let plan = &ctx.plan;
+            let lines = ctx.lines();
             let pc = pre.threads[t].pc;
             let pc2 = post.threads[t].pc;
             &&& post.threads[t] == spec_with_pc(pre.threads[t], pc2)
@@ -242,23 +243,24 @@ pub proof fn lemma_ctrl_step_frame(
 {
     reveal(cta_step_single_thread);
     reveal(PipelinePlan::sites_valid);
-    let lines = kernel_lines(p);
+    let lines = ctx.lines();
     let pc = pre.threads[t].pc;
     if lines[pc as int] is BranchIf {
-        lemma_plan_branch_controls(plan, s, p, l, lines, pc as int, CollectiveScope::Warp);
+        lemma_plan_branch_controls(
+            &ctx.plan,
+            &ctx.vc.s,
+            &ctx.vc.p,
+            &ctx.vc.l,
+            lines,
+            pc as int,
+            CollectiveScope::Warp,
+        );
     }
 }
 
 /// Preserve `mma_extra_inv` across any single-thread non-compute transition on thread `t`.
 pub proof fn lemma_mma_extra_preserve_single(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx0: ThreadContext,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
+    ctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
@@ -266,12 +268,12 @@ pub proof fn lemma_mma_extra_preserve_single(
     t: int,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
+        ctx.plan.valid(&ctx.vc.s, &ctx.vc.p, &ctx.vc.l, ctx.lines()),
+        ctx.plan.kind is MmaSync,
         0 <= t < 32,
         pre.threads.len() == 32 && post.threads.len() == 32,
         g.t_iter.len() == 32 && g2.t_iter.len() == 32,
-        mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, pre, g),
+        mma_extra(ctx, pre, g),
         post.pending_wgmmas.len() == 0,
         g2.phase == g.phase && g2.k_col == g.k_col && g2.acc_steps == g.acc_steps,
         post.smem == pre.smem && post.smem_ideal == pre.smem_ideal,
@@ -279,9 +281,10 @@ pub proof fn lemma_mma_extra_preserve_single(
             0 <= u < 32 && u != t ==> post.threads[u] == pre.threads[u] && post.packed_regs[u]
                 == pre.packed_regs[u] && g2.t_iter[u] == g.t_iter[u],
         ({
+            let plan = &ctx.plan;
             let pc = pre.threads[t].pc;
             let pc2 = post.threads[t].pc;
-            let lines = kernel_lines(p);
+            let lines = ctx.lines();
             (pc == plan.loop_back_pc as nat && pc2 == plan.loop_hdr_pc as nat && g2.t_iter[t]
                 == g.t_iter[t] + 1) || (pc != plan.loop_back_pc as nat && g2.t_iter[t]
                 == g.t_iter[t] && pc < lines.len() && !is_compute_pc(&plan.compute, pc as usize)
@@ -297,9 +300,16 @@ pub proof fn lemma_mma_extra_preserve_single(
                 == plan.loop_br_pc as nat && pc2 == plan.loop_exit_pc as nat)))
         }),
     ensures
-        mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, post, g2),
+        mma_extra(ctx, post, g2),
 {
-    let lines = kernel_lines(p);
+    let s = &ctx.vc.s;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let place = ctx.place();
+    let ctx0 = ctx.ctx0();
+    let mem = ctx.vc.mem;
+    let plan = &ctx.plan;
+    let lines = ctx.lines();
     let (m_panels, n_panels, k_steps) = (
         plan.kind->MmaSync_m_panels,
         plan.kind->MmaSync_n_panels,
@@ -519,33 +529,41 @@ pub proof fn lemma_mma_extra_preserve_single(
 
 /// Preserve `mma_extra_inv` across `cta_step_tma_service`.
 pub proof fn lemma_mma_extra_preserve_tma(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx0: ThreadContext,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    num_iters: nat,
+    ctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
     g2: PipeGhost,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
+        ctx.plan.valid(&ctx.vc.s, &ctx.vc.p, &ctx.vc.l, ctx.lines()),
+        ctx.plan.kind is MmaSync,
         g.phase == 1 && g2.phase == 1 && g2.k_col == g.k_col && g2.t_iter == g.t_iter
             && g2.acc_steps == g.acc_steps,
         pre.pending_loads.len() > 0,
-        pipe_phase1_ok(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, num_iters, pre, g),
-        mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, pre, g),
+        pipe_phase1_ok(
+            &ctx.vc.s,
+            &ctx.vc.l,
+            &ctx.vc.inp,
+            ctx.place(),
+            ctx.lines(),
+            ctx.ctx0(),
+            ctx.vc.mem,
+            &ctx.plan,
+            ctx.num_iters(),
+            pre,
+            g,
+        ),
+        mma_extra(ctx, pre, g),
         post.threads == pre.threads && post.packed_regs == pre.packed_regs && post.pending_wgmmas
             == pre.pending_wgmmas,
     ensures
-        mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, post, g2),
+        mma_extra(ctx, post, g2),
 {
+    let inp = &ctx.vc.inp;
+    let ctx0 = ctx.ctx0();
+    let plan = &ctx.plan;
+    let lines = ctx.lines();
     assert(!(g.t_iter[0] < g.k_col)) by {
         reveal(pipe_phase1_ok);
         reveal(ring_active_tiles);
@@ -553,7 +571,6 @@ pub proof fn lemma_mma_extra_preserve_tma(
     assert(plan.compute is Mma) by {
         reveal(PipelinePlan::compute_valid);
     }
-    let lines = kernel_lines(p);
     let (m_panels, n_panels) = (plan.kind->MmaSync_m_panels, plan.kind->MmaSync_n_panels);
     let loads = plan.compute->Mma_loads@;
     let steps = plan.compute->Mma_steps@;
@@ -638,16 +655,7 @@ pub proof fn lemma_mma_extra_preserve_tma(
 
 /// Isolated `pipe_ghost_ok` transfer helper for `lemma_mma_keep_acc_ghost`.
 proof fn lemma_mma_keep_acc_ghost_ok(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    place: Placement,
-    members: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    num_iters: nat,
+    ctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
@@ -656,38 +664,12 @@ proof fn lemma_mma_keep_acc_ghost_ok(
     changed_t: int,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        members.len() == 32,
+        ctx.plan.valid(&ctx.vc.s, &ctx.vc.p, &ctx.vc.l, ctx.lines()),
+        ctx.plan.kind is MmaSync,
+        ctx.members().len() == 32,
         -1 <= changed_t < 32,
-        pipe_common_inv(
-            s,
-            l,
-            inp,
-            base,
-            place,
-            kernel_lines(p),
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            g,
-        ),
-        pipe_common_inv(
-            s,
-            l,
-            inp,
-            base,
-            place,
-            kernel_lines(p),
-            members,
-            mem,
-            plan,
-            num_iters,
-            post,
-            g2,
-        ),
+        ctx.common_inv(pre, g),
+        ctx.common_inv(post, g2),
         g2.phase == g.phase,
         g_out == (PipeGhost {
             acc_words: g.acc_words,
@@ -699,13 +681,14 @@ proof fn lemma_mma_keep_acc_ghost_ok(
         g_out.k_col == g.k_col && g_out.t_iter.len() == 32 && g.t_iter.len() == 32,
         forall|u: int|
             0 <= u < 32 ==> g_out.t_iter[u] == (if u == changed_t && pre.threads[u].pc
-                == plan.loop_back_pc as nat {
+                == ctx.plan.loop_back_pc as nat {
                 g.t_iter[u] + 1
             } else {
                 g.t_iter[u]
             }),
         forall|u: int| 0 <= u < 32 && u != changed_t ==> post.threads[u] == pre.threads[u],
         changed_t >= 0 ==> {
+            let plan = &ctx.plan;
             let pc = pre.threads[changed_t].pc;
             let pc2 = post.threads[changed_t].pc;
             &&& post.threads[changed_t] == spec_with_pc(pre.threads[changed_t], pc2)
@@ -720,20 +703,29 @@ proof fn lemma_mma_keep_acc_ghost_ok(
         },
     ensures
         pipe_ghost_ok(
-            s,
-            l,
-            inp,
-            place,
-            kernel_lines(p),
-            members,
-            mem,
-            plan,
-            num_iters,
+            &ctx.vc.s,
+            &ctx.vc.l,
+            &ctx.vc.inp,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members(),
+            ctx.vc.mem,
+            &ctx.plan,
+            ctx.num_iters(),
             post,
             g_out,
         ),
 {
-    let lines = kernel_lines(p);
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let place = ctx.place();
+    let members = ctx.members();
+    let mem = ctx.vc.mem;
+    let plan = &ctx.plan;
+    let num_iters = ctx.num_iters();
+    let lines = ctx.lines();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     assert(plan.rl.stages >= 2 && plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc
         < plan.loop_br_pc && plan.loop_br_pc < plan.wait_full_pc && plan.compute is Mma
@@ -875,231 +867,59 @@ proof fn lemma_mma_keep_acc_ghost_ok(
     }
 }
 
-/// Recover exact `k_col`, `t_iter`, and unchanged accumulator ghost fields from `pipe_common_inv`
-/// after any register-preserving step (`ctrl`, `prod_site`, `init_bar`, `init_fence`, or `tma_service`).
-pub proof fn lemma_mma_keep_acc_ghost(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    place: Placement,
-    members: Seq<ThreadContext>,
-    mem: Map<int, int>,
-    plan: &PipelinePlan,
-    num_iters: nat,
+/// Assemble `ctx.common_inv(post, g_out)` after `lemma_mma_keep_acc_ghost_ok` has established
+/// `pipe_ghost_ok` for `g_out` (sharing `acc_*` from `g` and all other fields from `g2`).
+proof fn lemma_mma_keep_acc_ghost_post(
+    ctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
     g2: PipeGhost,
-    changed_t: int,
-) -> (g_out: PipeGhost)
+    g_out: PipeGhost,
+)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        members.len() == 32,
-        -1 <= changed_t < 32,
-        pipe_common_inv(
-            s,
-            l,
-            inp,
-            base,
-            place,
-            kernel_lines(p),
-            members,
-            mem,
-            plan,
-            num_iters,
-            pre,
-            g,
-        ),
-        pipe_common_inv(
-            s,
-            l,
-            inp,
-            base,
-            place,
-            kernel_lines(p),
-            members,
-            mem,
-            plan,
-            num_iters,
-            post,
-            g2,
-        ),
+        ctx.plan.rl.num_threads == 32,
+        ctx.plan.rl.stages >= 2,
+        ctx.members().len() == 32,
+        ctx.common_inv(pre, g),
+        ctx.common_inv(post, g2),
         g2.phase == g.phase,
-        post.ideal_regs == pre.ideal_regs && post.global_ideal == pre.global_ideal,
-        forall|u: int|
-            0 <= u < 32 && u != changed_t ==> post.threads[u] == pre.threads[u]
-                && post.warp_branch_history[u] == pre.warp_branch_history[u],
-        changed_t >= 0 ==> {
-            let pc = pre.threads[changed_t].pc;
-            let pc2 = post.threads[changed_t].pc;
-            &&& post.threads[changed_t] == spec_with_pc(pre.threads[changed_t], pc2)
-            &&& ((pc == plan.loop_back_pc as nat && pc2 == plan.loop_hdr_pc as nat
-                && post.warp_branch_history[changed_t] == pre.warp_branch_history[changed_t]) || (pc
-                == plan.loop_br_pc as nat && (pc2 == pc + 1 || pc2 == plan.loop_exit_pc as nat)
-                && post.warp_branch_history[changed_t].len()
-                == pre.warp_branch_history[changed_t].len() + 1) || (pc != plan.loop_back_pc as nat
-                && pc != plan.loop_br_pc as nat && post.warp_branch_history[changed_t]
-                == pre.warp_branch_history[changed_t] && ((pc <= plan.wait_full_pc as nat + 1 && pc2
-                <= plan.wait_full_pc as nat + 2) || (pc == plan.loop_exit_pc as nat && pc2 == pc
-                + 1)) && ((plan.loop_br_pc as nat) < pc <= (plan.loop_back_pc as nat)) == ((
-            plan.loop_br_pc as nat) < pc2 <= (plan.loop_back_pc as nat)) && (pc
-                >= plan.loop_exit_pc as nat) == (pc2 >= plan.loop_exit_pc as nat) && sym_subsumes(
-                plan.sym_at@[pc as int],
-                plan.sym_at@[pc2 as int],
-            )))
-        },
-    ensures
-        pipe_common_inv(
-            s,
-            l,
-            inp,
-            base,
-            place,
-            kernel_lines(p),
-            members,
-            mem,
-            plan,
-            num_iters,
+        g_out == (PipeGhost {
+            acc_words: g.acc_words,
+            acc_ideals: g.acc_ideals,
+            acc_steps: g.acc_steps,
+            ..g2
+        }),
+        pipe_ghost_ok(
+            &ctx.vc.s,
+            &ctx.vc.l,
+            &ctx.vc.inp,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members(),
+            ctx.vc.mem,
+            &ctx.plan,
+            ctx.num_iters(),
             post,
             g_out,
         ),
-        g_out.t_iter.len() == 32,
-        changed_t == -1 ==> g_out.t_iter == g.t_iter,
-        g_out.phase == g.phase && g_out.k_col == g.k_col && g_out.acc_steps == g.acc_steps
-            && g_out.acc_words == g.acc_words && g_out.acc_ideals == g.acc_ideals && g_out.ta
-            == g2.ta && g_out.rem_arrive == g2.rem_arrive && g_out.col_end_vc == g2.col_end_vc
-            && g_out.t_arrived == g2.t_arrived,
-        forall|u: int|
-            0 <= u < 32 ==> g_out.t_iter[u] == (if u == changed_t && pre.threads[u].pc
-                == plan.loop_back_pc as nat {
-                g.t_iter[u] + 1
-            } else {
-                g.t_iter[u]
-            }),
+    ensures
+        ctx.common_inv(post, g_out),
 {
-    let lines = kernel_lines(p);
-    lemma_plan_rl_kind_valid(plan, s, p, l, lines);
-    assert(plan.compute is Mma) by {
-        reveal(PipelinePlan::compute_valid);
-    }
-    let loads = plan.compute->Mma_loads@;
-    let steps = plan.compute->Mma_steps@;
-    assert(plan.rl.stages >= 2 && plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc
-        < plan.loop_br_pc && plan.loop_br_pc < plan.wait_full_pc && loads.len() > 0 && steps.len()
-        > 0 && plan.wait_full_pc + 1 < loads[0].pc && plan.wait_full_pc + 2 <= loads[0].pc
-        && col_advance_pc(plan) == loads[0].pc && loads[0].pc < steps.last().pc && steps.last().pc
-        < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc
-        < plan.loop_exit_pc && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
-        && sym_backedge_compat(
-        plan.sym_at@[plan.loop_back_pc as int],
-        plan.sym_at@[plan.loop_hdr_pc as int],
-    ) && sym_subsumes(
-        plan.sym_at@[plan.loop_br_pc as int],
-        plan.sym_at@[(plan.loop_br_pc + 1) as int],
-    ) && sym_subsumes(plan.sym_at@[plan.loop_br_pc as int], plan.sym_at@[plan.loop_exit_pc as int]))
-        by {
-        reveal(PipelinePlan::geo_valid);
-        reveal(PipelinePlan::sites_valid);
-        reveal(PipelinePlan::compute_valid);
-        reveal(mma_compute_sites_ok);
-        reveal(mma_loads_sorted);
-        let last_st = steps.last();
-        if last_st.a_load_idx > 0 {
-            assert(loads[0].pc < loads[last_st.a_load_idx as int].pc);
-        }
-        assert(loads[0].pc <= loads[last_st.a_load_idx as int].pc < last_st.pc);
-    }
-    let g_out = PipeGhost {
-        acc_words: g.acc_words,
-        acc_ideals: g.acc_ideals,
-        acc_steps: g.acc_steps,
-        ..g2
-    };
-    assert(g.phase <= 1 && g_out.t_iter.len() == 32 && g.t_iter.len() == 32) by {
+    let s = &ctx.vc.s;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let base = ctx.vc.base;
+    let place = ctx.place();
+    let members = ctx.members();
+    let mem = ctx.vc.mem;
+    let plan = &ctx.plan;
+    let num_iters = ctx.num_iters();
+    let lines = ctx.lines();
+    assert(pre.threads.len() == 32 && post.threads.len() == 32 && g.acc_steps.len() == 32
+        && g.acc_words.len() == 32 && g.acc_ideals.len() == 32 && g.phase <= 1) by {
         reveal(pipe_ghost_ok);
     }
-    assert(g_out.k_col == g.k_col && forall|u: int|
-        0 <= u < 32 ==> g_out.t_iter[u] == (if u == changed_t && pre.threads[u].pc
-            == plan.loop_back_pc as nat {
-            g.t_iter[u] + 1
-        } else {
-            g.t_iter[u]
-        })) by {
-        if g.phase == 0 {
-            reveal(pipe_phase0_threads_ok);
-            reveal(pipe_phase0_bars_ok);
-            assert forall|u: int| 0 <= u < 32 implies g_out.t_iter[u] == 0 && g.t_iter[u] == 0
-                && pre.threads[u].pc <= plan.barsync_pc as nat by {
-                let _ = pre.threads[u];
-                let _ = post.threads[u];
-            }
-        } else {
-            reveal(pipe_phase1_ok);
-            assert forall|u: int| 0 <= u < 32 implies g_out.t_iter[u] == (if u == changed_t
-                && pre.threads[u].pc == plan.loop_back_pc as nat {
-                g.t_iter[u] + 1
-            } else {
-                g.t_iter[u]
-            }) by {
-                let _ = pre.threads[u];
-                let _ = post.threads[u];
-                let pc_pre = pre.threads[u].pc;
-                let pc_post = post.threads[u].pc;
-                let ib_pre = (plan.loop_br_pc as nat) < pc_pre && pc_pre <= (
-                plan.loop_back_pc as nat);
-                let ex_pre = pc_pre >= (plan.loop_exit_pc as nat);
-                let ib_post = (plan.loop_br_pc as nat) < pc_post && pc_post <= (
-                plan.loop_back_pc as nat);
-                let ex_post = pc_post >= (plan.loop_exit_pc as nat);
-                assert(pre.warp_branch_history[u].len() == g.t_iter[u] + (if ib_pre {
-                    1nat
-                } else {
-                    0nat
-                }) + (if ex_pre {
-                    1nat
-                } else {
-                    0nat
-                }));
-                assert(post.warp_branch_history[u].len() == g_out.t_iter[u] + (if ib_post {
-                    1nat
-                } else {
-                    0nat
-                }) + (if ex_post {
-                    1nat
-                } else {
-                    0nat
-                }));
-            }
-            let _ = pre.threads[0];
-            let _ = post.threads[0];
-        }
-    }
-    if changed_t == -1 {
-        assert(g_out.t_iter =~= g.t_iter) by {
-            reveal(pipe_ghost_ok);
-        }
-    }
-    lemma_mma_keep_acc_ghost_ok(
-        s,
-        p,
-        l,
-        inp,
-        base,
-        place,
-        members,
-        mem,
-        plan,
-        num_iters,
-        pre,
-        post,
-        g,
-        g2,
-        g_out,
-        changed_t,
-    );
     if g.phase == 0 {
         assert(pipe_phase0_threads_ok(plan, post, g_out)) by {
             reveal(pipe_phase0_threads_ok);
@@ -1222,6 +1042,182 @@ pub proof fn lemma_mma_keep_acc_ghost(
         reveal(pipe_global_ideal_dom_ok);
         reveal(pipe_store_tail_ok);
     }
+}
+
+/// Recover exact `k_col`, `t_iter`, and unchanged accumulator ghost fields from `pipe_common_inv`
+/// after any register-preserving step (`ctrl`, `prod_site`, `init_bar`, `init_fence`, or `tma_service`).
+pub proof fn lemma_mma_keep_acc_ghost(
+    ctx: PipelineStepCtx,
+    pre: CtaState,
+    post: CtaState,
+    g: PipeGhost,
+    g2: PipeGhost,
+    changed_t: int,
+) -> (g_out: PipeGhost)
+    requires
+        ctx.plan.valid(&ctx.vc.s, &ctx.vc.p, &ctx.vc.l, ctx.lines()),
+        ctx.plan.kind is MmaSync,
+        ctx.members().len() == 32,
+        -1 <= changed_t < 32,
+        ctx.common_inv(pre, g),
+        ctx.common_inv(post, g2),
+        g2.phase == g.phase,
+        post.ideal_regs == pre.ideal_regs && post.global_ideal == pre.global_ideal,
+        forall|u: int|
+            0 <= u < 32 && u != changed_t ==> post.threads[u] == pre.threads[u]
+                && post.warp_branch_history[u] == pre.warp_branch_history[u],
+        changed_t >= 0 ==> {
+            let plan = &ctx.plan;
+            let pc = pre.threads[changed_t].pc;
+            let pc2 = post.threads[changed_t].pc;
+            &&& post.threads[changed_t] == spec_with_pc(pre.threads[changed_t], pc2)
+            &&& ((pc == plan.loop_back_pc as nat && pc2 == plan.loop_hdr_pc as nat
+                && post.warp_branch_history[changed_t] == pre.warp_branch_history[changed_t]) || (pc
+                == plan.loop_br_pc as nat && (pc2 == pc + 1 || pc2 == plan.loop_exit_pc as nat)
+                && post.warp_branch_history[changed_t].len()
+                == pre.warp_branch_history[changed_t].len() + 1) || (pc != plan.loop_back_pc as nat
+                && pc != plan.loop_br_pc as nat && post.warp_branch_history[changed_t]
+                == pre.warp_branch_history[changed_t] && ((pc <= plan.wait_full_pc as nat + 1 && pc2
+                <= plan.wait_full_pc as nat + 2) || (pc == plan.loop_exit_pc as nat && pc2 == pc
+                + 1)) && ((plan.loop_br_pc as nat) < pc <= (plan.loop_back_pc as nat)) == ((
+            plan.loop_br_pc as nat) < pc2 <= (plan.loop_back_pc as nat)) && (pc
+                >= plan.loop_exit_pc as nat) == (pc2 >= plan.loop_exit_pc as nat) && sym_subsumes(
+                plan.sym_at@[pc as int],
+                plan.sym_at@[pc2 as int],
+            )))
+        },
+    ensures
+        ctx.common_inv(post, g_out),
+        g_out.t_iter.len() == 32,
+        changed_t == -1 ==> g_out.t_iter == g.t_iter,
+        g_out.phase == g.phase && g_out.k_col == g.k_col && g_out.acc_steps == g.acc_steps
+            && g_out.acc_words == g.acc_words && g_out.acc_ideals == g.acc_ideals && g_out.ta
+            == g2.ta && g_out.rem_arrive == g2.rem_arrive && g_out.col_end_vc == g2.col_end_vc
+            && g_out.t_arrived == g2.t_arrived,
+        forall|u: int|
+            0 <= u < 32 ==> g_out.t_iter[u] == (if u == changed_t && pre.threads[u].pc
+                == ctx.plan.loop_back_pc as nat {
+                g.t_iter[u] + 1
+            } else {
+                g.t_iter[u]
+            }),
+{
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let plan = &ctx.plan;
+    let lines = ctx.lines();
+    lemma_plan_rl_kind_valid(plan, s, p, l, lines);
+    assert(plan.compute is Mma) by {
+        reveal(PipelinePlan::compute_valid);
+    }
+    let loads = plan.compute->Mma_loads@;
+    let steps = plan.compute->Mma_steps@;
+    assert(plan.rl.stages >= 2 && plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc
+        < plan.loop_br_pc && plan.loop_br_pc < plan.wait_full_pc && loads.len() > 0 && steps.len()
+        > 0 && plan.wait_full_pc + 1 < loads[0].pc && plan.wait_full_pc + 2 <= loads[0].pc
+        && col_advance_pc(plan) == loads[0].pc && loads[0].pc < steps.last().pc && steps.last().pc
+        < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc
+        < plan.loop_exit_pc && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
+        && sym_backedge_compat(
+        plan.sym_at@[plan.loop_back_pc as int],
+        plan.sym_at@[plan.loop_hdr_pc as int],
+    ) && sym_subsumes(
+        plan.sym_at@[plan.loop_br_pc as int],
+        plan.sym_at@[(plan.loop_br_pc + 1) as int],
+    ) && sym_subsumes(plan.sym_at@[plan.loop_br_pc as int], plan.sym_at@[plan.loop_exit_pc as int]))
+        by {
+        reveal(PipelinePlan::geo_valid);
+        reveal(PipelinePlan::sites_valid);
+        reveal(PipelinePlan::compute_valid);
+        reveal(mma_compute_sites_ok);
+        reveal(mma_loads_sorted);
+        let last_st = steps.last();
+        if last_st.a_load_idx > 0 {
+            assert(loads[0].pc < loads[last_st.a_load_idx as int].pc);
+        }
+        assert(loads[0].pc <= loads[last_st.a_load_idx as int].pc < last_st.pc);
+    }
+    let g_out = PipeGhost {
+        acc_words: g.acc_words,
+        acc_ideals: g.acc_ideals,
+        acc_steps: g.acc_steps,
+        ..g2
+    };
+    assert(g.phase <= 1 && g_out.t_iter.len() == 32 && g.t_iter.len() == 32) by {
+        reveal(pipe_ghost_ok);
+    }
+    assert(g_out.k_col == g.k_col && forall|u: int|
+        0 <= u < 32 ==> g_out.t_iter[u] == (if u == changed_t && pre.threads[u].pc
+            == plan.loop_back_pc as nat {
+            g.t_iter[u] + 1
+        } else {
+            g.t_iter[u]
+        })) by {
+        if g.phase == 0 {
+            reveal(pipe_phase0_threads_ok);
+            reveal(pipe_phase0_bars_ok);
+            assert forall|u: int| 0 <= u < 32 implies g_out.t_iter[u] == 0 && g.t_iter[u] == 0
+                && pre.threads[u].pc <= plan.barsync_pc as nat by {
+                let _ = pre.threads[u];
+                let _ = post.threads[u];
+            }
+        } else {
+            reveal(pipe_phase1_ok);
+            assert forall|u: int| 0 <= u < 32 implies g_out.t_iter[u] == (if u == changed_t
+                && pre.threads[u].pc == plan.loop_back_pc as nat {
+                g.t_iter[u] + 1
+            } else {
+                g.t_iter[u]
+            }) by {
+                let _ = pre.threads[u];
+                let _ = post.threads[u];
+                let pc_pre = pre.threads[u].pc;
+                let pc_post = post.threads[u].pc;
+                let ib_pre = (plan.loop_br_pc as nat) < pc_pre && pc_pre <= (
+                plan.loop_back_pc as nat);
+                let ex_pre = pc_pre >= (plan.loop_exit_pc as nat);
+                let ib_post = (plan.loop_br_pc as nat) < pc_post && pc_post <= (
+                plan.loop_back_pc as nat);
+                let ex_post = pc_post >= (plan.loop_exit_pc as nat);
+                lemma_expected_branch_hist_len(plan.loop_br_pc, g.t_iter[u], ib_pre, ex_pre, true);
+                lemma_expected_branch_hist_len(
+                    plan.loop_br_pc,
+                    g_out.t_iter[u],
+                    ib_post,
+                    ex_post,
+                    true,
+                );
+                assert(pre.warp_branch_history[u].len() == g.t_iter[u] + (if ib_pre {
+                    1nat
+                } else {
+                    0nat
+                }) + (if ex_pre {
+                    1nat
+                } else {
+                    0nat
+                }));
+                assert(post.warp_branch_history[u].len() == g_out.t_iter[u] + (if ib_post {
+                    1nat
+                } else {
+                    0nat
+                }) + (if ex_post {
+                    1nat
+                } else {
+                    0nat
+                }));
+            }
+            let _ = pre.threads[0];
+            let _ = post.threads[0];
+        }
+    }
+    if changed_t == -1 {
+        assert(g_out.t_iter =~= g.t_iter) by {
+            reveal(pipe_ghost_ok);
+        }
+    }
+    lemma_mma_keep_acc_ghost_ok(ctx, pre, post, g, g2, g_out, changed_t);
+    lemma_mma_keep_acc_ghost_post(ctx, pre, post, g, g2, g_out);
     g_out
 }
 

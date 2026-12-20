@@ -34,6 +34,82 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Read-only grid verification context bundling `(s, sp, p, l, env, inp, base,
+/// mem, choices, b_prod)` across `reduce_grid`, `reduce_return*`, and
+/// `reduce_return*_image`.
+pub ghost struct OnlineGridCtx {
+    pub s: OpSpec,
+    pub sp: OnlineReduceSpec,
+    pub p: KernelProgram,
+    pub l: CoreLaunch,
+    pub env: PrologueEnv,
+    pub inp: InputState,
+    pub base: ThreadContext,
+    pub mem: Map<int, int>,
+    pub choices: spec_fn(nat, nat) -> int,
+    pub b_prod: nat,
+}
+
+impl OnlineGridCtx {
+    pub(super) open spec fn lines(self) -> Seq<FlatPtxLine> {
+        kernel_lines(&self.p)
+    }
+
+    pub(super) open spec fn init(self) -> ThreadState {
+        spec_initial_state_for_program(&self.p, self.mem)
+    }
+
+    pub(super) open spec fn ctxs(self) -> Seq<ThreadContext> {
+        general::grid_contexts(&self.l, &self.inp, self.base, self.choices)
+    }
+
+    pub(super) open spec fn view(self) -> ThreadMemView {
+        build_view(&self.s, &self.sp, &self.inp, self.base, self.mem, self.b_prod)
+    }
+
+    pub(super) open spec fn traces(self, ns: Seq<nat>) -> Seq<Seq<MemoryEvent>> {
+        isolated_traces(self.lines(), self.ctxs(), self.init(), ns)
+    }
+
+    pub(super) open spec fn flat(self, ns: Seq<nat>) -> Seq<MemoryEvent> {
+        grid_events(self.traces(ns))
+    }
+
+    pub(super) open spec fn all_threads_ok(self, ns: Seq<nat>) -> bool {
+        let lines = self.lines();
+        let init = self.init();
+        let ctxs = self.ctxs();
+        let view = self.view();
+        forall|t: int|
+            0 <= t < ctxs.len() ==> {
+                let (b, h, i, comp) = self.env.layout.thread_coords_tuple(view, ctxs[t]);
+                let q_row = (b * (view.heads as int) + h) * (view.seq_len as int) + i;
+                let kv_head = b * (view.kv_heads as int) + h / (view.per_group as int);
+                thread_run_ok(
+                    lines,
+                    ctxs[t],
+                    init,
+                    view,
+                    self.sp.mask,
+                    self.sp.abs_tol,
+                    q_row,
+                    kv_head,
+                    i,
+                    comp,
+                    #[trigger] ns[t],
+                )
+            }
+    }
+}
+
+/// Completed isolated-grid execution outputs `(ns, after, words)` paired with
+/// an `OnlineGridCtx`.
+pub ghost struct OnlineGridResult {
+    pub ns: Seq<nat>,
+    pub after: Map<int, int>,
+    pub words: Map<int, verimath_model::analysis::Cut>,
+}
+
 /// Either a matched single-pass tiled online kernel or a two-pass kernel.
 pub enum OnlineProg {
     Single(SinglePassProg),
@@ -223,6 +299,7 @@ pub(super) proof fn lemma_shape_sizes_and_offset(
                 })
         }),
 {
+    reveal(OnlineReduceSpec::valid);
     let b_prod = batch_prod_spec(sp, inp);
     let seq_len = sp.seq_dim.eval(inp);
     let q_sh = buffer_shape(s, inp, sp.q_buf as int);
@@ -251,6 +328,8 @@ pub(super) proof fn lemma_shape_sizes_and_offset(
             assert(k_sh.skip(1) =~= Seq::<int>::empty() && v_sh.skip(1) =~= Seq::<int>::empty());
             assert(size(q_sh) == (q_n as nat) * 1nat && size(o_sh) == (q_n as nat) * 1nat);
             assert(size(k_sh) == (kv_n as nat) * 1nat && size(v_sh) == (kv_n as nat) * 1nat);
+            assert((q_n as nat) * 1nat == q_n as nat && (kv_n as nat) * 1nat == kv_n as nat)
+                by (nonlinear_arith);
             assert(q_n as nat == b_prod * (sp.heads as nat) * (seq_len as nat) * 128 && kv_n as nat
                 == b_prod * (sp.kv_heads as nat) * (seq_len as nat) * 128) by (nonlinear_arith)
                 requires
@@ -560,31 +639,19 @@ pub(super) proof fn lemma_grid_layout_bijection(
 
 /// Run `lemma_exec_single_pass` or `lemma_exec_two_pass` across every thread in `ctxs`
 /// and prove `isolated_returns`, `conflict_free`, and `defined_folds`.
-pub(super) proof fn lemma_run_all_threads(
-    s: &OpSpec,
-    sp: &OnlineReduceSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    prog: &OnlineProg,
-    env: PrologueEnv,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    b_prod: nat,
-    s_max: u32,
-) -> (ns: Seq<nat>)
+pub(super) proof fn lemma_run_all_threads(gc: OnlineGridCtx, prog: &OnlineProg, s_max: u32) -> (ns:
+    Seq<nat>)
     requires
-        sp.valid(s),
-        input_valid(s, inp),
-        spec_labels_unique(kernel_lines(p)),
-        0 < sp.seq_dim.eval(inp) <= s_max as int <= 65536,
-        real_dy(online_budget_dy(s_max, prog.t_max(), sp.out_dtype)) <= real_dy(sp.abs_tol),
-        layout_matches_launch(env.layout, sp, l, inp, b_prod),
-        prog.valid_for(env, kernel_lines(p), sp.mask, s_max, sp.seq_dim.multiple(), p),
+        gc.sp.valid(&gc.s),
+        input_valid(&gc.s, &gc.inp),
+        spec_labels_unique(gc.lines()),
+        0 < gc.sp.seq_dim.eval(&gc.inp) <= s_max as int <= 65536,
+        real_dy(online_budget_dy(s_max, prog.t_max(), gc.sp.out_dtype)) <= real_dy(gc.sp.abs_tol),
+        layout_matches_launch(gc.env.layout, &gc.sp, &gc.l, &gc.inp, gc.b_prod),
+        prog.valid_for(gc.env, gc.lines(), gc.sp.mask, s_max, gc.sp.seq_dim.multiple(), &gc.p),
         ({
-            let view = build_view(s, sp, inp, base, mem, b_prod);
-            let out_w = element::width(sp.out_dtype) as int;
+            let view = gc.view();
+            let out_w = element::width(gc.sp.out_dtype) as int;
             let q_end = view.q_base + 2 * (view.q_elems() as int);
             let k_end = view.k_base + 2 * (view.kv_elems() as int);
             let v_end = view.v_base + 2 * (view.kv_elems() as int);
@@ -594,58 +661,39 @@ pub(super) proof fn lemma_run_all_threads(
             &&& (k_end <= view.out_base || o_end <= view.k_base)
             &&& (v_end <= view.out_base || o_end <= view.v_base)
             &&& forall|t: int|
-                0 <= t < general::grid_contexts(l, inp, base, choices).len() ==> env.matches_view(
-                    view,
-                    #[trigger] general::grid_contexts(l, inp, base, choices)[t],
-                )
+                0 <= t < gc.ctxs().len() ==> gc.env.matches_view(view, #[trigger] gc.ctxs()[t])
         }),
     ensures
         ({
-            let lines = kernel_lines(p);
-            let init = spec_initial_state_for_program(p, mem);
-            let ctxs = general::grid_contexts(l, inp, base, choices);
-            let traces = isolated_traces(lines, ctxs, init, ns);
-            let view = build_view(s, sp, inp, base, mem, b_prod);
-            &&& ctxs.len() == b_prod * (sp.heads as nat) * (sp.seq_dim.eval(inp) as nat) * 128 > 0
+            let lines = gc.lines();
+            let init = gc.init();
+            let ctxs = gc.ctxs();
+            let traces = gc.traces(ns);
+            &&& ctxs.len() == gc.b_prod * (gc.sp.heads as nat) * (gc.sp.seq_dim.eval(
+                &gc.inp,
+            ) as nat) * 128 > 0
             &&& ns.len() == ctxs.len()
             &&& isolated_returns(lines, ctxs, init, ns)
             &&& conflict_free(traces)
             &&& defined_folds(lines, ctxs, init, ns)
-            &&& (forall|t: int|
-                0 <= t < ctxs.len() ==> {
-                    let (b, h, i, comp) = env.layout.thread_coords_tuple(view, ctxs[t]);
-                    let q_row = (b * (view.heads as int) + h) * (view.seq_len as int) + i;
-                    let kv_head = b * (view.kv_heads as int) + h / (view.per_group as int);
-                    thread_run_ok(
-                        lines,
-                        ctxs[t],
-                        init,
-                        view,
-                        sp.mask,
-                        sp.abs_tol,
-                        q_row,
-                        kv_head,
-                        i,
-                        comp,
-                        #[trigger] ns[t],
-                    )
-                })
+            &&& gc.all_threads_ok(ns)
         }),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(view_samples);
     hide(PrologueEnv::matches_view);
-    hide(ThreadMemView::valid);
-    hide(OnlineReduceSpec::valid);
-    hide(thread_run_ok);
-    let lines = kernel_lines(p);
-    let init = spec_initial_state_for_program(p, mem);
-    let ctxs = general::grid_contexts(l, inp, base, choices);
-    let view = build_view(s, sp, inp, base, mem, b_prod);
+    let s = &gc.s;
+    let sp = &gc.sp;
+    let p = &gc.p;
+    let l = &gc.l;
+    let env = gc.env;
+    let inp = &gc.inp;
+    let base = gc.base;
+    let mem = gc.mem;
+    let choices = gc.choices;
+    let b_prod = gc.b_prod;
+    let lines = gc.lines();
+    let init = gc.init();
+    let ctxs = gc.ctxs();
+    let view = gc.view();
     lemma_spec_basic_facts(s, sp, inp);
     assert(spec_mem_well_formed(mem) && view.batch_prod * view.heads * view.seq_len <= 16_777_216)
         by {

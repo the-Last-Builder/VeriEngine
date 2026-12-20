@@ -1,6 +1,7 @@
 //! Two-pass rescaled-monoid reduction matcher and O(1) thread execution proof
 //! (matches `causal.rs` verbatim as well as generalized `Full`/`SlidingWindow`,
-//! symbolic `S`, `G = 2^g >= 1`, and `Bf16 | F32` two-pass kernels).
+//! symbolic `S`, `G = 2^g >= 1`, and `Bf16 | F32` two-pass kernels), threaded
+//! through `OnlineStepCtx`, `OnlineRowCtx`, `AccState`, and `OnlineTraceAt`.
 use super::dot_match::*;
 use super::err::*;
 use super::err_online::*;
@@ -13,6 +14,7 @@ use super::prologue::*;
 use super::prologue_sym::*;
 use super::spec_types::*;
 use super::steps::*;
+use crate::tiled::ctx::*;
 use verikernel_model::counted_loop::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
@@ -299,30 +301,18 @@ pub(super) proof fn lemma_exec_two_pass(
             )
         }),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(next_prefix);
-    hide(spec_state_well_formed);
-    hide(online_acc_inv);
-    hide(DotBlock::valid_in);
-    hide(MaxLoopProg::valid_in);
-    hide(AccLoopProg::valid_in);
-    hide(EpilogueProg::valid_in);
-    hide(ThreadMemView::valid);
     hide(PrologueEnv::matches_view);
-    hide(view_samples);
+    let oc = OnlineStepCtx { lines, ctx, init, view };
+    let ec = oc.exec();
     let (b, h, i, comp) = tp.env.layout.thread_coords_tuple(view, ctx);
     let g = h / (view.per_group as int);
     let q_row = (b * (view.heads as int) + h) * (view.seq_len as int) + i;
     let kv_head = b * (view.kv_heads as int) + g;
+    let rc = OnlineRowCtx { mask_kind, q_row, kv_head, i_val: i, comp };
     let pe = tp.p_end as nat;
-    let ev0 = Seq::<MemoryEvent>::empty();
-    let v0 = empty_ideal();
 
-    let s_p = lemma_exec_prologue(lines, ctx, init, view, tp.env, pe, tp.sym_r@, tp.sym_rd@);
+    let tr_p = lemma_exec_prologue(oc, tp.env, pe, tp.sym_r@, tp.sym_rd@);
+    let s_p = tr_p.st;
     lemma_prologue_coords_and_key_calc(
         view,
         tp.env,
@@ -407,106 +397,39 @@ pub(super) proof fn lemma_exec_two_pass(
     assert(Storage::F32.finite(0) && Storage::F32.decode(0) == 0real) by {
         lemma_zero(false);
     }
-    lemma_step_mov_f32_bits(lines, ctx, init, pe, s_p, v0, ev0, tp.m_f, 0xc180_0000);
-    let s_m0 = spec_with_pc(spec_set_f(s_p, tp.m_f.id, 0xc180_0000), pe + 1);
-    let v_m0 = write_ideal_reg(v0, tp.m_f, None);
-    let (k1, s_max_in) = if tp.init_j1_after_m {
-        lemma_step_mov_u32(
-            lines,
-            ctx,
-            init,
-            pe + 1,
-            s_m0,
-            v_m0,
-            ev0,
-            tp.max_loop.j_r,
-            U32Operand::Imm { val: 0 },
-            0,
-        );
-        (pe + 2, spec_with_pc(spec_set_r(s_m0, tp.max_loop.j_r.id, 0), pe + 2))
+    let tr_m0 = lemma_step_mov_f32_bits(ec, tr_p, tp.m_f, 0xc180_0000);
+    let tr_max_in = if tp.init_j1_after_m {
+        lemma_step_mov_u32(ec, tr_m0, tp.max_loop.j_r, U32Operand::Imm { val: 0 }, 0)
     } else {
-        (pe + 1, s_m0)
+        tr_m0
     };
     verimath_check::model_proofs::analysis::lemma_point(-16real);
-    let (d_max, s_mid, v_mid, ev_mid, m_word, m_ideal) = lemma_exec_max_loop(
-        lines,
-        ctx,
-        init,
-        view,
+    let (tr_mid, m_word, m_ideal) = lemma_exec_max_loop(
+        oc,
         tp.max_loop,
-        mask_kind,
-        q_row,
-        kv_head,
-        i,
+        rc,
         0,
         view.seq_len as int,
         0xc180_0000,
         Cut::point(-16real),
-        k1,
-        s_max_in,
-        v_m0,
-        ev0,
+        tr_max_in,
     );
-    let k_mid = k1 + d_max;
-    let mid_pc = tp.max_loop.end_pc();
-    let (s_acc_in, v_acc_in) = if tp.j2_before_nf {
-        lemma_step_mov_u32(
-            lines,
-            ctx,
-            init,
-            k_mid,
-            s_mid,
-            v_mid,
-            ev_mid,
-            tp.acc_loop.j_r,
-            U32Operand::Imm { val: 0 },
-            0,
-        );
-        let sa1 = spec_with_pc(spec_set_r(s_mid, tp.acc_loop.j_r.id, 0), mid_pc + 1);
-        lemma_step_mov_f32_bits(lines, ctx, init, k_mid + 1, sa1, v_mid, ev_mid, tp.num_f, 0);
-        let sa2 = spec_with_pc(spec_set_f(sa1, tp.num_f.id, 0), mid_pc + 2);
-        let va2 = write_ideal_reg(v_mid, tp.num_f, None);
-        lemma_step_mov_f32_bits(lines, ctx, init, k_mid + 2, sa2, va2, ev_mid, tp.mass_f, 0);
-        (
-            spec_with_pc(spec_set_f(sa2, tp.mass_f.id, 0), mid_pc + 3),
-            write_ideal_reg(va2, tp.mass_f, None),
-        )
+    let tr_acc_in = if tp.j2_before_nf {
+        let ta1 = lemma_step_mov_u32(ec, tr_mid, tp.acc_loop.j_r, U32Operand::Imm { val: 0 }, 0);
+        let ta2 = lemma_step_mov_f32_bits(ec, ta1, tp.num_f, 0);
+        lemma_step_mov_f32_bits(ec, ta2, tp.mass_f, 0)
     } else {
-        lemma_step_mov_f32_bits(lines, ctx, init, k_mid, s_mid, v_mid, ev_mid, tp.num_f, 0);
-        let sa1 = spec_with_pc(spec_set_f(s_mid, tp.num_f.id, 0), mid_pc + 1);
-        let va1 = write_ideal_reg(v_mid, tp.num_f, None);
-        lemma_step_mov_f32_bits(lines, ctx, init, k_mid + 1, sa1, va1, ev_mid, tp.mass_f, 0);
-        let sa2 = spec_with_pc(spec_set_f(sa1, tp.mass_f.id, 0), mid_pc + 2);
-        let va2 = write_ideal_reg(va1, tp.mass_f, None);
-        lemma_step_mov_u32(
-            lines,
-            ctx,
-            init,
-            k_mid + 2,
-            sa2,
-            va2,
-            ev_mid,
-            tp.acc_loop.j_r,
-            U32Operand::Imm { val: 0 },
-            0,
-        );
-        (spec_with_pc(spec_set_r(sa2, tp.acc_loop.j_r.id, 0), mid_pc + 3), va2)
+        let ta1 = lemma_step_mov_f32_bits(ec, tr_mid, tp.num_f, 0);
+        let ta2 = lemma_step_mov_f32_bits(ec, ta1, tp.mass_f, 0);
+        lemma_step_mov_u32(ec, ta2, tp.acc_loop.j_r, U32Operand::Imm { val: 0 }, 0)
     };
     let dots = view_dots(view, q_row, kv_head);
     let scores = view_scores(view, ctx.target_arch, q_row, kv_head);
     let active = view_active(view, mask_kind, i);
     let v_words = view_v_words(view, kv_head, comp);
     lemma_view_row_ready(view, ctx.target_arch, mask_kind, q_row, kv_head, i, comp);
-    lemma_online_init(
-        ctx.target_arch,
-        view.seq_len as int,
-        0,
-        dots,
-        scores,
-        active,
-        v_words,
-        m_word,
-    );
+    let rv = view_row_vecs(view, ctx.target_arch, 0, mask_kind, q_row, kv_head, i, comp);
+    lemma_online_init(rv, m_word);
     assert(make_samples(dots, active, v_words) == view_samples(
         view,
         q_row,
@@ -521,56 +444,20 @@ pub(super) proof fn lemma_exec_two_pass(
     assert(Storage::F32.decode(scores[i]) > -12real);
     assert(Storage::F32.decode(m_word) > -16real);
 
-    let (d_acc, s_ep, v_ep, ev_ep, num_end, mass_end, mg_end) = lemma_exec_acc_loop(
-        lines,
-        ctx,
-        init,
-        view,
+    let acc0 = AccState { t: 0, m_word, m_ideal, num: 0, mass: 0, mg: false };
+    let (tr_ep, num_end, mass_end, mg_end) = lemma_exec_acc_loop(
+        oc,
         tp.acc_loop,
-        mask_kind,
-        0,
-        q_row,
-        kv_head,
-        i,
-        comp,
+        rc,
         0,
         0,
         view.seq_len as int,
-        m_word,
-        m_ideal,
-        0,
-        0,
-        false,
-        k_mid + 3,
-        s_acc_in,
-        v_acc_in,
-        ev_mid,
+        acc0,
+        tr_acc_in,
     );
     assert(mg_end);
-    lemma_exec_epilogue(
-        lines,
-        ctx,
-        init,
-        view,
-        tp.epilogue,
-        mask_kind,
-        s_max,
-        0,
-        abs_tol,
-        q_row,
-        kv_head,
-        i,
-        comp,
-        0,
-        m_word,
-        m_ideal,
-        num_end,
-        mass_end,
-        k_mid + 3 + d_acc,
-        s_ep,
-        v_ep,
-        ev_ep,
-    )
+    let acc_end = AccState { num: num_end, mass: mass_end, mg: true, ..acc0 };
+    lemma_exec_epilogue(oc, tp.epilogue, rc, s_max, 0, abs_tol, acc_end, tr_ep)
 }
 
 } // verus!

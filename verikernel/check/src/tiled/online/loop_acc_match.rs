@@ -97,6 +97,7 @@ impl AccLoopProg {
         id == self.loop_p.id || self.dot.clobbers_p(id)
     }
 
+    #[verifier::opaque]
     pub(super) open spec fn valid_in(self, lines: Seq<FlatPtxLine>, mask_kind: MaskKind) -> bool {
         let pc = self.start_pc as nat;
         let d_end = self.dot.end_pc();
@@ -369,6 +370,9 @@ pub(super) fn match_acc_loop(
         == width_r.id || j_r.id == i_r.id {
         return None;
     }
+    proof {
+        reveal(DotBlock::valid_in);
+    }
     let d_end = dot.end_pc_exec();
     if d_end > lines.len() || lines.len() - d_end < 4 {
         return None;
@@ -519,36 +523,38 @@ pub(super) fn match_acc_loop(
         FlatPtxLine::Label { id } if id == l_exit => {},
         _ => return None,
     }
-    Some(
-        AccLoopProg {
-            start_pc: pc,
-            l_head,
-            l_exit,
-            loop_p,
-            j_r,
-            end_r,
-            m_f,
-            num_f,
-            mass_f,
-            v_ptr_rd,
-            comp_rd,
-            dot,
-            v_bytes_rd,
-            v_row_rd,
-            v_add_comm,
-            v_addr_rd,
-            v_add2_comm,
-            v_tmp_h,
-            v_f,
-            selp_present,
-            diff_f,
-            arg_f,
-            exp_f,
-            selp_zero,
-            fma_comm,
-            add_comm,
-        },
-    )
+    let al = AccLoopProg {
+        start_pc: pc,
+        l_head,
+        l_exit,
+        loop_p,
+        j_r,
+        end_r,
+        m_f,
+        num_f,
+        mass_f,
+        v_ptr_rd,
+        comp_rd,
+        dot,
+        v_bytes_rd,
+        v_row_rd,
+        v_add_comm,
+        v_addr_rd,
+        v_add2_comm,
+        v_tmp_h,
+        v_f,
+        selp_present,
+        diff_f,
+        arg_f,
+        exp_f,
+        selp_zero,
+        fma_comm,
+        add_comm,
+    };
+    proof {
+        reveal(AccLoopProg::valid_in);
+    }
+    Some(al)
 }
 
 } // verus!

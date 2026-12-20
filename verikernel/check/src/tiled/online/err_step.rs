@@ -4,6 +4,7 @@ use super::err::*;
 use super::err_exp::*;
 use super::err_online::*;
 use crate::model_proofs::hardware_envelope::normalization::*;
+use crate::tiled::ctx::OnlineRowVecs;
 use verikernel_model::hardware::scalar::envelope::normalization::*;
 use verikernel_model::hardware::scalar::inner_product::scale;
 use verikernel_model::hardware::scalar::packed as hw_packed;
@@ -27,17 +28,12 @@ verus! {
 
 proof fn lemma_key_algebra(
     y: Cut,
-    nv: real,
-    mv: real,
-    nv2: real,
-    mv2: real,
+    st: OnlineAccumStep,
     p_num: Cut,
     p_mass: Cut,
     e: Cut,
     v: real,
     w: real,
-    dn: real,
-    dm: real,
     prev_bound: real,
     w_err: real,
 )
@@ -45,10 +41,10 @@ proof fn lemma_key_algebra(
         y.wf() && y.abs().le(Cut::point(1real)),
         p_num.wf() && p_mass.wf() && e.wf(),
         abs(v) <= 1real,
-        nv2 == w * v + nv + dn,
-        mv2 == mv + w + dm,
+        st.nv2 == w * v + st.nv + st.dn,
+        st.mv2 == st.mv + w + st.dm,
         prev_bound >= 0real && w_err >= 0real,
-        Cut::point(nv).sub(p_num).sub(y.mul(Cut::point(mv).sub(p_mass))).abs().le(
+        Cut::point(st.nv).sub(p_num).sub(y.mul(Cut::point(st.mv).sub(p_mass))).abs().le(
             Cut::point(prev_bound),
         ),
         Cut::point(w).sub(e).abs().le(Cut::point(w_err)),
@@ -56,11 +52,19 @@ proof fn lemma_key_algebra(
         ({
             let next_num = p_num.add(e.mul(Cut::point(v)));
             let next_mass = p_mass.add(e);
-            let rk2 = Cut::point(nv2).sub(next_num).sub(y.mul(Cut::point(mv2).sub(next_mass)));
+            let rk2 = Cut::point(st.nv2).sub(next_num).sub(
+                y.mul(Cut::point(st.mv2).sub(next_mass)),
+            );
             &&& rk2.wf()
-            &&& rk2.abs().le(Cut::point(prev_bound + 2real * w_err + abs(dn) + abs(dm)))
+            &&& rk2.abs().le(Cut::point(prev_bound + 2real * w_err + abs(st.dn) + abs(st.dm)))
         }),
 {
+    let nv = st.nv;
+    let mv = st.mv;
+    let nv2 = st.nv2;
+    let mv2 = st.mv2;
+    let dn = st.dn;
+    let dm = st.dm;
     let cv = Cut::point(v);
     let cw = Cut::point(w);
     let cdn = Cut::point(dn);
@@ -228,13 +232,7 @@ proof fn lemma_key_algebra(
 
 /// Key step `(t, k) -> (t, k + 1)` at fixed running/global maximum `m_word`.
 pub proof fn lemma_online_key_step(
-    arch: TargetArch,
-    seq_len: int,
-    t_max: u32,
-    dots: Seq<real>,
-    scores: Seq<int>,
-    active: Seq<bool>,
-    v_words: Seq<int>,
+    rv: OnlineRowVecs,
     t: int,
     k: int,
     m_word: int,
@@ -244,64 +242,49 @@ pub proof fn lemma_online_key_step(
     mass_ge_one: bool,
 )
     requires
-        0 < seq_len <= 65536,
-        0 <= t <= t_max as int <= 64,
-        0 <= k < seq_len,
-        dots.len() == seq_len && scores.len() == seq_len && active.len() == seq_len && v_words.len()
-            == seq_len,
-        exists|j: int| 0 <= j < seq_len && active[j],
-        forall|j: int| 0 <= j < seq_len ==> #[trigger] scale::scaled(dots[j], scores[j]),
-        forall|j: int|
-            0 <= j < seq_len ==> Storage::F32.finite(#[trigger] v_words[j]) && abs(
-                Storage::F32.decode(v_words[j]),
-            ) <= 1real,
-        active[k] ==> {
+        rv.valid(),
+        0 <= t <= rv.t_max as int <= 64,
+        0 <= k < rv.seq_len,
+        rv.active[k] ==> {
             let f32t = Storage::F32;
-            let e = scale::ideal(dots[k]).sub(Cut::point(f32t.decode(m_word))).exp();
-            &&& f32t.decode(scores[k]) <= f32t.decode(m_word)
+            let e = scale::ideal(rv.dots[k]).sub(Cut::point(f32t.decode(m_word))).exp();
+            &&& f32t.decode(rv.scores[k]) <= f32t.decode(m_word)
             &&& f32t.finite(w)
             &&& 0real <= f32t.decode(w) <= 129real / 128real
-            &&& (f32t.decode(scores[k]) == f32t.decode(m_word) ==> f32t.decode(w) == 1real)
+            &&& (f32t.decode(rv.scores[k]) == f32t.decode(m_word) ==> f32t.decode(w) == 1real)
             &&& Cut::point(f32t.decode(w)).sub(e).abs().le(
                 Cut::point((3real / 1024real) * f32t.decode(w) + 1real / 4194304real),
             )
         },
-        !active[k] ==> w == 0,
-        online_acc_inv(
-            arch,
-            seq_len,
-            t_max,
-            make_samples(dots, active, v_words),
-            t,
-            k,
-            m_word,
-            num,
-            mass,
-            mass_ge_one,
-        ),
+        !rv.active[k] ==> w == 0,
+        rv.inv(t, k, m_word, num, mass, mass_ge_one),
     ensures
-        exists|n2: int| #[trigger] fma_rn_f32(arch, w, v_words[k], num).allows(n2),
-        exists|m2: int| #[trigger] add_rn_f32(arch, mass, w).allows(m2),
+        exists|n2: int| #[trigger] fma_rn_f32(rv.arch, w, rv.v_words[k], num).allows(n2),
+        exists|m2: int| #[trigger] add_rn_f32(rv.arch, mass, w).allows(m2),
         forall|n2: int, m2: int| #[trigger]
-            fma_rn_f32(arch, w, v_words[k], num).allows(n2) && #[trigger] add_rn_f32(
-                arch,
+            fma_rn_f32(rv.arch, w, rv.v_words[k], num).allows(n2) && #[trigger] add_rn_f32(
+                rv.arch,
                 mass,
                 w,
-            ).allows(m2) ==> online_acc_inv(
-                arch,
-                seq_len,
-                t_max,
-                make_samples(dots, active, v_words),
+            ).allows(m2) ==> rv.inv(
                 t,
                 k + 1,
                 m_word,
                 n2,
                 m2,
-                mass_ge_one || (active[k] && Storage::F32.decode(scores[k]) == Storage::F32.decode(
-                    m_word,
-                )),
+                mass_ge_one || (rv.active[k] && Storage::F32.decode(rv.scores[k])
+                    == Storage::F32.decode(m_word)),
             ),
 {
+    reveal(OnlineRowVecs::valid);
+    reveal(online_acc_inv);
+    let arch = rv.arch;
+    let seq_len = rv.seq_len;
+    let t_max = rv.t_max;
+    let dots = rv.dots;
+    let scores = rv.scores;
+    let active = rv.active;
+    let v_words = rv.v_words;
     let f32t = Storage::F32;
     let xs = make_samples(dots, active, v_words);
     lemma_f32_overflow_margin();
@@ -510,17 +493,12 @@ pub proof fn lemma_online_key_step(
     ;
     lemma_key_algebra(
         y,
-        nv,
-        mv,
-        nv2,
-        mv2,
+        OnlineAccumStep { nv, mv, nv2, mv2, dn, dm },
         pk.numerator,
         pk.mass,
         e_cut,
         vv,
         wv,
-        dn,
-        dm,
         err_at_online(t, k, mv),
         w_err,
     );
@@ -593,15 +571,9 @@ pub proof fn lemma_online_key_step(
 
 /// Epilogue proof for BOTH `Storage::F32` and `Storage::Bf16` outputs.
 pub proof fn lemma_online_epilogue(
-    arch: TargetArch,
-    seq_len: int,
+    rv: OnlineRowVecs,
     s_max: u32,
-    t_max: u32,
     out_dtype: Storage,
-    dots: Seq<real>,
-    scores: Seq<int>,
-    active: Seq<bool>,
-    v_words: Seq<int>,
     t: int,
     m_word: int,
     num: int,
@@ -609,54 +581,36 @@ pub proof fn lemma_online_epilogue(
     abs_tol: CoreDy,
 )
     requires
-        0 < seq_len <= s_max as int <= 65536,
-        0 <= t <= t_max as int <= 64,
+        rv.valid(),
+        rv.seq_len <= s_max as int <= 65536,
+        0 <= t <= rv.t_max as int <= 64,
         out_dtype is Bf16 || out_dtype is F32,
-        real_dy(online_budget_dy(s_max, t_max, out_dtype)) <= real_dy(abs_tol),
-        dots.len() == seq_len && scores.len() == seq_len && active.len() == seq_len && v_words.len()
-            == seq_len,
-        exists|j: int| 0 <= j < seq_len && active[j],
-        forall|j: int| 0 <= j < seq_len ==> #[trigger] scale::scaled(dots[j], scores[j]),
-        forall|j: int|
-            0 <= j < seq_len ==> Storage::F32.finite(#[trigger] v_words[j]) && abs(
-                Storage::F32.decode(v_words[j]),
-            ) <= 1real,
-        online_acc_inv(
-            arch,
-            seq_len,
-            t_max,
-            make_samples(dots, active, v_words),
-            t,
-            seq_len,
-            m_word,
-            num,
-            mass,
-            true,
-        ),
+        real_dy(online_budget_dy(s_max, rv.t_max, out_dtype)) <= real_dy(abs_tol),
+        rv.inv(t, rv.seq_len, m_word, num, mass, true),
     ensures
-        exists|r: int| #[trigger] rcp_approx_ftz_f32(arch, mass).allows(r),
+        exists|r: int| #[trigger] rcp_approx_ftz_f32(rv.arch, mass).allows(r),
         forall|r: int| #[trigger]
-            rcp_approx_ftz_f32(arch, mass).allows(r) ==> {
-                &&& exists|q: int| #[trigger] mul_rn_f32(arch, num, r).allows(q)
+            rcp_approx_ftz_f32(rv.arch, mass).allows(r) ==> {
+                &&& exists|q: int| #[trigger] mul_rn_f32(rv.arch, num, r).allows(q)
                 &&& forall|q: int| #[trigger]
-                    mul_rn_f32(arch, num, r).allows(q) ==> {
-                        let xs = make_samples(dots, active, v_words);
-                        let exact0 = xs.fold(0, seq_len, Cut::point(0real));
+                    mul_rn_f32(rv.arch, num, r).allows(q) ==> {
+                        let xs = rv.samples();
+                        let exact0 = xs.fold(0, rv.seq_len, Cut::point(0real));
                         let y = exact0.numerator.div(exact0.mass);
                         &&& Storage::F32.finite(q)
                         &&& exact0.normalized() == Some(y)
                         &&& y.wf()
                         &&& Cut::point(Storage::F32.decode(q)).sub(y).abs().le(
-                            Cut::point(f32_budget_real(s_max, t_max)),
+                            Cut::point(f32_budget_real(s_max, rv.t_max)),
                         )
                         &&& (out_dtype is F32 ==> Cut::point(Storage::F32.decode(q)).sub(
                             y,
                         ).abs().le(Cut::point(real_dy(abs_tol))))
                         &&& (out_dtype is Bf16 ==> {
                             &&& hw_packed::castable(q)
-                            &&& exists|b: int| #[trigger] cvt_rn_bf16_f32(arch, q).allows(b)
+                            &&& exists|b: int| #[trigger] cvt_rn_bf16_f32(rv.arch, q).allows(b)
                             &&& forall|b: int| #[trigger]
-                                cvt_rn_bf16_f32(arch, q).allows(b) ==> {
+                                cvt_rn_bf16_f32(rv.arch, q).allows(b) ==> {
                                     &&& Storage::Bf16.finite(b)
                                     &&& 0 <= b < 65536
                                     &&& Cut::point(Storage::Bf16.decode(b)).sub(y).abs().le(
@@ -667,6 +621,15 @@ pub proof fn lemma_online_epilogue(
                     }
             },
 {
+    reveal(OnlineRowVecs::valid);
+    reveal(online_acc_inv);
+    let arch = rv.arch;
+    let seq_len = rv.seq_len;
+    let t_max = rv.t_max;
+    let dots = rv.dots;
+    let scores = rv.scores;
+    let active = rv.active;
+    let v_words = rv.v_words;
     let f32t = Storage::F32;
     let xs = make_samples(dots, active, v_words);
     lemma_f32_overflow_margin();

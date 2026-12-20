@@ -6,6 +6,7 @@ use super::plan::*;
 use super::ring_layout::*;
 use super::ring_state::*;
 use super::sym_val::*;
+use crate::tiled::ctx::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::placement::{self, Placement};
@@ -23,12 +24,7 @@ verus! {
 
 /// Resolve `MbarTarget` via `mbar_target_matches` and `SymRegFile::agrees`.
 pub proof fn lemma_mbar_target_resolves(
-    s: &OpSpec,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx: ThreadContext,
-    ec: SymEvalCtx,
+    a: SymAgreeCtx,
     sym: SymRegFile,
     th: ThreadState,
     iv: IdealValues,
@@ -38,25 +34,28 @@ pub proof fn lemma_mbar_target_resolves(
     const_off: u32,
 )
     requires
-        sym.agrees(s, l, inp, place, ctx, ec, th, iv),
+        sym.agrees_ctx(a, th, iv),
         mbar_target_matches(sym, target, region, slot_stride, const_off),
-        placement::general_binding(l, place, region) is Some,
-        ec.stages >= 2,
+        placement::general_binding(&a.l, a.place, region) is Some,
+        a.ec.stages >= 2,
         ({
-            let r = placement::general_binding(l, place, region)->Some_0;
-            let slot = (ec.iter % ec.stages) as int;
+            let r = placement::general_binding(&a.l, a.place, region)->Some_0;
+            let slot = (a.ec.iter % a.ec.stages) as int;
             let off = slot * (slot_stride as int) + (const_off as int);
             r.base % 8 == 0 && off >= 0 && off % 8 == 0 && off + 8 <= r.bytes as int
         }),
     ensures
         ({
-            let base = placement::general_binding(l, place, region)->Some_0.base as int;
-            let slot = (ec.iter % ec.stages) as int;
-            resolve_mbar_target(l, place, th, target) == Some(
+            let base = placement::general_binding(&a.l, a.place, region)->Some_0.base as int;
+            let slot = (a.ec.iter % a.ec.stages) as int;
+            resolve_mbar_target(&a.l, a.place, th, target) == Some(
                 base + slot * (slot_stride as int) + (const_off as int),
             )
         }),
 {
+    let l = &a.l;
+    let place = a.place;
+    let ec = a.ec;
     reveal(SymRegFile::agrees);
     let r = placement::general_binding(l, place, region)->Some_0;
     let slot = (ec.iter % ec.stages) as int;
@@ -64,14 +63,14 @@ pub proof fn lemma_mbar_target_resolves(
         MbarTarget::AddrReg { addr } => {
             let _ = sym.r@[addr.id as int];
             let off = slot * (slot_stride as int) + (const_off as int);
-            let a = (r.base as int) + off;
-            assert(a % 8 == 0) by (nonlinear_arith)
+            let addr_v = (r.base as int) + off;
+            assert(addr_v % 8 == 0) by (nonlinear_arith)
                 requires
                     r.base % 8 == 0,
                     off % 8 == 0,
-                    a == (r.base as int) + off,
+                    addr_v == (r.base as int) + off,
             ;
-            assert(r.base <= a && a + 8 <= r.base + r.bytes);
+            assert(r.base <= addr_v && addr_v + 8 <= r.base + r.bytes);
             assert(placement::general_binding(l, place, region) == Some(r));
         },
         MbarTarget::StaticRegion { .. } => {
@@ -82,12 +81,7 @@ pub proof fn lemma_mbar_target_resolves(
 
 /// Resolve `ParityOperand` via `parity_matches` and `SymRegFile::agrees`.
 pub proof fn lemma_parity_resolves(
-    s: &OpSpec,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx: ThreadContext,
-    ec: SymEvalCtx,
+    a: SymAgreeCtx,
     sym: SymRegFile,
     th: ThreadState,
     iv: IdealValues,
@@ -95,13 +89,13 @@ pub proof fn lemma_parity_resolves(
     want: SymU32,
 )
     requires
-        sym.agrees(s, l, inp, place, ctx, ec, th, iv),
+        sym.agrees_ctx(a, th, iv),
         parity_matches(sym, par, want),
-        ec.stages >= 2,
+        a.ec.stages >= 2,
         want is RingParity || want is RingParityFlip,
     ensures
         ({
-            let pbit = ((ec.iter / ec.stages) % 2) as int;
+            let pbit = ((a.ec.iter / a.ec.stages) % 2) as int;
             transaction::resolve_parity(th, par) == Some(
                 if want is RingParity {
                     pbit
@@ -122,12 +116,7 @@ pub proof fn lemma_parity_resolves(
 
 /// Preserve `SymRegFile::agrees` across `MbarrierWaitParity` predicate update.
 pub proof fn lemma_sym_agrees_wait_pred(
-    s: &OpSpec,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx: ThreadContext,
-    ec: SymEvalCtx,
+    a: SymAgreeCtx,
     pre_sym: SymRegFile,
     post_sym: SymRegFile,
     th: ThreadState,
@@ -136,7 +125,7 @@ pub proof fn lemma_sym_agrees_wait_pred(
     ready: bool,
 )
     requires
-        pre_sym.agrees(s, l, inp, place, ctx, ec, th, iv),
+        pre_sym.agrees_ctx(a, th, iv),
         (pred.id as int) < pre_sym.p@.len(),
         post_sym.r@ == pre_sym.r@ && post_sym.rd@ == pre_sym.rd@ && post_sym.f@ == pre_sym.f@,
         post_sym.p@.len() == pre_sym.p@.len(),
@@ -148,17 +137,14 @@ pub proof fn lemma_sym_agrees_wait_pred(
                 k,
             ),
     ensures
-        post_sym.agrees(
-            s,
-            l,
-            inp,
-            place,
-            ctx,
-            ec,
-            spec_with_pc(spec_set_p(th, pred.id, ready), th.pc + 1),
-            iv,
-        ),
+        post_sym.agrees_ctx(a, spec_with_pc(spec_set_p(th, pred.id, ready), th.pc + 1), iv),
 {
+    let s = &a.s;
+    let l = &a.l;
+    let inp = &a.inp;
+    let place = a.place;
+    let ctx = a.ctx;
+    let ec = a.ec;
     reveal(SymRegFile::agrees);
     let th2 = spec_with_pc(spec_set_p(th, pred.id, ready), th.pc + 1);
     assert forall|i: int| 0 <= i < post_sym.r@.len() implies match eval_sym_u32(
@@ -279,50 +265,27 @@ pub proof fn lemma_sync_inst_frame_fields(
 
 /// Phase-0 leader `MbarrierInit` step (`plan.init_sites@[site_idx]`) preserving `pipe_common_inv`.
 pub proof fn lemma_pipe_step_init_bar(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    pctx: PipelineStepCtx,
     pre: CtaState,
     g: PipeGhost,
     site_idx: int,
 ) -> (res: (CtaState, PipeGhost))
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        pipe_common_inv(
-            s,
-            l,
-            inp,
-            base,
-            (svc.placements)(c),
-            kernel_lines(p),
-            cta_members(l, grid_contexts(l, inp, base, choices), c),
-            mem,
-            plan,
-            (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat,
-            pre,
-            g,
-        ),
+        pctx.valid_env(),
+        pctx.common_inv(pre, g),
         g.phase == 0,
-        0 <= site_idx < plan.init_sites@.len(),
-        pre.threads[0].pc == plan.init_sites@[site_idx].pc as nat,
+        0 <= site_idx < pctx.plan.init_sites@.len(),
+        pre.threads[0].pc == pctx.plan.init_sites@[site_idx].pc as nat,
     ensures
         ({
+            let s = &pctx.vc.s;
+            let l = &pctx.vc.l;
+            let inp = &pctx.vc.inp;
+            let plan = &pctx.plan;
             let (post, g2) = res;
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+            let lines = pctx.lines();
+            let members = pctx.members();
+            let place = pctx.place();
             &&& cta_step_single_thread(s, l, inp, place, lines, members, pre, post, 0)
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, 0) ==> p2 == post)
@@ -330,29 +293,27 @@ pub proof fn lemma_pipe_step_init_bar(
             &&& (forall|u: int|
                 1 <= u < plan.rl.num_threads as int ==> post.threads[u] == pre.threads[u])
             &&& post.pending_loads == pre.pending_loads
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                post,
-                g2,
-            )
+            &&& pctx.common_inv(post, g2)
             &&& g2.phase == 0 && g2.t_iter == g.t_iter && g2.acc_steps == g.acc_steps
             &&& post.pending_wgmmas == pre.pending_wgmmas && post.wgmma_seen_fence
                 == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
         }),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pctx);
+    let s = &pctx.vc.s;
+    let p = &pctx.vc.p;
+    let l = &pctx.vc.l;
+    let inp = &pctx.vc.inp;
+    let base = pctx.vc.base;
+    let mem = pctx.vc.mem;
+    let choices = pctx.vc.choices;
+    let svc = pctx.vc.svc;
+    let plan = &pctx.plan;
+    let c = pctx.c;
+    let lines = pctx.lines();
+    let members = pctx.members();
+    let place = pctx.place();
+    let num_iters = pctx.num_iters();
     let st = plan.init_sites@[site_idx];
     let si = st.slot as nat;
     let reg = if st.is_full {
@@ -409,12 +370,7 @@ pub proof fn lemma_pipe_step_init_bar(
         let _ = pre.threads[0];
     }
     lemma_mbar_target_resolves(
-        s,
-        l,
-        inp,
-        place,
-        members[0],
-        ec0,
+        SymAgreeCtx { s: *s, l: *l, inp: *inp, place, ctx: members[0], ec: ec0 },
         plan.sym_at@[st.pc as int],
         pre.threads[0],
         iv0,
@@ -729,49 +685,23 @@ pub proof fn lemma_pipe_step_init_bar(
 }
 
 /// Phase-0 leader `FenceMbarrierInitReleaseCluster` step preserving `pipe_common_inv`.
-pub proof fn lemma_pipe_step_init_fence(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    pre: CtaState,
-    g: PipeGhost,
-) -> (res: (CtaState, PipeGhost))
+pub proof fn lemma_pipe_step_init_fence(pctx: PipelineStepCtx, pre: CtaState, g: PipeGhost) -> (res:
+    (CtaState, PipeGhost))
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        pipe_common_inv(
-            s,
-            l,
-            inp,
-            base,
-            (svc.placements)(c),
-            kernel_lines(p),
-            cta_members(l, grid_contexts(l, inp, base, choices), c),
-            mem,
-            plan,
-            (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat,
-            pre,
-            g,
-        ),
+        pctx.valid_env(),
+        pctx.common_inv(pre, g),
         g.phase == 0,
-        pre.threads[0].pc == plan.init_fence_pc as nat,
+        pre.threads[0].pc == pctx.plan.init_fence_pc as nat,
     ensures
         ({
+            let s = &pctx.vc.s;
+            let l = &pctx.vc.l;
+            let inp = &pctx.vc.inp;
+            let plan = &pctx.plan;
             let (post, g2) = res;
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+            let lines = pctx.lines();
+            let members = pctx.members();
+            let place = pctx.place();
             &&& cta_step_single_thread(s, l, inp, place, lines, members, pre, post, 0)
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, 0) ==> p2 == post)
@@ -779,30 +709,28 @@ pub proof fn lemma_pipe_step_init_fence(
             &&& (forall|u: int|
                 1 <= u < plan.rl.num_threads as int ==> post.threads[u] == pre.threads[u])
             &&& post.pending_loads == pre.pending_loads
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                post,
-                g2,
-            )
+            &&& pctx.common_inv(post, g2)
             &&& g2.phase == 0 && g2.init_fenced && g2.t_iter == g.t_iter && g2.acc_steps
                 == g.acc_steps
             &&& post.pending_wgmmas == pre.pending_wgmmas && post.wgmma_seen_fence
                 == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
         }),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pctx);
+    let s = &pctx.vc.s;
+    let p = &pctx.vc.p;
+    let l = &pctx.vc.l;
+    let inp = &pctx.vc.inp;
+    let base = pctx.vc.base;
+    let mem = pctx.vc.mem;
+    let choices = pctx.vc.choices;
+    let svc = pctx.vc.svc;
+    let plan = &pctx.plan;
+    let c = pctx.c;
+    let lines = pctx.lines();
+    let members = pctx.members();
+    let place = pctx.place();
+    let num_iters = pctx.num_iters();
     let fpc = plan.init_fence_pc;
     assert(plan.rl.valid(s, l, &plan.cs) && plan.rl.stages >= 2) by {
         reveal(PipelinePlan::geo_valid);
@@ -999,42 +927,66 @@ pub proof fn lemma_pipe_step_init_fence(
 
 /// Helper: `BarSync` CTA step uniqueness & unchanged pending/packed fields (isolates `cta_step` reveals).
 proof fn lemma_barsync_step_unique(
-    s: &OpSpec,
-    l: &CoreLaunch,
-    inp: &InputState,
-    svc: AsyncService,
-    c: int,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    members: Seq<ThreadContext>,
-    plan: &PipelinePlan,
+    pctx: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
 )
     requires
-        members.len() == plan.rl.num_threads as nat,
-        plan.rl.num_threads >= 32,
-        plan.barsync_pc < lines.len(),
-        lines[plan.barsync_pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync }),
-        cta_state_shapes(pre, plan.rl.num_threads as nat),
+        pctx.members().len() == pctx.plan.rl.num_threads as nat,
+        pctx.plan.rl.num_threads >= 32,
+        pctx.plan.barsync_pc < pctx.lines().len(),
+        pctx.lines()[pctx.plan.barsync_pc as int] == (FlatPtxLine::Inst {
+            inst: KernelInst::BarSync,
+        }),
+        cta_state_shapes(pre, pctx.plan.rl.num_threads as nat),
         pre.pending_loads.len() == 0 && pre.pending_stores.len() == 0 && pre.pending_wgmmas.len()
             == 0,
         forall|u: int|
-            0 <= u < plan.rl.num_threads as int ==> (#[trigger] pre.threads[u]).pc
-                == plan.barsync_pc as nat,
-        cta_step(s, l, inp, svc, c, place, lines, members, pre, post),
+            0 <= u < pctx.plan.rl.num_threads as int ==> (#[trigger] pre.threads[u]).pc
+                == pctx.plan.barsync_pc as nat,
+        cta_step(
+            &pctx.vc.s,
+            &pctx.vc.l,
+            &pctx.vc.inp,
+            pctx.vc.svc,
+            pctx.c,
+            pctx.place(),
+            pctx.lines(),
+            pctx.members(),
+            pre,
+            post,
+        ),
     ensures
         forall|p2: CtaState| #[trigger]
-            cta_step(s, l, inp, svc, c, place, lines, members, pre, p2) ==> p2 == post,
+            cta_step(
+                &pctx.vc.s,
+                &pctx.vc.l,
+                &pctx.vc.inp,
+                pctx.vc.svc,
+                pctx.c,
+                pctx.place(),
+                pctx.lines(),
+                pctx.members(),
+                pre,
+                p2,
+            ) ==> p2 == post,
         post.pending_loads == pre.pending_loads && post.pending_wgmmas == pre.pending_wgmmas
             && post.wgmma_seen_fence == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
             && post.block_branch_history == pre.block_branch_history && post.warp_branch_history
             == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history
             && post.consumer_cursor == pre.consumer_cursor && (forall|u: int|
-            0 <= u < plan.rl.num_threads as int ==> post.bar_epoch[u] == pre.bar_epoch[u] + 1
-                && post.threads[u].pc == (plan.barsync_pc + 1) as nat),
+            0 <= u < pctx.plan.rl.num_threads as int ==> post.bar_epoch[u] == pre.bar_epoch[u] + 1
+                && post.threads[u].pc == (pctx.plan.barsync_pc + 1) as nat),
 {
+    let s = &pctx.vc.s;
+    let l = &pctx.vc.l;
+    let inp = &pctx.vc.inp;
+    let svc = pctx.vc.svc;
+    let c = pctx.c;
+    let place = pctx.place();
+    let lines = pctx.lines();
+    let members = pctx.members();
     reveal(cta_step);
     reveal(cta_step_single_thread);
     reveal(cta_step_warp);
@@ -1053,68 +1005,33 @@ proof fn lemma_barsync_step_unique(
 }
 
 /// Phase-0 -> Phase-1 CTA `BarSync` transition establishing `pipe_phase1_ok` and `ring_post_barsync_inv`.
-pub proof fn lemma_pipe_step_barsync(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    pre: CtaState,
-    g: PipeGhost,
-) -> (res: (CtaState, PipeGhost))
+pub proof fn lemma_pipe_step_barsync(pctx: PipelineStepCtx, pre: CtaState, g: PipeGhost) -> (res: (
+    CtaState,
+    PipeGhost,
+))
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        pipe_common_inv(
-            s,
-            l,
-            inp,
-            base,
-            (svc.placements)(c),
-            kernel_lines(p),
-            cta_members(l, grid_contexts(l, inp, base, choices), c),
-            mem,
-            plan,
-            (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat,
-            pre,
-            g,
-        ),
+        pctx.valid_env(),
+        pctx.common_inv(pre, g),
         g.phase == 0,
         forall|u: int|
-            0 <= u < plan.rl.num_threads as int ==> (#[trigger] pre.threads[u]).pc
-                == plan.barsync_pc as nat,
+            0 <= u < pctx.plan.rl.num_threads as int ==> (#[trigger] pre.threads[u]).pc
+                == pctx.plan.barsync_pc as nat,
     ensures
         ({
+            let s = &pctx.vc.s;
+            let l = &pctx.vc.l;
+            let inp = &pctx.vc.inp;
+            let svc = pctx.vc.svc;
+            let plan = &pctx.plan;
+            let c = pctx.c;
             let (post, g2) = res;
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+            let lines = pctx.lines();
+            let members = pctx.members();
+            let place = pctx.place();
             &&& cta_step(s, l, inp, svc, c, place, lines, members, pre, post)
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step(s, l, inp, svc, c, place, lines, members, pre, p2) ==> p2 == post)
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                post,
-                g2,
-            )
+            &&& pctx.common_inv(post, g2)
             &&& (forall|u: int|
                 0 <= u < plan.rl.num_threads as int ==> post.threads[u].pc == (plan.barsync_pc
                     + 1) as nat)
@@ -1125,10 +1042,21 @@ pub proof fn lemma_pipe_step_barsync(
                 == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
         }),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pctx);
+    let s = &pctx.vc.s;
+    let p = &pctx.vc.p;
+    let l = &pctx.vc.l;
+    let inp = &pctx.vc.inp;
+    let base = pctx.vc.base;
+    let mem = pctx.vc.mem;
+    let choices = pctx.vc.choices;
+    let svc = pctx.vc.svc;
+    let plan = &pctx.plan;
+    let c = pctx.c;
+    let lines = pctx.lines();
+    let members = pctx.members();
+    let place = pctx.place();
+    let num_iters = pctx.num_iters();
     let bpc = plan.barsync_pc;
     let n = plan.rl.num_threads as nat;
     let stgs = plan.rl.stages as nat;
@@ -1196,7 +1124,7 @@ pub proof fn lemma_pipe_step_barsync(
         reveal(pipe_ghost_ok);
         reveal(pipe_phase0_bars_ok);
     }
-    lemma_barsync_step_unique(s, l, inp, svc, c, place, lines, members, plan, pre, post, g);
+    lemma_barsync_step_unique(pctx, pre, post, g);
     let g2 = PipeGhost { phase: 1, col_end_vc: post.vclock[0], ..g };
     assert(pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, post, g2)) by {
         reveal(pipe_ghost_ok);
@@ -1294,9 +1222,15 @@ pub proof fn lemma_pipe_step_barsync(
             let _ = pre.threads[u];
             assert(post.threads[u].pc == bpc + 1 && bpc + 1 <= plan.loop_hdr_pc);
             assert(expected_branch_hist(plan.loop_br_pc, 0, false, false, !(plan.kind is WgmmaSs))
-                == Seq::<(nat, bool)>::empty());
-            assert(expected_branch_hist(plan.loop_br_pc, 0, false, false, plan.kind is WgmmaSs)
-                == Seq::<(nat, bool)>::empty());
+                == Seq::<(nat, bool)>::empty() && expected_branch_hist(
+                plan.loop_br_pc,
+                0,
+                false,
+                false,
+                plan.kind is WgmmaSs,
+            ) == Seq::<(nat, bool)>::empty()) by {
+                reveal(expected_branch_hist);
+            }
             assert forall|si: nat| si < stgs implies slot_laps_done(0nat, stgs, si) == 0nat by {}
         }
     }

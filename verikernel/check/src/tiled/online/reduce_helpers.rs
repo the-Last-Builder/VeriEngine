@@ -190,6 +190,8 @@ pub(super) proof fn lemma_view_matches_row_samples(
             )
         }),
 {
+    reveal(OnlineReduceSpec::valid);
+    reveal(view_samples);
     let view = build_view(s, sp, inp, base, mem, b_prod);
     let seq_len = sp.seq_dim.eval(inp);
     let q_sh = buffer_shape(s, inp, sp.q_buf as int);
@@ -279,6 +281,7 @@ pub(super) proof fn lemma_thread_run_outcome(
         ),
         ideal_after(lines, ctx, init, n) is Some,
 {
+    reveal(thread_run_ok);
 }
 
 /// Pointwise extraction of read/write event structure from `thread_run_ok`
@@ -311,6 +314,7 @@ pub(super) proof fn lemma_thread_run_events(
             &&& (forall|k: int| 0 <= k < out_w ==> ev.last().bytes[k] == end.mem[out_addr + k])
         }),
 {
+    reveal(thread_run_ok);
 }
 
 /// Pointwise extraction of output ideal word and value bound from `thread_run_ok`.
@@ -349,6 +353,7 @@ pub(super) proof fn lemma_thread_run_values(
             )
         }),
 {
+    reveal(thread_run_ok);
 }
 
 /// Single-thread dispatch wrapper keeping `OnlineProg::valid_for` out of grid `forall|t|`.
@@ -388,10 +393,8 @@ pub(super) proof fn lemma_run_one_thread(
                 thread_run_ok(lines, ctx, init, view, mask, abs_tol, q_row, kv_head, i, comp, n)
         }),
 {
-    hide(thread_run_ok);
     hide(SinglePassProg::valid_in);
     hide(TwoPassProg::valid_in);
-    hide(ThreadMemView::valid);
     hide(PrologueEnv::matches_view);
     reveal(OnlineProg::valid_for);
     match *prog {
@@ -454,8 +457,7 @@ pub(super) proof fn lemma_spec_basic_facts(s: &OpSpec, sp: &OnlineReduceSpec, in
         real_dy(sp.abs_tol) >= 0real && real_dy(sp.rel_tol) >= 0real,
         acc_dtype_ok(Storage::F32, s.numerics.min_acc_dtype),
 {
-    hide(spec_valid);
-    hide(input_valid);
+    reveal(OnlineReduceSpec::valid);
     assert(acc_dtype_ok(Storage::F32, s.numerics.min_acc_dtype)) by {
         reveal(spec_valid);
         assert(s.numerics.min_acc_dtype.is_acc_float());
@@ -488,6 +490,7 @@ pub(super) proof fn lemma_out_expr_eval_at(
             &&& verimath_model::opspec::value::reference_value_defined(sp.out_dtype, ev)
         }),
 {
+    reveal(OnlineReduceSpec::valid);
 }
 
 proof fn lemma_offset_lt_size(sh: Shape, p: Shape)
@@ -546,6 +549,7 @@ pub(super) proof fn lemma_general_input_cell_disjoint(
             &&& (forall|k: int| 0 <= k < dw ==> #[trigger] mem.dom().contains(a0 + k))
         }),
 {
+    reveal(OnlineReduceSpec::valid);
     reveal(general::binding);
     let d = buffer_dtype_at(s, bi as int);
     let dw = element::width(d) as int;
@@ -712,6 +716,7 @@ pub(super) proof fn lemma_intro_view_valid(view: ThreadMemView)
     ensures
         view.valid(),
 {
+    reveal(ThreadMemView::valid);
 }
 
 } // verus!

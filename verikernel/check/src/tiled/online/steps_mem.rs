@@ -1,10 +1,12 @@
 //! Memory, scalar-arithmetic, select, parameter-load, and bitwise single-step
-//! operational + ideal lemmas for tiled online rescaled-monoid kernels.
+//! operational + ideal lemmas for tiled online rescaled-monoid kernels,
+//! threaded through `OnlineExecCtx` and opaque `online_trace_at`.
 use super::steps::*;
 use crate::model_proofs::hardware::scalar::*;
 use crate::model_proofs::operational::core::*;
 use crate::model_proofs::operational::prefix::*;
 use crate::model_proofs::operational::scalar::*;
+use crate::tiled::ctx::*;
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::element;
 use verikernel_model::hardware::scalar::*;
@@ -22,35 +24,28 @@ verus! {
 
 /// Step `LdGlobalBf16ToF32` on an untouched initialized BF16 input cell.
 pub(super) proof fn lemma_step_ld_bf16(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     dst: RegF32,
     tmp_h: Reg16,
     addr_rd: Reg64,
     addr: int,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
-        lines[pre.pc as int] == (FlatPtxLine::Inst {
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::LdGlobalBf16ToF32 { dst_f: dst, tmp_h, addr_rd },
         }),
-        dst.id < pre.f.len() && tmp_h.id < pre.h.len() && addr_rd.id < pre.rd.len(),
-        pre.rd[addr_rd.id as int] == Some(addr),
+        dst.id < tr.st.f.len() && tmp_h.id < tr.st.h.len() && addr_rd.id < tr.st.rd.len(),
+        tr.st.rd[addr_rd.id as int] == Some(addr),
         0 <= addr && addr + 2 <= 18446744073709551616 && addr % 2 == 0,
-        spec_bytes_initialized(pre.mem, addr, 2),
-        !v.words.dom().contains(addr),
-        Storage::Bf16.finite(element::load(Storage::Bf16, pre.mem, addr)),
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
+        spec_bytes_initialized(tr.st.mem, addr, 2),
+        !tr.iv.words.dom().contains(addr),
+        Storage::Bf16.finite(element::load(Storage::Bf16, tr.st.mem, addr)),
     ensures
         ({
+            let pre = tr.st;
             let raw = element::load(Storage::Bf16, pre.mem, addr);
             let wide = raw * 65536;
             let post = spec_with_pc(
@@ -61,9 +56,9 @@ pub(super) proof fn lemma_step_ld_bf16(
                 },
                 pre.pc + 1,
             );
-            let u = write_ideal_reg(v, dst, None);
+            let u = write_ideal_reg(tr.iv, dst, None);
             let e = MemoryEvent {
-                step_index: k,
+                step_index: tr.k,
                 pc: pre.pc,
                 is_write: false,
                 addr,
@@ -72,65 +67,60 @@ pub(super) proof fn lemma_step_ld_bf16(
             };
             &&& Storage::F32.finite(wide)
             &&& Storage::F32.decode(wide) == Storage::Bf16.decode(raw)
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(u)
+            &&& tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev.push(e) })
+            &&& ec.trace_at(tr2)
             &&& ideal_reg(post, u, dst) == Some(Cut::point(Storage::Bf16.decode(raw)))
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events.push(e)
-            &&& spec_state_well_formed(post)
         }),
 {
     hide(next_prefix);
     hide(spec_step);
     hide(ideal_step);
     hide(spec_step_mem_event);
+    reveal(online_trace_at);
+    let pre = tr.st;
     reveal_with_fuel(spec_bytes_initialized, 3);
     assert(pre.mem.dom().contains(addr) && pre.mem.dom().contains(addr + 1));
     let raw = element::load(Storage::Bf16, pre.mem, addr);
     lemma_first_uninit_byte_none_iff_initialized(pre.mem, addr, 2);
     lemma_widen_value(raw);
-    let wide = crate::model_proofs::hardware::scalar::lemma_widen(ctx.target_arch, raw);
+    let wide = crate::model_proofs::hardware::scalar::lemma_widen(ec.ctx.target_arch, raw);
     assert(wide == raw * 65536);
-    assert(cvt_f32_bf16(ctx.target_arch, raw).allows(wide));
+    assert(cvt_f32_bf16(ec.ctx.target_arch, raw).allows(wide));
     let inner = ThreadState {
         h: pre.h.update(tmp_h.id as int, Some(raw)),
         f: pre.f.update(dst.id as int, Some(wide)),
         ..pre
     };
     let post = spec_with_pc(inner, pre.pc + 1);
-    let u = write_ideal_reg(v, dst, None);
+    let u = write_ideal_reg(tr.iv, dst, None);
     let e = MemoryEvent {
-        step_index: k,
+        step_index: tr.k,
         pc: pre.pc,
         is_write: false,
         addr,
         width: 2,
         bytes: seq![pre.mem[addr] % 256, pre.mem[addr + 1] % 256],
     };
-    assert(bf16::spec_load(ctx, pre, dst, tmp_h, addr_rd, k) == Ok((inner, e)));
-    assert(spec_step(lines, ctx, pre) == StepOutcome::Next(post)) by {
+    assert(bf16::spec_load(ec.ctx, pre, dst, tmp_h, addr_rd, tr.k) == Ok((inner, e)));
+    assert(spec_step(ec.lines, ec.ctx, pre) == StepOutcome::Next(post)) by {
         reveal(spec_step);
     }
-    assert(spec_step_mem_event(lines, ctx, pre, k) == Some(e)) by {
+    assert(spec_step_mem_event(ec.lines, ec.ctx, pre, tr.k) == Some(e)) by {
         reveal(spec_step_mem_event);
     }
-    assert(ideal_step(lines, ctx, pre, v) == Some(u)) by {
+    assert(ideal_step(ec.lines, ec.ctx, pre, tr.iv) == Some(u)) by {
         reveal(ideal_step);
     }
-    lemma_prefix_state(lines, ctx, init, k, pre);
-    lemma_extend_prefix(lines, ctx, init, k, pre, post);
-    assert(ideal_after(lines, ctx, init, k + 1) == Some(u));
+    lemma_prefix_state(ec.lines, ec.ctx, ec.init, tr.k, pre);
+    lemma_extend_prefix(ec.lines, ec.ctx, ec.init, tr.k, pre, post);
+    assert(ideal_after(ec.lines, ec.ctx, ec.init, tr.k + 1) == Some(u));
+    OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev.push(e) }
 }
 
 /// Step `SelpF32 { dst_f, a_f32: Reg { reg: a }, b_f: b, pred }`.
 pub(super) proof fn lemma_step_selp_reg(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     dst: RegF32,
     a: RegF32,
     b: RegF32,
@@ -140,11 +130,11 @@ pub(super) proof fn lemma_step_selp_reg(
     bw: int,
     ai: Cut,
     bi: Cut,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
-        lines[pre.pc as int] == (FlatPtxLine::Inst {
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::SelpF32 {
                 dst_f: dst,
                 a_f32: F32Operand::Reg { reg: a },
@@ -152,15 +142,13 @@ pub(super) proof fn lemma_step_selp_reg(
                 pred,
             },
         }),
-        dst.id < pre.f.len() && a.id < pre.f.len() && b.id < pre.f.len() && pred.id < pre.p.len(),
-        pre.p[pred.id as int] == Some(pv),
-        pre.f[a.id as int] == Some(aw),
-        pre.f[b.id as int] == Some(bw),
-        ideal_reg(pre, v, a) == Some(ai),
-        ideal_reg(pre, v, b) == Some(bi),
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
+        dst.id < tr.st.f.len() && a.id < tr.st.f.len() && b.id < tr.st.f.len() && pred.id
+            < tr.st.p.len(),
+        tr.st.p[pred.id as int] == Some(pv),
+        tr.st.f[a.id as int] == Some(aw),
+        tr.st.f[b.id as int] == Some(bw),
+        ideal_reg(tr.st, tr.iv, a) == Some(ai),
+        ideal_reg(tr.st, tr.iv, b) == Some(bi),
     ensures
         ({
             let w = if pv {
@@ -173,50 +161,51 @@ pub(super) proof fn lemma_step_selp_reg(
             } else {
                 bi
             };
-            let post = spec_with_pc(spec_set_f(pre, dst.id, w), pre.pc + 1);
-            let u = ideal_step(lines, ctx, pre, v)->Some_0;
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(u)
-            &&& u.words == v.words
-            &&& (forall|id: u32| id != dst.id ==> #[trigger] u.regs.get(id) == v.regs.get(id))
+            let post = spec_with_pc(spec_set_f(tr.st, dst.id, w), tr.st.pc + 1);
+            let u = ideal_step(ec.lines, ec.ctx, tr.st, tr.iv)->Some_0;
+            &&& tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev })
+            &&& ec.trace_at(tr2)
+            &&& u.words == tr.iv.words
+            &&& (forall|id: u32| id != dst.id ==> #[trigger] u.regs.get(id) == tr.iv.regs.get(id))
             &&& ideal_reg(post, u, dst) == Some(xi)
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events
-            &&& spec_state_well_formed(post)
         }),
 {
     hide(next_prefix);
+    reveal(online_trace_at);
+    let pre = tr.st;
     let w = if pv {
         aw
     } else {
         bw
     };
     let post = spec_with_pc(spec_set_f(pre, dst.id, w), pre.pc + 1);
-    lemma_prefix_state(lines, ctx, init, k, pre);
-    lemma_extend_prefix(lines, ctx, init, k, pre, post);
-    assert(ideal_after(lines, ctx, init, k + 1) == ideal_step(lines, ctx, pre, v));
+    lemma_prefix_state(ec.lines, ec.ctx, ec.init, tr.k, pre);
+    lemma_extend_prefix(ec.lines, ec.ctx, ec.init, tr.k, pre, post);
+    let u = ideal_step(ec.lines, ec.ctx, pre, tr.iv)->Some_0;
+    assert(ideal_after(ec.lines, ec.ctx, ec.init, tr.k + 1) == ideal_step(
+        ec.lines,
+        ec.ctx,
+        pre,
+        tr.iv,
+    ));
+    OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev }
 }
 
 /// Step `SelpF32 { dst_f, a_f32: Bits { bits: 0 }, b_f: b, pred }`.
 pub(super) proof fn lemma_step_selp_zero(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     dst: RegF32,
     b: RegF32,
     pred: Pred,
     pv: bool,
     bw: int,
     bi: Cut,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
-        lines[pre.pc as int] == (FlatPtxLine::Inst {
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::SelpF32 {
                 dst_f: dst,
                 a_f32: F32Operand::Bits { bits: 0 },
@@ -224,13 +213,10 @@ pub(super) proof fn lemma_step_selp_zero(
                 pred,
             },
         }),
-        dst.id < pre.f.len() && b.id < pre.f.len() && pred.id < pre.p.len(),
-        pre.p[pred.id as int] == Some(pv),
-        pre.f[b.id as int] == Some(bw),
-        ideal_reg(pre, v, b) == Some(bi),
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
+        dst.id < tr.st.f.len() && b.id < tr.st.f.len() && pred.id < tr.st.p.len(),
+        tr.st.p[pred.id as int] == Some(pv),
+        tr.st.f[b.id as int] == Some(bw),
+        ideal_reg(tr.st, tr.iv, b) == Some(bi),
     ensures
         ({
             let w = if pv {
@@ -243,19 +229,18 @@ pub(super) proof fn lemma_step_selp_zero(
             } else {
                 bi
             };
-            let post = spec_with_pc(spec_set_f(pre, dst.id, w), pre.pc + 1);
-            let u = ideal_step(lines, ctx, pre, v)->Some_0;
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(u)
-            &&& u.words == v.words
-            &&& (forall|id: u32| id != dst.id ==> #[trigger] u.regs.get(id) == v.regs.get(id))
+            let post = spec_with_pc(spec_set_f(tr.st, dst.id, w), tr.st.pc + 1);
+            let u = ideal_step(ec.lines, ec.ctx, tr.st, tr.iv)->Some_0;
+            &&& tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev })
+            &&& ec.trace_at(tr2)
+            &&& u.words == tr.iv.words
+            &&& (forall|id: u32| id != dst.id ==> #[trigger] u.regs.get(id) == tr.iv.regs.get(id))
             &&& ideal_reg(post, u, dst) == Some(xi)
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events
-            &&& spec_state_well_formed(post)
         }),
 {
     hide(next_prefix);
+    reveal(online_trace_at);
+    let pre = tr.st;
     assert(Storage::F32.finite(0) && Storage::F32.decode(0) == 0real) by {
         reveal(vstd::arithmetic::power::pow);
         assert(Storage::F32.finite(0) && Storage::F32.decode(0) == 0real) by (compute);
@@ -266,55 +251,53 @@ pub(super) proof fn lemma_step_selp_zero(
         bw
     };
     let post = spec_with_pc(spec_set_f(pre, dst.id, w), pre.pc + 1);
-    lemma_prefix_state(lines, ctx, init, k, pre);
-    lemma_extend_prefix(lines, ctx, init, k, pre, post);
-    assert(ideal_after(lines, ctx, init, k + 1) == ideal_step(lines, ctx, pre, v));
+    lemma_prefix_state(ec.lines, ec.ctx, ec.init, tr.k, pre);
+    lemma_extend_prefix(ec.lines, ec.ctx, ec.init, tr.k, pre, post);
+    let u = ideal_step(ec.lines, ec.ctx, pre, tr.iv)->Some_0;
+    assert(ideal_after(ec.lines, ec.ctx, ec.init, tr.k + 1) == ideal_step(
+        ec.lines,
+        ec.ctx,
+        pre,
+        tr.iv,
+    ));
+    OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev }
 }
 
 /// Step any scalar F32 arithmetic instruction whose `spec_scalar_result` is nonempty.
 pub(super) proof fn lemma_step_scalar_arith(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     inst: KernelInst,
     dst: RegF32,
     res: ScalarResult,
     expected_ideal: Cut,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
-        lines[pre.pc as int] == (FlatPtxLine::Inst { inst }),
-        spec_scalar_result(inst, ctx.target_arch, pre) == Ok(res),
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst { inst }),
+        spec_scalar_result(inst, ec.ctx.target_arch, tr.st) == Ok(res),
         exists|w: int| res.allows(w),
         spec_scalar_dst(inst) == Some(dst),
-        dst.id < pre.f.len(),
-        ideal_transfer(inst, pre, v) == Some(write_ideal_reg(v, dst, Some(expected_ideal))),
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
+        dst.id < tr.st.f.len(),
+        ideal_transfer(inst, tr.st, tr.iv) == Some(
+            write_ideal_reg(tr.iv, dst, Some(expected_ideal)),
+        ),
     ensures
         ({
-            let w = spec_scalar_word(inst, ctx, pre)->Ok_0;
+            let w = spec_scalar_word(inst, ec.ctx, tr.st)->Ok_0;
             let post = spec_with_pc(
                 ThreadState {
-                    scalar_ordinal: pre.scalar_ordinal + 1,
-                    ..spec_set_f(pre, dst.id, w)
+                    scalar_ordinal: tr.st.scalar_ordinal + 1,
+                    ..spec_set_f(tr.st, dst.id, w)
                 },
-                pre.pc + 1,
+                tr.st.pc + 1,
             );
-            let u = write_ideal_reg(v, dst, Some(expected_ideal));
+            let u = write_ideal_reg(tr.iv, dst, Some(expected_ideal));
             &&& res.allows(w)
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(u)
+            &&& tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev })
+            &&& ec.trace_at(tr2)
             &&& ideal_reg(post, u, dst) == Some(expected_ideal)
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events
-            &&& spec_state_well_formed(post)
         }),
 {
     hide(next_prefix);
@@ -322,88 +305,90 @@ pub(super) proof fn lemma_step_scalar_arith(
     hide(spec_step_mem_event);
     hide(ideal_step);
     hide(ideal_transfer);
-    lemma_resolve_scalar(res, (ctx.scalar_choices)(pre.scalar_ordinal));
-    lemma_scalar_step(lines, ctx, pre, inst, dst, k);
-    assert(spec_is_next(lines, ctx, pre));
-    let w = spec_scalar_word(inst, ctx, pre)->Ok_0;
+    reveal(online_trace_at);
+    let pre = tr.st;
+    lemma_resolve_scalar(res, (ec.ctx.scalar_choices)(pre.scalar_ordinal));
+    lemma_scalar_step(ec.lines, ec.ctx, pre, inst, dst, tr.k);
+    assert(spec_is_next(ec.lines, ec.ctx, pre));
+    let w = spec_scalar_word(inst, ec.ctx, pre)->Ok_0;
     let post = spec_with_pc(
         ThreadState { scalar_ordinal: pre.scalar_ordinal + 1, ..spec_set_f(pre, dst.id, w) },
         pre.pc + 1,
     );
-    assert(post == spec_next_state(lines, ctx, pre));
+    assert(post == spec_next_state(ec.lines, ec.ctx, pre));
     assert(Storage::F32.finite(w));
     lemma2_to64();
     assert(0 <= w < 4294967296);
-    assert(spec_step(lines, ctx, pre) == StepOutcome::Next(post));
-    assert(ideal_step(lines, ctx, pre, v) == Some(write_ideal_reg(v, dst, Some(expected_ideal))))
-        by {
+    assert(spec_step(ec.lines, ec.ctx, pre) == StepOutcome::Next(post));
+    let u = write_ideal_reg(tr.iv, dst, Some(expected_ideal));
+    assert(ideal_step(ec.lines, ec.ctx, pre, tr.iv) == Some(u)) by {
         reveal(ideal_step);
     }
-    lemma_prefix_state(lines, ctx, init, k, pre);
-    lemma_extend_prefix(lines, ctx, init, k, pre, post);
-    assert(ideal_after(lines, ctx, init, k + 1) == ideal_step(lines, ctx, pre, v));
+    lemma_prefix_state(ec.lines, ec.ctx, ec.init, tr.k, pre);
+    lemma_extend_prefix(ec.lines, ec.ctx, ec.init, tr.k, pre, post);
+    assert(ideal_after(ec.lines, ec.ctx, ec.init, tr.k + 1) == ideal_step(
+        ec.lines,
+        ec.ctx,
+        pre,
+        tr.iv,
+    ));
+    OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev }
 }
 
 /// Step `StGlobalF32AsBf16 { addr_rd, src_f, tmp_h }` at aligned `addr`.
 pub(super) proof fn lemma_step_st_bf16(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     addr_rd: Reg64,
     src_f: RegF32,
     tmp_h: Reg16,
     addr: int,
     src_w: int,
     ideal_val: Cut,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
-        lines[pre.pc as int] == (FlatPtxLine::Inst {
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::StGlobalF32AsBf16 { addr_rd, tmp_h, val_f: src_f },
         }),
-        addr_rd.id < pre.rd.len() && src_f.id < pre.f.len() && tmp_h.id < pre.h.len(),
-        pre.rd[addr_rd.id as int] == Some(addr),
-        pre.f[src_f.id as int] == Some(src_w),
-        ideal_reg(pre, v, src_f) == Some(ideal_val),
+        addr_rd.id < tr.st.rd.len() && src_f.id < tr.st.f.len() && tmp_h.id < tr.st.h.len(),
+        tr.st.rd[addr_rd.id as int] == Some(addr),
+        tr.st.f[src_f.id as int] == Some(src_w),
+        ideal_reg(tr.st, tr.iv, src_f) == Some(ideal_val),
         0 <= addr && addr + 2 <= 18446744073709551616 && addr % 2 == 0,
-        exists|b: int| cvt_rn_bf16_f32(ctx.target_arch, src_w).allows(b),
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
+        exists|b: int| cvt_rn_bf16_f32(ec.ctx.target_arch, src_w).allows(b),
     ensures
         ({
-            let st_ok = bf16::spec_store(ctx, pre, addr_rd, tmp_h, src_f, k);
-            let post = spec_with_pc(st_ok->Ok_0.0, pre.pc + 1);
+            let st_ok = bf16::spec_store(ec.ctx, tr.st, addr_rd, tmp_h, src_f, tr.k);
+            let post = spec_with_pc(st_ok->Ok_0.0, tr.st.pc + 1);
             let e = st_ok->Ok_0.1;
             let b = element::load(Storage::Bf16, post.mem, addr);
-            let u = IdealValues { words: replace_override(v.words, addr, Some(ideal_val)), ..v };
+            let u = IdealValues {
+                words: replace_override(tr.iv.words, addr, Some(ideal_val)),
+                ..tr.iv
+            };
             &&& st_ok is Ok
-            &&& cvt_rn_bf16_f32(ctx.target_arch, src_w).allows(b)
+            &&& cvt_rn_bf16_f32(ec.ctx.target_arch, src_w).allows(b)
             &&& 0 <= b < 65536
             &&& e.is_write && e.addr == addr && e.width == 2
             &&& e.bytes == seq![b % 256, b / 256]
-            &&& post.pc == pre.pc + 1
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(u)
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events.push(e)
-            &&& spec_state_well_formed(post)
+            &&& post.pc == tr.st.pc + 1
+            &&& tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev.push(e) })
+            &&& ec.trace_at(tr2)
         }),
 {
     hide(next_prefix);
-    let res = cvt_rn_bf16_f32(ctx.target_arch, src_w);
-    lemma_resolve_scalar(res, (ctx.scalar_choices)(pre.scalar_ordinal));
-    let b = spec_resolve_scalar(res, (ctx.scalar_choices)(pre.scalar_ordinal))->Ok_0;
+    reveal(online_trace_at);
+    let pre = tr.st;
+    let res = cvt_rn_bf16_f32(ec.ctx.target_arch, src_w);
+    lemma_resolve_scalar(res, (ec.ctx.scalar_choices)(pre.scalar_ordinal));
+    let b = spec_resolve_scalar(res, (ec.ctx.scalar_choices)(pre.scalar_ordinal))->Ok_0;
     assert(res.allows(b));
     vstd::set_lib::lemma_int_range(0, 65536);
     broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
 
-    let st_ok = bf16::spec_store(ctx, pre, addr_rd, tmp_h, src_f, k);
+    let st_ok = bf16::spec_store(ec.ctx, pre, addr_rd, tmp_h, src_f, tr.k);
     assert(st_ok is Ok);
     let inner = st_ok->Ok_0.0;
     let post = spec_with_pc(inner, pre.pc + 1);
@@ -414,10 +399,11 @@ pub(super) proof fn lemma_step_st_bf16(
         lemma_small_mod((b % 256) as nat, 256);
         lemma_small_mod((b / 256) as nat, 256);
     }
-    lemma_prefix_state(lines, ctx, init, k, pre);
-    lemma_extend_prefix(lines, ctx, init, k, pre, post);
-    let u = IdealValues { words: replace_override(v.words, addr, Some(ideal_val)), ..v };
-    assert(ideal_after(lines, ctx, init, k + 1) == Some(u));
+    lemma_prefix_state(ec.lines, ec.ctx, ec.init, tr.k, pre);
+    lemma_extend_prefix(ec.lines, ec.ctx, ec.init, tr.k, pre, post);
+    let u = IdealValues { words: replace_override(tr.iv.words, addr, Some(ideal_val)), ..tr.iv };
+    assert(ideal_after(ec.lines, ec.ctx, ec.init, tr.k + 1) == Some(u));
+    OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev.push(e) }
 }
 
 proof fn lemma_store_u32_load(mem: Map<int, int>, addr: int, src_w: int)
@@ -456,196 +442,164 @@ proof fn lemma_store_u32_load(mem: Map<int, int>, addr: int, src_w: int)
 
 /// Step `StGlobalF32 { addr_rd, val_f }` at 4-byte aligned `addr`.
 pub(super) proof fn lemma_step_st_f32(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     addr_rd: Reg64,
     src_f: RegF32,
     addr: int,
     src_w: int,
     ideal_val: Cut,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
-        lines[pre.pc as int] == (FlatPtxLine::Inst {
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::StGlobalF32 { addr_rd, val_f: src_f },
         }),
-        addr_rd.id < pre.rd.len() && src_f.id < pre.f.len(),
-        pre.rd[addr_rd.id as int] == Some(addr),
-        pre.f[src_f.id as int] == Some(src_w),
-        v.regs.get(src_f.id) == Some(ideal_val),
+        addr_rd.id < tr.st.rd.len() && src_f.id < tr.st.f.len(),
+        tr.st.rd[addr_rd.id as int] == Some(addr),
+        tr.st.f[src_f.id as int] == Some(src_w),
+        tr.iv.regs.get(src_f.id) == Some(ideal_val),
         0 <= addr && addr + 4 <= 18446744073709551616 && addr % 4 == 0,
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
     ensures
         ({
-            let post_mem = spec_store_u32_le(pre.mem, addr, src_w);
-            let post = spec_with_pc(ThreadState { mem: post_mem, ..pre }, pre.pc + 1);
+            let post_mem = spec_store_u32_le(tr.st.mem, addr, src_w);
+            let post = spec_with_pc(ThreadState { mem: post_mem, ..tr.st }, tr.st.pc + 1);
             let e = MemoryEvent {
-                step_index: k,
-                pc: pre.pc,
+                step_index: tr.k,
+                pc: tr.st.pc,
                 is_write: true,
                 addr,
                 width: 4,
                 bytes: spec_u32_le_bytes(src_w),
             };
-            let u = IdealValues { words: replace_override(v.words, addr, Some(ideal_val)), ..v };
+            let u = IdealValues {
+                words: replace_override(tr.iv.words, addr, Some(ideal_val)),
+                ..tr.iv
+            };
             &&& element::load(Storage::F32, post.mem, addr) == src_w
             &&& e.is_write && e.addr == addr && e.width == 4
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(u)
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events.push(e)
-            &&& spec_state_well_formed(post)
+            &&& tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev.push(e) })
+            &&& ec.trace_at(tr2)
         }),
 {
     hide(next_prefix);
+    reveal(online_trace_at);
+    let pre = tr.st;
     let post_mem = spec_store_u32_le(pre.mem, addr, src_w);
     let post = spec_with_pc(ThreadState { mem: post_mem, ..pre }, pre.pc + 1);
     let e = MemoryEvent {
-        step_index: k,
+        step_index: tr.k,
         pc: pre.pc,
         is_write: true,
         addr,
         width: 4,
         bytes: spec_u32_le_bytes(src_w),
     };
-    let u = IdealValues { words: replace_override(v.words, addr, Some(ideal_val)), ..v };
+    let u = IdealValues { words: replace_override(tr.iv.words, addr, Some(ideal_val)), ..tr.iv };
     lemma_store_u32_load(pre.mem, addr, src_w);
-    assert(spec_step(lines, ctx, pre) == StepOutcome::Next(post)) by {
+    assert(spec_step(ec.lines, ec.ctx, pre) == StepOutcome::Next(post)) by {
         reveal(spec_step);
     }
-    assert(spec_step_mem_event(lines, ctx, pre, k) == Some(e)) by {
+    assert(spec_step_mem_event(ec.lines, ec.ctx, pre, tr.k) == Some(e)) by {
         reveal(spec_step_mem_event);
     }
     assert(spec_state_well_formed(post)) by {
         assert(spec_mem_well_formed(post_mem));
     }
-    lemma_prefix_state(lines, ctx, init, k, pre);
-    lemma_extend_prefix(lines, ctx, init, k, pre, post);
-    assert(ideal_after(lines, ctx, init, k + 1) == Some(u));
+    lemma_prefix_state(ec.lines, ec.ctx, ec.init, tr.k, pre);
+    lemma_extend_prefix(ec.lines, ec.ctx, ec.init, tr.k, pre, post);
+    assert(ideal_after(ec.lines, ec.ctx, ec.init, tr.k + 1) == Some(u));
+    OnlineTraceAt { k: tr.k + 1, st: post, iv: u, ev: tr.ev.push(e) }
 }
 
 /// Step `LoadParamU64 { dst_rd, param_id }`.
 pub(super) proof fn lemma_step_ld_param_u64(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     dst: Reg64,
     param_id: u32,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
-        lines[pre.pc as int] == (FlatPtxLine::Inst {
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::LoadParamU64 { dst_rd: dst, param_id },
         }),
-        dst.id < pre.rd.len(),
-        ctx.params_u64.dom().contains(param_id),
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
+        dst.id < tr.st.rd.len(),
+        ec.ctx.params_u64.dom().contains(param_id),
     ensures
         ({
-            let val = ctx.params_u64[param_id] as int;
-            let post = spec_with_pc(spec_set_rd(pre, dst.id, val), pre.pc + 1);
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(v)
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events
-            &&& spec_state_well_formed(post)
+            let val = ec.ctx.params_u64[param_id] as int;
+            let post = spec_with_pc(spec_set_rd(tr.st, dst.id, val), tr.st.pc + 1);
+            tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: tr.iv, ev: tr.ev }) && ec.trace_at(
+                tr2,
+            )
         }),
 {
-    let val = ctx.params_u64[param_id] as int;
-    let post = spec_with_pc(spec_set_rd(pre, dst.id, val), pre.pc + 1);
-    lemma_silent_step(lines, ctx, init, k, pre, v, events, post);
+    lemma_trace_at_wf(ec, tr);
+    let val = ec.ctx.params_u64[param_id] as int;
+    let post = spec_with_pc(spec_set_rd(tr.st, dst.id, val), tr.st.pc + 1);
+    lemma_silent_step(ec, tr, post)
 }
 
 /// Step `LoadParamU32 { dst_r, param_id }`.
 pub(super) proof fn lemma_step_ld_param_u32(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     dst: Reg32,
     param_id: u32,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
-        lines[pre.pc as int] == (FlatPtxLine::Inst {
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::LoadParamU32 { dst_r: dst, param_id },
         }),
-        dst.id < pre.r.len(),
-        ctx.params_u32.dom().contains(param_id),
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
+        dst.id < tr.st.r.len(),
+        ec.ctx.params_u32.dom().contains(param_id),
     ensures
         ({
-            let val = ctx.params_u32[param_id] as int;
-            let post = spec_with_pc(spec_set_r(pre, dst.id, val), pre.pc + 1);
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(v)
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events
-            &&& spec_state_well_formed(post)
+            let val = ec.ctx.params_u32[param_id] as int;
+            let post = spec_with_pc(spec_set_r(tr.st, dst.id, val), tr.st.pc + 1);
+            tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: tr.iv, ev: tr.ev }) && ec.trace_at(
+                tr2,
+            )
         }),
 {
-    let val = ctx.params_u32[param_id] as int;
-    let post = spec_with_pc(spec_set_r(pre, dst.id, val), pre.pc + 1);
-    lemma_silent_step(lines, ctx, init, k, pre, v, events, post);
+    lemma_trace_at_wf(ec, tr);
+    let val = ec.ctx.params_u32[param_id] as int;
+    let post = spec_with_pc(spec_set_r(tr.st, dst.id, val), tr.st.pc + 1);
+    lemma_silent_step(ec, tr, post)
 }
 
 /// Step `ReadSpecial { dst_r, reg }`.
 pub(super) proof fn lemma_step_read_special(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     dst: Reg32,
     reg: SpecialReg,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
-        lines[pre.pc as int] == (FlatPtxLine::Inst {
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::ReadSpecial { dst_r: dst, reg },
         }),
-        dst.id < pre.r.len(),
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
+        dst.id < tr.st.r.len(),
     ensures
         ({
-            let val = spec_read_special(ctx.coords, reg) as int;
-            let post = spec_with_pc(spec_set_r(pre, dst.id, val), pre.pc + 1);
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(v)
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events
-            &&& spec_state_well_formed(post)
+            let val = spec_read_special(ec.ctx.coords, reg) as int;
+            let post = spec_with_pc(spec_set_r(tr.st, dst.id, val), tr.st.pc + 1);
+            tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: tr.iv, ev: tr.ev }) && ec.trace_at(
+                tr2,
+            )
         }),
 {
-    let val = spec_read_special(ctx.coords, reg) as int;
-    let post = spec_with_pc(spec_set_r(pre, dst.id, val), pre.pc + 1);
-    lemma_silent_step(lines, ctx, init, k, pre, v, events, post);
+    lemma_trace_at_wf(ec, tr);
+    let val = spec_read_special(ec.ctx.coords, reg) as int;
+    let post = spec_with_pc(spec_set_r(tr.st, dst.id, val), tr.st.pc + 1);
+    lemma_silent_step(ec, tr, post)
 }
 
 /// Prove `spec_and_low(x, pow2(b) - 1, bits) == x % pow2(b)` for `0 <= x`, `b <= bits`.
@@ -716,42 +670,33 @@ proof fn lemma_shr_iter_div(x: int, s: nat)
 
 /// Step `AndB32 { dst_r, src_r, mask }` where `mask == pow2(bits) - 1` (`0 <= bits <= 16`).
 pub(super) proof fn lemma_step_and_pow2_mask(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     dst: Reg32,
     src: Reg32,
     bits: nat,
     mask: u32,
     sv: int,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
         bits <= 16 && mask as int == pow2(bits) as int - 1,
-        lines[pre.pc as int] == (FlatPtxLine::Inst {
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::AndB32 { dst_r: dst, src_r: src, mask },
         }),
-        dst.id < pre.r.len() && src.id < pre.r.len(),
-        pre.r[src.id as int] == Some(sv),
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
+        dst.id < tr.st.r.len() && src.id < tr.st.r.len(),
+        tr.st.r[src.id as int] == Some(sv),
     ensures
         ({
             let res = sv % (pow2(bits) as int);
-            let post = spec_with_pc(spec_set_r(pre, dst.id, res), pre.pc + 1);
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(v)
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events
-            &&& spec_state_well_formed(post)
+            let post = spec_with_pc(spec_set_r(tr.st, dst.id, res), tr.st.pc + 1);
+            tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: tr.iv, ev: tr.ev }) && ec.trace_at(
+                tr2,
+            )
         }),
 {
+    lemma_trace_at_wf(ec, tr);
     let res = sv % (pow2(bits) as int);
     assert(spec_and_b32(sv, mask) == res && 0 <= res < 4294967296) by {
         lemma_and_low_pow2_mask(sv, bits, 32);
@@ -760,47 +705,38 @@ pub(super) proof fn lemma_step_and_pow2_mask(
         lemma2_to64();
         lemma_pow2_strictly_increases(bits, 32);
     }
-    let post = spec_with_pc(spec_set_r(pre, dst.id, res), pre.pc + 1);
-    lemma_silent_step(lines, ctx, init, k, pre, v, events, post);
+    let post = spec_with_pc(spec_set_r(tr.st, dst.id, res), tr.st.pc + 1);
+    lemma_silent_step(ec, tr, post)
 }
 
 /// Step `ShrU32 { dst_r, src_r, shift }` (`shift <= 16`).
 pub(super) proof fn lemma_step_shr_u32(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    k: nat,
-    pre: ThreadState,
-    v: IdealValues,
-    events: Seq<MemoryEvent>,
+    ec: OnlineExecCtx,
+    tr: OnlineTraceAt,
     dst: Reg32,
     src: Reg32,
     shift: u32,
     sv: int,
-)
+) -> (tr2: OnlineTraceAt)
     requires
-        spec_state_well_formed(pre),
-        pre.pc < lines.len(),
+        ec.trace_at(tr),
+        tr.st.pc < ec.lines.len(),
         shift <= 16,
-        lines[pre.pc as int] == (FlatPtxLine::Inst {
+        ec.lines[tr.st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::ShrU32 { dst_r: dst, src_r: src, shift },
         }),
-        dst.id < pre.r.len() && src.id < pre.r.len(),
-        pre.r[src.id as int] == Some(sv),
-        next_prefix(lines, ctx, init, k, pre),
-        ideal_after(lines, ctx, init, k) == Some(v),
-        spec_collect_trace_events(lines, ctx, init, k) == events,
+        dst.id < tr.st.r.len() && src.id < tr.st.r.len(),
+        tr.st.r[src.id as int] == Some(sv),
     ensures
         ({
             let res = sv / (pow2(shift as nat) as int);
-            let post = spec_with_pc(spec_set_r(pre, dst.id, res), pre.pc + 1);
-            &&& next_prefix(lines, ctx, init, k + 1, post)
-            &&& spec_trace_state_after(lines, ctx, init, k + 1) == post
-            &&& ideal_after(lines, ctx, init, k + 1) == Some(v)
-            &&& spec_collect_trace_events(lines, ctx, init, k + 1) == events
-            &&& spec_state_well_formed(post)
+            let post = spec_with_pc(spec_set_r(tr.st, dst.id, res), tr.st.pc + 1);
+            tr2 == (OnlineTraceAt { k: tr.k + 1, st: post, iv: tr.iv, ev: tr.ev }) && ec.trace_at(
+                tr2,
+            )
         }),
 {
+    lemma_trace_at_wf(ec, tr);
     let res = sv / (pow2(shift as nat) as int);
     assert(spec_shr_u32(sv, shift) == res && 0 <= res < 4294967296) by {
         lemma_shr_iter_div(sv, shift as nat);
@@ -812,8 +748,8 @@ pub(super) proof fn lemma_step_shr_u32(
                 res == sv / (pow2(shift as nat) as int),
         ;
     }
-    let post = spec_with_pc(spec_set_r(pre, dst.id, res), pre.pc + 1);
-    lemma_silent_step(lines, ctx, init, k, pre, v, events, post);
+    let post = spec_with_pc(spec_set_r(tr.st, dst.id, res), tr.st.pc + 1);
+    lemma_silent_step(ec, tr, post)
 }
 
 } // verus!

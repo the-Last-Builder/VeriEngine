@@ -113,6 +113,7 @@ pub open spec fn spec_buffers_layout_ok(s: &OpSpec, sp: &OnlineReduceSpec) -> bo
 
 impl OnlineReduceSpec {
     /// Complete structural, mathematical, and evaluation equivalence invariant.
+    #[verifier::opaque]
     pub open spec fn valid(&self, s: &OpSpec) -> bool {
         let r = self.batch_dims@.len();
         &&& spec_valid(s)
@@ -568,6 +569,7 @@ proof fn lemma_flat1d_spec_valid(
     assert(spec_valid(s));
     lemma_mod_self_0(time);
     assert(sp.valid(s)) by {
+        reveal(OnlineReduceSpec::valid);
         assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
             let seq_len = sp.seq_dim.eval(&inp);
             &&& sp.seq_dim.min_val() as int <= seq_len <= sp.seq_dim.max_val() as int
@@ -827,6 +829,7 @@ proof fn lemma_multidim_spec_valid(
     }
     assert(spec_valid(s));
     assert(sp.valid(s)) by {
+        reveal(OnlineReduceSpec::valid);
         assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
             let seq_len = sp.seq_dim.eval(&inp);
             let bsh = eval_dims(sp.batch_dims@, &inp);

@@ -95,7 +95,7 @@ proof fn lemma_general_view_valid(
                 )
         }),
 {
-    hide(spec_valid);
+    reveal(OnlineReduceSpec::valid);
     reveal(general::binding);
     reveal(general::parameters_valid);
     lemma_shape_sizes_and_offset(s, sp, inp);
@@ -368,15 +368,6 @@ proof fn lemma_general_access(
                 ),
             ),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(view_samples);
-    hide(OnlineReduceSpec::valid);
-    hide(input_valid);
-    hide(thread_run_ok);
     hide(general::accesses_allowed);
     lemma_spec_basic_facts(s, sp, inp);
     lemma_shape_sizes_and_offset(s, sp, inp);
@@ -485,15 +476,6 @@ proof fn lemma_general_coverage(
             ),
         ),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(view_samples);
-    hide(OnlineReduceSpec::valid);
-    hide(input_valid);
-    hide(thread_run_ok);
     lemma_spec_basic_facts(s, sp, inp);
     lemma_shape_sizes_and_offset(s, sp, inp);
     let view = build_view(s, sp, inp, base, mem, b_prod);
@@ -617,22 +599,25 @@ pub(super) proof fn lemma_grid_general_return(
                 after,
             ),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(ThreadMemView::valid);
-    hide(OnlineReduceSpec::valid);
-    hide(input_valid);
-    hide(thread_run_ok);
     let b_prod = batch_prod_spec(sp, inp);
+    let gc = OnlineGridCtx {
+        s: *s,
+        sp: *sp,
+        p: *p,
+        l: *l,
+        env,
+        inp: *inp,
+        base,
+        mem,
+        choices,
+        b_prod,
+    };
     lemma_general_view_valid(s, sp, l, env, inp, base, mem, choices, b_prod);
     lemma_spec_basic_facts(s, sp, inp);
-    let ns = lemma_run_all_threads(s, sp, p, l, prog, env, inp, base, mem, choices, b_prod, s_max);
-    let lines = kernel_lines(p);
-    let init = spec_initial_state_for_program(p, mem);
-    let ctxs = general::grid_contexts(l, inp, base, choices);
+    let ns = lemma_run_all_threads(gc, prog, s_max);
+    let lines = gc.lines();
+    let init = gc.init();
+    let ctxs = gc.ctxs();
     assert(base.params_u64.dom().contains(sp.out_buf) && base.params_u64[sp.out_buf] as int % (
     element::width(sp.out_dtype) as int) == 0) by {
         reveal(ThreadMemView::valid);
@@ -641,10 +626,11 @@ pub(super) proof fn lemma_grid_general_return(
     lemma_grid_ideal_exists(lines, ctxs, init, ns);
     let (after, words) = choose|after: Map<int, int>, words: Map<int, Cut>|
         grid_ideal_completion(lines, ctxs, init, ns, after, words);
+    let res = OnlineGridResult { ns, after, words };
     lemma_general_access(s, sp, p, l, env, inp, base, mem, choices, b_prod, ns);
     lemma_general_coverage(s, sp, p, l, env, inp, base, mem, choices, b_prod, ns);
-    lemma_general_image(s, sp, p, l, env, inp, base, mem, choices, b_prod, ns, after, words);
-    lemma_general_effects(s, sp, p, l, env, inp, base, mem, choices, b_prod, ns, after, words);
+    lemma_general_image(gc, res);
+    lemma_general_effects(gc, res);
     assert(general::grid_return(s, p, inp, ctxs, mem, ns, after));
 }
 
@@ -713,8 +699,6 @@ pub(super) proof fn lemma_finish_general(
     ensures
         kernel_satisfies_spec(s, p, l),
 {
-    hide(OnlineReduceSpec::valid);
-    hide(spec_step);
     assert(spec_valid(s) && sp.heads > 0) by {
         reveal(OnlineReduceSpec::valid);
     }

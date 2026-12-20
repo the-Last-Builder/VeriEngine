@@ -9,6 +9,7 @@ use super::ring_layout::*;
 use super::ring_state::*;
 use super::sym_val::*;
 use crate::tiled::contraction_eval::*;
+use crate::tiled::ctx::*;
 use crate::tiled::pipeline_ring::*;
 use verikernel_model::effects::element;
 use verikernel_model::ideal::IdealValues;
@@ -32,6 +33,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Named trigger predicate (zero `if` arguments) for one swizzled halfword of `loads[li]`.
+#[verifier::opaque]
 pub open spec fn mma_load_col_swz_ok(
     l: &CoreLaunch,
     place: Placement,
@@ -70,42 +72,37 @@ pub open spec fn mma_load_col_swz_ok(
 
 /// Single-lane (`q in 0..32`) row-address, alignment, range, and 8-halfword swizzle lemma.
 proof fn lemma_mma_load_pre_one_row(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    pc: PipelineStepCtx,
     pre: CtaState,
     g: PipeGhost,
     li: int,
     q: int,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
         0 <= q < 32,
         ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             let k_prev: nat = if li == 0 {
                 g.k_col
             } else {
                 (g.k_col - 1) as nat
             };
-            &&& pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, pre, g)
+            &&& pipe_ghost_ok(
+                &pc.vc.s,
+                &pc.vc.l,
+                &pc.vc.inp,
+                pc.place(),
+                pc.lines(),
+                pc.members(),
+                pc.vc.mem,
+                &pc.plan,
+                pc.num_iters(),
+                pre,
+                g,
+            )
             &&& g.phase == 1 && (li > 0 ==> g.k_col > 0) && g.t_iter[q] == k_prev
-            &&& match &plan.compute {
+            &&& match &pc.plan.compute {
                 ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len() && pre.threads[q].pc
                     == loads@[li].pc as nat,
                 _ => false,
@@ -113,7 +110,9 @@ proof fn lemma_mma_load_pre_one_row(
         }),
     ensures
         ({
-            let place = (svc.placements)(c);
+            let l = &pc.vc.l;
+            let plan = &pc.plan;
+            let place = pc.place();
             let n_panels = plan.kind->MmaSync_n_panels;
             let ld = plan.compute->Mma_loads@[li];
             let k_prev: nat = if li == 0 {
@@ -184,9 +183,20 @@ proof fn lemma_mma_load_pre_one_row(
         }),
 {
     hide(tma_swizzle_addr);
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
     let (m_panels, n_panels, k_steps) = (
         plan.kind->MmaSync_m_panels,
         plan.kind->MmaSync_n_panels,
@@ -360,6 +370,7 @@ proof fn lemma_mma_load_pre_one_row(
         q,
         col,
     ) by {
+        reveal(mma_load_col_swz_ok);
         assert(mma_row_col_ok(
             sw,
             base_slot,
@@ -425,59 +436,24 @@ proof fn lemma_warp_mat_valid_and_footprint(
 
 /// Part 1 of `LdMatrixX4B16` pre-step facts: ring phase, tile data, row addresses,
 /// shared-memory bounds, and readability for all 32 warp lanes.
-pub proof fn lemma_mma_load_pre_rows(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    pre: CtaState,
-    g: PipeGhost,
-    li: int,
-)
+pub proof fn lemma_mma_load_pre_rows(pc: PipelineStepCtx, pre: CtaState, g: PipeGhost, li: int)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                g,
-            )
-            &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
-            &&& match &plan.compute {
-                ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len() && (forall|lane: int|
-                    0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == loads@[li].pc as nat),
-                _ => false,
-            }
-        }),
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
+        pc.common_inv(pre, g),
+        mma_extra(pc, pre, g),
+        match &pc.plan.compute {
+            ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len() && (forall|lane: int|
+                0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == loads@[li].pc as nat),
+            _ => false,
+        },
     ensures
         g.phase == 1,
         ({
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+            let l = &pc.vc.l;
+            let plan = &pc.plan;
+            let place = pc.place();
+            let num_iters = pc.num_iters();
             let k_prev: nat = if li == 0 {
                 g.k_col
             } else {
@@ -502,17 +478,27 @@ pub proof fn lemma_mma_load_pre_rows(
                     ==> !g.t_arrived[lane])
         }),
         ({
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
             let k_prev: nat = if li == 0 {
                 g.k_col
             } else {
                 (g.k_col - 1) as nat
             };
-            prev_tiles_data_ok(s, l, inp, place, members[0], mem, plan.rl, k_prev, pre)
+            prev_tiles_data_ok(
+                &pc.vc.s,
+                &pc.vc.l,
+                &pc.vc.inp,
+                pc.place(),
+                pc.members()[0],
+                pc.vc.mem,
+                pc.plan.rl,
+                k_prev,
+                pre,
+            )
         }),
         ({
-            let place = (svc.placements)(c);
+            let l = &pc.vc.l;
+            let plan = &pc.plan;
+            let place = pc.place();
             let ld = plan.compute->Mma_loads@[li];
             let w_ws = mma_warp0_ws(pre);
             let r = warp_mat::rows(w_ws, ld.addr_r);
@@ -526,7 +512,9 @@ pub proof fn lemma_mma_load_pre_rows(
             &&& warp_mat::footprint(r).subset_of(smem_halves(pre.smem).dom())
         }),
         ({
-            let place = (svc.placements)(c);
+            let l = &pc.vc.l;
+            let plan = &pc.plan;
+            let place = pc.place();
             let n_panels = plan.kind->MmaSync_n_panels;
             let ld = plan.compute->Mma_loads@[li];
             let k_prev: nat = if li == 0 {
@@ -578,19 +566,21 @@ pub proof fn lemma_mma_load_pre_rows(
         }),
 {
     hide(tma_swizzle_addr);
-    hide(eval_sym_u32);
-    hide(Storage::decode);
-    hide(Cut::point);
-    hide(kernel_lines);
-    hide(smem_byte_readable);
-    hide(smem_halves);
-    hide(mma_load_col_swz_ok);
-    hide(warp_mat::valid_rows);
-    hide(warp_mat::footprint);
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
+    let num_iters = pc.num_iters();
     let n_panels = plan.kind->MmaSync_n_panels;
     let loads = plan.compute->Mma_loads@;
     let ld = loads[li];
@@ -769,7 +759,6 @@ pub proof fn lemma_mma_load_pre_rows(
         a,
         false,
     ) by {
-        reveal(smem_byte_readable);
         reveal(prev_tiles_data_ok);
         reveal(pipe_phase1_ok);
         reveal(ring_slot_tracking);
@@ -826,7 +815,7 @@ pub proof fn lemma_mma_load_pre_rows(
                 col,
             ))
     } by {
-        lemma_mma_load_pre_one_row(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, li, q);
+        lemma_mma_load_pre_one_row(pc, pre, g, li, q);
         assert forall|a: int| r[q] <= a < r[q] + 16 implies #[trigger] smem_byte_readable(
             vc_w,
             acq_w,
@@ -856,38 +845,29 @@ pub proof fn lemma_mma_load_pre_rows(
 
 /// Isolated input-binding lemma: `mem[ga]` and `mem[ga + 1]` decode to `old_bits(inp, buf, pos)`.
 proof fn lemma_mma_load_elem_mem_bytes(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    pc: PipelineStepCtx,
     k_prev: nat,
     is_a: bool,
     line: int,
     kk: int,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        k_prev < (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat,
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
+        k_prev < pc.num_iters(),
         0 <= line < (if is_a {
-            plan.rl.tile_m as int
+            pc.plan.rl.tile_m as int
         } else {
-            plan.rl.tile_n as int
+            pc.plan.rl.tile_n as int
         }),
-        0 <= kk < plan.rl.tile_k as int,
+        0 <= kk < pc.plan.rl.tile_k as int,
     ensures
         ({
-            let ctx0 = cta_members(l, grid_contexts(l, inp, base, choices), c)[0];
+            let s = &pc.vc.s;
+            let inp = &pc.vc.inp;
+            let mem = pc.vc.mem;
+            let plan = &pc.plan;
+            let ctx0 = pc.members()[0];
             let buf = if is_a {
                 plan.rl.lhs_buf
             } else {
@@ -905,10 +885,20 @@ proof fn lemma_mma_load_elem_mem_bytes(
             &&& mem[ga] + 256 * mem[ga + 1] == b
         }),
 {
-    hide(kernel_lines);
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let num_iters = pc.num_iters();
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
     assert(plan.rl.valid(s, l, &plan.cs) && plan.cs.valid(s) && input_valid(s, inp) && (
@@ -976,57 +966,22 @@ proof fn lemma_mma_load_elem_mem_bytes(
 }
 
 /// Part 2 of `LdMatrixX4B16` pre-step facts: exact halfword values and ideals at `(lane, j, h)`.
-pub proof fn lemma_mma_load_pre_elems(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    pre: CtaState,
-    g: PipeGhost,
-    li: int,
-)
+pub proof fn lemma_mma_load_pre_elems(pc: PipelineStepCtx, pre: CtaState, g: PipeGhost, li: int)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                g,
-            )
-            &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
-            &&& match &plan.compute {
-                ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len() && (forall|lane: int|
-                    0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == loads@[li].pc as nat),
-                _ => false,
-            }
-        }),
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
+        pc.common_inv(pre, g),
+        mma_extra(pc, pre, g),
+        match &pc.plan.compute {
+            ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len() && (forall|lane: int|
+                0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == loads@[li].pc as nat),
+            _ => false,
+        },
     ensures
         ({
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
+            let inp = &pc.vc.inp;
+            let plan = &pc.plan;
+            let members = pc.members();
             let n_panels = plan.kind->MmaSync_n_panels;
             let ld = plan.compute->Mma_loads@[li];
             let k_prev: nat = if li == 0 {
@@ -1062,13 +1017,16 @@ pub proof fn lemma_mma_load_pre_elems(
         }),
 {
     hide(tma_swizzle_addr);
-    hide(Storage::decode);
-    hide(Cut::point);
-    hide(old_bits);
-    hide(kernel_lines);
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let mem = pc.vc.mem;
+    let plan = &pc.plan;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
     let n_panels = plan.kind->MmaSync_n_panels;
     let ld = plan.compute->Mma_loads@[li];
     let k_prev: nat = if li == 0 {
@@ -1077,7 +1035,7 @@ pub proof fn lemma_mma_load_pre_elems(
         (g.k_col - 1) as nat
     };
     let s_prev = k_prev % (plan.rl.stages as nat);
-    lemma_mma_load_pre_rows(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, li);
+    lemma_mma_load_pre_rows(pc, pre, g, li);
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     let sw = if ld.is_a {
         plan.rl.swizzle_a
@@ -1141,9 +1099,12 @@ pub proof fn lemma_mma_load_pre_elems(
             0int
         });
         let (line, kk) = mma_load_elem(n_panels, ld, lane, j, h);
-        assert(line == row_in_tile && kk == col_k + t_idx);
+        assert(line == row_in_tile && kk == col_k + t_idx) by {
+            reveal(mma_load_elem);
+        }
         let _ = r[q];
         assert(mma_load_col_swz_ok(l, place, plan.rl, n_panels, ld, g.k_col, li, r[q], q, t_idx));
+        reveal(mma_load_col_swz_ok);
         let ma = warp_mat::matrix_addr(r, false, lane, j, h);
         assert(ma == r[q] + 2 * t_idx);
         assert(ma == tma_swizzle_addr(base_slot + (line * (plan.rl.tile_k as int) + kk) * 2, sw));
@@ -1160,22 +1121,7 @@ pub proof fn lemma_mma_load_pre_elems(
         let ga = cell_address(s, inp, members[0], buf, pos);
         assert(pre.smem.get(ma) == Some(mem[ga]) && pre.smem.get(ma + 1) == Some(mem[ga + 1]));
         assert(0 <= line < tile_rows && 0 <= kk < plan.rl.tile_k as int);
-        lemma_mma_load_elem_mem_bytes(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            k_prev,
-            ld.is_a,
-            line,
-            kk,
-        );
+        lemma_mma_load_elem_mem_bytes(pc, k_prev, ld.is_a, line, kk);
         assert(halves.dom().contains(ma) && halves[ma] as int == mem[ga] + 256 * mem[ga + 1]);
     }
 }

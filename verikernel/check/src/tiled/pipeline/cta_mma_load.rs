@@ -8,6 +8,7 @@ use super::plan::*;
 use super::ring_layout::*;
 use super::ring_state::*;
 use super::sym_val::*;
+use crate::tiled::ctx::*;
 use crate::tiled::pipeline_ring::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
@@ -18,7 +19,6 @@ use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::*;
 use verikernel_model::warp::matrix as warp_mat;
 use verikernel_model::warp::rounds;
-use verimath_model::analysis::Cut;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::arithmetic::div_mod::*;
@@ -61,84 +61,61 @@ proof fn lemma_warp_mat_loaded_frame(
 
 /// Constructive existence of a valid `cta_step_warp` for `LdMatrixX4B16` at `loads[li]`.
 pub proof fn lemma_mma_step_load_exists(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    pc: PipelineStepCtx,
     pre: CtaState,
     g: PipeGhost,
     li: int,
 ) -> (post: CtaState)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                g,
-            )
-            &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
-            &&& match &plan.compute {
-                ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len() && (forall|lane: int|
-                    0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == loads@[li].pc as nat),
-                _ => false,
-            }
-        }),
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
+        pc.common_inv(pre, g),
+        mma_extra(pc, pre, g),
+        match &pc.plan.compute {
+            ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len() && (forall|lane: int|
+                0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == loads@[li].pc as nat),
+            _ => false,
+        },
     ensures
         ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let ld = plan.compute->Mma_loads@[li];
+            let ld = pc.plan.compute->Mma_loads@[li];
             &&& cta_state_shapes(post, 32)
-            &&& cta_step_warp(l, svc, c, place, lines, members, pre, post, 0, ld.pc as nat)
+            &&& cta_step_warp(
+                &pc.vc.l,
+                pc.vc.svc,
+                pc.c,
+                pc.place(),
+                pc.lines(),
+                pc.members(),
+                pre,
+                post,
+                0,
+                ld.pc as nat,
+            )
             &&& (forall|lane: int|
                 0 <= lane < 32 ==> (#[trigger] post.threads[lane]).pc == ld.pc as nat + 1)
         }),
 {
     hide(warp_mat::loaded);
-    hide(warp_mat::valid_rows);
     hide(warp_mat::rows);
-    hide(warp_mat::footprint);
-    hide(warp_mat::matrix_addr);
-    hide(warp_mat::destinations);
     hide(smem_halves);
-    hide(smem_ideal_typed);
-    hide(smem_byte_readable);
-    hide(smem_free_of_pending_loads);
-    hide(record_smem_reads_rows);
-    hide(vclock_join_range);
-    hide(tma_acq_join_range);
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
     let ld = plan.compute->Mma_loads@[li];
-    lemma_mma_load_pre_rows(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, li);
-    lemma_mma_load_pre_elems(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, li);
+    lemma_mma_load_pre_rows(pc, pre, g, li);
+    lemma_mma_load_pre_elems(pc, pre, g, li);
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
     assert(cta_state_shapes(pre, 32) && (ld.pc as int) < lines.len() && ld.dst_r4[0].id
@@ -322,38 +299,55 @@ pub proof fn lemma_mma_step_load_exists(
     post
 }
 
+/// Bundled per-lane context for isolated `LdMatrixX4B16` symbolic agreement.
+pub ghost struct LdMatrixSymCtx {
+    pub s: OpSpec,
+    pub l: CoreLaunch,
+    pub inp: InputState,
+    pub place: Placement,
+    pub ctx: ThreadContext,
+    pub ec: SymEvalCtx,
+    pub sym: SymRegFile,
+    pub nsym: SymRegFile,
+    pub dst_r4: [Reg32; 4],
+}
+
 /// Isolated symbolic-agreement preservation across `LdMatrixX4B16` for one lane.
 proof fn lemma_ldmatrix_sym_agrees(
-    s: &OpSpec,
-    l: &CoreLaunch,
-    inp: &InputState,
-    place: Placement,
-    ctx: ThreadContext,
-    ec: SymEvalCtx,
-    sym: SymRegFile,
-    nsym: SymRegFile,
-    dst_r4: [Reg32; 4],
+    lc: LdMatrixSymCtx,
     pre_th: ThreadState,
     post_th: ThreadState,
     iv: IdealValues,
 )
     requires
-        sym.agrees(s, l, inp, place, ctx, ec, pre_th, iv),
-        nsym.r@.len() == sym.r@.len(),
-        nsym.rd@ == sym.rd@ && nsym.p@ == sym.p@ && nsym.f@ == sym.f@,
+        lc.sym.agrees(&lc.s, &lc.l, &lc.inp, lc.place, lc.ctx, lc.ec, pre_th, iv),
+        lc.nsym.r@.len() == lc.sym.r@.len(),
+        lc.nsym.rd@ == lc.sym.rd@ && lc.nsym.p@ == lc.sym.p@ && lc.nsym.f@ == lc.sym.f@,
         forall|r: int|
-            0 <= r < sym.r@.len() ==> #[trigger] ldmatrix_r_slot_ok(sym, nsym, dst_r4, r),
+            0 <= r < lc.sym.r@.len() ==> #[trigger] ldmatrix_r_slot_ok(
+                lc.sym,
+                lc.nsym,
+                lc.dst_r4,
+                r,
+            ),
         post_th.mem == pre_th.mem && post_th.rd == pre_th.rd && post_th.p == pre_th.p && post_th.f
             == pre_th.f && post_th.h == pre_th.h,
         post_th.r.len() == pre_th.r.len(),
         forall|k: int|
-            0 <= k < pre_th.r.len() && k != dst_r4[0].id && k != dst_r4[1].id && k != dst_r4[2].id
-                && k != dst_r4[3].id ==> post_th.r[k] == pre_th.r[k],
+            0 <= k < pre_th.r.len() && k != lc.dst_r4[0].id && k != lc.dst_r4[1].id && k
+                != lc.dst_r4[2].id && k != lc.dst_r4[3].id ==> post_th.r[k] == pre_th.r[k],
     ensures
-        nsym.agrees(s, l, inp, place, ctx, ec, post_th, iv),
+        lc.nsym.agrees(&lc.s, &lc.l, &lc.inp, lc.place, lc.ctx, lc.ec, post_th, iv),
 {
-    hide(Storage::decode);
-    hide(Cut::point);
+    let s = &lc.s;
+    let l = &lc.l;
+    let inp = &lc.inp;
+    let place = lc.place;
+    let ctx = lc.ctx;
+    let ec = lc.ec;
+    let sym = lc.sym;
+    let nsym = lc.nsym;
+    let dst_r4 = lc.dst_r4;
     reveal(SymRegFile::agrees);
     assert forall|k: int| 0 <= k < nsym.r@.len() implies match eval_sym_u32(
         s,
@@ -408,16 +402,7 @@ proof fn lemma_ldmatrix_sym_agrees(
 
 /// Helper: prove `pipe_ghost_ok` after any `cta_step_warp` on `loads[li]`.
 proof fn lemma_mma_load_post_ghost(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    pc: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
@@ -425,38 +410,28 @@ proof fn lemma_mma_load_post_ghost(
     li: int,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
         cta_state_shapes(post, 32),
         ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            let loads = plan.compute->Mma_loads@;
+            let loads = pc.plan.compute->Mma_loads@;
             let vc_w = vclock_join_range(pre.vclock, 0, 32, 32);
             let vc_after = vc_w.update(0, vc_w[0] + 1);
             &&& 0 <= li < loads.len()
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
+            &&& pc.common_inv(pre, g)
+            &&& mma_extra(pc, pre, g)
+            &&& cta_step_warp(
+                &pc.vc.l,
+                pc.vc.svc,
+                pc.c,
+                pc.place(),
+                pc.lines(),
+                pc.members(),
                 pre,
-                g,
+                post,
+                0,
+                loads[li].pc as nat,
             )
-            &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
-            &&& cta_step_warp(l, svc, c, place, lines, members, pre, post, 0, loads[li].pc as nat)
             &&& g2 == (if li == 0 {
                 PipeGhost {
                     k_col: g.k_col + 1,
@@ -471,24 +446,37 @@ proof fn lemma_mma_load_post_ghost(
             })
         }),
     ensures
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, post, g2)
-        }),
+        pipe_ghost_ok(
+            &pc.vc.s,
+            &pc.vc.l,
+            &pc.vc.inp,
+            pc.place(),
+            pc.lines(),
+            pc.members(),
+            pc.vc.mem,
+            &pc.plan,
+            pc.num_iters(),
+            post,
+            g2,
+        ),
 {
     hide(warp_mat::loaded);
-    hide(warp_mat::rows);
     hide(smem_halves);
-    hide(Storage::decode);
-    hide(Cut::point);
-    hide(kernel_lines);
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
+    let num_iters = pc.num_iters();
     let loads = plan.compute->Mma_loads@;
     let ld = loads[li];
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
@@ -543,7 +531,6 @@ proof fn lemma_mma_load_post_ghost(
             == warp_mat::loaded(pre.threads[u], smem_halves(pre.smem), r, ld.dst_r4, false, u)))
         by {
         reveal(cta_step_warp);
-        reveal(warp_mat::rows);
         assert forall|u: int| 0 <= u < 32 implies (#[trigger] pre.threads[u]).pc == ld.pc as nat
             && post.threads[u] == warp_mat::loaded(
             pre.threads[u],
@@ -614,35 +601,24 @@ proof fn lemma_mma_load_post_ghost(
         ) by {
             assert(acc_elem_ok(plan, inp, members[0], g, u, ai));
         }
-        lemma_ldmatrix_sym_agrees(
-            s,
-            l,
-            inp,
+        let lc = LdMatrixSymCtx {
+            s: pc.vc.s,
+            l: pc.vc.l,
+            inp: pc.vc.inp,
             place,
-            members[u],
+            ctx: members[u],
             ec,
-            plan.sym_at@[ld.pc as int],
-            plan.sym_at@[(ld.pc + 1) as int],
-            ld.dst_r4,
-            pre.threads[u],
-            post.threads[u],
-            iv,
-        );
+            sym: plan.sym_at@[ld.pc as int],
+            nsym: plan.sym_at@[(ld.pc + 1) as int],
+            dst_r4: ld.dst_r4,
+        };
+        lemma_ldmatrix_sym_agrees(lc, pre.threads[u], post.threads[u], iv);
     }
 }
 
 /// Helper: prove `pipe_common_inv` after any `cta_step_warp` on `loads[li]`.
 proof fn lemma_mma_load_post_common(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    pc: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
@@ -650,38 +626,28 @@ proof fn lemma_mma_load_post_common(
     li: int,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
         cta_state_shapes(post, 32),
         ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            let loads = plan.compute->Mma_loads@;
+            let loads = pc.plan.compute->Mma_loads@;
             let vc_w = vclock_join_range(pre.vclock, 0, 32, 32);
             let vc_after = vc_w.update(0, vc_w[0] + 1);
             &&& 0 <= li < loads.len()
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
+            &&& pc.common_inv(pre, g)
+            &&& mma_extra(pc, pre, g)
+            &&& cta_step_warp(
+                &pc.vc.l,
+                pc.vc.svc,
+                pc.c,
+                pc.place(),
+                pc.lines(),
+                pc.members(),
                 pre,
-                g,
+                post,
+                0,
+                loads[li].pc as nat,
             )
-            &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
-            &&& cta_step_warp(l, svc, c, place, lines, members, pre, post, 0, loads[li].pc as nat)
             &&& g2 == (if li == 0 {
                 PipeGhost {
                     k_col: g.k_col + 1,
@@ -696,24 +662,29 @@ proof fn lemma_mma_load_post_common(
             })
         }),
     ensures
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
-        }),
+        pc.common_inv(post, g2),
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
+    let num_iters = pc.num_iters();
     let loads = plan.compute->Mma_loads@;
     let ld = loads[li];
     let stgs = plan.rl.stages as nat;
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
-    lemma_mma_load_post_ghost(s, p, l, inp, base, mem, choices, svc, plan, c, pre, post, g, g2, li);
+    lemma_mma_load_post_ghost(pc, pre, post, g, g2, li);
     assert(cta_state_shapes(pre, 32) && plan.compute is Mma && stgs >= 2) by {
         reveal(pipe_ghost_ok);
         reveal(PipelinePlan::geo_valid);
@@ -727,7 +698,7 @@ proof fn lemma_mma_load_post_common(
             assert(pre.threads.subrange(0, 32)[lane] == pre.threads[lane]);
         }
     }
-    lemma_mma_load_pre_rows(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, li);
+    lemma_mma_load_pre_rows(pc, pre, g, li);
     let k_prev: nat = if li == 0 {
         g.k_col
     } else {
@@ -883,93 +854,48 @@ proof fn lemma_mma_load_post_common(
 
 /// Preservation of `pipe_common_inv && mma_extra_inv` across any `cta_step_warp` on `loads[li]`.
 pub proof fn lemma_mma_step_load_preserve(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    pc: PipelineStepCtx,
     pre: CtaState,
     post: CtaState,
     g: PipeGhost,
     li: int,
 ) -> (g2: PipeGhost)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
         cta_state_shapes(post, 32),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& match &plan.compute {
-                ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len() && cta_step_warp(
-                    l,
-                    svc,
-                    c,
-                    place,
-                    lines,
-                    members,
-                    pre,
-                    post,
-                    0,
-                    loads@[li].pc as nat,
-                ),
-                _ => false,
-            }
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
+        match &pc.plan.compute {
+            ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len() && cta_step_warp(
+                &pc.vc.l,
+                pc.vc.svc,
+                pc.c,
+                pc.place(),
+                pc.lines(),
+                pc.members(),
                 pre,
-                g,
-            )
-            &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
-        }),
-    ensures
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
                 post,
-                g2,
-            )
-            &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, post, g2)
-            &&& g2.t_iter == g.t_iter
-            &&& post.pending_loads == pre.pending_loads
-        }),
+                0,
+                loads@[li].pc as nat,
+            ),
+            _ => false,
+        },
+        pc.common_inv(pre, g),
+        mma_extra(pc, pre, g),
+    ensures
+        pc.common_inv(post, g2),
+        mma_extra(pc, post, g2),
+        g2.t_iter == g.t_iter,
+        post.pending_loads == pre.pending_loads,
 {
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let mem = pc.vc.mem;
+    let plan = &pc.plan;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
     let loads = plan.compute->Mma_loads@;
     let steps = plan.compute->Mma_steps@;
     let ld = loads[li];
@@ -987,23 +913,7 @@ pub proof fn lemma_mma_step_load_preserve(
     } else {
         PipeGhost { col_end_vc: vc_after, ..g }
     };
-    lemma_mma_load_post_common(
-        s,
-        p,
-        l,
-        inp,
-        base,
-        mem,
-        choices,
-        svc,
-        plan,
-        c,
-        pre,
-        post,
-        g,
-        g2,
-        li,
-    );
+    lemma_mma_load_post_common(pc, pre, post, g, g2, li);
     assert(cta_state_shapes(pre, 32) && plan.compute is Mma) by {
         reveal(pipe_ghost_ok);
         reveal(PipelinePlan::compute_valid);
@@ -1017,8 +927,8 @@ pub proof fn lemma_mma_step_load_preserve(
             assert(pre.threads.subrange(0, 32)[lane] == pre.threads[lane]);
         }
     }
-    lemma_mma_load_pre_rows(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, li);
-    lemma_mma_load_pre_elems(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, li);
+    lemma_mma_load_pre_rows(pc, pre, g, li);
+    lemma_mma_load_pre_elems(pc, pre, g, li);
     assert(plan.wait_full_pc + 1 < ld.pc && ld.pc < plan.arrive_empty_pc && plan.arrive_empty_pc
         < plan.loop_exit_pc && (li > 0 ==> loads[0].pc < ld.pc) && mma_loads_sorted(loads)
         && mma_steps_sorted(steps) && mma_loads_steps_disjoint(loads, steps) && ld.dst_r4[0].id

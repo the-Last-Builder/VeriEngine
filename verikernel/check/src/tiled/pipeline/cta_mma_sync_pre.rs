@@ -10,6 +10,7 @@ use super::ring_layout::*;
 use super::sym_val::*;
 use crate::model_proofs::fragments::core as frag_laws;
 use crate::tiled::contraction_eval::*;
+use crate::tiled::ctx::*;
 use crate::tiled::pipeline_ring::*;
 use verikernel_model::fragments;
 use verikernel_model::ideal::*;
@@ -61,60 +62,25 @@ pub open spec fn mma_pre_acc_slot_ok(
 
 /// Part 1 of `MmaSyncBf16M16N8K16` pre-step facts: phase, step index, loaded `%r` fragments,
 /// accumulator registers, and warp operand/ideal input readiness.
-pub proof fn lemma_mma_sync_pre_state(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    pre: CtaState,
-    g: PipeGhost,
-    si: int,
-)
+pub proof fn lemma_mma_sync_pre_state(pc: PipelineStepCtx, pre: CtaState, g: PipeGhost, si: int)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
         cta_threads_well_formed(pre),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                g,
-            )
-            &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
-            &&& match &plan.compute {
-                ComputeSites::Mma { steps, .. } => 0 <= si < steps@.len() && (forall|lane: int|
-                    0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == steps@[si].pc as nat),
-                _ => false,
-            }
-        }),
+        pc.common_inv(pre, g),
+        mma_extra(pc, pre, g),
+        match &pc.plan.compute {
+            ComputeSites::Mma { steps, .. } => 0 <= si < steps@.len() && (forall|lane: int|
+                0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == steps@[si].pc as nat),
+            _ => false,
+        },
     ensures
         ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+            let plan = &pc.plan;
+            let inp = &pc.vc.inp;
+            let lines = pc.lines();
+            let members = pc.members();
+            let num_iters = pc.num_iters();
             let (m_panels, n_panels, k_steps) = (
                 plan.kind->MmaSync_m_panels,
                 plan.kind->MmaSync_n_panels,
@@ -211,17 +177,27 @@ pub proof fn lemma_mma_sync_pre_state(
             &&& warp_mma::ideal_inputs(inst, w_ws, w_packed)
         }),
 {
-    hide(mma_load_elem);
     hide(contraction_exact_real);
     hide(acc_elem_ok);
     hide(Storage::decode);
     hide(Cut::point);
     hide(old_bits);
     hide(kernel_lines);
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let place = (svc.placements)(c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let place = pc.place();
+    let num_iters = pc.num_iters();
     let (m_panels, n_panels, k_steps) = (
         plan.kind->MmaSync_m_panels,
         plan.kind->MmaSync_n_panels,
@@ -617,59 +593,54 @@ pub proof fn lemma_mma_sync_pre_state(
 
 /// Isolated input-bound lemma for all 16 `k` lanes of one `(row, col)` cell.
 proof fn lemma_mma_k_slice_bounds_all(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
+    pc: PipelineStepCtx,
     st: MmaStepSite,
-    num_iters: nat,
     k_prev: nat,
     k_steps: u32,
     row: int,
     col: int,
 )
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
-        plan.rl.valid(s, l, &plan.cs),
-        plan.cs.valid(s),
-        plan.rl.tile_k == 16 * k_steps,
-        (num_iters as int) * (plan.rl.tile_k as int) == plan.cs.k_dim.eval(inp),
-        0 <= k_prev < num_iters && (st.ks as nat) < k_steps as nat,
-        0 <= 16 * (st.mp as int) + row < plan.rl.tile_m as int,
-        0 <= 8 * (st.np as int) + col < plan.rl.tile_n as int,
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
+        pc.plan.rl.valid(&pc.vc.s, &pc.vc.l, &pc.plan.cs),
+        pc.plan.cs.valid(&pc.vc.s),
+        pc.plan.rl.tile_k == 16 * k_steps,
+        (pc.num_iters() as int) * (pc.plan.rl.tile_k as int) == pc.plan.cs.k_dim.eval(&pc.vc.inp),
+        0 <= k_prev < pc.num_iters() && (st.ks as nat) < k_steps as nat,
+        0 <= 16 * (st.mp as int) + row < pc.plan.rl.tile_m as int,
+        0 <= 8 * (st.np as int) + col < pc.plan.rl.tile_n as int,
     ensures
-        ({
-            let ctx0 = cta_members(l, grid_contexts(l, inp, base, choices), c)[0];
-            forall|k: int|
-                0 <= k < 16 ==> #[trigger] mma_k_slice_bounds_ok(
-                    inp,
-                    plan.rl,
-                    ctx0,
-                    st,
-                    k_prev,
-                    k_steps,
-                    row,
-                    col,
-                    plan.cs.bound_lhs,
-                    plan.cs.bound_rhs,
-                    k,
-                )
-        }),
+        forall|k: int|
+            0 <= k < 16 ==> #[trigger] mma_k_slice_bounds_ok(
+                &pc.vc.inp,
+                pc.plan.rl,
+                pc.ctx0(),
+                st,
+                k_prev,
+                k_steps,
+                row,
+                col,
+                pc.plan.cs.bound_lhs,
+                pc.plan.cs.bound_rhs,
+                k,
+            ),
 {
-    lemma_plan_rl_kind_valid(plan, s, p, l, kernel_lines(p));
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let base = pc.vc.base;
+    let mem = pc.vc.mem;
+    let choices = pc.vc.choices;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let num_iters = pc.num_iters();
+    lemma_plan_rl_kind_valid(plan, s, p, l, pc.lines());
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
-    let ctx0 = cta_members(l, grid_contexts(l, inp, base, choices), c)[0];
+    let ctx0 = pc.ctx0();
     reveal(binding);
     let r_loc = 16 * (st.mp as int) + row;
     let c_loc = 8 * (st.np as int) + col;
@@ -728,59 +699,27 @@ proof fn lemma_mma_k_slice_bounds_all(
 }
 
 /// Part 2 of `MmaSyncBf16M16N8K16` pre-step facts: per-cell numerical and ideal soundness.
-pub proof fn lemma_mma_sync_pre_cells(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    svc: AsyncService,
-    plan: &PipelinePlan,
-    c: int,
-    pre: CtaState,
-    g: PipeGhost,
-    si: int,
-)
+pub proof fn lemma_mma_sync_pre_cells(pc: PipelineStepCtx, pre: CtaState, g: PipeGhost, si: int)
     requires
-        plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is MmaSync,
-        binding(s, l, inp, base, mem),
-        grid_geometry(s, l, inp),
-        async_service_configured(l, inp, svc),
-        0 <= c < grid_ctas(l, inp),
+        pc.valid_env(),
+        pc.plan.kind is MmaSync,
         cta_threads_well_formed(pre),
-        ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-            let place = (svc.placements)(c);
-            let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(
-                s,
-                l,
-                inp,
-                base,
-                place,
-                lines,
-                members,
-                mem,
-                plan,
-                num_iters,
-                pre,
-                g,
-            )
-            &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
-            &&& match &plan.compute {
-                ComputeSites::Mma { steps, .. } => 0 <= si < steps@.len() && (forall|lane: int|
-                    0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == steps@[si].pc as nat),
-                _ => false,
-            }
-        }),
+        pc.common_inv(pre, g),
+        mma_extra(pc, pre, g),
+        match &pc.plan.compute {
+            ComputeSites::Mma { steps, .. } => 0 <= si < steps@.len() && (forall|lane: int|
+                0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == steps@[si].pc as nat),
+            _ => false,
+        },
     ensures
         ({
-            let lines = kernel_lines(p);
-            let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
+            let l = &pc.vc.l;
+            let inp = &pc.vc.inp;
+            let svc = pc.vc.svc;
+            let plan = &pc.plan;
+            let c = pc.c;
+            let lines = pc.lines();
+            let members = pc.members();
             let k_steps = plan.kind->MmaSync_k_steps;
             let st = plan.compute->Mma_steps@[si];
             let inst = lines[st.pc as int]->Inst_inst;
@@ -826,20 +765,22 @@ pub proof fn lemma_mma_sync_pre_cells(
                 }
         }),
 {
-    hide(mma_load_elem);
-    hide(contraction_exact_real);
-    hide(Storage::decode);
-    hide(Cut::point);
+    hide(PipelineStepCtx::members);
     hide(old_bits);
-    hide(lhs_global_pos);
-    hide(rhs_global_pos);
-    hide(kernel_lines);
     hide(fragments::mma_dot);
     hide(resolve_bf16_dot);
     hide(warp_mma::ideal_dot);
-    let lines = kernel_lines(p);
-    let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
-    let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+    lemma_pipeline_ctx_elim(pc);
+    let s = &pc.vc.s;
+    let p = &pc.vc.p;
+    let l = &pc.vc.l;
+    let inp = &pc.vc.inp;
+    let svc = pc.vc.svc;
+    let plan = &pc.plan;
+    let c = pc.c;
+    let lines = pc.lines();
+    let members = pc.members();
+    let num_iters = pc.num_iters();
     let (_, n_panels, k_steps) = (
         plan.kind->MmaSync_m_panels,
         plan.kind->MmaSync_n_panels,
@@ -851,31 +792,11 @@ pub proof fn lemma_mma_sync_pre_cells(
     let b_ld = loads[st.b_load_idx as int];
     let acc_base = 4 * ((st.mp as int) * (n_panels as int) + (st.np as int));
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
-    lemma_mma_sync_pre_state(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, si);
-    let has_scale = matches!(plan.cs.epilogue, EpilogueOp::Scale { .. });
-    let scale_abs = match plan.cs.epilogue {
-        EpilogueOp::Identity => CoreDy { m: 1, e: 0 },
-        EpilogueOp::Scale { factor } => CoreDy {
-            m: if factor.m < 0 {
-                (-factor.m) as i128
-            } else {
-                factor.m
-            },
-            e: factor.e,
-        },
-    };
+    lemma_mma_sync_pre_state(pc, pre, g, si);
+    let ac = plan_tc_acc_ctx(l, plan);
     assert(plan.rl.valid(s, l, &plan.cs) && plan.cs.valid(s) && (num_iters as int) * (
     plan.rl.tile_k as int) == plan.cs.k_dim.eval(inp) && num_iters * (k_steps as nat)
-        <= plan.err.steps_max as nat && plan.err.sound(
-        l.target_arch,
-        plan.cs.bound_lhs,
-        plan.cs.bound_rhs,
-        plan.cs.out_dtype,
-        plan.cs.k_dim.max_val(),
-        plan.cs.abs_tol,
-        has_scale,
-        scale_abs,
-    )) by {
+        <= plan.err.steps_max as nat && ac.sound()) by {
         reveal(PipelinePlan::geo_valid);
         reveal(binding);
         lemma_fundamental_div_mod(plan.cs.k_dim.eval(inp), plan.rl.tile_k as int);
@@ -999,37 +920,11 @@ pub proof fn lemma_mma_sync_pre_cells(
                 st.np as int,
             );
         }
-        lemma_mma_k_slice_bounds_all(
-            s,
-            p,
-            l,
-            inp,
-            base,
-            mem,
-            choices,
-            svc,
-            plan,
-            c,
-            st,
-            num_iters,
-            k_prev,
-            k_steps,
-            row,
-            col,
-        );
-        let _ = lemma_mma_sync_cell_ok(
-            inp,
-            members[0],
-            plan.rl,
-            &plan.err,
-            arch,
-            plan.cs.bound_lhs,
-            plan.cs.bound_rhs,
-            plan.cs.out_dtype,
-            plan.cs.k_dim.max_val(),
-            plan.cs.abs_tol,
-            has_scale,
-            scale_abs,
+        lemma_mma_k_slice_bounds_all(pc, st, k_prev, k_steps, row, col);
+        let mc = MmaSyncCellCtx {
+            inp: *inp,
+            ctx0: members[0],
+            rl: plan.rl,
             n_panels,
             k_steps,
             inst,
@@ -1040,6 +935,10 @@ pub proof fn lemma_mma_sync_pre_cells(
             w_iv_pre,
             w_packed,
             k_prev,
+        };
+        let _ = lemma_mma_sync_cell_ok(
+            mc,
+            ac,
             g.acc_words[lc][ai],
             (svc.mma_choices)(c, 0, ord, row, col),
             row,

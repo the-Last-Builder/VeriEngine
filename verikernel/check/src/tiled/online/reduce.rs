@@ -180,6 +180,7 @@ fn compute_batch_bounds(s: &OpSpec, sp: &OnlineReduceSpec) -> (out: Option<(u64,
         let next_one = all_one && hi == 1;
         let next_const = all_const && is_c;
         proof {
+            reveal(OnlineReduceSpec::valid);
             assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
                 let pref = size(eval_dims(sp.batch_dims@, &inp).take((j + 1) as int));
                 &&& 0 < pref <= next as nat
@@ -278,6 +279,9 @@ fn match_grid_layout(
                 };
                 if g0_ok && matches!(l.grid[1], DimExpr::Const { val: 1 })
                     && matches!(l.grid[2], DimExpr::Const { val: 1 }) {
+                    proof {
+                        reveal(OnlineReduceSpec::valid);
+                    }
                     return Some(GridLayout::Interleaved1D { h_bits });
                 }
             }
@@ -292,6 +296,7 @@ fn match_grid_layout(
         true
     } else if sp.batch_dims.len() == 1 && dim_expr_matches_source(l.grid[2], sp.batch_dims[0]) {
         proof {
+            reveal(OnlineReduceSpec::valid);
             assert forall|inp: InputState| #[trigger]
                 input_valid(s, &inp) implies general::grid_extent_at(l, &inp, 2) == batch_prod_spec(
                 sp,
@@ -320,8 +325,14 @@ fn match_grid_layout(
         _ => false,
     };
     if dim_expr_matches_source(l.grid[0], sp.seq_dim) && g1_is_h {
+        proof {
+            reveal(OnlineReduceSpec::valid);
+        }
         Some(GridLayout::Factored3D { swap_xy: false })
     } else if g0_is_h && dim_expr_matches_source(l.grid[1], sp.seq_dim) {
+        proof {
+            reveal(OnlineReduceSpec::valid);
+        }
         Some(GridLayout::Factored3D { swap_xy: true })
     } else {
         None
@@ -724,6 +735,7 @@ pub fn verify_online_reduce(
             return false;
         }
         proof {
+            reveal(OnlineReduceSpec::valid);
             lemma_finish_general(s, &sp, p, l, &prog, env, b_max, bh_max, rows_max, s_max);
         }
         true
@@ -734,6 +746,7 @@ pub fn verify_online_reduce(
             return false;
         }
         proof {
+            reveal(OnlineReduceSpec::valid);
             lemma_general_implies_static_prelude(s, p, l);
             lemma_finish_static(s, &sp, p, l, &prog, env, b_max, bh_max, rows_max, s_max);
         }

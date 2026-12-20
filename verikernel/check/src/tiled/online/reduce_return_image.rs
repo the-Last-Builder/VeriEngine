@@ -1,5 +1,6 @@
 //! Ideal-image and write-effect proofs (`lemma_general_image`,
-//! `lemma_general_effects`) for `!static_abi_launch`.
+//! `lemma_general_effects`) for `!static_abi_launch`, threaded through
+//! `OnlineGridCtx` and `OnlineGridResult`.
 use super::dot_match::*;
 use super::err::*;
 use super::loop_max::*;
@@ -32,84 +33,81 @@ use vstd::prelude::*;
 
 verus! {
 
-proof fn lemma_general_image_at_pos(
-    s: &OpSpec,
-    sp: &OnlineReduceSpec,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    lines: Seq<FlatPtxLine>,
-    init: ThreadState,
-    ctxs: Seq<ThreadContext>,
-    ns: Seq<nat>,
-    after: Map<int, int>,
-    words: Map<int, Cut>,
-    view: ThreadMemView,
-    b_prod: nat,
-    t: int,
-    pos: Shape,
-)
+proof fn lemma_general_image_at_pos(gc: OnlineGridCtx, res: OnlineGridResult, t: int, pos: Shape)
     requires
-        sp.valid(s),
-        input_valid(s, inp),
-        view == build_view(s, sp, inp, base, mem, b_prod),
-        ctxs.len() > 0 && ns.len() == ctxs.len() && 0 <= t < ctxs.len(),
-        ctxs[0].params_u64 == base.params_u64 && ctxs[t].params_u64 == base.params_u64,
-        base.params_u64.dom().contains(sp.out_buf),
-        base.params_u64[sp.out_buf] as int % (element::width(sp.out_dtype) as int) == 0,
-        init.mem == mem,
-        grid_ideal_completion(lines, ctxs, init, ns, after, words),
-        inside(buffer_shape(s, inp, sp.out_buf as int), pos),
-        size(buffer_shape(s, inp, sp.v_buf as int)) == b_prod * (sp.kv_heads as nat) * (
-        sp.seq_dim.eval(inp) as nat) * 128,
+        gc.sp.valid(&gc.s),
+        input_valid(&gc.s, &gc.inp),
+        gc.ctxs().len() > 0 && res.ns.len() == gc.ctxs().len() && 0 <= t < gc.ctxs().len(),
+        gc.ctxs()[0].params_u64 == gc.base.params_u64 && gc.ctxs()[t].params_u64
+            == gc.base.params_u64,
+        gc.base.params_u64.dom().contains(gc.sp.out_buf),
+        gc.base.params_u64[gc.sp.out_buf] as int % (element::width(gc.sp.out_dtype) as int) == 0,
+        grid_ideal_completion(gc.lines(), gc.ctxs(), gc.init(), res.ns, res.after, res.words),
+        inside(buffer_shape(&gc.s, &gc.inp, gc.sp.out_buf as int), pos),
+        size(buffer_shape(&gc.s, &gc.inp, gc.sp.v_buf as int)) == gc.b_prod * (
+        gc.sp.kv_heads as nat) * (gc.sp.seq_dim.eval(&gc.inp) as nat) * 128,
         ({
-            let (bf, h, i, comp) = split_out_coord(sp, inp, pos);
+            let view = gc.view();
+            let (bf, h, i, comp) = split_out_coord(&gc.sp, &gc.inp, pos);
             let q_row = (bf * (view.heads as int) + h) * (view.seq_len as int) + i;
             let kv_head = bf * (view.kv_heads as int) + h / (view.per_group as int);
-            &&& 0 <= bf < b_prod as int && 0 <= h < sp.heads as int && 0 <= i < sp.seq_dim.eval(inp)
-                && 0 <= comp < 128
-            &&& offset(buffer_shape(s, inp, sp.out_buf as int), pos) == q_row * 128 + comp
+            &&& 0 <= bf < gc.b_prod as int && 0 <= h < gc.sp.heads as int && 0 <= i
+                < gc.sp.seq_dim.eval(&gc.inp) && 0 <= comp < 128
+            &&& offset(buffer_shape(&gc.s, &gc.inp, gc.sp.out_buf as int), pos) == q_row * 128
+                + comp
             &&& thread_run_ok(
-                lines,
-                ctxs[t],
-                init,
+                gc.lines(),
+                gc.ctxs()[t],
+                gc.init(),
                 view,
-                sp.mask,
-                sp.abs_tol,
+                gc.sp.mask,
+                gc.sp.abs_tol,
                 q_row,
                 kv_head,
                 i,
                 comp,
-                ns[t],
+                res.ns[t],
             )
         }),
     ensures
         ({
-            let traces = isolated_traces(lines, ctxs, init, ns);
-            let obs = general::observation(s, inp, ctxs[0], after, traces, Storage::F32);
-            let ev = eval_expr(s, inp, pos, Seq::empty(), &sp.root);
-            let out_addr = general::cell_address(s, inp, ctxs[0], sp.out_buf, pos);
-            &&& reference_value_defined(sp.out_dtype, ev)
+            let traces = gc.traces(res.ns);
+            let obs = general::observation(
+                &gc.s,
+                &gc.inp,
+                gc.ctxs()[0],
+                res.after,
+                traces,
+                Storage::F32,
+            );
+            let ev = eval_expr(&gc.s, &gc.inp, pos, Seq::empty(), &gc.sp.root);
+            let out_addr = general::cell_address(&gc.s, &gc.inp, gc.ctxs()[0], gc.sp.out_buf, pos);
+            &&& reference_value_defined(gc.sp.out_dtype, ev)
             &&& quantity::agrees(
                 ev,
                 ideal_cell(
-                    ThreadState { mem: after, ..init },
-                    IdealValues { words, ..empty_ideal() },
-                    sp.out_dtype,
+                    ThreadState { mem: res.after, ..gc.init() },
+                    IdealValues { words: res.words, ..empty_ideal() },
+                    gc.sp.out_dtype,
                     out_addr,
                 ),
             )
-            &&& output_value_ok(s, inp, &obs, sp.out_buf as int, pos, &sp.root)
+            &&& output_value_ok(&gc.s, &gc.inp, &obs, gc.sp.out_buf as int, pos, &gc.sp.root)
         }),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(OnlineReduceSpec::valid);
-    hide(input_valid);
-    hide(thread_run_ok);
+    let s = &gc.s;
+    let sp = &gc.sp;
+    let inp = &gc.inp;
+    let base = gc.base;
+    let mem = gc.mem;
+    let lines = gc.lines();
+    let init = gc.init();
+    let ctxs = gc.ctxs();
+    let view = gc.view();
+    let ns = res.ns;
+    let after = res.after;
+    let words = res.words;
+    let b_prod = gc.b_prod;
     lemma_spec_basic_facts(s, sp, inp);
     let traces = isolated_traces(lines, ctxs, init, ns);
     let obs = general::observation(s, inp, ctxs[0], after, traces, Storage::F32);
@@ -189,93 +187,54 @@ proof fn lemma_general_image_at_pos(
     );
 }
 
-pub(super) proof fn lemma_general_image(
-    s: &OpSpec,
-    sp: &OnlineReduceSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    env: PrologueEnv,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    b_prod: nat,
-    ns: Seq<nat>,
-    after: Map<int, int>,
-    words: Map<int, Cut>,
-)
+pub(super) proof fn lemma_general_image(gc: OnlineGridCtx, res: OnlineGridResult)
     requires
-        sp.valid(s),
-        input_valid(s, inp),
-        b_prod == batch_prod_spec(sp, inp),
-        (b_prod as int) * (sp.heads as int) * sp.seq_dim.eval(inp) <= 16_777_216,
-        base.params_u64.dom().contains(sp.out_buf),
-        base.params_u64[sp.out_buf] as int % (element::width(sp.out_dtype) as int) == 0,
-        layout_matches_launch(env.layout, sp, l, inp, b_prod),
-        ({
-            let lines = kernel_lines(p);
-            let init = spec_initial_state_for_program(p, mem);
-            let ctxs = general::grid_contexts(l, inp, base, choices);
-            let view = build_view(s, sp, inp, base, mem, b_prod);
-            &&& ctxs.len() == b_prod * (sp.heads as nat) * (sp.seq_dim.eval(inp) as nat) * 128 > 0
-            &&& ns.len() == ctxs.len()
-            &&& grid_ideal_completion(lines, ctxs, init, ns, after, words)
-            &&& forall|t: int|
-                0 <= t < ctxs.len() ==> {
-                    let (b, h, i, comp) = env.layout.thread_coords_tuple(view, ctxs[t]);
-                    let q_row = (b * (view.heads as int) + h) * (view.seq_len as int) + i;
-                    let kv_head = b * (view.kv_heads as int) + h / (view.per_group as int);
-                    thread_run_ok(
-                        lines,
-                        ctxs[t],
-                        init,
-                        view,
-                        sp.mask,
-                        sp.abs_tol,
-                        q_row,
-                        kv_head,
-                        i,
-                        comp,
-                        #[trigger] ns[t],
-                    )
-                }
-        }),
+        gc.sp.valid(&gc.s),
+        input_valid(&gc.s, &gc.inp),
+        gc.b_prod == batch_prod_spec(&gc.sp, &gc.inp),
+        (gc.b_prod as int) * (gc.sp.heads as int) * gc.sp.seq_dim.eval(&gc.inp) <= 16_777_216,
+        gc.base.params_u64.dom().contains(gc.sp.out_buf),
+        gc.base.params_u64[gc.sp.out_buf] as int % (element::width(gc.sp.out_dtype) as int) == 0,
+        layout_matches_launch(gc.env.layout, &gc.sp, &gc.l, &gc.inp, gc.b_prod),
+        gc.ctxs().len() == gc.b_prod * (gc.sp.heads as nat) * (gc.sp.seq_dim.eval(&gc.inp) as nat)
+            * 128 > 0,
+        res.ns.len() == gc.ctxs().len(),
+        grid_ideal_completion(gc.lines(), gc.ctxs(), gc.init(), res.ns, res.after, res.words),
+        gc.all_threads_ok(res.ns),
     ensures
         ({
-            let lines = kernel_lines(p);
-            let init = spec_initial_state_for_program(p, mem);
-            let ctxs = general::grid_contexts(l, inp, base, choices);
-            let traces = isolated_traces(lines, ctxs, init, ns);
-            let obs = general::observation(s, inp, ctxs[0], after, traces, Storage::F32);
+            let traces = gc.traces(res.ns);
+            let obs = general::observation(
+                &gc.s,
+                &gc.inp,
+                gc.ctxs()[0],
+                res.after,
+                traces,
+                Storage::F32,
+            );
             &&& general::ideal_image_matches(
-                s,
-                inp,
-                ctxs[0],
-                ThreadState { mem: after, ..init },
-                IdealValues { words, ..empty_ideal() },
+                &gc.s,
+                &gc.inp,
+                gc.ctxs()[0],
+                ThreadState { mem: res.after, ..gc.init() },
+                IdealValues { words: res.words, ..empty_ideal() },
             )
-            &&& outputs_numeric_satisfied(s, inp, &obs)
+            &&& outputs_numeric_satisfied(&gc.s, &gc.inp, &obs)
         }),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(OnlineReduceSpec::valid);
-    hide(input_valid);
-    hide(thread_run_ok);
     hide(grid_ideal_completion);
+    let s = &gc.s;
+    let sp = &gc.sp;
+    let inp = &gc.inp;
+    let view = gc.view();
+    let ctxs = gc.ctxs();
+    let init = gc.init();
+    let traces = gc.traces(res.ns);
     lemma_spec_basic_facts(s, sp, inp);
     lemma_shape_sizes_and_offset(s, sp, inp);
-    let view = build_view(s, sp, inp, base, mem, b_prod);
-    let ctxs = general::grid_contexts(l, inp, base, choices);
-    lemma_grid_layout_bijection(env.layout, sp, l, inp, base, choices, view);
-    let lines = kernel_lines(p);
-    let init = spec_initial_state_for_program(p, mem);
-    let traces = isolated_traces(lines, ctxs, init, ns);
+    lemma_grid_layout_bijection(gc.env.layout, sp, &gc.l, inp, gc.base, gc.choices, view);
     let o_sh = buffer_shape(s, inp, sp.out_buf as int);
-    let obs = general::observation(s, inp, ctxs[0], after, traces, Storage::F32);
+    let obs = general::observation(s, inp, ctxs[0], res.after, traces, Storage::F32);
 
     assert forall|pos: Shape| #[trigger] inside(o_sh, pos) implies {
         let ev = eval_expr(s, inp, pos, Seq::empty(), &sp.root);
@@ -284,8 +243,8 @@ pub(super) proof fn lemma_general_image(
         &&& quantity::agrees(
             ev,
             ideal_cell(
-                ThreadState { mem: after, ..init },
-                IdealValues { words, ..empty_ideal() },
+                ThreadState { mem: res.after, ..init },
+                IdealValues { words: res.words, ..empty_ideal() },
                 sp.out_dtype,
                 out_addr,
             ),
@@ -293,60 +252,37 @@ pub(super) proof fn lemma_general_image(
         &&& output_value_ok(s, inp, &obs, sp.out_buf as int, pos, &sp.root)
     } by {
         let (bf, h, i, comp) = split_out_coord(sp, inp, pos);
-        let t = tuple_to_thread(env.layout, view, bf, h, i, comp) as int;
-        lemma_general_image_at_pos(
-            s,
-            sp,
-            inp,
-            base,
-            mem,
-            lines,
-            init,
-            ctxs,
-            ns,
-            after,
-            words,
-            view,
-            b_prod,
-            t,
-            pos,
-        );
+        let t = tuple_to_thread(gc.env.layout, view, bf, h, i, comp) as int;
+        lemma_general_image_at_pos(gc, res, t, pos);
     }
 }
 
-proof fn lemma_input_byte_unchanged(
-    sp: &OnlineReduceSpec,
-    env: PrologueEnv,
-    mem: Map<int, int>,
-    lines: Seq<FlatPtxLine>,
-    init: ThreadState,
-    ctxs: Seq<ThreadContext>,
-    ns: Seq<nat>,
-    after: Map<int, int>,
-    view: ThreadMemView,
-    a: int,
-)
+proof fn lemma_input_byte_unchanged(gc: OnlineGridCtx, ns: Seq<nat>, after: Map<int, int>, a: int)
     requires
-        ctxs.len() > 0 && ns.len() == ctxs.len(),
-        init.mem == mem,
-        grid_completion(mem, after, isolated_traces(lines, ctxs, init, ns)),
-        mem.dom().contains(a),
-        view.out_dtype == sp.out_dtype && (sp.out_dtype is Bf16 || sp.out_dtype is F32),
-        a < view.out_base || view.out_base + (element::width(sp.out_dtype) as int) * (
-        view.q_elems() as int) <= a,
+        gc.ctxs().len() > 0 && ns.len() == gc.ctxs().len(),
+        grid_completion(gc.mem, after, gc.traces(ns)),
+        gc.mem.dom().contains(a),
+        gc.view().out_dtype == gc.sp.out_dtype && (gc.sp.out_dtype is Bf16
+            || gc.sp.out_dtype is F32),
+        a < gc.view().out_base || gc.view().out_base + (element::width(gc.sp.out_dtype) as int) * (
+        gc.view().q_elems() as int) <= a,
         forall|t: int|
-            0 <= t < ctxs.len() ==> {
-                let (b, h, i, comp) = env.layout.thread_coords_tuple(view, #[trigger] ctxs[t]);
+            0 <= t < gc.ctxs().len() ==> {
+                let view = gc.view();
+                let (b, h, i, comp) = gc.env.layout.thread_coords_tuple(
+                    view,
+                    #[trigger] gc.ctxs()[t],
+                );
                 let q_row = (b * (view.heads as int) + h) * (view.seq_len as int) + i;
                 let kv_head = b * (view.kv_heads as int) + h / (view.per_group as int);
                 0 <= b < view.batch_prod as int && 0 <= h < view.heads as int && 0 <= i
                     < view.seq_len as int && 0 <= comp < 128 && thread_run_ok(
-                    lines,
-                    ctxs[t],
-                    init,
+                    gc.lines(),
+                    gc.ctxs()[t],
+                    gc.init(),
                     view,
-                    sp.mask,
-                    sp.abs_tol,
+                    gc.sp.mask,
+                    gc.sp.abs_tol,
                     q_row,
                     kv_head,
                     i,
@@ -355,29 +291,27 @@ proof fn lemma_input_byte_unchanged(
                 )
             },
     ensures
-        after.dom().contains(a) && after[a] == mem[a],
+        after.dom().contains(a) && after[a] == gc.mem[a],
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(view_samples);
-    hide(thread_run_ok);
-    let traces = isolated_traces(lines, ctxs, init, ns);
+    let sp = &gc.sp;
+    let lines = gc.lines();
+    let init = gc.init();
+    let ctxs = gc.ctxs();
+    let view = gc.view();
+    let traces = gc.traces(ns);
     let out_w = element::width(sp.out_dtype) as int;
     assert(out_w == (if sp.out_dtype is Bf16 {
         2int
     } else {
         4int
     }));
-    assert(grid_byte_effect(mem, after, traces, a));
+    assert(grid_byte_effect(gc.mem, after, traces, a));
     assert(!exists|tx: int| #[trigger] thread_writes_byte(traces, tx, a)) by {
         if exists|tx: int| #[trigger] thread_writes_byte(traces, tx, a) {
             let tx = choose|tx: int| #[trigger] thread_writes_byte(traces, tx, a);
             let mx = choose|mx: int|
                 occurrence(traces, tx, mx) && writes_byte(#[trigger] traces[tx][mx], a);
-            let (bx, hx, ix, cx) = env.layout.thread_coords_tuple(view, ctxs[tx]);
+            let (bx, hx, ix, cx) = gc.env.layout.thread_coords_tuple(view, ctxs[tx]);
             let qrx = (bx * (view.heads as int) + hx) * (view.seq_len as int) + ix;
             lemma_thread_run_events(
                 lines,
@@ -411,51 +345,43 @@ proof fn lemma_input_byte_unchanged(
             assert(false);
         }
     }
-    assert(byte_unchanged(mem, after, a));
+    assert(byte_unchanged(gc.mem, after, a));
 }
 
 proof fn lemma_general_input_preserved(
-    s: &OpSpec,
-    sp: &OnlineReduceSpec,
-    l: &CoreLaunch,
-    env: PrologueEnv,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    lines: Seq<FlatPtxLine>,
-    init: ThreadState,
-    ctxs: Seq<ThreadContext>,
+    gc: OnlineGridCtx,
     ns: Seq<nat>,
     after: Map<int, int>,
-    view: ThreadMemView,
     bi: u32,
     pos: Shape,
 )
     requires
-        sp.valid(s),
-        input_valid(s, inp),
-        general::binding(s, l, inp, base, mem),
-        view == build_view(s, sp, inp, base, mem, view.batch_prod),
-        size(buffer_shape(s, inp, sp.out_buf as int)) == view.q_elems(),
-        ctxs.len() > 0 && ns.len() == ctxs.len(),
-        ctxs[0].params_u64 == base.params_u64,
-        init.mem == mem,
-        grid_completion(mem, after, isolated_traces(lines, ctxs, init, ns)),
-        (bi as int) < s.domain.buffers@.len() && bi != sp.out_buf,
-        inside(buffer_shape(s, inp, bi as int), pos),
+        gc.sp.valid(&gc.s),
+        input_valid(&gc.s, &gc.inp),
+        general::binding(&gc.s, &gc.l, &gc.inp, gc.base, gc.mem),
+        size(buffer_shape(&gc.s, &gc.inp, gc.sp.out_buf as int)) == gc.view().q_elems(),
+        gc.ctxs().len() > 0 && ns.len() == gc.ctxs().len(),
+        gc.ctxs()[0].params_u64 == gc.base.params_u64,
+        grid_completion(gc.mem, after, gc.traces(ns)),
+        (bi as int) < gc.s.domain.buffers@.len() && bi != gc.sp.out_buf,
+        inside(buffer_shape(&gc.s, &gc.inp, bi as int), pos),
         forall|t: int|
-            0 <= t < ctxs.len() ==> {
-                let (b, h, i, comp) = env.layout.thread_coords_tuple(view, #[trigger] ctxs[t]);
+            0 <= t < gc.ctxs().len() ==> {
+                let view = gc.view();
+                let (b, h, i, comp) = gc.env.layout.thread_coords_tuple(
+                    view,
+                    #[trigger] gc.ctxs()[t],
+                );
                 let q_row = (b * (view.heads as int) + h) * (view.seq_len as int) + i;
                 let kv_head = b * (view.kv_heads as int) + h / (view.per_group as int);
                 0 <= b < view.batch_prod as int && 0 <= h < view.heads as int && 0 <= i
                     < view.seq_len as int && 0 <= comp < 128 && thread_run_ok(
-                    lines,
-                    ctxs[t],
-                    init,
+                    gc.lines(),
+                    gc.ctxs()[t],
+                    gc.init(),
                     view,
-                    sp.mask,
-                    sp.abs_tol,
+                    gc.sp.mask,
+                    gc.sp.abs_tol,
                     q_row,
                     kv_head,
                     i,
@@ -465,27 +391,34 @@ proof fn lemma_general_input_preserved(
             },
     ensures
         ({
-            let traces = isolated_traces(lines, ctxs, init, ns);
-            let obs = general::observation(s, inp, ctxs[0], after, traces, Storage::F32);
-            (obs.writes)(bi, pos) == 0nat && (obs.bits)(bi, pos) == old_bits(inp, bi as int, pos)
+            let obs = general::observation(
+                &gc.s,
+                &gc.inp,
+                gc.ctxs()[0],
+                after,
+                gc.traces(ns),
+                Storage::F32,
+            );
+            (obs.writes)(bi, pos) == 0nat && (obs.bits)(bi, pos) == old_bits(
+                &gc.inp,
+                bi as int,
+                pos,
+            )
         }),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(view_samples);
-    hide(OnlineReduceSpec::valid);
-    hide(input_valid);
-    hide(thread_run_ok);
+    let s = &gc.s;
+    let sp = &gc.sp;
+    let inp = &gc.inp;
+    let lines = gc.lines();
+    let init = gc.init();
+    let ctxs = gc.ctxs();
+    let view = gc.view();
+    let traces = gc.traces(ns);
+    let flat = gc.flat(ns);
     lemma_spec_basic_facts(s, sp, inp);
-    lemma_general_input_cell_disjoint(s, l, inp, base, mem, sp, bi, pos);
-    let traces = isolated_traces(lines, ctxs, init, ns);
-    let flat = grid_events(traces);
+    lemma_general_input_cell_disjoint(s, &gc.l, inp, gc.base, gc.mem, sp, bi, pos);
     let a0 = general::cell_address(s, inp, ctxs[0], bi, pos);
     let d = buffer_dtype_at(s, bi as int);
-    let dw = element::width(d) as int;
     let out_w = element::width(sp.out_dtype) as int;
     assert(out_w == (if sp.out_dtype is Bf16 {
         2int
@@ -498,7 +431,7 @@ proof fn lemma_general_input_preserved(
             if wi.contains(x) {
                 lemma_grid_origin(traces, x);
                 let (tx, mx) = grid_origin(traces, x);
-                let (bx, hx, ix, cx) = env.layout.thread_coords_tuple(view, ctxs[tx]);
+                let (bx, hx, ix, cx) = gc.env.layout.thread_coords_tuple(view, ctxs[tx]);
                 let qrx = (bx * (view.heads as int) + hx) * (view.seq_len as int) + ix;
                 lemma_thread_run_events(
                     lines,
@@ -533,15 +466,15 @@ proof fn lemma_general_input_preserved(
             }
         }
     }
-    assert(mem.dom().contains(a0) && mem.dom().contains(a0 + 1));
-    lemma_input_byte_unchanged(sp, env, mem, lines, init, ctxs, ns, after, view, a0);
-    lemma_input_byte_unchanged(sp, env, mem, lines, init, ctxs, ns, after, view, a0 + 1);
+    assert(gc.mem.dom().contains(a0) && gc.mem.dom().contains(a0 + 1));
+    lemma_input_byte_unchanged(gc, ns, after, a0);
+    lemma_input_byte_unchanged(gc, ns, after, a0 + 1);
     if d is F32 {
-        assert(mem.dom().contains(a0 + 2) && mem.dom().contains(a0 + 3));
-        lemma_input_byte_unchanged(sp, env, mem, lines, init, ctxs, ns, after, view, a0 + 2);
-        lemma_input_byte_unchanged(sp, env, mem, lines, init, ctxs, ns, after, view, a0 + 3);
+        assert(gc.mem.dom().contains(a0 + 2) && gc.mem.dom().contains(a0 + 3));
+        lemma_input_byte_unchanged(gc, ns, after, a0 + 2);
+        lemma_input_byte_unchanged(gc, ns, after, a0 + 3);
     }
-    lemma_load_eq_on_span(d, after, mem, a0);
+    lemma_load_eq_on_span(d, after, gc.mem, a0);
     assert(general::cell(s, inp, bi, pos));
 }
 
@@ -637,100 +570,52 @@ proof fn lemma_general_effects_from_cells(
     }
 }
 
-pub(super) proof fn lemma_general_effects(
-    s: &OpSpec,
-    sp: &OnlineReduceSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    env: PrologueEnv,
-    inp: &InputState,
-    base: ThreadContext,
-    mem: Map<int, int>,
-    choices: spec_fn(nat, nat) -> int,
-    b_prod: nat,
-    ns: Seq<nat>,
-    after: Map<int, int>,
-    words: Map<int, Cut>,
-)
+pub(super) proof fn lemma_general_effects(gc: OnlineGridCtx, res: OnlineGridResult)
     requires
-        sp.valid(s),
-        input_valid(s, inp),
-        general::binding(s, l, inp, base, mem),
-        b_prod == batch_prod_spec(sp, inp),
-        (b_prod as int) * (sp.heads as int) * sp.seq_dim.eval(inp) <= 16_777_216,
-        layout_matches_launch(env.layout, sp, l, inp, b_prod),
-        ({
-            let lines = kernel_lines(p);
-            let init = spec_initial_state_for_program(p, mem);
-            let ctxs = general::grid_contexts(l, inp, base, choices);
-            let traces = isolated_traces(lines, ctxs, init, ns);
-            let flat = grid_events(traces);
-            let view = build_view(s, sp, inp, base, mem, b_prod);
-            &&& ctxs.len() == b_prod * (sp.heads as nat) * (sp.seq_dim.eval(inp) as nat) * 128 > 0
-            &&& ns.len() == ctxs.len()
-            &&& grid_ideal_completion(lines, ctxs, init, ns, after, words)
-            &&& general::store_coverage(s, inp, ctxs[0], flat)
-            &&& forall|t: int|
-                0 <= t < ctxs.len() ==> {
-                    let (b, h, i, comp) = env.layout.thread_coords_tuple(view, ctxs[t]);
-                    let q_row = (b * (view.heads as int) + h) * (view.seq_len as int) + i;
-                    let kv_head = b * (view.kv_heads as int) + h / (view.per_group as int);
-                    thread_run_ok(
-                        lines,
-                        ctxs[t],
-                        init,
-                        view,
-                        sp.mask,
-                        sp.abs_tol,
-                        q_row,
-                        kv_head,
-                        i,
-                        comp,
-                        #[trigger] ns[t],
-                    )
-                }
-        }),
+        gc.sp.valid(&gc.s),
+        input_valid(&gc.s, &gc.inp),
+        general::binding(&gc.s, &gc.l, &gc.inp, gc.base, gc.mem),
+        gc.b_prod == batch_prod_spec(&gc.sp, &gc.inp),
+        (gc.b_prod as int) * (gc.sp.heads as int) * gc.sp.seq_dim.eval(&gc.inp) <= 16_777_216,
+        layout_matches_launch(gc.env.layout, &gc.sp, &gc.l, &gc.inp, gc.b_prod),
+        gc.ctxs().len() == gc.b_prod * (gc.sp.heads as nat) * (gc.sp.seq_dim.eval(&gc.inp) as nat)
+            * 128 > 0,
+        res.ns.len() == gc.ctxs().len(),
+        grid_ideal_completion(gc.lines(), gc.ctxs(), gc.init(), res.ns, res.after, res.words),
+        general::store_coverage(&gc.s, &gc.inp, gc.ctxs()[0], gc.flat(res.ns)),
+        gc.all_threads_ok(res.ns),
     ensures
         effects_satisfied(
-            s,
-            inp,
+            &gc.s,
+            &gc.inp,
             &general::observation(
-                s,
-                inp,
-                general::grid_contexts(l, inp, base, choices)[0],
-                after,
-                isolated_traces(
-                    kernel_lines(p),
-                    general::grid_contexts(l, inp, base, choices),
-                    spec_initial_state_for_program(p, mem),
-                    ns,
-                ),
+                &gc.s,
+                &gc.inp,
+                gc.ctxs()[0],
+                res.after,
+                gc.traces(res.ns),
                 Storage::F32,
             ),
         ),
 {
-    hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(view_samples);
-    hide(OnlineReduceSpec::valid);
-    hide(input_valid);
-    hide(thread_run_ok);
+    let s = &gc.s;
+    let sp = &gc.sp;
+    let inp = &gc.inp;
+    let view = gc.view();
+    let ctxs = gc.ctxs();
+    let lines = gc.lines();
+    let init = gc.init();
+    let ns = res.ns;
+    let after = res.after;
+    let traces = gc.traces(ns);
+    let flat = gc.flat(ns);
     lemma_spec_basic_facts(s, sp, inp);
     lemma_shape_sizes_and_offset(s, sp, inp);
-    let view = build_view(s, sp, inp, base, mem, b_prod);
-    let ctxs = general::grid_contexts(l, inp, base, choices);
-    lemma_grid_layout_bijection(env.layout, sp, l, inp, base, choices, view);
-    let lines = kernel_lines(p);
-    let init = spec_initial_state_for_program(p, mem);
-    let traces = isolated_traces(lines, ctxs, init, ns);
-    let flat = grid_events(traces);
+    lemma_grid_layout_bijection(gc.env.layout, sp, &gc.l, inp, gc.base, gc.choices, view);
     let obs = general::observation(s, inp, ctxs[0], after, traces, Storage::F32);
 
     assert forall|t: int| 0 <= t < ctxs.len() implies {
-        let (b, h, i, comp) = env.layout.thread_coords_tuple(view, #[trigger] ctxs[t]);
+        let (b, h, i, comp) = gc.env.layout.thread_coords_tuple(view, #[trigger] ctxs[t]);
         let q_row = (b * (view.heads as int) + h) * (view.seq_len as int) + i;
         let kv_head = b * (view.kv_heads as int) + h / (view.per_group as int);
         0 <= b < view.batch_prod as int && 0 <= h < view.heads as int && 0 <= i
@@ -770,7 +655,7 @@ pub(super) proof fn lemma_general_effects(
         if (bi as int) < s.domain.buffers@.len() && inside(buffer_shape(s, inp, bi as int), pos) {
             if bi == sp.out_buf {
                 let (bf, h, i, comp) = split_out_coord(sp, inp, pos);
-                let t = tuple_to_thread(env.layout, view, bf, h, i, comp) as int;
+                let t = tuple_to_thread(gc.env.layout, view, bf, h, i, comp) as int;
                 lemma_thread_run_events(
                     lines,
                     ctxs[t],
@@ -797,23 +682,7 @@ pub(super) proof fn lemma_general_effects(
                 }
                 assert(wi.len() == 1nat);
             } else {
-                lemma_general_input_preserved(
-                    s,
-                    sp,
-                    l,
-                    env,
-                    inp,
-                    base,
-                    mem,
-                    lines,
-                    init,
-                    ctxs,
-                    ns,
-                    after,
-                    view,
-                    bi,
-                    pos,
-                );
+                lemma_general_input_preserved(gc, ns, after, bi, pos);
             }
         } else {
             assert(wi =~= Set::<int>::empty());
@@ -824,23 +693,7 @@ pub(super) proof fn lemma_general_effects(
             buffer_shape(s, inp, bi as int),
             pos,
         ) implies #[trigger] (obs.bits)(bi, pos) == old_bits(inp, bi as int, pos) by {
-        lemma_general_input_preserved(
-            s,
-            sp,
-            l,
-            env,
-            inp,
-            base,
-            mem,
-            lines,
-            init,
-            ctxs,
-            ns,
-            after,
-            view,
-            bi,
-            pos,
-        );
+        lemma_general_input_preserved(gc, ns, after, bi, pos);
     }
     assert(s.effects.access@.len() == s.domain.buffers@.len()) by {
         reveal(OnlineReduceSpec::valid);

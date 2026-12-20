@@ -87,17 +87,8 @@ pub(super) proof fn lemma_traces_conflict_free(
             ),
         ),
 {
-    hide(spec_valid);
     hide(input_valid);
-    hide(spec_step);
-    hide(spec_trace_state_after);
     hide(spec_collect_trace_events);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(view_samples);
-    hide(ThreadMemView::valid);
-    hide(OnlineReduceSpec::valid);
-    hide(thread_run_ok);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     let ctxs = general::grid_contexts(l, inp, base, choices);

@@ -192,25 +192,27 @@ pub proof fn lemma_d_slot_bounds(row: int, col: int, n_dim: u32)
 {
 }
 
+/// Read-only instruction and placement descriptor for warpgroup
+/// `WgmmaMmaAsyncSsBf16` unpack/pack model lemmas.
+pub ghost struct WgmmaIssueDesc {
+    pub l: CoreLaunch,
+    pub svc: AsyncService,
+    pub c: int,
+    pub place: Placement,
+    pub lines: Seq<FlatPtxLine>,
+    pub spc: nat,
+    pub d_regs: Seq<RegF32>,
+    pub desc_a: Reg64,
+    pub desc_b: Reg64,
+    pub n_dim: u32,
+}
+
 /// Structural frame unpack of `cta_step_warpgroup` for `WgmmaMmaAsyncSsBf16` (no per-cell dots).
-proof fn lemma_wgmma_issue_unpack_frame(
-    l: &CoreLaunch,
-    svc: AsyncService,
-    c: int,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    pre: CtaState,
-    post: CtaState,
-    spc: nat,
-    d_regs: Seq<RegF32>,
-    desc_a: Reg64,
-    desc_b: Reg64,
-    n_dim: u32,
-)
+proof fn lemma_wgmma_issue_unpack_frame(d: WgmmaIssueDesc, pre: CtaState, post: CtaState)
     requires
         cta_state_shapes(pre, 128),
-        spc < lines.len(),
-        match lines[spc as int] {
+        d.spc < d.lines.len(),
+        match d.lines[d.spc as int] {
             FlatPtxLine::Inst {
                 inst: KernelInst::WgmmaMmaAsyncSsBf16 {
                     d_regs: dr,
@@ -221,11 +223,11 @@ proof fn lemma_wgmma_issue_unpack_frame(
                     trans_a,
                     trans_b,
                 },
-            } => dr@ == d_regs && da == desc_a && db == desc_b && nd == n_dim && scale_d && !trans_a
-                && !trans_b,
+            } => dr@ == d.d_regs && da == d.desc_a && db == d.desc_b && nd == d.n_dim && scale_d
+                && !trans_a && !trans_b,
             _ => false,
         },
-        cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, spc),
+        cta_step_warpgroup(&d.l, d.svc, d.c, d.place, d.lines, pre, post, 0, d.spc),
     ensures
         cta_state_shapes(post, 128),
         post.ideal_regs == pre.ideal_regs && post.packed_regs == pre.packed_regs,
@@ -246,7 +248,7 @@ proof fn lemma_wgmma_issue_unpack_frame(
             == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history,
         post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f
             == pre.wgmma_unfenced_f && post.next_wgmma_group == pre.next_wgmma_group,
-        forall|t: int| 0 <= t < 128 ==> post.threads[t] == spec_with_pc(pre.threads[t], spc + 1),
+        forall|t: int| 0 <= t < 128 ==> post.threads[t] == spec_with_pc(pre.threads[t], d.spc + 1),
         forall|u: int, r: int|
             0 <= u < 128 && 0 <= r < 128 ==> post.vclock[u][r] >= pre.vclock[u][r],
         forall|u: int, mb: int|
@@ -259,10 +261,10 @@ proof fn lemma_wgmma_issue_unpack_frame(
                 == pre.pending_wgmmas[pi],
         ({
             let pw = post.pending_wgmmas.last();
-            let d_id_set = regf32_seq_set(d_regs);
-            let wa = spec_current_rd(pre.threads[0], desc_a)->Ok_0;
-            let wb = spec_current_rd(pre.threads[0], desc_b)->Ok_0;
-            &&& pw.warpgroup == 0nat && pw.n_dim == n_dim && pw.group_id is None
+            let d_id_set = regf32_seq_set(d.d_regs);
+            let wa = spec_current_rd(pre.threads[0], d.desc_a)->Ok_0;
+            let wb = spec_current_rd(pre.threads[0], d.desc_b)->Ok_0;
+            &&& pw.warpgroup == 0nat && pw.n_dim == d.n_dim && pw.group_id is None
             &&& pw.d_reg_ids == d_id_set && pw.a_reg_ids == Set::<u32>::empty()
             &&& pw.result_words.len() == 128 && pw.result_ideals.len() == 128
             &&& (forall|lt: int|
@@ -272,31 +274,33 @@ proof fn lemma_wgmma_issue_unpack_frame(
             &&& (forall|r: int| #[trigger]
                 pw.smem_rows.contains(r) ==> (exists|row: int, k: int|
                     wgmma_desc::coordinate(64, row, k) && #[trigger] general_wgmma_row(
-                        l,
-                        place,
+                        &d.l,
+                        d.place,
                         wa,
                         64,
                         row,
                         k,
                     ) == Some(r)) || (exists|col: int, k: int|
-                    wgmma_desc::coordinate(n_dim as int, col, k) && #[trigger] general_wgmma_row(
-                        l,
-                        place,
+                    wgmma_desc::coordinate(d.n_dim as int, col, k) && #[trigger] general_wgmma_row(
+                        &d.l,
+                        d.place,
                         wb,
-                        n_dim as int,
+                        d.n_dim as int,
                         col,
                         k,
                     ) == Some(r)))
         }),
 {
-    hide(general_wgmma_row);
-    hide(general_wgmma_half_addr);
-    hide(resolve_bf16_dot);
-    hide(smem_ideal_typed);
-    hide(wgmma_desc::coordinate);
-    hide(wg::d_slot);
-    hide(smem_halves);
-    hide(general_wgmma_tile_readable);
+    let l = &d.l;
+    let svc = d.svc;
+    let c = d.c;
+    let place = d.place;
+    let lines = d.lines;
+    let spc = d.spc;
+    let d_regs = d.d_regs;
+    let desc_a = d.desc_a;
+    let desc_b = d.desc_b;
+    let n_dim = d.n_dim;
     let vc_wg = vclock_join_range(pre.vclock, 0, 128, 128);
     let acq_wg = tma_acq_join_range(pre.tma_acquired, 0, 128);
     lemma_vclock_join_ge_wf(pre.vclock, 0, 128, 128, 0, 0);
@@ -396,26 +400,17 @@ proof fn lemma_wgmma_issue_unpack_frame(
 
 /// Single-cell unpack of `cta_step_warpgroup` for one concrete `(row, col)` (no nested `forall`).
 proof fn lemma_wgmma_issue_unpack_cell(
-    l: &CoreLaunch,
-    svc: AsyncService,
-    c: int,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
+    d: WgmmaIssueDesc,
     pre: CtaState,
     post: CtaState,
-    spc: nat,
-    d_regs: Seq<RegF32>,
-    desc_a: Reg64,
-    desc_b: Reg64,
-    n_dim: u32,
     row: int,
     col: int,
 )
     requires
         cta_state_shapes(pre, 128),
-        spc < lines.len(),
-        0 <= row < 64 && 0 <= col < n_dim as int,
-        match lines[spc as int] {
+        d.spc < d.lines.len(),
+        0 <= row < 64 && 0 <= col < d.n_dim as int,
+        match d.lines[d.spc as int] {
             FlatPtxLine::Inst {
                 inst: KernelInst::WgmmaMmaAsyncSsBf16 {
                     d_regs: dr,
@@ -426,37 +421,37 @@ proof fn lemma_wgmma_issue_unpack_cell(
                     trans_a,
                     trans_b,
                 },
-            } => dr@ == d_regs && da == desc_a && db == desc_b && nd == n_dim && scale_d && !trans_a
-                && !trans_b,
+            } => dr@ == d.d_regs && da == d.desc_a && db == d.desc_b && nd == d.n_dim && scale_d
+                && !trans_a && !trans_b,
             _ => false,
         },
-        cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, spc),
+        cta_step_warpgroup(&d.l, d.svc, d.c, d.place, d.lines, pre, post, 0, d.spc),
     ensures
         wgmma_cell_dot_ok(
-            l,
-            svc,
-            c,
-            place,
+            &d.l,
+            d.svc,
+            d.c,
+            d.place,
             pre,
             post.pending_wgmmas.last(),
-            d_regs,
-            desc_a,
-            desc_b,
-            n_dim,
+            d.d_regs,
+            d.desc_a,
+            d.desc_b,
+            d.n_dim,
             row,
             col,
         ),
 {
-    hide(general_wgmma_row);
-    hide(general_wgmma_half_addr);
-    hide(resolve_bf16_dot);
-    hide(smem_ideal_typed);
-    hide(wgmma_desc::coordinate);
-    hide(wg::d_slot);
-    hide(smem_halves);
-    hide(general_wgmma_tile_readable);
-    hide(vclock_join_range);
-    hide(tma_acq_join_range);
+    let l = &d.l;
+    let svc = d.svc;
+    let c = d.c;
+    let place = d.place;
+    let lines = d.lines;
+    let spc = d.spc;
+    let d_regs = d.d_regs;
+    let desc_a = d.desc_a;
+    let desc_b = d.desc_b;
+    let n_dim = d.n_dim;
     reveal(cta_step_warpgroup);
     reveal(wgmma_cell_dot_ok);
     lemma_d_slot_bounds(row, col, n_dim);
@@ -572,24 +567,11 @@ proof fn lemma_wgmma_issue_unpack_cell(
 
 /// Unpack `cta_step_warpgroup` for `WgmmaMmaAsyncSsBf16` into structural frame facts and
 /// opaque per-cell `wgmma_cell_dot_ok`.
-pub proof fn lemma_wgmma_issue_unpack(
-    l: &CoreLaunch,
-    svc: AsyncService,
-    c: int,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    pre: CtaState,
-    post: CtaState,
-    spc: nat,
-    d_regs: Seq<RegF32>,
-    desc_a: Reg64,
-    desc_b: Reg64,
-    n_dim: u32,
-)
+pub proof fn lemma_wgmma_issue_unpack(d: WgmmaIssueDesc, pre: CtaState, post: CtaState)
     requires
         cta_state_shapes(pre, 128),
-        spc < lines.len(),
-        match lines[spc as int] {
+        d.spc < d.lines.len(),
+        match d.lines[d.spc as int] {
             FlatPtxLine::Inst {
                 inst: KernelInst::WgmmaMmaAsyncSsBf16 {
                     d_regs: dr,
@@ -600,11 +582,11 @@ pub proof fn lemma_wgmma_issue_unpack(
                     trans_a,
                     trans_b,
                 },
-            } => dr@ == d_regs && da == desc_a && db == desc_b && nd == n_dim && scale_d && !trans_a
-                && !trans_b,
+            } => dr@ == d.d_regs && da == d.desc_a && db == d.desc_b && nd == d.n_dim && scale_d
+                && !trans_a && !trans_b,
             _ => false,
         },
-        cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, spc),
+        cta_step_warpgroup(&d.l, d.svc, d.c, d.place, d.lines, pre, post, 0, d.spc),
     ensures
         cta_state_shapes(post, 128),
         post.ideal_regs == pre.ideal_regs && post.packed_regs == pre.packed_regs,
@@ -625,7 +607,7 @@ pub proof fn lemma_wgmma_issue_unpack(
             == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history,
         post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f
             == pre.wgmma_unfenced_f && post.next_wgmma_group == pre.next_wgmma_group,
-        forall|t: int| 0 <= t < 128 ==> post.threads[t] == spec_with_pc(pre.threads[t], spc + 1),
+        forall|t: int| 0 <= t < 128 ==> post.threads[t] == spec_with_pc(pre.threads[t], d.spc + 1),
         forall|u: int, r: int|
             0 <= u < 128 && 0 <= r < 128 ==> post.vclock[u][r] >= pre.vclock[u][r],
         forall|u: int, mb: int|
@@ -638,10 +620,10 @@ pub proof fn lemma_wgmma_issue_unpack(
                 == pre.pending_wgmmas[pi],
         ({
             let pw = post.pending_wgmmas.last();
-            let d_id_set = regf32_seq_set(d_regs);
-            let wa = spec_current_rd(pre.threads[0], desc_a)->Ok_0;
-            let wb = spec_current_rd(pre.threads[0], desc_b)->Ok_0;
-            &&& pw.warpgroup == 0nat && pw.n_dim == n_dim && pw.group_id is None
+            let d_id_set = regf32_seq_set(d.d_regs);
+            let wa = spec_current_rd(pre.threads[0], d.desc_a)->Ok_0;
+            let wb = spec_current_rd(pre.threads[0], d.desc_b)->Ok_0;
+            &&& pw.warpgroup == 0nat && pw.n_dim == d.n_dim && pw.group_id is None
             &&& pw.d_reg_ids == d_id_set && pw.a_reg_ids == Set::<u32>::empty()
             &&& pw.result_words.len() == 128 && pw.result_ideals.len() == 128
             &&& (forall|lt: int|
@@ -651,84 +633,56 @@ pub proof fn lemma_wgmma_issue_unpack(
             &&& (forall|r: int| #[trigger]
                 pw.smem_rows.contains(r) ==> (exists|row: int, k: int|
                     wgmma_desc::coordinate(64, row, k) && #[trigger] general_wgmma_row(
-                        l,
-                        place,
+                        &d.l,
+                        d.place,
                         wa,
                         64,
                         row,
                         k,
                     ) == Some(r)) || (exists|col: int, k: int|
-                    wgmma_desc::coordinate(n_dim as int, col, k) && #[trigger] general_wgmma_row(
-                        l,
-                        place,
+                    wgmma_desc::coordinate(d.n_dim as int, col, k) && #[trigger] general_wgmma_row(
+                        &d.l,
+                        d.place,
                         wb,
-                        n_dim as int,
+                        d.n_dim as int,
                         col,
                         k,
                     ) == Some(r)))
             &&& (forall|row: int, col: int|
-                0 <= row < 64 && 0 <= col < n_dim as int ==> #[trigger] wgmma_cell_dot_ok(
-                    l,
-                    svc,
-                    c,
-                    place,
+                0 <= row < 64 && 0 <= col < d.n_dim as int ==> #[trigger] wgmma_cell_dot_ok(
+                    &d.l,
+                    d.svc,
+                    d.c,
+                    d.place,
                     pre,
                     pw,
-                    d_regs,
-                    desc_a,
-                    desc_b,
-                    n_dim,
+                    d.d_regs,
+                    d.desc_a,
+                    d.desc_b,
+                    d.n_dim,
                     row,
                     col,
                 ))
         }),
 {
-    lemma_wgmma_issue_unpack_frame(
-        l,
-        svc,
-        c,
-        place,
-        lines,
-        pre,
-        post,
-        spc,
-        d_regs,
-        desc_a,
-        desc_b,
-        n_dim,
-    );
+    lemma_wgmma_issue_unpack_frame(d, pre, post);
     let pw = post.pending_wgmmas.last();
     assert forall|row: int, col: int|
-        0 <= row < 64 && 0 <= col < n_dim as int implies #[trigger] wgmma_cell_dot_ok(
-        l,
-        svc,
-        c,
-        place,
+        0 <= row < 64 && 0 <= col < d.n_dim as int implies #[trigger] wgmma_cell_dot_ok(
+        &d.l,
+        d.svc,
+        d.c,
+        d.place,
         pre,
         pw,
-        d_regs,
-        desc_a,
-        desc_b,
-        n_dim,
+        d.d_regs,
+        d.desc_a,
+        d.desc_b,
+        d.n_dim,
         row,
         col,
     ) by {
-        lemma_wgmma_issue_unpack_cell(
-            l,
-            svc,
-            c,
-            place,
-            lines,
-            pre,
-            post,
-            spc,
-            d_regs,
-            desc_a,
-            desc_b,
-            n_dim,
-            row,
-            col,
-        );
+        lemma_wgmma_issue_unpack_cell(d, pre, post, row, col);
     }
 }
 
@@ -924,15 +878,6 @@ proof fn lemma_wgmma_pack_pw_props(
                 ))
         }),
 {
-    hide(general_wgmma_row);
-    hide(general_wgmma_half_addr);
-    hide(resolve_bf16_dot);
-    hide(smem_ideal_typed);
-    hide(wgmma_desc::coordinate);
-    hide(smem_halves);
-    hide(general_wgmma_tile_readable);
-    hide(wg::d_slot);
-    hide(wg::d_coord);
     reveal(wgmma_pack_pw);
     let pw = wgmma_pack_pw(l, svc, c, place, pre, d_regs, desc_a, desc_b, n_dim);
     let d_id_set = regf32_seq_set(d_regs);
@@ -1020,23 +965,11 @@ spec fn wgmma_pack_sum_cuts(
 
 /// Constructive pack of `cta_step_warpgroup` for `WgmmaMmaAsyncSsBf16` from opaque
 /// `wgmma_cell_ready` preconditions (keeps `wgmma_pack_pw` opaque inside `cta_step_warpgroup`).
-pub proof fn lemma_wgmma_issue_pack(
-    l: &CoreLaunch,
-    svc: AsyncService,
-    c: int,
-    place: Placement,
-    lines: Seq<FlatPtxLine>,
-    pre: CtaState,
-    spc: nat,
-    d_regs: Seq<RegF32>,
-    desc_a: Reg64,
-    desc_b: Reg64,
-    n_dim: u32,
-) -> (post: CtaState)
+pub proof fn lemma_wgmma_issue_pack(d: WgmmaIssueDesc, pre: CtaState) -> (post: CtaState)
     requires
         cta_state_shapes(pre, 128),
-        spc < lines.len(),
-        match lines[spc as int] {
+        d.spc < d.lines.len(),
+        match d.lines[d.spc as int] {
             FlatPtxLine::Inst {
                 inst: KernelInst::WgmmaMmaAsyncSsBf16 {
                     d_regs: dr,
@@ -1047,80 +980,81 @@ pub proof fn lemma_wgmma_issue_pack(
                     trans_a,
                     trans_b,
                 },
-            } => dr@ == d_regs && da == desc_a && db == desc_b && nd == n_dim && scale_d && !trans_a
-                && !trans_b,
+            } => dr@ == d.d_regs && da == d.desc_a && db == d.desc_b && nd == d.n_dim && scale_d
+                && !trans_a && !trans_b,
             _ => false,
         },
-        l.target_arch.spec_supports_wgmma(),
-        spec_wgmma_bf16_width(n_dim as int),
-        d_regs.len() == (n_dim as int) / 2,
+        d.l.target_arch.spec_supports_wgmma(),
+        spec_wgmma_bf16_width(d.n_dim as int),
+        d.d_regs.len() == (d.n_dim as int) / 2,
         pre.wgmma_seen_fence[0],
         pre.wgmma_unfenced_f[0] == Set::<u32>::empty(),
         forall|i: int, j: int|
-            0 <= i < j < d_regs.len() ==> (#[trigger] d_regs[i]).id != (#[trigger] d_regs[j]).id,
+            0 <= i < j < d.d_regs.len() ==> (#[trigger] d.d_regs[i]).id != (
+            #[trigger] d.d_regs[j]).id,
         forall|t: int|
-            0 <= t < 128 ==> pre.threads[t].pc == spc && pre.wg_branch_history[t]
+            0 <= t < 128 ==> pre.threads[t].pc == d.spc && pre.wg_branch_history[t]
                 == pre.wg_branch_history[0],
         forall|t: int, i: int|
-            0 <= t < 128 && 0 <= i < d_regs.len() ==> d_regs[i].id < pre.threads[t].f.len(),
+            0 <= t < 128 && 0 <= i < d.d_regs.len() ==> d.d_regs[i].id < pre.threads[t].f.len(),
         forall|pi: int|
             0 <= pi < pre.pending_wgmmas.len() && (#[trigger] pre.pending_wgmmas[pi]).warpgroup
-                == 0nat ==> pre.pending_wgmmas[pi].n_dim == n_dim,
+                == 0nat ==> pre.pending_wgmmas[pi].n_dim == d.n_dim,
         ({
             let wg_pre = pre.threads.subrange(0, 128);
             let halves = smem_halves(pre.smem);
             let vc_wg = vclock_join_range(pre.vclock, 0, 128, 128);
             let acq_wg = tma_acq_join_range(pre.tma_acquired, 0, 128);
             &&& general_wgmma_tile_readable(
-                l,
-                place,
+                &d.l,
+                d.place,
                 wg_pre,
                 vc_wg,
                 acq_wg,
                 pre,
                 halves,
-                desc_a,
+                d.desc_a,
                 64,
             )
             &&& general_wgmma_tile_readable(
-                l,
-                place,
+                &d.l,
+                d.place,
                 wg_pre,
                 vc_wg,
                 acq_wg,
                 pre,
                 halves,
-                desc_b,
-                n_dim as int,
+                d.desc_b,
+                d.n_dim as int,
             )
         }),
         forall|row: int, col: int|
-            0 <= row < 64 && 0 <= col < n_dim as int ==> #[trigger] wgmma_cell_ready(
-                l,
-                svc,
-                c,
-                place,
+            0 <= row < 64 && 0 <= col < d.n_dim as int ==> #[trigger] wgmma_cell_ready(
+                &d.l,
+                d.svc,
+                d.c,
+                d.place,
                 pre,
-                d_regs,
-                desc_a,
-                desc_b,
-                n_dim,
+                d.d_regs,
+                d.desc_a,
+                d.desc_b,
+                d.n_dim,
                 row,
                 col,
             ),
     ensures
-        cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, spc),
+        cta_step_warpgroup(&d.l, d.svc, d.c, d.place, d.lines, pre, post, 0, d.spc),
 {
-    hide(general_wgmma_row);
-    hide(general_wgmma_half_addr);
-    hide(resolve_bf16_dot);
-    hide(smem_ideal_typed);
-    hide(wgmma_desc::coordinate);
-    hide(wg::d_slot);
-    hide(smem_halves);
-    hide(general_wgmma_tile_readable);
-    hide(vclock_join_range);
-    hide(tma_acq_join_range);
+    let l = &d.l;
+    let svc = d.svc;
+    let c = d.c;
+    let place = d.place;
+    let lines = d.lines;
+    let spc = d.spc;
+    let d_regs = d.d_regs;
+    let desc_a = d.desc_a;
+    let desc_b = d.desc_b;
+    let n_dim = d.n_dim;
     lemma_wgmma_pack_pw_props(l, svc, c, place, pre, d_regs, desc_a, desc_b, n_dim);
     let inst = lines[spc as int]->Inst_inst;
     let wg_pre = pre.threads.subrange(0, 128);

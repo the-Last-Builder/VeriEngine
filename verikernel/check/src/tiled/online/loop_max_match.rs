@@ -71,6 +71,7 @@ impl MaxLoopProg {
         id == self.loop_p.id || self.dot.clobbers_p(id)
     }
 
+    #[verifier::opaque]
     pub(super) open spec fn valid_in(self, lines: Seq<FlatPtxLine>, mask_kind: MaskKind) -> bool {
         let pc = self.start_pc as nat;
         let d_end = self.dot.end_pc();
@@ -178,6 +179,7 @@ pub struct RescaleProg {
 }
 
 impl RescaleProg {
+    #[verifier::opaque]
     pub(super) open spec fn valid_in(self, lines: Seq<FlatPtxLine>) -> bool {
         let pc = self.start_pc as nat;
         &&& pc + 5 <= lines.len()
@@ -261,6 +263,7 @@ pub struct EpilogueProg {
 }
 
 impl EpilogueProg {
+    #[verifier::opaque]
     pub(super) open spec fn valid_in(self, lines: Seq<FlatPtxLine>) -> bool {
         let pc = self.start_pc as nat;
         &&& pc + 4 == lines.len()
@@ -426,6 +429,9 @@ pub(super) fn match_max_loop(
         || !rd_not_clobbered_by_dot(&dot, q_row_rd) {
         return None;
     }
+    proof {
+        reveal(DotBlock::valid_in);
+    }
     let d_end = dot.end_pc_exec();
     let (selp_dst, val_f, max_pc) = match dot.mask {
         MaskProg::Full => (None, dot.score_f, d_end),
@@ -479,20 +485,22 @@ pub(super) fn match_max_loop(
         FlatPtxLine::Label { id } if id == l_exit => {},
         _ => return None,
     }
-    Some(
-        MaxLoopProg {
-            start_pc: pc,
-            l_head,
-            l_exit,
-            loop_p,
-            j_r,
-            end_r,
-            m_f,
-            dot,
-            selp_dst,
-            max_comm,
-        },
-    )
+    let ml = MaxLoopProg {
+        start_pc: pc,
+        l_head,
+        l_exit,
+        loop_p,
+        j_r,
+        end_r,
+        m_f,
+        dot,
+        selp_dst,
+        max_comm,
+    };
+    proof {
+        reveal(MaxLoopProg::valid_in);
+    }
+    Some(ml)
 }
 
 /// Match `RescaleProg` starting at `pc`.
@@ -572,20 +580,22 @@ pub(super) fn match_rescale_prog(
         },
         _ => return None,
     };
-    Some(
-        RescaleProg {
-            start_pc: pc,
-            m_prev_f,
-            m_f,
-            num_f,
-            mass_f,
-            diff_f,
-            arg_f,
-            alpha_f,
-            num_comm,
-            mass_comm,
-        },
-    )
+    let rp = RescaleProg {
+        start_pc: pc,
+        m_prev_f,
+        m_f,
+        num_f,
+        mass_f,
+        diff_f,
+        arg_f,
+        alpha_f,
+        num_comm,
+        mass_comm,
+    };
+    proof {
+        reveal(RescaleProg::valid_in);
+    }
+    Some(rp)
 }
 
 /// Match `EpilogueProg` starting at `pc`.
@@ -645,19 +655,21 @@ pub(super) fn match_epilogue(
     if !matches!(lines[pc + 3], FlatPtxLine::Ret) {
         return None;
     }
-    Some(
-        EpilogueProg {
-            start_pc: pc,
-            num_f,
-            mass_f,
-            out_rd,
-            inv_f,
-            res_f,
-            mul_comm,
-            st_tmp_h,
-            out_dtype,
-        },
-    )
+    let ep = EpilogueProg {
+        start_pc: pc,
+        num_f,
+        mass_f,
+        out_rd,
+        inv_f,
+        res_f,
+        mul_comm,
+        st_tmp_h,
+        out_dtype,
+    };
+    proof {
+        reveal(EpilogueProg::valid_in);
+    }
+    Some(ep)
 }
 
 } // verus!
