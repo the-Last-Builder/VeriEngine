@@ -27,6 +27,7 @@ pub ghost enum TcQPhase {
 /// Lifecycle of one KV ring slot `si in 0..stages`.
 pub ghost enum TcSlotPhase {
     Uninit,
+    HalfInit,
     Empty { ep: nat },
     Filling { ep: nat, iter: nat, issued: nat, expect_done: bool },
     Readable { ep: nat, iter: nat, arrived: Seq<bool> },
@@ -179,16 +180,122 @@ pub open spec fn tc_q_tile_ok(ctx: TcCtaCtx, st: CtaState, w: int, dh: int) -> b
         &&& !st.smem_unpublished_generic.dom().contains(a)
         &&& !st.smem_last_write.dom().contains(a)
         &&& st.smem_tma_sync.get(a) == Some((ctx.q_bar_addr(), 0nat))
+        &&& (st.smem_last_reads.dom().contains(a) ==> forall|r: nat| #[trigger] st.smem_last_reads[a].dom().contains(r) ==>
+            (r as int) < ctx.n_threads() && st.vclock[r as int][r as int] >= st.smem_last_reads[a][r])
     })
+}
+
+/// Untouched SMEM byte with no prior generic write, read, or TMA sync record.
+pub open spec fn tc_smem_fresh(st: CtaState, a: int) -> bool {
+    &&& !st.smem_unpublished_generic.dom().contains(a)
+    &&& !st.smem_last_write.dom().contains(a)
+    &&& !st.smem_last_reads.dom().contains(a)
+    &&& !st.smem_tma_sync.dom().contains(a)
+}
+
+/// Writability invariant for an unissued/empty byte `a` in KV ring slot `si` at epoch `ep`.
+pub open spec fn tc_slot_empty_byte_ok(ctx: TcCtaCtx, st: CtaState, si: nat, ep: nat, a: int) -> bool {
+    &&& !st.smem_unpublished_generic.dom().contains(a)
+    &&& !st.smem_last_write.dom().contains(a)
+    &&& (ep == 0 ==> !st.smem_last_reads.dom().contains(a) && !st.smem_tma_sync.dom().contains(a))
+    &&& (ep > 0 ==> {
+        let key = (ctx.empty_bar_addr(si), (ep - 1) as nat);
+        &&& (st.smem_tma_sync.dom().contains(a) ==> st.smem_tma_sync[a] == (ctx.full_bar_addr(si), (ep - 1) as nat))
+        &&& (st.smem_last_reads.dom().contains(a) ==> forall|r: nat| #[trigger] st.smem_last_reads[a].dom().contains(r) ==>
+            (r as int) < ctx.n_threads() && st.barrier_phase_vclock[key][r as int] >= st.smem_last_reads[a][r])
+    })
+}
+
+/// Reader-clock tracking across all bytes of a `Readable` KV ring slot `si` at epoch `ep`.
+pub open spec fn tc_slot_readable_reads_ok(
+    ctx: TcCtaCtx,
+    st: CtaState,
+    si: nat,
+    ep: nat,
+    arrived: Seq<bool>,
+) -> bool {
+    let k0 = ctx.k_slot_addr(si, 0);
+    let span = (2 * ctx.geo().kv_tile_bytes) as int;
+    let key = (ctx.empty_bar_addr(si), ep);
+    forall|a: int| k0 <= a < k0 + span && #[trigger] st.smem_last_reads.dom().contains(a) ==>
+        forall|r: nat| #[trigger] st.smem_last_reads[a].dom().contains(r) ==>
+            (r as int) < ctx.n_threads() && (if arrived[r as int] {
+                st.barrier_phase_vclock.dom().contains(key)
+                    && st.barrier_phase_vclock[key].len() == ctx.n_threads()
+                    && st.barrier_phase_vclock[key][r as int] >= st.smem_last_reads[a][r]
+            } else {
+                st.vclock[r as int][r as int] >= st.smem_last_reads[a][r]
+            })
+}
+
+/// Exact pending TMA load descriptor invariant (Q or KV slot tile identity & 4D coords).
+pub open spec fn tc_pending_load_ok(ctx: TcCtaCtx, g: TcCtaGhost, pl: PendingTmaLoad) -> bool {
+    let geo = ctx.geo();
+    &&& pl.issuer == 0 && 0 < pl.remaining_bytes <= pl.total_bytes
+    &&& ((pl.mbar_addr == ctx.q_bar_addr() && pl.map_id == geo.q_map_id
+        && pl.generation == 0 && pl.total_bytes == 8192
+        && match g.q_phase {
+            TcQPhase::Filling { issued, .. } => exists|w: int, dh: int|
+                0 <= w < geo.n_wgs as int && 0 <= dh < geo.d_halves as int
+                    && w * (geo.d_halves as int) + dh < issued as int
+                    && pl.smem_addr == ctx.q_tile_addr(w, dh)
+                    && pl.coords == seq![64 * dh, ctx.q_cta_row0() + 64 * w, ctx.cta_head(), ctx.cta_batch()],
+            _ => false,
+        })
+        || exists|si: nat, ep: nat, iter: nat, issued: nat, expect_done: bool, dh: int|
+            si < geo.stages && 0 <= dh < geo.d_halves as int
+                && g.slots[si as int] == (TcSlotPhase::Filling { ep, iter, issued, expect_done })
+                && pl.mbar_addr == ctx.full_bar_addr(si) && pl.generation == ep
+                && pl.total_bytes == geo.kv_half_bytes as nat
+                && pl.coords == seq![64 * dh, (iter as int) * (geo.bc as int), ctx.kv_head(), ctx.cta_batch()]
+                && ((pl.map_id == geo.k_map_id && 2 * dh < issued as int && pl.smem_addr == ctx.k_slot_addr(si, dh))
+                    || (pl.map_id == geo.v_map_id && 2 * dh + 1 < issued as int && pl.smem_addr == ctx.v_slot_addr(si, dh))))
+}
+
+/// Exact pending WGMMA SMEM-row and register-set closure (Stage-1 Q/K or Stage-2 `V_T`).
+pub open spec fn tc_pending_wgmma_ok(ctx: TcCtaCtx, g: TcCtaGhost, pw: PendingWgmma) -> bool {
+    let geo = ctx.geo();
+    &&& pw.warpgroup < geo.n_wgs as nat
+    &&& pw.result_words.len() == 128 && pw.result_ideals.len() == 128
+    &&& (pw.d_reg_ids == regf32_seq_set(ctx.plan.lp.s_regs@)
+        || pw.d_reg_ids == regf32_seq_set(ctx.plan.regs.o_regs@))
+    &&& (pw.d_reg_ids == regf32_seq_set(ctx.plan.lp.s_regs@) ==> {
+        let q_wg = ctx.q_wg_smem_base(pw.warpgroup as int);
+        &&& pw.n_dim == 64 && pw.a_reg_ids == Set::<u32>::empty()
+        &&& g.q_phase is Ready
+        &&& exists|cs: nat| cs < geo.stages && g.slots[cs as int] is Readable
+            && (forall|r: int| #[trigger] pw.smem_rows.contains(r) ==>
+                (q_wg <= r && r + 16 <= q_wg + (geo.q_wg_bytes as int))
+                || (ctx.k_slot_addr(cs, 0) <= r && r + 16 <= ctx.k_slot_addr(cs, 0) + (geo.kv_tile_bytes as int)))
+    })
+    &&& (pw.d_reg_ids == regf32_seq_set(ctx.plan.regs.o_regs@) ==> {
+        &&& pw.n_dim == geo.feat_dim && g.vt.ready
+        &&& (forall|id: u32| #[trigger] pw.a_reg_ids.contains(id) ==>
+            exists|k: int| 0 <= k < 16 && id == (#[trigger] ctx.plan.lp.lsc@[k]).id)
+        &&& (forall|r: int| #[trigger] pw.smem_rows.contains(r) ==>
+            ctx.vt_base() <= r && r + 16 <= ctx.vt_base() + (geo.feat_dim as int) * 128)
+    })
+    &&& (forall|lt: int| 0 <= lt < 128 ==> (#[trigger] pw.result_words[lt]).dom() == pw.d_reg_ids
+        && pw.result_ideals[lt].dom() == pw.d_reg_ids)
+}
+
+/// Strips-per-warp for Hopper cooperative `V -> V_T` transpose (`2` for `D=128, WG=1`, else `1`).
+pub open spec fn tc_vt_spw(geo: TcGeo) -> int {
+    if geo.feat_dim == 128 && geo.n_wgs == 1 { 2 } else { 1 }
+}
+
+/// Base SMEM address of KV tile `(si, dh, is_v)` (avoids `if` inside Z3 trigger patterns).
+pub open spec fn tc_kv_tile_base(ctx: TcCtaCtx, si: nat, dh: int, is_v: bool) -> int {
+    if is_v { ctx.v_slot_addr(si, dh) } else { ctx.k_slot_addr(si, dh) }
 }
 
 /// Exact K or V SMEM tile `(si, dh, is_v)` populated for KV iteration `iter` at `ep`.
 pub open spec fn tc_kv_tile_ok(ctx: TcCtaCtx, st: CtaState, si: nat, dh: int, is_v: bool, iter: nat, ep: nat) -> bool {
     let bc = ctx.geo().bc as int;
-    let base = if is_v { ctx.v_slot_addr(si, dh) } else { ctx.k_slot_addr(si, dh) };
+    let base = tc_kv_tile_base(ctx, si, dh, is_v);
     let bytes = ctx.geo().kv_half_bytes as int;
     &&& (forall|r: int, c: int|
-        #![trigger tc_swz_half_addr(base, r, c)]
+        #![trigger tc_swz_half_addr(tc_kv_tile_base(ctx, si, dh, is_v), r, c)]
         0 <= r < bc && 0 <= c < 64 ==> {
             let phys = tc_swz_half_addr(base, r, c);
             let j = (iter as int) * bc + r;
@@ -223,11 +330,25 @@ pub open spec fn tc_out_pos(ctx: TcCtaCtx, w: int, dh: int, k: int) -> Shape {
     seq![ctx.cta_batch(), ctx.cta_head(), ctx.q_cta_row0() + 64 * w + k / 64, 64 * dh + k % 64]
 }
 
-/// Exact normalized BF16 output requirement for cell `(i, d)` in `O` against `OpSpec`.
-pub open spec fn tc_out_bf16_ok(ctx: TcCtaCtx, i: int, d: int, b: u16) -> bool {
+/// Exact algebraic ideal output `Cut` (`exact0.numerator / exact0.mass`) for `(i, d)`.
+pub open spec fn tc_out_ideal(ctx: TcCtaCtx, i: int, d: int) -> Cut {
     let full = tc_nd_row_samples(&ctx.s, &ctx.inp, &ctx.sp(), ctx.cta_batch(), ctx.cta_head(), i, d);
     let exact0 = full.fold(0, ctx.sp().seq_len as int, Cut::point(0real));
-    let y = exact0.numerator.div(exact0.mass);
+    exact0.numerator.div(exact0.mass)
+}
+
+/// Exact algebraic ideal weight `exp(s_ideal - m_ideal)` (or `0` for masked keys `j > row`).
+pub open spec fn tc_weight_ideal(ctx: TcCtaCtx, row: int, j: int, m_ideal: Cut) -> Cut {
+    if j <= row {
+        scaled_score_ideal(ctx.geo().feat_dim, ctx.row_dot(row, j)).sub(m_ideal).exp()
+    } else {
+        Cut::point(0real)
+    }
+}
+
+/// Exact normalized BF16 output requirement for cell `(i, d)` in `O` against `OpSpec`.
+pub open spec fn tc_out_bf16_ok(ctx: TcCtaCtx, i: int, d: int, b: u16) -> bool {
+    let y = tc_out_ideal(ctx, i, d);
     &&& Storage::Bf16.finite(b as int)
     &&& Cut::point(Storage::Bf16.decode(b as int)).sub(y).abs().le(Cut::point(real_dy(ctx.sp().abs_tol)))
 }

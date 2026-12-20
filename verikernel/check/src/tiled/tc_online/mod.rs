@@ -8,6 +8,7 @@ pub mod cta_inv;
 pub mod cta_inv_base;
 pub mod cta_inv_th;
 pub mod cta_pat_sound;
+pub mod cta_prologue_init;
 pub mod cta_sym_aux;
 pub mod cta_sym_sound;
 pub mod error_p_arith;

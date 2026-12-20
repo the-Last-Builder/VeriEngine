@@ -85,7 +85,10 @@ pub open spec fn tc_inv_barriers(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> 
             && st.barriers[qb].generation == 0 && st.barriers[qb].expected == 1
             && st.barriers[qb].pending == (if expect_done { 0nat } else { 1nat })
             && st.barriers[qb].debt == (if expect_done { tc_pending_rem(st.pending_loads, qb) } else { 0nat })
-            && (expect_done ==> issued == (geo.n_wgs * geo.d_halves) as nat),
+            && (!expect_done ==> tc_pending_rem(st.pending_loads, qb) == issued * 8192nat)
+            && (expect_done ==> issued == (geo.n_wgs * geo.d_halves) as nat
+                && st.barrier_phase_vclock.dom().contains((qb, 0nat))
+                && st.barrier_phase_tma.dom().contains((qb, 0nat))),
         TcQPhase::Ready | TcQPhase::ReusedForO => st.barriers.dom().contains(qb)
             && st.barrier_init_owner.get(qb) == Some(0nat) && st.barrier_released.get(qb) == Some(true)
             && st.barriers[qb].generation == 1 && st.barriers[qb].expected == 1
@@ -98,6 +101,10 @@ pub open spec fn tc_inv_barriers(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> 
         let em = ctx.empty_bar_addr(si);
         match g.slots[si as int] {
             TcSlotPhase::Uninit => !st.barriers.dom().contains(fm) && !st.barriers.dom().contains(em),
+            TcSlotPhase::HalfInit => st.barriers.get(fm) == Some(phase::start(fm, 1nat))
+                && st.barrier_init_owner.get(fm) == Some(0nat)
+                && st.barrier_released.get(fm) == Some(false)
+                && !st.barriers.dom().contains(em),
             TcSlotPhase::Empty { ep } => {
                 &&& st.barriers.dom().contains(fm) && st.barriers.dom().contains(em)
                 &&& st.barrier_init_owner.get(fm) == Some(0nat) && st.barrier_init_owner.get(em) == Some(0nat)
@@ -107,7 +114,8 @@ pub open spec fn tc_inv_barriers(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> 
                 &&& st.barriers[em].generation == ep && st.barriers[em].expected == n
                 &&& st.barriers[em].pending == n && st.barriers[em].debt == 0
                 &&& (ep > 0 ==> st.barrier_phase_vclock.dom().contains((em, (ep - 1) as nat))
-                    && st.barrier_phase_tma.dom().contains((em, (ep - 1) as nat)))
+                    && st.barrier_phase_tma.dom().contains((em, (ep - 1) as nat))
+                    && tma_has_acquired(st.barrier_phase_tma[(em, (ep - 1) as nat)], fm, (ep - 1) as nat))
             },
             TcSlotPhase::Filling { ep, iter, issued, expect_done } => {
                 &&& iter < ctx.num_iters() && tc_c_slot(geo.stages as nat, iter) == si
@@ -118,7 +126,10 @@ pub open spec fn tc_inv_barriers(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> 
                 &&& st.barriers[fm].generation == ep && st.barriers[fm].expected == 1
                 &&& st.barriers[fm].pending == (if expect_done { 0nat } else { 1nat })
                 &&& st.barriers[fm].debt == (if expect_done { tc_pending_rem(st.pending_loads, fm) } else { 0nat })
-                &&& (expect_done ==> issued == (2 * geo.d_halves) as nat)
+                &&& (!expect_done ==> tc_pending_rem(st.pending_loads, fm) == issued * (geo.kv_half_bytes as nat))
+                &&& (expect_done ==> issued == (2 * geo.d_halves) as nat
+                    && st.barrier_phase_vclock.dom().contains((fm, ep))
+                    && st.barrier_phase_tma.dom().contains((fm, ep)))
                 &&& st.barriers[em].generation == ep && st.barriers[em].expected == n
                 &&& st.barriers[em].pending == n && st.barriers[em].debt == 0
                 &&& (ep > 0 ==> st.barriers[em].observed
@@ -142,7 +153,9 @@ pub open spec fn tc_inv_barriers(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> 
                 &&& (forall|t: int| 0 <= t < n && #[trigger] arrived[t] ==> {
                     let key = (em, ep);
                     st.barrier_phase_vclock.dom().contains(key)
+                        && st.barrier_phase_tma.dom().contains(key)
                         && st.barrier_phase_vclock[key].len() == n
+                        && tma_has_acquired(st.barrier_phase_tma[key], fm, ep)
                 })
             },
         }
@@ -181,8 +194,21 @@ pub open spec fn tc_inv_smem(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> bool
         let o = st.smem_unpublished_generic[a] as int;
         0 <= o < n && st.smem_last_write.dom().contains(a) && spec_smem_write_observed(st, o, a)
     })
-    &&& (g.q_phase is Ready ==> forall|w: int, dh: int|
-        0 <= w < geo.n_wgs as int && 0 <= dh < geo.d_halves as int ==> #[trigger] tc_q_tile_ok(ctx, st, w, dh))
+    &&& (match g.q_phase {
+        TcQPhase::Uninit | TcQPhase::Init => forall|a: int|
+            ab <= a < ab + (geo.q_bytes as int) ==> #[trigger] tc_smem_fresh(st, a),
+        TcQPhase::Ready => forall|w: int, dh: int|
+            0 <= w < geo.n_wgs as int && 0 <= dh < geo.d_halves as int ==> #[trigger] tc_q_tile_ok(ctx, st, w, dh),
+        TcQPhase::Filling { issued, .. } => forall|w: int, dh: int|
+            0 <= w < geo.n_wgs as int && 0 <= dh < geo.d_halves as int ==> {
+                let ord = w * (geo.d_halves as int) + dh;
+                let base = ctx.q_tile_addr(w, dh);
+                &&& (ord < issued as int && smem_free_of_pending_loads(st.pending_loads, base, 8192) ==>
+                    #[trigger] tc_q_tile_ok(ctx, st, w, dh))
+                &&& (ord >= issued as int ==> forall|a: int| base <= a < base + 8192 ==> #[trigger] tc_smem_fresh(st, a))
+            },
+        TcQPhase::ReusedForO => true,
+    })
     &&& (g.q_phase is ReusedForO ==> forall|w: int, dh: int, r: int, c: int|
         #![trigger tc_swz_half_addr(ctx.q_tile_addr(w, dh), r, c)]
         0 <= w < geo.n_wgs as int && 0 <= dh < geo.d_halves as int && 0 <= r < 64 && 0 <= c < 64 ==> {
@@ -190,9 +216,11 @@ pub open spec fn tc_inv_smem(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> bool
             let chunk_ord = dh * 4 + c / 16;
             let phys = tc_swz_half_addr(ctx.q_tile_addr(w, dh), r, c);
             if chunk_ord < g.epi.warps_done[gw] as int {
+                let row = ctx.q_cta_row0() + 64 * w + r;
+                let col = 64 * dh + c;
                 &&& smem_halves(st.smem).dom().contains(phys)
-                &&& smem_ideal_typed(Storage::Bf16, st.smem_ideal, phys) is Some
-                &&& tc_out_bf16_ok(ctx, ctx.q_cta_row0() + 64 * w + r, 64 * dh + c, smem_halves(st.smem)[phys])
+                &&& smem_ideal_typed(Storage::Bf16, st.smem_ideal, phys) == Some(tc_out_ideal(ctx, row, col))
+                &&& tc_out_bf16_ok(ctx, row, col, smem_halves(st.smem)[phys])
                 &&& (g.epi.bar1_done ==> smem_byte_readable(st.vclock[0], st.tma_acquired[0], st, phys, true)
                     && smem_byte_readable(st.vclock[0], st.tma_acquired[0], st, phys + 1, true))
             } else {
@@ -203,28 +231,34 @@ pub open spec fn tc_inv_smem(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> bool
             }
         })
     &&& (forall|si: nat| si < geo.stages ==> match #[trigger] g.slots[si as int] {
-        TcSlotPhase::Readable { ep, iter, .. } => forall|dh: int|
-            0 <= dh < geo.d_halves as int ==> #[trigger] tc_kv_tile_ok(ctx, st, si, dh, false, iter, ep)
-                && tc_kv_tile_ok(ctx, st, si, dh, true, iter, ep),
+        TcSlotPhase::Uninit | TcSlotPhase::HalfInit => {
+            let k0 = ctx.k_slot_addr(si, 0);
+            forall|a: int| k0 <= a < k0 + (2 * geo.kv_tile_bytes) as int ==> #[trigger] tc_smem_fresh(st, a)
+        },
+        TcSlotPhase::Readable { ep, iter, arrived } => {
+            &&& (forall|dh: int| 0 <= dh < geo.d_halves as int ==> #[trigger] tc_kv_tile_ok(ctx, st, si, dh, false, iter, ep)
+                && tc_kv_tile_ok(ctx, st, si, dh, true, iter, ep))
+            &&& tc_slot_readable_reads_ok(ctx, st, si, ep, arrived)
+        },
         TcSlotPhase::Empty { ep } => {
             let k0 = ctx.k_slot_addr(si, 0);
-            let span = (2 * geo.kv_tile_bytes) as int;
-            forall|a: int| k0 <= a < k0 + span ==> {
-                &&& !#[trigger] st.smem_unpublished_generic.dom().contains(a)
-                &&& !st.smem_last_write.dom().contains(a)
-                &&& (ep == 0 ==> !st.smem_last_reads.dom().contains(a) && !st.smem_tma_sync.dom().contains(a))
-                &&& (ep > 0 ==> {
-                    let key = (ctx.empty_bar_addr(si), (ep - 1) as nat);
-                    &&& (st.smem_tma_sync.dom().contains(a) ==> st.smem_tma_sync[a] == (ctx.full_bar_addr(si), (ep - 1) as nat))
-                    &&& (st.smem_last_reads.dom().contains(a) ==> forall|r: nat| #[trigger] st.smem_last_reads[a].dom().contains(r) ==>
-                        (r as int) < n && st.barrier_phase_vclock[key][r as int] >= st.smem_last_reads[a][r])
-                })
-            }
+            forall|a: int| k0 <= a < k0 + (2 * geo.kv_tile_bytes) as int ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a)
         },
-        _ => true,
+        TcSlotPhase::Filling { ep, iter, issued, .. } => forall|dh: int|
+            0 <= dh < geo.d_halves as int ==> {
+                let kb = ctx.k_slot_addr(si, dh);
+                let vb = ctx.v_slot_addr(si, dh);
+                let hb = geo.kv_half_bytes as int;
+                &&& (2 * dh < issued as int && smem_free_of_pending_loads(st.pending_loads, kb, hb as nat) ==>
+                    #[trigger] tc_kv_tile_ok(ctx, st, si, dh, false, iter, ep))
+                &&& (2 * dh >= issued as int ==> forall|a: int| kb <= a < kb + hb ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a))
+                &&& (2 * dh + 1 < issued as int && smem_free_of_pending_loads(st.pending_loads, vb, hb as nat) ==>
+                    tc_kv_tile_ok(ctx, st, si, dh, true, iter, ep))
+                &&& (2 * dh + 1 >= issued as int ==> forall|a: int| vb <= a < vb + hb ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a))
+            },
     })
     &&& (geo.backend == TcBackend::Wgmma ==> {
-        let spw: int = if geo.feat_dim == 128 && geo.n_wgs == 1 { 2 } else { 1 };
+        let spw: int = tc_vt_spw(geo);
         forall|d: int, j: int|
             #![trigger tc_swz_half_addr(ctx.vt_base(), d, j)]
             0 <= d < geo.feat_dim as int && 0 <= j < 64 ==> {
@@ -258,17 +292,14 @@ pub open spec fn tc_inv_smem(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> bool
 pub open spec fn tc_inv_pending(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> bool {
     let geo = ctx.geo();
     let n_tiles = (geo.n_wgs * geo.d_halves) as nat;
-    &&& (forall|i: int| 0 <= i < st.pending_loads.len() ==> {
-        let pl = #[trigger] st.pending_loads[i];
-        &&& pl.issuer == 0 && 0 < pl.remaining_bytes <= pl.total_bytes
-        &&& ((pl.mbar_addr == ctx.q_bar_addr() && g.q_phase is Filling && pl.map_id == geo.q_map_id
-            && pl.generation == 0 && pl.total_bytes == 8192)
-            || exists|si: nat, ep: nat, iter: nat, issued: nat, expect_done: bool| si < geo.stages
-                && g.slots[si as int] == (TcSlotPhase::Filling { ep, iter, issued, expect_done })
-                && pl.mbar_addr == ctx.full_bar_addr(si) && pl.generation == ep
-                && (pl.map_id == geo.k_map_id || pl.map_id == geo.v_map_id)
-                && pl.total_bytes == geo.kv_half_bytes as nat)
-    })
+    &&& (forall|i: int| 0 <= i < st.pending_loads.len() ==> tc_pending_load_ok(ctx, g, #[trigger] st.pending_loads[i]))
+    &&& (forall|i: int, j: int| 0 <= i < j < st.pending_loads.len() ==>
+        !spans_overlap(
+            #[trigger] st.pending_loads[i].smem_addr,
+            st.pending_loads[i].total_bytes,
+            #[trigger] st.pending_loads[j].smem_addr,
+            st.pending_loads[j].total_bytes,
+        ))
     &&& (forall|i: int| 0 <= i < st.pending_stores.len() ==> {
         let ps = #[trigger] st.pending_stores[i];
         &&& ps.issuer == 0 && ps.map_id == geo.o_map_id && ps.total_bytes == 8192
@@ -280,33 +311,20 @@ pub open spec fn tc_inv_pending(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> b
             && !g.epi.store_retired[w * (geo.d_halves as int) + dh]
             && ps.smem_read_done == g.epi.store_read[w * (geo.d_halves as int) + dh]
             && (ps.smem_read_done ==> ps.snapshot_bytes.len() == 4096 && ps.snapshot_ideals.len() == 4096
-                && (forall|k: int| 0 <= k < 4096 ==> (#[trigger] ps.snapshot_bytes[k]).len() == 2
-                    && tc_out_bf16_ok(ctx, ctx.q_cta_row0() + 64 * w + k / 64, 64 * dh + k % 64,
-                        (ps.snapshot_bytes[k][0] + 256 * ps.snapshot_bytes[k][1]) as u16)))
+                && (forall|k: int| 0 <= k < 4096 ==> {
+                    let row = ctx.q_cta_row0() + 64 * w + k / 64;
+                    let col = 64 * dh + k % 64;
+                    &&& (#[trigger] ps.snapshot_bytes[k]).len() == 2
+                    &&& ps.snapshot_ideals[k] == tc_out_ideal(ctx, row, col)
+                    &&& tc_out_bf16_ok(ctx, row, col,
+                        (ps.snapshot_bytes[k][0] + 256 * ps.snapshot_bytes[k][1]) as u16)
+                }))
     })
+    &&& (forall|i: int, j: int| 0 <= i < j < st.pending_stores.len() ==>
+        (#[trigger] st.pending_stores[i]).smem_addr != (#[trigger] st.pending_stores[j]).smem_addr)
     &&& st.next_bulk_group == (if g.epi.stores_committed { Map::empty().insert(0nat, 1nat) } else { Map::empty() })
     &&& (geo.backend == TcBackend::MmaSync ==> st.pending_wgmmas.len() == 0)
-    &&& (forall|pi: int| 0 <= pi < st.pending_wgmmas.len() ==> {
-        let pw = #[trigger] st.pending_wgmmas[pi];
-        &&& pw.warpgroup < geo.n_wgs as nat
-        &&& pw.result_words.len() == 128 && pw.result_ideals.len() == 128
-        &&& (pw.d_reg_ids == regf32_seq_set(ctx.plan.lp.s_regs@)
-            || pw.d_reg_ids == regf32_seq_set(ctx.plan.regs.o_regs@))
-        &&& (pw.d_reg_ids == regf32_seq_set(ctx.plan.lp.s_regs@) ==>
-            pw.n_dim == 64 && pw.a_reg_ids == Set::<u32>::empty()
-            && (forall|r: int| #[trigger] pw.smem_rows.contains(r) ==>
-                (ctx.arena_base() <= r && r + 16 <= ctx.arena_base() + (geo.q_bytes as int))
-                || (ctx.arena_base() + (geo.kv_ring_off as int) <= r
-                    && r + 16 <= ctx.arena_base() + (geo.kv_ring_off as int) + (geo.stages as int) * (geo.slot_stride as int))))
-        &&& (pw.d_reg_ids == regf32_seq_set(ctx.plan.regs.o_regs@) ==>
-            pw.n_dim == geo.feat_dim
-            && (forall|id: u32| #[trigger] pw.a_reg_ids.contains(id) ==>
-                exists|k: int| 0 <= k < 16 && id == (#[trigger] ctx.plan.lp.lsc@[k]).id)
-            && (forall|r: int| #[trigger] pw.smem_rows.contains(r) ==>
-                ctx.vt_base() <= r && r + 16 <= ctx.vt_base() + (geo.feat_dim as int) * 128))
-        &&& (forall|lt: int| 0 <= lt < 128 ==> (#[trigger] pw.result_words[lt]).dom() == pw.d_reg_ids
-            && pw.result_ideals[lt].dom() == pw.d_reg_ids)
-    })
+    &&& (forall|pi: int| 0 <= pi < st.pending_wgmmas.len() ==> tc_pending_wgmma_ok(ctx, g, #[trigger] st.pending_wgmmas[pi]))
 }
 
 /// Clause 5: Global memory events (`events[t]`) and `global_ideal` closure for retired 4D O tiles.
@@ -341,6 +359,7 @@ pub open spec fn tc_inv_events(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> bo
                 &&& e.is_write && e.width == 2 && e.bytes.len() == 2
                 &&& event_at(&ctx.s, &ctx.inp, ctx.members()[0], e, sp.out_buf, tc_out_pos(ctx, w, dh, k))
                 &&& tc_out_bf16_ok(ctx, row, col, (e.bytes[0] + 256 * e.bytes[1]) as u16)
+                &&& st.global_ideal.get(e.addr) == Some(tc_out_ideal(ctx, row, col))
             })
         }
     })

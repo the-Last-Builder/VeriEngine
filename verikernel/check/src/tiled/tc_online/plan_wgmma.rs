@@ -29,6 +29,11 @@ pub open spec fn vt_jtile_off(j: int) -> int {
     if j == 0 { 0 } else { 14 + 16 * (j - 1) }
 }
 
+/// Fence PC inside Hopper Stage-1 (`pc + 4` for `D=64`, `pc + 9` for `D=128`).
+pub open spec fn wgmma_s1_fence_pc(geo: TcGeo, pc: int) -> int {
+    if geo.d_halves == 1 { pc + 4 } else { pc + 9 }
+}
+
 /// Exact Stage-1 `WgmmaMmaAsyncSsBf16` sequence (`16` lines for `D=64`, `31` for `D=128`).
 pub open spec fn wgmma_stage1_valid(
     lines: Seq<FlatPtxLine>,
@@ -39,7 +44,7 @@ pub open spec fn wgmma_stage1_valid(
     end_pc: int,
 ) -> bool {
     let lsc = lp.lsc@;
-    let p_fence = if geo.d_halves == 1 { pc + 4 } else { pc + 9 };
+    let p_fence = wgmma_s1_fence_pc(geo, pc);
     let p_h1 = p_fence + 11;
     let p_commit = if geo.d_halves == 1 { p_h1 } else { p_h1 + 10 };
     &&& lsc.len() == 16 && lp.s_regs@.len() == 32
@@ -60,9 +65,9 @@ pub open spec fn wgmma_stage1_valid(
     &&& lines[p_fence] == (FlatPtxLine::Inst { inst: KernelInst::WgmmaFence })
     &&& wgmma_ss_at(lines, p_fence + 1, lp.s_regs@, regs.dq0->Some_0, lp.dk0->Some_0, false)
     &&& (forall|ks: int|
-        #![trigger lines[p_fence + 2 + 3 * (ks - 1)]]
+        #![trigger lines[wgmma_s1_fence_pc(geo, pc) + 2 + 3 * (ks - 1)]]
         1 <= ks < 4 ==> {
-            let q = p_fence + 2 + 3 * (ks - 1);
+            let q = wgmma_s1_fence_pc(geo, pc) + 2 + 3 * (ks - 1);
             &&& lines[q] == (FlatPtxLine::Inst {
                 inst: KernelInst::AddU64Imm { dst_rd: lp.da_s->Some_0, lhs_rd: regs.dq0->Some_0, imm64: (2 * ks) as u64 },
             })
@@ -74,9 +79,9 @@ pub open spec fn wgmma_stage1_valid(
     &&& (geo.d_halves == 2 ==> {
         &&& wgmma_ss_at(lines, p_h1, lp.s_regs@, regs.dq1->Some_0, lp.dk1->Some_0, true)
         &&& (forall|ks: int|
-            #![trigger lines[p_h1 + 1 + 3 * (ks - 1)]]
+            #![trigger lines[wgmma_s1_fence_pc(geo, pc) + 12 + 3 * (ks - 1)]]
             1 <= ks < 4 ==> {
-                let q = p_h1 + 1 + 3 * (ks - 1);
+                let q = wgmma_s1_fence_pc(geo, pc) + 12 + 3 * (ks - 1);
                 &&& lines[q] == (FlatPtxLine::Inst {
                     inst: KernelInst::AddU64Imm { dst_rd: lp.da_s->Some_0, lhs_rd: regs.dq1->Some_0, imm64: (2 * ks) as u64 },
                 })

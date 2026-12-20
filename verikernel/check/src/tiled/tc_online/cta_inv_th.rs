@@ -12,6 +12,7 @@ use super::plan_sym::*;
 use super::plan_types::*;
 use super::types::*;
 use crate::tiled::pipeline_ring::*;
+use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::*;
 use verikernel_model::operational::*;
@@ -52,7 +53,13 @@ pub open spec fn tc_prologue_sf_at(ctx: TcCtaCtx, pc: nat) -> Option<TcSymView> 
                     match tc_sym_run_spec(geo, lines, (pm.bar0_pc + 1) as int, pm.load_if_pc as int, sf1k) {
                         Some(sf2) => {
                             let sf2k = tc_sym_retain_persist(geo, regs, sf2);
-                            if pc < (pm.q_wait_pc + 3) as nat {
+                            let sf2k_q = TcSymView {
+                                rd: sf2k.rd.update(pm.desc_q.id as int, sf2.rd[pm.desc_q.id as int]),
+                                ..sf2k
+                            };
+                            if pc < pm.q_wait_pc as nat {
+                                Some(sf2k_q)
+                            } else if pc < (pm.q_wait_pc + 3) as nat {
                                 Some(sf2k)
                             } else if pc <= pm.loop_hdr_pc as nat {
                                 tc_sym_run_spec(geo, lines, (pm.q_wait_pc + 3) as int, pc as int, sf2k)
@@ -79,14 +86,14 @@ pub open spec fn tc_th_prologue_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t
     &&& gt.iter == 0
     &&& sf_opt is Some
     &&& tc_sym_agrees(geo, &ctx.l, ctx.place(), ctx.members()[t], sf_opt->Some_0, th, st.ideal_regs[t])
-    &&& (gt.q_waited <==> th.pc >= (pm.q_wait_pc + 3) as nat)
+    &&& (th.pc < (pm.q_wait_pc + 2) as nat ==> !gt.q_waited)
+    &&& (th.pc >= (pm.q_wait_pc + 3) as nat ==> gt.q_waited)
+    &&& (th.pc == (pm.q_wait_pc + 2) as nat ==> spec_current_p(th, pm.top_p) == Ok(gt.q_waited))
     &&& (forall|si: nat| si < geo.stages ==> gt.slot_laps[si as int] == 0 && gt.empty_laps[si as int] == 0)
     &&& (t > 0 ==> !((pm.init_if_pc as nat) < th.pc && th.pc < (pm.bar0_pc - 1) as nat)
         && !((pm.load_if_pc as nat) < th.pc && th.pc < (pm.q_wait_pc - 1) as nat))
     &&& (t == 0 && th.pc == (pm.init_if_pc + 1) as nat ==> g.q_phase is Uninit)
     &&& (t == 0 && th.pc > (pm.init_if_pc + 1) as nat ==> !(g.q_phase is Uninit))
-    &&& (t == 0 && th.pc == (pm.q_wait_pc + 2) as nat ==> spec_current_p(th, pm.top_p) == Ok(g.q_phase is Ready))
-    &&& (t > 0 && th.pc == (pm.q_wait_pc + 2) as nat ==> spec_current_p(th, pm.top_p) is Ok)
 }
 
 /// Persistent + loop-carried + running-accumulator invariant (`pc >= loop_hdr_pc`).
@@ -176,9 +183,14 @@ pub open spec fn tc_th_persist_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t:
         &&& (th.pc < (pcs.rescale_pc + 8) as nat || ((pcs.advance_pc as nat) <= th.pc && th.pc <= (pcs.loop_exit_pc as nat)) ==> {
             let m_r = if (oi % 4) < 2 { regs.m0 } else { regs.m1 };
             let l_r = if (oi % 4) < 2 { regs.l0 } else { regs.l1 };
+            let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
+            let fold = rv.samples().fold(0, acc.k_done, acc.m_ideal);
             &&& spec_current_f(th, m_r) == Ok(acc.m_word)
             &&& spec_current_f(th, l_r) == Ok(acc.mass_word)
             &&& spec_current_f(th, regs.o_regs@[oi]) == Ok(acc.num_word)
+            &&& ideal_reg(th, iv, m_r) == Some(acc.m_ideal)
+            &&& ideal_reg(th, iv, l_r) == Some(fold.mass)
+            &&& ideal_reg(th, iv, regs.o_regs@[oi]) == Some(fold.numerator)
         })
     })
 }
@@ -201,11 +213,12 @@ pub open spec fn tc_th_loop_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: in
     &&& (t > 0 ==> !((pcs.loop_body_pc as nat) + 1 < th.pc && th.pc < (lp.pref_if_end as nat)))
     &&& (th.pc >= (pcs.wait_full_pc + 6) as nat ==> {
         let cs = tc_c_slot(stages, gt.iter);
-        &&& spec_current_r(th, lp.lsc@[15]) == Ok(ctx.empty_bar_addr(cs))
+        &&& (th.pc <= pcs.arrive_ce_pc as nat ==> spec_current_r(th, lp.lsc@[15]) == Ok(ctx.empty_bar_addr(cs)))
         &&& gt.slot_laps[cs as int] == gt.iter / stages + 1
     })
     &&& (th.pc >= pcs.stage1_pc as nat && th.pc < pcs.arrive_ce_pc as nat ==> {
         let cs = tc_c_slot(stages, gt.iter);
+        &&& spec_current_r(th, lp.lsc@[14]) == Ok(ctx.v_slot_addr(cs, 0))
         &&& g.slots[cs as int] is Readable
         &&& match g.slots[cs as int] {
             TcSlotPhase::Readable { iter: sit, arrived, .. } => sit == gt.iter && !arrived[t],
@@ -215,17 +228,21 @@ pub open spec fn tc_th_loop_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: in
     &&& (th.pc >= pcs.stage1_pc as nat && th.pc <= pcs.after_s1_pc as nat ==> {
         let ck_r = match geo.backend { TcBackend::Wgmma => lp.lsc@[2], TcBackend::MmaSync => lp.lsc@[13] };
         let cs = tc_c_slot(stages, gt.iter);
-        &&& spec_current_r(th, ck_r) == Ok(ctx.k_slot_addr(cs, 0))
-        &&& spec_current_r(th, lp.lsc@[14]) == Ok(ctx.v_slot_addr(cs, 0))
+        spec_current_r(th, ck_r) == Ok(ctx.k_slot_addr(cs, 0))
     })
-    &&& (th.pc >= pcs.scale_pc as nat && th.pc < pcs.max_shfl0_pc as nat ==> {
+    &&& (th.pc >= (if geo.backend == TcBackend::Wgmma { pcs.arrive_ce_pc } else { pcs.scale_pc }) as nat
+        && th.pc < pcs.max_shfl0_pc as nat ==> {
         let s1_steps = (geo.feat_dim / 16) as nat;
+        let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
         forall|si: int| 0 <= si < s_len ==> {
             let row = tc_o_row(ctx, t, si);
             let j = (gt.iter * bc) as int + tc_s_col(ctx, t, si);
             let ch = #[trigger] gt.s1_dots[si];
             &&& s1_chain_valid(ctx.l.target_arch, geo.feat_dim, ch, s1_steps)
             &&& (forall|d: int| 0 <= d < geo.feat_dim as int ==> ch.q[d] == ctx.q_half(row, d) && ch.k[d] == ctx.k_half(j, d))
+            &&& (th.pc <= pcs.scale_pc as nat ==>
+                spec_current_f(th, lp.s_regs@[si]) == Ok(ch.words[s1_steps as int] as int)
+                && ideal_reg(th, iv, lp.s_regs@[si]) == Some(verimath_model::analysis::Cut::point(ctx.row_dot(row, j))))
         }
     })
     &&& (th.pc >= pcs.max_shfl0_pc as nat && th.pc < pcs.ex2_pc as nat ==> {
@@ -238,21 +255,38 @@ pub open spec fn tc_th_loop_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: in
     })
     &&& (th.pc >= pcs.stage2_pc as nat && th.pc < pcs.advance_pc as nat ==> {
         let n_pack = s_len / 2;
+        let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
         &&& (forall|r: int| 0 <= r < n_pack ==> {
             let pr = #[trigger] lp.lsc@[r];
             let lo = gt.p_bf16[2 * r];
             let hi = gt.p_bf16[2 * r + 1];
+            let row = tc_o_row(ctx, t, 2 * r);
+            let j0 = (gt.iter * bc) as int + tc_s_col(ctx, t, 2 * r);
+            let j1 = (gt.iter * bc) as int + tc_s_col(ctx, t, 2 * r + 1);
+            let mi = if ((2 * r) % 4) < 2 { gt.o_tile[0].m_new_ideal } else { gt.o_tile[2].m_new_ideal };
             &&& spec_current_r(th, pr) == Ok((lo as int) + 65536 * (hi as int))
-            &&& st.packed_regs[t].get((pr.id, 0int)) == Some(verimath_model::analysis::Cut::point(Storage::Bf16.decode(lo as int)))
-            &&& st.packed_regs[t].get((pr.id, 1int)) == Some(verimath_model::analysis::Cut::point(Storage::Bf16.decode(hi as int)))
+            &&& st.packed_regs[t].get((pr.id, 0int)) == Some(tc_weight_ideal(ctx, row, j0, mi))
+            &&& st.packed_regs[t].get((pr.id, 1int)) == Some(tc_weight_ideal(ctx, row, j1, mi))
         })
         &&& (forall|oi: int| 0 <= oi < o_len ==> {
             let row = tc_o_row(ctx, t, oi);
             let col = tc_o_col(ctx, t, oi);
             let rv = ctx.row_vecs(row, col, g.row_scores[row - q_cta]);
             let tile = #[trigger] gt.o_tile[oi];
+            let m_r = if (oi % 4) < 2 { regs.m0 } else { regs.m1 };
+            let l_r = if (oi % 4) < 2 { regs.l0 } else { regs.l1 };
             &&& tile.lo == (gt.iter * bc) as int && tile.hi == ((gt.iter + 1) * bc) as int
             &&& tc_bf16_tile_valid(rv, gt.o_acc[oi], tile)
+            &&& spec_current_f(th, m_r) == Ok(tile.m_new)
+            &&& spec_current_f(th, l_r) == Ok(tile.mass_next)
+            &&& ideal_reg(th, iv, m_r) == Some(tile.m_new_ideal)
+            &&& ideal_reg(th, iv, l_r) == Some(rv.samples().fold(0, tile.hi, tile.m_new_ideal).mass)
+            &&& (th.pc == pcs.stage2_pc as nat ==>
+                spec_current_f(th, regs.o_regs@[oi]) == Ok(tile.num_rescaled)
+                && ideal_reg(th, iv, regs.o_regs@[oi]) == Some(rv.samples().fold(0, tile.lo, tile.m_new_ideal).numerator))
+            &&& (geo.backend == TcBackend::MmaSync && th.pc == pcs.arrive_ce_pc as nat ==>
+                spec_current_f(th, regs.o_regs@[oi]) == Ok(tile.num_words[tile.num_words.len() - 1] as int)
+                && ideal_reg(th, iv, regs.o_regs@[oi]) == Some(rv.samples().fold(0, tile.hi, tile.m_new_ideal).numerator))
         })
     })
 }
@@ -275,7 +309,9 @@ pub open spec fn tc_th_epi_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int
         let row = tc_o_row(ctx, t, oi);
         let col = tc_o_col(ctx, t, oi);
         let q = #[trigger] gt.o_norm_f32[oi];
+        let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
         &&& spec_current_f(th, regs.o_regs@[oi]) == Ok(q)
+        &&& ideal_reg(th, iv, regs.o_regs@[oi]) == Some(tc_out_ideal(ctx, row, col))
         &&& Storage::F32.finite(q)
         &&& verikernel_model::hardware::scalar::packed::castable(q)
         &&& (forall|b: int| #[trigger] verikernel_model::hardware::scalar::cvt_rn_bf16_f32(ctx.l.target_arch, q).allows(b) ==>
