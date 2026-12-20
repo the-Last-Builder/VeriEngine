@@ -13,6 +13,7 @@ pub mod online;
 pub mod pipeline;
 pub mod pipeline_ring;
 pub mod prelude;
+pub mod tc_online;
 pub mod tc_step;
 
 use crate::scalar::verdict::*;

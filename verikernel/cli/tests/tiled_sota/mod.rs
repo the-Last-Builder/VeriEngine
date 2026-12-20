@@ -18,7 +18,9 @@ use verimath::{
 };
 
 pub mod blind_gen;
+pub mod flash_gqa;
 pub mod gemm_mma;
+pub mod gemm_sota;
 pub mod gemm_wgmma;
 pub mod negative_twins;
 pub mod online_gqa;
