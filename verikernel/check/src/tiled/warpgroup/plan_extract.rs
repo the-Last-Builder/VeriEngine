@@ -1,0 +1,226 @@
+//! Static plan extraction for warp-specialized WGMMA contraction kernels.
+//! Zero kernel-name matching; hint-guided via `advice::Plan` with deterministic
+//! structural fallback when `!guided_only` (Concurrency Hint Ablation v2).
+mod assemble;
+mod check_layout;
+mod helpers;
+mod prescan;
+mod scan_cons;
+mod scan_cons_head;
+mod scan_epi;
+mod scan_epi_tma;
+mod scan_epi_tma_st;
+mod scan_prod;
+mod scan_prod_head;
+mod scan_prologue;
+mod scan_prologue_init;
+mod sym_walk;
+
+use self::assemble::*;
+use self::check_layout::*;
+use self::helpers::*;
+use self::prescan::*;
+use self::scan_cons::*;
+use self::scan_epi::*;
+use self::scan_prod::*;
+use self::scan_prologue::*;
+use super::plan_valid::*;
+use super::sym::*;
+use super::{WgExtractStats, WgPcs, WgPlan};
+use crate::advice;
+use crate::tiled::contraction::match_contraction_spec;
+use verikernel_format::hint::{HintScope, TargetSlice};
+use verikernel_model::ir::*;
+use verikernel_model::launch::CoreLaunch;
+use verikernel_model::satisfaction::general::*;
+use verikernel_model::satisfaction::*;
+use verimath_model::opspec::OpSpec;
+use vstd::prelude::*;
+
+verus! {
+
+/// Inspect advisory `advice::Plan` and populate deterministic `WgExtractStats`.
+fn inspect_hints(p: &KernelProgram, advice_plan: &advice::Plan) -> WgExtractStats {
+    let mut st = WgExtractStats::empty();
+    st.stmt_scans = p.body.len() as u64;
+    if advice_plan.issue.is_some() {
+        return st;
+    }
+    let mut i: usize = 0;
+    while i < advice_plan.reads_from.len()
+        invariant
+            0 <= i <= advice_plan.reads_from@.len(),
+        decreases advice_plan.reads_from@.len() - i,
+    {
+        let rf = advice_plan.reads_from[i];
+        if rf.generation_stride == 1 && rf.generation_offset == 0 {
+            st.used_hint_reads_from = true;
+            st.used_hint_split = true;
+        }
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < advice_plan.scoped.len()
+        invariant
+            0 <= j <= advice_plan.scoped@.len(),
+        decreases advice_plan.scoped@.len() - j,
+    {
+        let sc = advice_plan.scoped[j];
+        if matches!(sc.scope, HintScope::TopLevel)
+            && matches!(sc.slice, TargetSlice::RecurrencePrefix { .. }) {
+            st.used_hint_scoped = true;
+        }
+        j += 1;
+    }
+    if !advice_plan.tracks.is_empty() {
+        st.used_hint_track = true;
+    }
+    st
+}
+
+/// Extract and validate a `WgPlan` from `(s, p, l, ast, advice_plan)`.
+/// Returns deterministic extraction work counters for Concurrency Hint Ablation v2.
+pub(crate) fn extract_warpgroup_plan(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    ast: &VerifiedPtxModule,
+    advice_plan: &advice::Plan,
+    guided_only: bool,
+) -> (res: (Option<WgPlan>, WgExtractStats))
+    requires
+        verikernel_model::spec_ast_refines_program(*l, *p, *ast),
+        ast.lines@ == kernel_lines(p),
+    ensures
+        res.0 is Some ==> wg_plan_valid(s, p, l, res.0->Some_0),
+{
+    let mut stats = inspect_hints(p, advice_plan);
+    let hints_complete = stats.used_hint_split && stats.used_hint_reads_from
+        && stats.used_hint_scoped && stats.used_hint_track;
+    if !hints_complete {
+        if guided_only {
+            return (None, stats);
+        }
+        stats.fallback_scans = 1;
+        stats.stmt_scans = stats.stmt_scans.saturating_add(ast.lines.len() as u64);
+    }
+    let cs = match match_contraction_spec(s) {
+        Some(v) => v,
+        None => return (None, stats),
+    };
+    let skel = match prescan_skeleton(p, l, &cs, &ast.lines) {
+        Some(v) => v,
+        None => return (None, stats),
+    };
+    let err = match check_prelude_and_err(s, p, l, ast, &cs, &skel.layout) {
+        Some(v) => v,
+        None => return (None, stats),
+    };
+    if !check_layout_valid(l, &skel) {
+        return (None, stats);
+    }
+    let (epi_off, c_pid) = match skel.epi_tma {
+        Some(et) => (et.epi_off, Some(et.c_param_id)),
+        None => (0u32, None),
+    };
+    let sctx = ScanCtx { lay: skel.layout, epi_off, c_pid };
+    let (init_sites, mut syms, at_split) = match verify_prologue(sctx, p, &ast.lines, &skel) {
+        Some(v) => v,
+        None => return (None, stats),
+    };
+    let ghost s_prol = sym_vec_view(syms@);
+    if !verify_producer_loop(sctx, p, &ast.lines, &skel, &mut syms, &at_split) {
+        return (None, stats);
+    }
+    let ghost s_prod = sym_vec_view(syms@);
+    let cmain = match verify_consumer_mainloop(sctx, p, &ast.lines, &skel, &mut syms, at_split) {
+        Some(v) => v,
+        None => return (None, stats),
+    };
+    let ghost s_cons = sym_vec_view(syms@);
+    let epilogue = match verify_consumer_epilogue(
+        sctx,
+        p,
+        &ast.lines,
+        &skel,
+        &mut syms,
+        &cmain.acc_regs,
+    ) {
+        Some(v) => v,
+        None => return (None, stats),
+    };
+    let pcs = WgPcs {
+        init_bra_pc: skel.init_bra_pc,
+        init_sites,
+        init_fence_pc: skel.init_fence_pc,
+        init_join_pc: skel.init_join_pc,
+        bar_sync_pc: skel.bar_sync_pc,
+        split_bra_pc: skel.split_bra_pc,
+        prod_dec_pc: skel.prod_dec_pc,
+        prod_hdr_pc: skel.prod_hdr_pc,
+        prod_cond_bra_pc: skel.prod_cond_bra_pc,
+        prod_wait_label_pc: skel.prod_wait_label_pc,
+        prod_wait_pc: skel.prod_wait_pc,
+        prod_wait_bra_pc: skel.prod_wait_bra_pc,
+        prod_leader_bra_pc: skel.prod_leader_bra_pc,
+        prod_tma_a_pc: skel.prod_tma_a_pc,
+        prod_tma_b_pc: skel.prod_tma_b_pc,
+        prod_tx_pc: skel.prod_tx_pc,
+        prod_skip_label_pc: skel.prod_skip_label_pc,
+        prod_back_bra_pc: skel.prod_back_bra_pc,
+        prod_exit_label_pc: skel.prod_exit_label_pc,
+        prod_done_bra_pc: skel.prod_done_bra_pc,
+        cons_label_pc: skel.cons_label_pc,
+        cons_inc_pc: skel.cons_inc_pc,
+        cons_acc_regs: cmain.acc_regs,
+        cons_hdr_pc: skel.cons_hdr_pc,
+        cons_cond_bra_pc: skel.cons_cond_bra_pc,
+        cons_wait_label_pc: skel.cons_wait_label_pc,
+        cons_wait_pc: skel.cons_wait_pc,
+        cons_wait_bra_pc: skel.cons_wait_bra_pc,
+        cons_wgmma_fence_pc: skel.cons_wgmma_fence_pc,
+        cons_wgmma_pcs: cmain.wgmma_pcs,
+        cons_commit_pc: skel.cons_commit_pc,
+        cons_wgmma_wait_pc: skel.cons_wgmma_wait_pc,
+        cons_arr_empty_pc: skel.cons_arr_empty_pc,
+        cons_back_bra_pc: skel.cons_back_bra_pc,
+        cons_exit_label_pc: skel.cons_exit_label_pc,
+        done_label_pc: skel.done_label_pc,
+        ret_pc: skel.ret_pc,
+    };
+    let ghost sym_seq: Seq<WgSymFile> = sym_vec_view(syms@);
+    let plan = WgPlan { cs, err, layout: skel.layout, pcs, epilogue, sym_at: Ghost(sym_seq) };
+    proof {
+        assert(forall|k: int|
+            0 <= k <= skel.split_bra_pc as int ==> #[trigger] sym_seq[k] == s_prol[k]);
+        assert(forall|k: int|
+            0 <= k < skel.cons_label_pc as int ==> #[trigger] sym_seq[k] == s_prod[k]);
+        assert(forall|k: int|
+            0 <= k <= skel.cons_exit_label_pc as int ==> #[trigger] sym_seq[k] == s_cons[k]);
+        assert(sym_seq[skel.cons_label_pc as int] == sym_seq[skel.split_bra_pc as int]);
+        lemma_lift_prologue_ok(sctx, p, ast.lines@, skel, plan.pcs.init_sites@, (s_prol, sym_seq));
+        lemma_lift_prod_ok(sctx, p, ast.lines@, skel, (s_prod, sym_seq));
+        lemma_lift_cons_ok(
+            sctx,
+            p,
+            ast.lines@,
+            skel,
+            (plan.pcs.cons_acc_regs@, plan.pcs.cons_wgmma_pcs@),
+            (s_cons, sym_seq),
+        );
+        assert(wg_prelude_valid(s, p, l, plan)) by {
+            reveal(wg_prelude_valid);
+        };
+        assert(wg_layout_valid(s, p, l, plan)) by {
+            reveal(wg_layout_valid);
+        };
+        lemma_all_syms_wf(sctx, p, skel, plan);
+        lemma_epi_bar_init_from_prologue(sctx, p, skel, plan);
+        lemma_assemble_wg_pcs(sctx, (s, p, l), skel, plan);
+        lemma_assemble_wg_epi(sctx, (s, p, l), skel, plan);
+        reveal(wg_plan_valid);
+    }
+    (Some(plan), stats)
+}
+
+} // verus!
