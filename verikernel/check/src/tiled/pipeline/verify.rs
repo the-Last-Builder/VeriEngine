@@ -1,14 +1,16 @@
 //! Top-level multi-stage contraction pipeline verifier assembling
 //! `prelude` + `contraction` + `plan_extract` + per-CTA prefix/progress proofs
-//! (`cta_wgmma`) + `cta_terminal::lemma_pipe_terminal_family` into
+//! (`cta_wgmma`, `cta_mma`) + `cta_terminal::lemma_pipe_terminal_family` into
 //! `verikernel_model::satisfaction::kernel_satisfies_spec`.
 use super::cta_common::*;
 use super::cta_inv::*;
+use super::cta_mma::*;
 use super::cta_terminal::*;
 use super::cta_wgmma::*;
 use super::plan::*;
 use super::plan_extract::*;
 use super::plan_lemmas::*;
+use super::ring_layout::*;
 use crate::tiled::contraction::*;
 use crate::tiled::prelude::*;
 use verikernel_model::effects::element::ownership as cells;
@@ -43,7 +45,6 @@ proof fn lemma_pipeline_cta_service_exec(
 )
     requires
         plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
         binding(s, l, inp, base, mem),
         grid_geometry(s, l, inp),
         async_service_configured(l, inp, svc),
@@ -66,10 +67,13 @@ proof fn lemma_pipeline_cta_service_exec(
     assert(ctas > 0 && block_threads(l) == plan.rl.num_threads as nat
         && block_threads(l) % 32 == 0 && contexts.len() == grid_threads(l, inp) > 0) by {
         reveal(grid_geometry);
+        reveal(PipelinePlan::geo_valid);
+        reveal(RingLayout::valid);
         let gx = grid_extent_at(l, inp, 0);
         let gy = grid_extent_at(l, inp, 1);
         let gz = grid_extent_at(l, inp, 2);
         let bt = block_threads(l);
+        assert(bt == plan.rl.num_threads as nat && (bt == 128 || bt == 32));
         assert(ctas == gx * gy * gz && grid_threads(l, inp) == ctas * bt);
         assert(gx * gy * gz >= 1 && (gx * gy * gz) * bt >= 1) by (nonlinear_arith)
             requires
@@ -86,9 +90,14 @@ proof fn lemma_pipeline_cta_service_exec(
         &&& exists|ext: Seq<CtaState>| #[trigger]
             cta_extension(s, l, inp, svc, c, place, lines, members, run.last(), ext)
     } by {
-        let _ = lemma_wgmma_cta_prefix_ok(
-            s, p, l, inp, base, mem, choices, svc, plan, c, run,
-        );
+        let _ = match plan.kind {
+            PipelineKind::WgmmaSs { .. } => lemma_wgmma_cta_prefix_ok(
+                s, p, l, inp, base, mem, choices, svc, plan, c, run,
+            ),
+            PipelineKind::MmaSync { .. } => lemma_mma_cta_prefix_ok(
+                s, p, l, inp, base, mem, choices, svc, plan, c, run,
+            ),
+        };
     }
     assert forall|cta_runs: Seq<Seq<CtaState>>| #[trigger]
         cta_terminal_family(s, p, l, inp, contexts, mem, svc, cta_runs) implies {
@@ -119,6 +128,7 @@ proof fn lemma_pipeline_cta_service_exec(
                 )
             })
     } by {
+        reveal(cta_terminal_family);
         assert forall|c: int| 0 <= c < ctas implies exists|g: PipeGhost|
             #![trigger pipe_events_ok(s, l, inp, base, cta_members(l, contexts, c)[0], plan, cta_runs[c].last(), g)]
             {
@@ -132,9 +142,14 @@ proof fn lemma_pipeline_cta_service_exec(
                 &&& pipe_events_ok(s, l, inp, base, members[0], plan, run.last(), g)
             } by {
             let run = cta_runs[c];
-            let g = lemma_wgmma_cta_prefix_ok(
-                s, p, l, inp, base, mem, choices, svc, plan, c, run,
-            );
+            let g = match plan.kind {
+                PipelineKind::WgmmaSs { .. } => lemma_wgmma_cta_prefix_ok(
+                    s, p, l, inp, base, mem, choices, svc, plan, c, run,
+                ),
+                PipelineKind::MmaSync { .. } => lemma_mma_cta_prefix_ok(
+                    s, p, l, inp, base, mem, choices, svc, plan, c, run,
+                ),
+            };
             assert(pipe_events_ok(
                 s, l, inp, base, cta_members(l, contexts, c)[0], plan, run.last(), g,
             ));
@@ -172,7 +187,6 @@ proof fn lemma_pipeline_kernel_satisfies_spec(
 )
     requires
         plan.valid(s, p, l, kernel_lines(p)),
-        plan.kind is WgmmaSs,
         abi_valid(s, p, l),
         program_valid(p, l),
         block_register_budget(p, l),
@@ -277,9 +291,6 @@ pub fn verify_contraction_pipeline(
     let Some(plan) = extract_pipeline_plan(s, p, l, &module.lines, cs) else {
         return false;
     };
-    if !matches!(plan.kind, PipelineKind::WgmmaSs { .. }) {
-        return false;
-    }
     proof {
         lemma_pipeline_kernel_satisfies_spec(s, p, l, &plan);
     }
