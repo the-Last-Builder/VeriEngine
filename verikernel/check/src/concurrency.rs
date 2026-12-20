@@ -2,9 +2,28 @@
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
+pub mod epilogue;
+pub mod epilogue_trace;
+pub mod reads_from;
+pub mod reads_from_trace;
+pub mod reg_budget;
 pub mod ring;
 pub mod transaction;
 
+pub use epilogue::{
+    check_epilogue_config, check_epilogue_instructions, check_stmatrix_tma_epilogue_trace,
+    EpilogueError, EpilogueSlotState, EpilogueStep, StMatrixTmaEpilogueConfig,
+    VerifiedEpilogueSummary,
+};
+pub use reads_from::{
+    check_asymmetric_ring_trace, check_reads_from_hint, AsymmetricRingConfig, ReadsFromError,
+    RingEvent, SlotEpochState, VerifiedRingSummary,
+};
+pub use reg_budget::{
+    check_specialized_program_reg_budget, check_warpgroup_reg_split,
+    check_warpgroup_reg_split_with_insts, extract_warpgroup_specialize_setmaxnreg, CheckedRegSplit,
+    RegBudgetError, WarpgroupRegSplit,
+};
 pub use ring::{
     check_pipeline_trace, check_tma_launch_descriptors, check_tma_store_epilogue, DrainPolicy,
     PipelineRing, RingConfig, RingError, RingStep, SlotLifecycle, TmaStoreEpilogue,
