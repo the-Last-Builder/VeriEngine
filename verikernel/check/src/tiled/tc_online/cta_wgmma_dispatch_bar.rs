@@ -1,5 +1,6 @@
 //! The operational CTA barrier step and its unique successor.
 use super::cta_ctx::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
 use super::cta_wgmma_frame::*;
@@ -48,6 +49,7 @@ pub(super) proof fn lemma_dispatch_bar(
         ctx.lines()[pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync }),
         forall|t: int| 0 <= t < ctx.n_threads() ==> (#[trigger] pre.threads[t]).pc == pc,
     ensures
+        tc_matrix_effect(ctx, g, res.1, (0, ctx.n_threads() as int), pc),
         tc_cta_inv(ctx, res.0, res.1),
         tc_wgmma_local_inv(ctx, res.0, res.1),
         hopper_bar_step(ctx, pre, res.0, pc),

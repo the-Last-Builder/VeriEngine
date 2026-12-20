@@ -243,8 +243,9 @@ pub(super) proof fn lemma_frame_wg_ok(
         }
         assert forall|lt: int| #![trigger g2.th[leader + lt]] 0 <= lt < 128 implies {
             let t = leader + lt;
-            post.threads[t] == pre.threads[t] && g2.th[t].iter == g.th[t].iter && g2.th[t].s1_dots
-                == g.th[t].s1_dots && g2.th[t].o_tile == g.th[t].o_tile
+            hopper_pc(ctx, pre.threads[t].pc) && post.threads[t] == pre.threads[t] && g2.th[t].iter
+                == g.th[t].iter && g2.th[t].s1_dots == g.th[t].s1_dots && g2.th[t].o_tile
+                == g.th[t].o_tile
         } by {
             let t = leader + lt;
             touch((pre.threads[leader + lt], post.threads[leader + lt]));
@@ -276,6 +277,13 @@ pub(super) proof fn lemma_frame_wg_ok(
             vstd::arithmetic::div_mod::lemma_small_mod(sub_t, wgc);
             assert(sub_t == sub && hopper_pc(ctx, pre.threads[t].pc));
         }
+        assert forall|l: int| 0 <= l < 128 implies hopper_pc(
+            ctx,
+            (#[trigger] pre.threads[128 * wg + l]).pc,
+        ) by {
+            touch(g2.th[leader + l]);
+        }
+        assert(post.wgmma_unfenced_f[wg] == pre.wgmma_unfenced_f[wg]);
         if 2 <= sub <= n_s + 2 {
             lemma_frame_wg_s1_pending(
                 ctx,

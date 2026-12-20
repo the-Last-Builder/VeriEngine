@@ -1,5 +1,6 @@
 //! Symbolic prologue steps and the transition to the loop.
 use super::cta_ctx::*;
+use super::cta_drain_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_frame::*;
 use super::cta_inv_th::*;
@@ -50,6 +51,7 @@ pub proof fn lemma_prologue_to_loop(
             st.ideal_regs[t],
         ),
     ensures
+        tc_initial_max(ctx, gt_loop),
         ({
             let g2 = TcCtaGhost { th: g.th.update(t, gt_loop), ..g };
             &&& gt_loop.iter == 0 && gt_loop.q_waited

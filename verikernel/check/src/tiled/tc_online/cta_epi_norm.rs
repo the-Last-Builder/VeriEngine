@@ -273,6 +273,9 @@ pub proof fn lemma_epi_norm_next(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, t:
                 != (t / 128) as nat,
         tc_epi_live(ctx),
     ensures
+        res.1.th[t].iter == g.th[t].iter && res.1.th[t].o_acc == g.th[t].o_acc
+            && res.1.th[t].slot_laps == g.th[t].slot_laps && res.1.th[t].empty_laps
+            == g.th[t].empty_laps,
         ({
             let (post, g2) = res;
             &&& tc_step_env(ctx).step_single(pre, post, t)

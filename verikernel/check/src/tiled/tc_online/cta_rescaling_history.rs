@@ -120,8 +120,21 @@ pub open spec fn retained_weights(x: TcThreadGhost, y: TcThreadGhost) -> bool {
     &&& x.o_tile[2].p_bf16 == y.o_tile[2].p_bf16
 }
 
-/// The only change to a committed accumulator outside the arithmetic band
-/// is retirement of a Stage-2 tile.
+/// Matrix products preserve the packed weights, row maxima and tile bounds.
+pub open spec fn tc_tile_frame(ctx: TcCtaCtx, x: TcThreadGhost, y: TcThreadGhost) -> bool {
+    &&& retained_weights(x, y)
+    &&& forall|i: int|
+        0 <= i < ctx.geo().o_reg_count() ==> {
+            let a = x.o_tile[i];
+            let b = #[trigger] y.o_tile[i];
+            &&& a.lo == b.lo && a.hi == b.hi
+            &&& a.m_new == b.m_new && a.m_new_ideal == b.m_new_ideal
+            &&& a.p_bf16 == b.p_bf16
+        }
+}
+
+/// Initialization preserves the starting maxima. After the first tile, only
+/// retirement of a Stage-2 tile changes a committed accumulator.
 pub open spec fn history_frame(
     ctx: TcCtaCtx,
     pre: CtaState,
@@ -139,9 +152,13 @@ pub open spec fn history_frame(
             &&& (p.rescale_pc + 1 < b < p.advance_pc ==> p.rescale_pc + 1 < a < p.advance_pc && (
             p.stage2_pc <= b ==> p.stage2_pc <= a) && (p.sum_shfl0_pc < b ==> p.sum_shfl0_pc < a
                 && x.p_bf16 == y.p_bf16) && y.iter == x.iter && (y.o_tile == x.o_tile || (
-            p.sum_shfl0_pc < b <= p.pack_pc && retained_weights(x, y))))
+            p.sum_shfl0_pc < b <= p.pack_pc && retained_weights(x, y)) || (p.stage2_pc <= b
+                && tc_tile_frame(ctx, x, y))))
             &&& if completed_tiles(p, a, x.iter) == completed_tiles(p, b, y.iter) {
-                x.o_acc == y.o_acc
+                x.o_acc == y.o_acc || (b < p.stage2_pc && completed_tiles(p, a, x.iter) == 0
+                    && forall|i: int|
+                    0 <= i < ctx.geo().o_reg_count() ==> (#[trigger] y.o_acc[i]).m_word
+                        == x.o_acc[i].m_word && y.o_acc[i].m_ideal == x.o_acc[i].m_ideal)
             } else {
                 &&& p.stage2_pc <= a < p.advance_pc && b == p.advance_pc && y.iter == x.iter
                 &&& forall|oi: int|
@@ -256,6 +273,7 @@ pub proof fn lemma_history_frame(
         if completed_tiles(p, a, g.th[t].iter) != completed_tiles(p, b, g2.th[t].iter) {
             assert(g2.th[t].o_acc[oi].mass_ge_one == tile_score_hit(ctx, g, t, oi));
         } else {
+            assert(g2.th[t].o_acc[oi].m_word == g.th[t].o_acc[oi].m_word);
             reveal(tile_score_hit);
         }
     }

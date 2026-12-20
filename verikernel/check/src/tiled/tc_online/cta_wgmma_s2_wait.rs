@@ -2,8 +2,10 @@
 //! soundness proof: retires `o_regs`, advances `o_acc` via `lemma_tc_online_tile_step`,
 //! updates `V_T` read clocks, and re-establishes `V_T` writability for `n_wgs == 1`.
 use super::cta_ctx::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
+use super::cta_rescaling_aux::*;
 use super::cta_wgmma_frame::*;
 use super::cta_wgmma_inv::*;
 use super::cta_wgmma_model::*;
@@ -183,6 +185,8 @@ pub proof fn lemma_hopper_s2_step_wait0(
             0 <= lt < 128 ==> (#[trigger] pre.threads[128 * wg + lt]).pc
                 == ctx.plan.lp.wgmma_wait_s2_pc as nat,
     ensures
+        tc_product(ctx, g, res.1, (128 * wg, 128), true),
+        res.1.vt == g.vt && res.1.slots == g.slots,
         forall|u: int| 0 <= u < ctx.n_threads() ==> (#[trigger] res.1.th[u]).iter == g.th[u].iter,
         hopper_wg_env(ctx).step_wg(pre, res.0, wg, ctx.plan.lp.wgmma_wait_s2_pc as nat),
         forall|p2: CtaState| #[trigger]
@@ -218,6 +222,10 @@ pub proof fn lemma_hopper_s2_step_wait0(
     let iter = g.th[leader].iter;
     lemma_s2_retire_effect(ctx, pre, g, wg);
     let g2 = s2_wait_ghost(ctx, g, wg);
+    assert(tc_product(ctx, g, g2, (128 * wg, 128), true)) by {
+        reveal(s2_next_acc);
+        reveal(tile_score_hit);
+    }
     lemma_wg_pending_retire(pre.pending_wgmmas, wg as nat, cutoff, wg as nat);
     let wgp = wg_pending(pre.pending_wgmmas, wg as nat);
     touch(wgp[3]);

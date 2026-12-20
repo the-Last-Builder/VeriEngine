@@ -244,6 +244,9 @@ pub proof fn lemma_hopper_s1_step_commit(
                 ctx,
             ) as nat,
     ensures
+        res.1.q_phase == g.q_phase && res.1.row_scores == g.row_scores && res.1.epi == g.epi
+            && res.1.slots == g.slots,
+        res.1.vt != g.vt ==> wg == 0 && res.1.vt.iter == g.th[0].iter && !res.1.vt.ready,
         res.1.th == g.th,
         hopper_wg_env(ctx).step_wg(pre, res.0, wg, s1_commit_pc(ctx) as nat),
         forall|p2: CtaState| #[trigger]

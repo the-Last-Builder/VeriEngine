@@ -13,6 +13,7 @@ use vstd::prelude::*;
 
 verus! {
 
+#[verifier::rlimit(35)]
 pub(super) proof fn lemma_pref_local(
     ctx: TcCtaCtx,
     pre: CtaState,
@@ -108,6 +109,8 @@ pub(super) proof fn lemma_pref_local(
         u,
     ) by {
         if u != t {
+            assert(post.threads[u] == pre.threads[u]);
+            assert(g2.th[u] == g.th[u]);
             assert(tc_ring_scratch_ok(ctx, pre, g, u));
             lemma_scratch_frame(ctx, pre, post, g, g2, u);
         }

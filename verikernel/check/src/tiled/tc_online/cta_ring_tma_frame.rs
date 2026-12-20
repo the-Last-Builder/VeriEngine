@@ -53,6 +53,14 @@ pub(super) proof fn lemma_service_frame(
         post.barrier_init_owner == pre.barrier_init_owner && post.barrier_released
             == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock,
     ensures
+        g2.th == g.th && g2.vt == g.vt && g2.epi == g.epi && g2.row_scores == g.row_scores,
+        g2.q_phase == g.q_phase || g2.q_phase is Ready,
+        forall|s: nat|
+            s < ctx.geo().stages ==> tc_slot_frame(
+                #[trigger] g.slots[s as int],
+                g2.slots[s as int],
+                false,
+            ),
         tc_inv_threads(ctx, post, g2),
         tc_ring_local_inv(ctx, post, g2),
         tc_prologue_scratch_inv(ctx, post, g2),

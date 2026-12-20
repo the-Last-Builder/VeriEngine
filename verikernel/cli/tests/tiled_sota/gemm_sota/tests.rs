@@ -255,3 +255,86 @@ fn gemm_sota_sm90a_and_sm120a_ptxas_zero_spill() {
         used120,
     );
 }
+
+#[test]
+fn gemm_sota_formal_verify_and_package() {
+    use crate::tiled_sota::{check_preset_times, packaging::assert_packaged_sota, verify_preset};
+
+    use verikernel_check::{Pending, Verdict, scalar::PrepareError};
+
+    let mut times = Vec::new();
+    for cfg in [
+        GemmSotaCfg::sm90a_64x128x64_p3_4096(),
+        GemmSotaCfg::sm90a_64x128x64_p4_4096(),
+        GemmSotaCfg::sm90a_64x256x64_p4_4096(),
+    ] {
+        let sub = build_gemm_sota(cfg);
+        let (checked, elapsed) = verify_preset(cfg.name, &sub);
+        times.push(elapsed);
+        if cfg.name == GemmSotaCfg::sm90a_64x128x64_p4_4096().name {
+            assert_packaged_sota(
+                &checked,
+                "gemm_sota",
+                cfg.name,
+                "sm_90a",
+                cfg.entry,
+                3,
+                [128, 1, 1],
+            );
+        }
+    }
+    let name = "gemm_sota_sm120a_32x32x64_p3";
+    let sub = build_gemm_sota_sm120a_32x32x64_p3(4096, 4096, 4096);
+    let (checked, elapsed) = verify_preset(name, &sub);
+    times.push(elapsed);
+    assert_packaged_sota(&checked, "gemm_sota", name, "sm_120a", name, 2, [32, 1, 1]);
+
+    check_preset_times("gemm_sota", &times);
+
+    // Keep the advisory warp-specialized probes separate from the certified timings.
+    let mut hinted = Vec::new();
+    for cfg in [
+        GemmSotaCfg::sm90a_wg384_128x128x64_s4_4096(),
+        GemmSotaCfg::sm90a_wg384_128x256x64_s3_4096(),
+    ] {
+        let sub = build_gemm_sota(cfg);
+        let bytes = sub.hints_bytes().expect("encode schedule hints");
+        let hints = verikernel_format::read_hints(&bytes).expect("decode schedule hints");
+        let tracks = hints.track_slices();
+        let advice = hints.as_hints(&tracks);
+        let (verdict, elapsed) = crate::tiled_sota::time_preset(cfg.name, &sub, Some(&advice));
+        assert!(matches!(
+            verdict,
+            Verdict::Pass(_)
+                | Verdict::Inconclusive(Pending::Preparation(PrepareError::UnsupportedDomain))
+        ));
+        hinted.push(elapsed);
+    }
+    check_preset_times("gemm_sota wg384 with hints", &hinted);
+}
+
+#[test]
+fn gemm_sota_negative_controls_never_pass() {
+    use crate::tiled_sota::assert_rejected;
+    use verikernel_format::freeze_launch;
+
+    let mut cfg = GemmSotaCfg::sm90a_64x128x64_p4_4096();
+    let sub = build_gemm_sota(cfg);
+    let (s, p, l) = sub.frames();
+    let mut launch = read_launch(l).expect("decode launch");
+    launch.dynamic_smem_bytes = 0;
+    assert_rejected(
+        "missing shared storage",
+        s,
+        p,
+        &freeze_launch(&launch).unwrap(),
+    );
+    let mut launch = read_launch(l).expect("decode launch");
+    launch.block[0] /= 2;
+    assert_rejected("partial warpgroup", s, p, &freeze_launch(&launch).unwrap());
+
+    cfg.abs_tol = verimath::CoreDy { m: 1, e: -30 };
+    let tight = build_gemm_sota(cfg);
+    let (s, p, l) = tight.frames();
+    assert_rejected("insufficient rounding budget", s, p, l);
+}

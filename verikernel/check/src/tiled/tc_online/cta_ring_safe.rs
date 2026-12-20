@@ -55,7 +55,9 @@ pub proof fn lemma_ring_lane(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int)
         }
         let sub = tc_wg_sub_epoch(ctx, pc);
         assert(sub == 0 || sub == wgc);
+        assert(it * wgc == wgc * it) by (nonlinear_arith);
         lemma_mod_multiples_vanish(it as int, sub as int, wgc as int);
+        lemma_mod_self_0(wgc as int);
         assert(tc_wg_epoch_of(ctx, it, pc) % wgc == 0);
         assert(wg_pending(st.pending_wgmmas, wg as nat).len() == 0);
         assert forall|i: int| 0 <= i < st.pending_wgmmas.len() implies (

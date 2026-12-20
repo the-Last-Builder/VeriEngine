@@ -2,6 +2,7 @@
 //! label steps, and leader Q-tile `TmaLoadG2S` + `ExpectTx` + `kv_ring_p` step
 //! preservation proofs (`load_if_pc ..= q_load_end_pc`).
 use super::cta_ctx::*;
+use super::cta_drain_effect::*;
 use super::cta_exec_ctrl::*;
 use super::cta_inv::*;
 use super::cta_inv_base::*;
@@ -200,6 +201,7 @@ pub proof fn lemma_prologue_load_if_or_end(
             - 1) as nat,
         tc_step_env(ctx).step_single(pre, post, t),
     ensures
+        post.threads[t].pc <= ctx.pm.q_wait_pc,
         tc_cta_inv(ctx, post, g) && tc_prologue_scratch_inv(ctx, post, g),
 {
     lemma_prologue_geo_facts(ctx);
@@ -279,6 +281,7 @@ proof fn lemma_q_address_step(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: T
         tc_q_address_step(ctx, pre.threads[0].pc as int),
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, 0),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     hide(persist_r_ids);
@@ -317,6 +320,7 @@ proof fn lemma_q_arrival_step(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: T
         pre.threads[0].pc + 1 == ctx.pm.q_load_end_pc,
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, 0),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     hide(persist_r_ids);
@@ -369,6 +373,7 @@ proof fn lemma_q_transfer_step(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: 
         pre.threads[0].pc + 1 != ctx.pm.q_load_end_pc,
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, 0),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     hide(persist_r_ids);
@@ -445,6 +450,7 @@ pub proof fn lemma_prologue_q_step(
         ctx.pm.load_if_pc as nat + 1 <= pre.threads[0].pc <= ctx.pm.q_load_end_pc as nat,
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, 0),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     if tc_q_address_step(ctx, pre.threads[0].pc as int) {

@@ -139,6 +139,9 @@ pub(super) proof fn lemma_header_canonical(
         tc_ring_unique(ctx, pre, post, t),
         tc_cta_inv(ctx, post, g),
         tc_ring_local_inv(ctx, post, g),
+        post.threads[t].pc == pre.threads[t].pc + 1 || (pre.threads[t].pc
+            == ctx.plan.pcs.loop_hdr_pc + 2 && post.threads[t].pc == ctx.plan.pcs.loop_exit_pc
+            && g.th[t].iter == ctx.num_iters()),
 {
     lemma_ring_layout(ctx);
     lemma_ring_exit_layout(ctx);

@@ -3,6 +3,7 @@
 //! and releasing KV slot `cs` (`Readable -> Empty` on last thread).
 use super::cta_ctx::*;
 use super::cta_ctx_math::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
 use super::cta_mma_frame::*;
@@ -214,6 +215,8 @@ pub proof fn lemma_mma_s2_arrive_step(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhos
         0 <= t < 128,
         pre.threads[t].pc == ctx.plan.pcs.arrive_ce_pc as nat,
     ensures
+        tc_product(ctx, g, res.1, (t, 1), true),
+        res.1.vt == g.vt && tc_arrival(ctx, g, res.1, t),
         ({
             let (post, g2) = res;
             &&& tc_step_env(ctx).step_single(pre, post, t)
@@ -242,7 +245,8 @@ pub proof fn lemma_mma_s2_arrive_step(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhos
     let cs = tc_c_slot(geo.stages as nat, g.th[t].iter);
     let em = ctx.empty_bar_addr(cs);
     assert(spec_current_r(pre.threads[t], ctx.plan.lp.lsc@[15]) == Ok(em)
-        && g.slots[cs as int] is Readable && !g.slots[cs as int]->Readable_arrived[t]) by {
+        && g.slots[cs as int] is Readable && g.slots[cs as int]->Readable_iter == g.th[t].iter
+        && !g.slots[cs as int]->Readable_arrived[t]) by {
         reveal(tc_inv_threads);
         assert(pre.threads[t].pc == ctx.plan.pcs.arrive_ce_pc as nat);
         assert(tc_th_loop_ok(ctx, pre, g, t));
@@ -285,6 +289,7 @@ pub proof fn lemma_mma_s2_arrive_step(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhos
         ),
         ..gt
     };
+    lemma_arrived_filter_flip(arrived, t);
     let slot2 = if arrived.filter(|x: bool| !x).len() == 1 {
         TcSlotPhase::Empty { ep: ep + 1 }
     } else {

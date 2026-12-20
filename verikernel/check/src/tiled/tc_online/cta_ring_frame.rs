@@ -45,7 +45,7 @@ pub open spec fn tc_empty_frame(
     match g.slots[s as int] {
         TcSlotPhase::Empty { ep } if ep > 0 => {
             let key = (em, (ep - 1) as nat);
-            &&& post.barriers[em] == pre.barriers[em]
+            &&& (pre.barriers[em].observed ==> post.barriers[em].observed)
             &&& post.barrier_phase_vclock.get(key) == pre.barrier_phase_vclock.get(key)
             &&& (forall|u: int|
                 0 <= u < ctx.n_threads() ==> #[trigger] post.vclock[0][u] >= pre.vclock[0][u])

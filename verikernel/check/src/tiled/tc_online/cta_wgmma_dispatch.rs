@@ -1,5 +1,6 @@
 //! Instruction dispatch for individual threads, warps, warpgroups and CTA barriers.
 use super::cta_ctx::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
 pub use super::cta_wgmma_dispatch_bar::*;
@@ -60,6 +61,7 @@ pub(super) proof fn lemma_dispatch_single(
         hopper_pc(ctx, pre.threads[t].pc),
         hopper_single(ctx, pre.threads[t].pc),
     ensures
+        tc_matrix_effect(ctx, g, res.1, (t, 1), pre.threads[t].pc),
         hopper_step_env(ctx).step_single(pre, res.0, t),
         forall|p: CtaState| #[trigger] hopper_step_env(ctx).step_single(pre, p, t) ==> p == res.0,
         tc_cta_inv(ctx, res.0, res.1),
@@ -72,6 +74,7 @@ pub(super) proof fn lemma_dispatch_single(
     let lp = &ctx.plan.lp;
     let pcs = ctx.plan.pcs;
     let s2 = pcs.stage2_pc as int;
+    lemma_hopper_pcs_order(ctx);
     lemma_hopper_pc_classify(ctx, pc);
     if hopper_s1_desc_pc(ctx, pc) {
         (lemma_hopper_s1_desc_step(ctx, pre, g, t), g)
@@ -114,6 +117,7 @@ pub(super) proof fn lemma_dispatch_warp_safe(
         cta_state_shapes(post, ctx.n_threads()),
 {
     lemma_hopper_ctx_basics(ctx);
+    lemma_hopper_pcs_order(ctx);
     lemma_hopper_pc_classify(ctx, pc);
     let spw = tc_vt_spw(ctx.geo());
     let (sl, j) = choose|sl: int, j: int|
@@ -150,12 +154,14 @@ pub(super) proof fn lemma_dispatch_warp_preserves(
         cta_state_shapes(post, ctx.n_threads()),
         hopper_vt_env(ctx).step_warp(pre, post, gw, pc),
     ensures
+        tc_matrix_effect(ctx, g, g2, (32 * gw, 32), pc),
         tc_cta_inv(ctx, post, g2),
         tc_wgmma_local_inv(ctx, post, g2),
         hopper_advance(pre, post, 32 * gw, 32),
         forall|u: int| 0 <= u < ctx.n_threads() ==> (#[trigger] g2.th[u]).iter == g.th[u].iter,
 {
     lemma_hopper_ctx_basics(ctx);
+    lemma_hopper_pcs_order(ctx);
     lemma_hopper_pc_classify(ctx, pc);
     assert(line_in_scope(ctx.lines()[pc as int], CollectiveScope::Warp) && forall|l: int|
         0 <= l < 32 ==> (#[trigger] pre.threads[32 * gw + l]).pc == pc) by {
@@ -202,6 +208,7 @@ pub(super) proof fn lemma_dispatch_wg_safe(
         hopper_wg_env(ctx).step_wg(pre, post, wg, pc),
 {
     lemma_hopper_ctx_basics(ctx);
+    lemma_hopper_pcs_order(ctx);
     lemma_hopper_pc_classify(ctx, pc);
     let lp = &ctx.plan.lp;
     let s2 = ctx.plan.pcs.stage2_pc as int;
@@ -247,12 +254,14 @@ pub(super) proof fn lemma_dispatch_wg_preserves(
         cta_state_shapes(pre, ctx.n_threads()),
         hopper_wg_env(ctx).step_wg(pre, post, wg, pc),
     ensures
+        tc_matrix_effect(ctx, g, g2, (128 * wg, 128), pc),
         tc_cta_inv(ctx, post, g2),
         tc_wgmma_local_inv(ctx, post, g2),
         hopper_advance(pre, post, 128 * wg, 128),
         forall|u: int| 0 <= u < ctx.n_threads() ==> (#[trigger] g2.th[u]).iter == g.th[u].iter,
 {
     lemma_hopper_ctx_basics(ctx);
+    lemma_hopper_pcs_order(ctx);
     lemma_hopper_pc_classify(ctx, pc);
     let lp = &ctx.plan.lp;
     let s2 = ctx.plan.pcs.stage2_pc as int;

@@ -1,6 +1,7 @@
 //! Blackwell (`TcBackend::MmaSync`) Stage-1 warp `MmaSyncBf16M16N8K16` step
 //! building `gt.s1_dots[0..16]` with `s1_chain_valid` and exact `Cut::point(row_dot)`.
 use super::cta_ctx::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
 use super::cta_mma_inv::*;
@@ -55,6 +56,8 @@ pub proof fn lemma_mma_s1_mma_step(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, 
             pre.threads[32 * gw].pc as int,
         ) is MmaS1,
     ensures
+        tc_product(ctx, g, res.1, (32 * gw, 32), false),
+        res.1.vt == g.vt && res.1.slots == g.slots,
         ({
             let (post, g2) = res;
             let pc = pre.threads[32 * gw].pc;

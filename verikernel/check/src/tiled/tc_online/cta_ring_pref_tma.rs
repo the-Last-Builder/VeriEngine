@@ -29,6 +29,26 @@ use vstd::prelude::*;
 
 verus! {
 
+pub open spec fn tc_pref_issue_effect(
+    ctx: TcCtaCtx,
+    pre: CtaState,
+    post: CtaState,
+    g: TcCtaGhost,
+    h: TcCtaGhost,
+) -> bool {
+    let n = ctx.geo().stages as nat;
+    let k = (g.th[0].iter + n - 1) as nat;
+    let ps = tc_c_slot(n, k);
+    &&& post.threads[0].pc == pre.threads[0].pc + 1
+    &&& h.th == g.th && h.vt == g.vt && h.epi == g.epi && h.row_scores == g.row_scores && h.q_phase
+        == g.q_phase
+    &&& (forall|s: nat| s < n && s != ps ==> (#[trigger] h.slots[s as int]) == g.slots[s as int])
+    &&& !(g.slots[ps as int] is Readable)
+    &&& (h.slots[ps as int] is Filling && !h.slots[ps as int]->Filling_expect_done
+        ==> h.slots[ps as int]->Filling_iter == k && post.threads[0].pc
+        < ctx.plan.lp.pref_inner_end)
+}
+
 proof fn lemma_pref_tx_plan(ctx: TcCtaCtx)
     requires
         ctx.wf(),
@@ -50,7 +70,7 @@ proof fn lemma_pref_tx_plan(ctx: TcCtaCtx)
     lemma_ring_pref_plan(ctx);
 }
 
-#[verifier::rlimit(35)]
+#[verifier::rlimit(60)]
 proof fn lemma_pref_expect(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost) -> (out: (
     CtaState,
     TcCtaGhost,
@@ -71,6 +91,7 @@ proof fn lemma_pref_expect(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost) -> (out:
         }),
     ensures
         tc_ring_unique(ctx, pre, out.0, 0),
+        tc_pref_issue_effect(ctx, pre, out.0, g, out.1),
         tc_cta_inv(ctx, out.0, out.1),
         tc_ring_local_inv(ctx, out.0, out.1),
 {
@@ -161,6 +182,7 @@ proof fn lemma_pref_half(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost) -> (out: (
         }),
     ensures
         tc_ring_unique(ctx, pre, out.0, 0),
+        tc_pref_issue_effect(ctx, pre, out.0, g, out.1),
         tc_cta_inv(ctx, out.0, out.1),
         tc_ring_local_inv(ctx, out.0, out.1),
 {
@@ -229,6 +251,7 @@ proof fn lemma_pref_load(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost) -> (out: (
         }),
     ensures
         tc_ring_unique(ctx, pre, out.0, 0),
+        tc_pref_issue_effect(ctx, pre, out.0, g, out.1),
         tc_cta_inv(ctx, out.0, out.1),
         tc_ring_local_inv(ctx, out.0, out.1),
 {
@@ -292,6 +315,7 @@ pub(super) proof fn lemma_pref_issue(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost
         ctx.plan.pcs.loop_body_pc + 12 <= pre.threads[0].pc < ctx.plan.lp.pref_inner_end as nat,
     ensures
         tc_ring_unique(ctx, pre, out.0, 0),
+        tc_pref_issue_effect(ctx, pre, out.0, g, out.1),
         tc_cta_inv(ctx, out.0, out.1),
         tc_ring_local_inv(ctx, out.0, out.1),
 {

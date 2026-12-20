@@ -1,14 +1,18 @@
 //! Prefix induction and finite extension from local preservation and progress.
 use super::cta_ctx::*;
+use super::cta_drain_converge::*;
 use super::cta_drain_entry::*;
 use super::cta_drain_epi::*;
 use super::cta_drain_inv::*;
 use super::cta_drain_mma::*;
 use super::cta_drain_output::*;
 use super::cta_drain_phase::*;
+use super::cta_drain_poll::*;
+use super::cta_drain_preserve::*;
 use super::cta_drain_progress::*;
 use super::cta_drain_rank::*;
 use super::cta_drain_rescaling::*;
+use super::cta_drain_ring::*;
 use super::cta_drain_safe::*;
 use super::cta_drain_start::*;
 use super::cta_drain_unpub::*;
@@ -44,40 +48,9 @@ pub open spec fn tc_prefix(ctx: TcCtaCtx, run: Seq<CtaState>) -> bool {
     cta_prefix(&ctx.s, &ctx.p, &ctx.l, &ctx.inp, ctx.svc, ctx.c, ctx.members(), ctx.mem, run)
 }
 
-/// Local preservation and progress obligations before the CTA has switched to output.
-pub open spec fn tc_loop_rules(ctx: TcCtaCtx) -> bool {
-    forall|pre: CtaState, g: TcCtaGhost| #[trigger]
-        tc_full_cta_inv(ctx, pre, g) && !epi_active(ctx, pre) ==> {
-            &&& (forall|post: CtaState| #[trigger]
-                tc_step(ctx, pre, post) ==> exists|h: TcCtaGhost| #[trigger]
-                    tc_cluster_inv(ctx, post, h))
-            &&& (forall|t: int|
-                pre.pending_loads.len() == 0 && #[trigger] tc_is_min_thread(ctx, pre, g, t)
-                    && ctx.geo().backend == TcBackend::MmaSync && mma_in_range(
-                    ctx.plan.pcs,
-                    pre.threads[t].pc,
-                ) ==> tc_mma_ready(ctx, pre, t))
-            &&& (forall|t: int|
-                pre.pending_loads.len() == 0 && #[trigger] tc_is_min_thread(ctx, pre, g, t)
-                    && tc_ring_pc(ctx.plan.pcs, pre.threads[t].pc) ==> exists|
-                    post: CtaState,
-                    h: TcCtaGhost,
-                |
-                    #![trigger tc_forward_step(ctx, pre, post, g, h)]
-                    tc_step(ctx, pre, post) && tc_cta_inv(ctx, post, h) && tc_forward_step(
-                        ctx,
-                        pre,
-                        post,
-                        g,
-                        h,
-                    ))
-        }
-}
-
 pub proof fn lemma_tc_prefix_inv(ctx: TcCtaCtx, run: Seq<CtaState>) -> (g: TcCtaGhost)
     requires
         ctx.wf(),
-        tc_loop_rules(ctx),
         tc_prefix(ctx, run),
     ensures
         run.len() >= 1,
@@ -108,7 +81,7 @@ pub proof fn lemma_tc_prefix_inv(ctx: TcCtaCtx, run: Seq<CtaState>) -> (g: TcCta
         if epi_active(ctx, pre) {
             return lemma_tc_output_step(ctx, pre, post, g);
         }
-        let h = choose|h: TcCtaGhost| #[trigger] tc_cluster_inv(ctx, post, h);
+        let h = lemma_tc_preserve(ctx, pre, post, g);
         lemma_tc_full_step(ctx, pre, post, g, h);
         h
     };
@@ -124,7 +97,6 @@ proof fn lemma_tc_finish_load(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost) -> (o
     TcCtaGhost,
 ))
     requires
-        tc_loop_rules(ctx),
         tc_full_cta_inv(ctx, pre, g),
         !epi_active(ctx, pre),
         pre.pending_loads.len() > 0,
@@ -147,7 +119,7 @@ proof fn lemma_tc_finish_load(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost) -> (o
         lemma_prologue_geo_facts(ctx);
         assert(cta_state_shapes(post, ctx.n_threads()));
     }
-    let h = choose|h: TcCtaGhost| #[trigger] tc_cluster_inv(ctx, post, h);
+    let h = lemma_tc_preserve(ctx, pre, post, g);
     lemma_tc_full_step(ctx, pre, post, g, h);
     (post, h)
 }
@@ -156,7 +128,6 @@ pub proof fn lemma_tc_canonical_drain(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost
     CtaState,
 >)
     requires
-        tc_loop_rules(ctx),
         tc_run_inv(ctx, st, g),
     ensures
         tc_extension(ctx, st, ext),
@@ -184,8 +155,9 @@ pub proof fn lemma_tc_canonical_drain(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost
             ctx.plan.pcs,
             st.threads[t].pc,
         ) {
+            lemma_tc_mma_ready(ctx, st, g, t);
             let post = lemma_tc_mma_next(ctx, st, g, t);
-            let h = choose|h: TcCtaGhost| #[trigger] tc_cluster_inv(ctx, post, h);
+            let h = lemma_tc_preserve(ctx, st, post, g);
             lemma_tc_mma_progress(ctx, st, post, g, h, t);
             (post, h)
         } else {
@@ -196,17 +168,10 @@ pub proof fn lemma_tc_canonical_drain(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost
                     lemma_mma_ctx_facts(ctx);
                 }
             }
-            choose|post: CtaState, h: TcCtaGhost|
-                #![trigger tc_forward_step(ctx, st, post, g, h)]
-                tc_step(ctx, st, post) && tc_cta_inv(ctx, post, h) && tc_forward_step(
-                    ctx,
-                    st,
-                    post,
-                    g,
-                    h,
-                )
+            lemma_tc_wait_ready(ctx, st, g, t);
+            lemma_tc_ring_next(ctx, st, g, t, None)
         };
-        let h = choose|h: TcCtaGhost| #[trigger] tc_cluster_inv(ctx, post, h);
+        let h = lemma_tc_preserve(ctx, st, post, g);
         lemma_tc_forward_transfer(ctx, st, post, g, a, h);
         lemma_tc_full_step(ctx, st, post, g, h);
         lemma_tc_forward_rank(ctx, st, post, g, h);
@@ -223,7 +188,6 @@ pub proof fn lemma_tc_canonical_drain(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost
 pub proof fn lemma_tc_prefix_safe(ctx: TcCtaCtx, run: Seq<CtaState>) -> (g: TcCtaGhost)
     requires
         ctx.wf(),
-        tc_loop_rules(ctx),
         tc_prefix(ctx, run),
     ensures
         run.len() >= 1,

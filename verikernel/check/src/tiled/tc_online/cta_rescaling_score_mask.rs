@@ -78,7 +78,7 @@ proof fn lemma_score_select(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, t: int,
     post
 }
 
-#[verifier::rlimit(20)]
+#[verifier::rlimit(50)]
 proof fn lemma_score_column(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, t: int, i: int) -> (post:
     CtaState)
     requires

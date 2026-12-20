@@ -1,6 +1,7 @@
 //! Blackwell (`TcBackend::MmaSync`) Stage-1 pure single-thread steps:
 //! `ZeroS` (`16` `MovF32(0)`), `AddQh`/`AddKh`, `AddCol`, `AddKRow`, and unified dispatcher.
 use super::cta_ctx::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_exec_ctrl::*;
 use super::cta_exec_f32::*;
 use super::cta_inv::*;
@@ -229,6 +230,8 @@ pub proof fn lemma_mma_s1_pure_step(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost,
             ),
         ),
     ensures
+        tc_product(ctx, g, res.1, (t, 1), false),
+        res.1.vt == g.vt && res.1.slots == g.slots,
         ({
             let (post, g2) = res;
             &&& tc_step_env(ctx).step_single(pre, post, t)

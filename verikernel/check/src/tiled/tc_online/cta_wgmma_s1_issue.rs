@@ -1,6 +1,7 @@
 //! Hopper (`TcBackend::Wgmma`) Stage-1 `WgmmaMmaAsyncSsBf16` warpgroup issue
 //! safety and inductive preservation proofs (`s1_issue_pc(step)`).
 use super::cta_ctx::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
 use super::cta_wgmma_frame::*;
@@ -121,6 +122,7 @@ proof fn lemma_s1_mma_pack_hyps(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, wg:
 }
 
 /// Constructive safety step for Stage-1 `WgmmaMmaAsyncSsBf16` at `s1_issue_pc(ctx, step)`.
+#[verifier::rlimit(25)]
 pub proof fn lemma_hopper_s1_step_mma_safe(
     ctx: TcCtaCtx,
     pre: CtaState,
@@ -213,6 +215,8 @@ pub proof fn lemma_hopper_s1_step_mma_preserves(
             ) as nat,
         hopper_wg_env(ctx).step_wg(pre, post, wg, s1_issue_pc(ctx, step) as nat),
     ensures
+        tc_product(ctx, g, g2, (128 * wg, 128), false),
+        g2.vt == g.vt && g2.slots == g.slots,
         forall|u: int| 0 <= u < ctx.n_threads() ==> (#[trigger] g2.th[u]).iter == g.th[u].iter,
         tc_cta_inv(ctx, post, g2),
         tc_wgmma_local_inv(ctx, post, g2),

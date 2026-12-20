@@ -551,8 +551,9 @@ fn build_flash_gqa_sm90a_d<const O_REGS: usize>(cfg: FlashGqaSm90aCfg) -> Submis
         };
 
         // Final normalization epilogue: reuse `m0_r, m1_r` (dead after loop!) for `inv0, inv1`
-        // and `dq0_r` for `desc_o`, plus `tsc[0..8]` + dead loop-state regs `c_s_r, c_p_r`!
-        let desc_o = k.ld_param_tensor_map(dq0_r, map_o)?;
+        // and keep the output descriptor separate from the persistent Q descriptor.
+        let desc_o_r = k.rd()?;
+        let desc_o = k.ld_param_tensor_map(desc_o_r, map_o)?;
         let inv0 = k.rcp_approx_ftz_f32(m0_r, final_l0)?;
         let inv1 = k.rcp_approx_ftz_f32(m1_r, final_l1)?;
 

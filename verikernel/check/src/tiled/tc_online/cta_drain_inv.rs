@@ -1,5 +1,6 @@
 //! Shared CTA invariant and the initial witness.
 use super::cta_ctx::*;
+use super::cta_drain_epoch::*;
 use super::cta_epi_inv::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
@@ -40,9 +41,24 @@ pub open spec fn tc_phase_ok(st: CtaState) -> bool {
         0 <= t < st.threads.len() ==> (#[trigger] st.bar_epoch[t]) == st.bar_epoch[0])
 }
 
+/// The leader can owe a transaction arrival only during its current prefetch.
+#[verifier::opaque]
+pub open spec fn tc_open_issue(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> bool {
+    let pc = st.threads[0].pc;
+    let n = ctx.geo().stages as nat;
+    pc >= ctx.plan.pcs.loop_hdr_pc ==> forall|s: nat|
+        s < n && (#[trigger] g.slots[s as int]) is Filling
+            && !g.slots[s as int]->Filling_expect_done ==> {
+            &&& ctx.plan.pcs.loop_body_pc + 12 < pc < ctx.plan.lp.pref_inner_end
+            &&& g.slots[s as int]->Filling_iter == g.th[0].iter + n - 1
+        }
+}
+
 pub open spec fn tc_cluster_inv(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> bool {
     &&& ctx.wf()
     &&& tc_cta_inv(ctx, st, g)
+    &&& tc_warp_epoch_ok(ctx, st, g)
+    &&& tc_open_issue(ctx, st, g)
     &&& tc_prologue_scratch_inv(ctx, st, g)
     &&& tc_ring_local_inv(ctx, st, g)
     &&& tc_rescaling_local_inv(ctx, st, g)
@@ -85,6 +101,10 @@ pub proof fn lemma_tc_full_init(ctx: TcCtaCtx) -> (g: TcCtaGhost)
         lemma_mma_local_init(ctx, g);
     }
     assert(tc_phase_ok(st));
+    reveal(tc_warp_epoch_ok);
+    reveal(tc_open_issue);
+    lemma_prologue_pc_order(ctx);
+    assert(tc_warp_epoch_ok(ctx, st, g));
     g
 }
 

@@ -1,6 +1,7 @@
 //! Prologue KV-ring leader prefetch proofs (`q_load_end_pc + 1 .. q_wait_pc - 1`)
 //! for `s in 0 .. stages - 1`, reusing `cta_tma_kv` and `cta_tma_tx`.
 use super::cta_ctx::*;
+use super::cta_drain_effect::*;
 use super::cta_exec_ctrl::*;
 use super::cta_inv::*;
 use super::cta_inv_base::*;
@@ -248,6 +249,7 @@ proof fn lemma_prologue_kv_alu_step(
         tc_kv_address_pc(ctx, s, pre.threads[0].pc as int),
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        post.threads[0].pc == pre.threads[0].pc + 1,
         tc_cta_inv(ctx, post, g) && tc_prologue_scratch_inv(ctx, post, g),
 {
     lemma_kv_address_exec(ctx, pre, post, g, s);
@@ -286,6 +288,7 @@ proof fn lemma_prologue_kv_arrival(
         pre.threads[0].pc + 1 == ctx.pm.kv_pref_ends@[s],
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, 0),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     hide(persist_r_ids);
@@ -369,6 +372,7 @@ proof fn lemma_prologue_kv_tma_step(
         }),
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, 0),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     hide(persist_r_ids);
@@ -433,6 +437,7 @@ pub proof fn lemma_prologue_kv_step(
         ctx.pm.q_load_end_pc as nat + 1 <= pre.threads[0].pc < (ctx.pm.q_wait_pc - 1) as nat,
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, 0),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     lemma_prologue_geo_facts(ctx);

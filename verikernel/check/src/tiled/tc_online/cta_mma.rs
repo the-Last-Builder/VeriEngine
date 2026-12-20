@@ -1,6 +1,7 @@
 //! Top-level Blackwell (`TcBackend::MmaSync`) Stage-1 and Stage-2 CTA
 //! soundness dispatchers: step preservation, safety, and canonical progress.
 use super::cta_ctx::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
 pub use super::cta_mma_inv::*;
@@ -76,6 +77,8 @@ pub proof fn lemma_mma_single_preserves(
         mma_in_range(ctx.plan.pcs, pre.threads[t].pc),
         tc_step_env(ctx).step_single(pre, post, t),
     ensures
+        tc_matrix_effect(ctx, g, g2, (t, 1), pre.threads[t].pc),
+        post.threads[t].pc == pre.threads[t].pc + 1,
         tc_cta_inv(ctx, post, g2),
         tc_mma_local_inv(ctx, post, g2),
 {
@@ -134,6 +137,8 @@ pub proof fn lemma_mma_warp_preserves(
             pc,
         ),
     ensures
+        tc_matrix_effect(ctx, g, g2, (32 * gw, 32), pc),
+        forall|l: int| 0 <= l < 32 ==> (#[trigger] post.threads[32 * gw + l]).pc == pc + 1,
         tc_cta_inv(ctx, post, g2),
         tc_mma_local_inv(ctx, post, g2),
 {

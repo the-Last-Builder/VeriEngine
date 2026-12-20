@@ -209,6 +209,7 @@ pub(super) proof fn lemma_init_control_step(
         pre.threads[t].pc == ctx.pm.init_if_pc || pre.threads[t].pc == ctx.pm.bar0_pc - 1,
         tc_step_env(ctx).step_single(pre, post, t),
     ensures
+        post.threads[t].pc <= ctx.pm.bar0_pc,
         tc_cta_inv(ctx, post, g) && tc_prologue_scratch_inv(ctx, post, g),
 {
     lemma_prologue_geo_facts(ctx);

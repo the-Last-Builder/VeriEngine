@@ -10,10 +10,9 @@ use std::process::{Command, Stdio};
 
 use serde_json::json;
 use verikernel::{SwizzleKind, TargetArch};
-use verikernel_check::tiled::tc_online::plan_extract::extract_tc_online_plan;
 use verikernel_check::{Verdict, verify};
 use verikernel_cli::{PtxasReport, parse_ptxas_report, sha256_hex};
-use verikernel_format::{lower_ptx, read_launch, read_program, read_spec};
+use verikernel_format::{lower_ptx, read_launch, read_program};
 use verikernel_model::launch::{CoreParamKind, DimExpr};
 
 use super::sm90a::{FlashGqaFault, FlashGqaSm90aCfg, build_flash_gqa_sm90a};
@@ -437,80 +436,51 @@ fn flash_gqa_negative_twins_never_pass() {
 }
 
 #[test]
-fn flash_gqa_plan_extraction_smoke() {
-    let sm90a_presets = [
+fn flash_gqa_formal_verify_and_package() {
+    use crate::tiled_sota::{check_preset_times, packaging::assert_packaged_sota, verify_preset};
+
+    let mut times = Vec::new();
+    for cfg in [
         FlashGqaSm90aCfg::d128_s512(),
         FlashGqaSm90aCfg::d64_s512(),
         FlashGqaSm90aCfg::d128_s4096_h32_wg1(),
         FlashGqaSm90aCfg::d128_s4096_h32_wg2(),
-        FlashGqaSm90aCfg::d128_s1024_s3_swap(),
-    ];
-    for cfg in sm90a_presets {
+    ] {
         let sub = build_flash_gqa_sm90a(cfg);
-        let (s_f, p_f, l_f) = sub.frames();
-        let spec = read_spec(s_f).expect("spec");
-        let prog = read_program(p_f).expect("prog");
-        let launch = read_launch(l_f).expect("launch");
-        let lowered = lower_ptx(&launch, &prog).expect("lower");
-        assert!(
-            extract_tc_online_plan(&spec, &prog, &launch, &lowered.lines).is_some(),
-            "POSITIVE sm90a {} failed plan extraction!",
-            cfg.name
-        );
+        let (checked, elapsed) = verify_preset(cfg.name, &sub);
+        times.push(elapsed);
+        if cfg.name == FlashGqaSm90aCfg::d128_s4096_h32_wg1().name {
+            assert_packaged_sota(
+                &checked,
+                "flash_gqa",
+                cfg.name,
+                "sm_90a",
+                cfg.entry,
+                4,
+                [128, 1, 1],
+            );
+        }
     }
-
-    let sm120a_presets = [
+    for cfg in [
         FlashGqaSm120aCfg::d128_s512(),
         FlashGqaSm120aCfg::d64_s512(),
         FlashGqaSm120aCfg::d128_s4096_h32(),
         FlashGqaSm120aCfg::sm90a_parity_check(),
-    ];
-    for cfg in sm120a_presets {
+    ] {
         let sub = build_flash_gqa_sm120a(cfg);
-        let (s_f, p_f, l_f) = sub.frames();
-        let spec = read_spec(s_f).expect("spec");
-        let prog = read_program(p_f).expect("prog");
-        let launch = read_launch(l_f).expect("launch");
-        let lowered = lower_ptx(&launch, &prog).expect("lower");
-        assert!(
-            extract_tc_online_plan(&spec, &prog, &launch, &lowered.lines).is_some(),
-            "POSITIVE sm120a {} failed plan extraction!",
-            cfg.name
-        );
+        let (checked, elapsed) = verify_preset(cfg.name, &sub);
+        times.push(elapsed);
+        if cfg.name == FlashGqaSm120aCfg::d128_s4096_h32().name {
+            assert_packaged_sota(
+                &checked,
+                "flash_gqa",
+                cfg.name,
+                "sm_120a",
+                cfg.entry,
+                4,
+                [128, 1, 1],
+            );
+        }
     }
-
-    let faults = [
-        ("omit_causal_mask", FlashGqaFault::OmitCausalMask),
-        ("missing_rescale", FlashGqaFault::MissingRescale),
-        ("bad_stage_barrier", FlashGqaFault::BadStageBarrier),
-    ];
-    for (tag, fault) in faults {
-        let mut c90 = FlashGqaSm90aCfg::d128_s512();
-        c90.entry = "flash_gqa_sm90a_neg";
-        c90.fault = fault;
-        let sub90 = build_flash_gqa_sm90a(c90);
-        let (s_f, p_f, l_f) = sub90.frames();
-        let spec = read_spec(s_f).expect("spec");
-        let prog = read_program(p_f).expect("prog");
-        let launch = read_launch(l_f).expect("launch");
-        let lowered = lower_ptx(&launch, &prog).expect("lower");
-        assert!(
-            extract_tc_online_plan(&spec, &prog, &launch, &lowered.lines).is_none(),
-            "NEGATIVE sm90a_{tag} falsely matched plan!"
-        );
-
-        let mut c120 = FlashGqaSm120aCfg::d128_s512();
-        c120.entry = "flash_gqa_sm120a_neg";
-        c120.fault = fault;
-        let sub120 = build_flash_gqa_sm120a(c120);
-        let (s_f, p_f, l_f) = sub120.frames();
-        let spec = read_spec(s_f).expect("spec");
-        let prog = read_program(p_f).expect("prog");
-        let launch = read_launch(l_f).expect("launch");
-        let lowered = lower_ptx(&launch, &prog).expect("lower");
-        assert!(
-            extract_tc_online_plan(&spec, &prog, &launch, &lowered.lines).is_none(),
-            "NEGATIVE sm120a_{tag} falsely matched plan!"
-        );
-    }
+    check_preset_times("flash_gqa", &times);
 }

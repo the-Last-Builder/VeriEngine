@@ -85,6 +85,18 @@ proof fn lemma_pref_wait(
         want is Some ==> out.0 == want->Some_0,
         tc_cta_inv(ctx, out.0, out.1),
         tc_ring_local_inv(ctx, out.0, out.1),
+        out.1.th[0].iter == g.th[0].iter && out.1.th[0].o_acc == g.th[0].o_acc,
+        out.0.threads[0].pc == pre.threads[0].pc + 1,
+        want is None ==> ({
+            let n = ctx.geo().stages as nat;
+            let k = (g.th[0].iter + n - 1) as nat;
+            let s = tc_c_slot(n, k);
+            phase::parity_passes(pre.barriers[ctx.empty_bar_addr(s)], ((k / n + 1) % 2) as int)
+                ==> spec_current_p(out.0.threads[0], ctx.plan.lp.loop_p) == Ok(true)
+        }),
+        out.1.slots == g.slots && out.1.q_phase == g.q_phase && out.1.vt == g.vt && out.1.epi
+            == g.epi && out.1.row_scores == g.row_scores,
+        forall|u: int| 0 < u < ctx.n_threads() ==> out.1.th[u] == #[trigger] g.th[u],
 {
     hide(tc_th_persist_ok);
     hide(persist_r_ids);
@@ -130,6 +142,32 @@ pub(super) proof fn lemma_pref_canonical(
         want is Some ==> out.0 == want->Some_0,
         tc_cta_inv(ctx, out.0, out.1),
         tc_ring_local_inv(ctx, out.0, out.1),
+        out.1.th[t].iter == g.th[t].iter && out.1.th[t].o_acc == g.th[t].o_acc,
+        ctx.plan.pcs.loop_body_pc <= out.0.threads[t].pc <= ctx.plan.pcs.wait_full_pc,
+        out.0.threads[t].pc > pre.threads[t].pc || (pre.threads[t].pc == ctx.plan.pcs.loop_body_pc
+            + 8 && out.0.threads[t].pc + 2 == pre.threads[t].pc && spec_current_p(
+            pre.threads[t],
+            ctx.plan.lp.loop_p,
+        ) == Ok(false)),
+        out.0.threads[t].pc == ctx.plan.pcs.loop_body_pc + 8 ==> pre.threads[t].pc
+            == ctx.plan.pcs.loop_body_pc + 7,
+        want is None && out.0.threads[t].pc == ctx.plan.pcs.loop_body_pc + 8 ==> ({
+            let n = ctx.geo().stages as nat;
+            let k = (g.th[t].iter + n - 1) as nat;
+            let s = tc_c_slot(n, k);
+            phase::parity_passes(pre.barriers[ctx.empty_bar_addr(s)], ((k / n + 1) % 2) as int)
+                ==> spec_current_p(out.0.threads[t], ctx.plan.lp.loop_p) == Ok(true)
+        }),
+        out.1.q_phase == g.q_phase && out.1.vt == g.vt && out.1.epi == g.epi && out.1.row_scores
+            == g.row_scores,
+        forall|u: int| 0 <= u < ctx.n_threads() && u != t ==> out.1.th[u] == #[trigger] g.th[u],
+        if t == 0 && ctx.plan.pcs.loop_body_pc + 12 <= pre.threads[t].pc
+            < ctx.plan.lp.pref_inner_end {
+            tc_pref_issue_effect(ctx, pre, out.0, g, out.1)
+        } else {
+            out.1.slots == g.slots && !(ctx.plan.pcs.loop_body_pc + 12 < pre.threads[t].pc
+                < ctx.plan.lp.pref_inner_end)
+        },
 {
     hide(tc_th_persist_ok);
     hide(persist_r_ids);

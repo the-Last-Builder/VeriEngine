@@ -323,6 +323,12 @@ pub(super) proof fn lemma_adv_canonical(
         out.1.q_phase == g.q_phase && out.1.slots == g.slots && out.1.vt == g.vt && out.1.epi
             == g.epi && out.1.row_scores == g.row_scores,
         forall|u: int| 0 <= u < ctx.n_threads() && u != t ==> out.1.th[u] == #[trigger] g.th[u],
+        out.1.th[t].o_acc == g.th[t].o_acc,
+        if pre.threads[t].pc == ctx.plan.pcs.loop_latch_pc + 1 {
+            out.0.threads[t].pc == ctx.plan.pcs.loop_hdr_pc && out.1.th[t].iter == g.th[t].iter + 1
+        } else {
+            out.0.threads[t].pc == pre.threads[t].pc + 1 && out.1.th[t].iter == g.th[t].iter
+        },
 {
     lemma_ring_layout(ctx);
     lemma_ring_inputs(ctx, pre, g, t);

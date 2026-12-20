@@ -201,6 +201,15 @@ proof fn lemma_cons_wait(
         out.1.q_phase == g.q_phase && out.1.slots == g.slots && out.1.vt == g.vt && out.1.epi
             == g.epi && out.1.row_scores == g.row_scores,
         forall|u: int| 0 <= u < ctx.n_threads() && u != t ==> out.1.th[u] == #[trigger] g.th[u],
+        out.1.th[t].iter == g.th[t].iter && out.1.th[t].o_acc == g.th[t].o_acc,
+        out.0.threads[t].pc == pre.threads[t].pc + 1,
+        want is None ==> ({
+            let n = ctx.geo().stages as nat;
+            let k = g.th[t].iter;
+            let s = tc_c_slot(n, k);
+            phase::parity_passes(pre.barriers[ctx.full_bar_addr(s)], ((k / n) % 2) as int)
+                ==> spec_current_p(out.0.threads[t], ctx.plan.lp.loop_p) == Ok(true)
+        }),
 {
     hide(tc_th_persist_ok);
     hide(persist_r_ids);
@@ -238,6 +247,18 @@ pub(super) proof fn lemma_cons_canonical(
         out.1.q_phase == g.q_phase && out.1.slots == g.slots && out.1.vt == g.vt && out.1.epi
             == g.epi && out.1.row_scores == g.row_scores,
         forall|u: int| 0 <= u < ctx.n_threads() && u != t ==> out.1.th[u] == #[trigger] g.th[u],
+        out.1.th[t].iter == g.th[t].iter && out.1.th[t].o_acc == g.th[t].o_acc,
+        ctx.plan.pcs.wait_full_pc <= out.0.threads[t].pc <= ctx.plan.pcs.stage1_pc,
+        out.0.threads[t].pc == pre.threads[t].pc + 1 || (pre.threads[t].pc
+            == ctx.plan.pcs.wait_full_pc + 5 && out.0.threads[t].pc + 2 == pre.threads[t].pc
+            && spec_current_p(pre.threads[t], ctx.plan.lp.loop_p) == Ok(false)),
+        want is None && out.0.threads[t].pc == ctx.plan.pcs.wait_full_pc + 5 ==> ({
+            let n = ctx.geo().stages as nat;
+            let k = g.th[t].iter;
+            let s = tc_c_slot(n, k);
+            phase::parity_passes(pre.barriers[ctx.full_bar_addr(s)], ((k / n) % 2) as int)
+                ==> spec_current_p(out.0.threads[t], ctx.plan.lp.loop_p) == Ok(true)
+        }),
 {
     hide(tc_th_persist_ok);
     hide(persist_r_ids);

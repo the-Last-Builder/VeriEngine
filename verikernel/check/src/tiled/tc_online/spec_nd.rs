@@ -129,7 +129,7 @@ fn check_buffers_4d(s: &OpSpec) -> (out: Option<Buf4dGeo>)
 
 /// Extract and formally certify a 4D causal online rescaled-monoid `OpSpec`
 /// (`feat_dim in {64, 128}`, `0 < seq_len <= 4096`).
-pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
+pub(crate) fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
     ensures
         out is Some ==> out->Some_0.valid(s),
 {

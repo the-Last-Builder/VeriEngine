@@ -1,8 +1,10 @@
 //! Hopper (`TcBackend::Wgmma`) Stage-2 `WgmmaMmaAsyncRsBf16` safety and
 //! inductive preservation proofs (`s2_issue_pc(ctx, kb)` for `kb in 0..4`).
 use super::cta_ctx::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
+use super::cta_rescaling_history::*;
 use super::cta_wgmma_frame::*;
 use super::cta_wgmma_inv::*;
 use super::cta_wgmma_model_rs::*;
@@ -364,6 +366,8 @@ pub proof fn lemma_hopper_s2_step_mma_preserves(
             ) as nat,
         hopper_wg_env(ctx).step_wg(pre, post, wg, s2_issue_pc(ctx, kb) as nat),
     ensures
+        tc_product(ctx, g, g2, (128 * wg, 128), false),
+        g2.vt == g.vt && g2.slots == g.slots,
         forall|u: int| 0 <= u < ctx.n_threads() ==> (#[trigger] g2.th[u]).iter == g.th[u].iter,
         tc_cta_inv(ctx, post, g2),
         tc_wgmma_local_inv(ctx, post, g2),
@@ -398,6 +402,25 @@ pub proof fn lemma_hopper_s2_step_mma_preserves(
     lemma_s2_issued_tiles(ctx, pre, post, g, wg, kb);
     lemma_s2_issue_threads(ctx, pre, post, g, wg, kb);
     lemma_s2_issue_local(ctx, pre, post, g, wg, kb);
+    assert forall|t: int| leader <= t < leader + 128 implies tc_tile_frame(
+        ctx,
+        g.th[t],
+        #[trigger] g2.th[t],
+    ) by {
+        reveal(s2_issued_tiles);
+        assert(g2.th[t] == g2.th[leader + (t - leader)]);
+        assert(o_len > 2);
+        touch((g2.th[leader + (t - leader)].o_tile[0], g2.th[leader + (t - leader)].o_tile[2]));
+        assert forall|i: int| 0 <= i < o_len implies {
+            let a = g.th[t].o_tile[i];
+            let b = #[trigger] g2.th[t].o_tile[i];
+            &&& a.lo == b.lo && a.hi == b.hi
+            &&& a.m_new == b.m_new && a.m_new_ideal == b.m_new_ideal
+            &&& a.p_bf16 == b.p_bf16
+        } by {
+            touch(g2.th[leader + (t - leader)].o_tile[i]);
+        }
+    }
     g2
 }
 

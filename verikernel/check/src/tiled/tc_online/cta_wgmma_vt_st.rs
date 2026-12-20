@@ -27,6 +27,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Scalar/invariant projection for warp `gw` poised at `vt_st_pc(ctx, s_loc, j)`.
+#[verifier::rlimit(35)]
 pub(super) proof fn lemma_vt_st_proj(
     ctx: TcCtaCtx,
     pre: CtaState,
@@ -268,6 +269,9 @@ pub proof fn lemma_hopper_step_vt_st_preserves(
         cta_state_shapes(post, ctx.n_threads()),
         hopper_vt_env(ctx).step_warp(pre, post, gw, vt_st_pc(ctx, s_loc_j.0, s_loc_j.1) as nat),
     ensures
+        g2.q_phase == g.q_phase && g2.row_scores == g.row_scores && g2.epi == g.epi && g2.slots
+            == g.slots,
+        g2.vt.iter == g.vt.iter && g2.vt.ready == g.vt.ready,
         hopper_advance(pre, post, 32 * gw, 32),
         g2.th == g.th,
         tc_cta_inv(ctx, post, g2),

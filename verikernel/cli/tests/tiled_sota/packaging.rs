@@ -34,7 +34,7 @@ fn fresh_pkg_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn assert_packaged_sota(
+pub(super) fn assert_packaged_sota(
     checked: &CheckedKernel<'_>,
     op_name: &str,
     cand_name: &str,
@@ -60,6 +60,12 @@ fn assert_packaged_sota(
     let artifact = package_checked_kernel(checked, &spec, Some(&cert))
         .unwrap_or_else(|err| panic!("{cand_name}: package_checked_kernel failed: {err:?}"));
 
+    assert!(
+        artifact
+            .ptxas
+            .stderr
+            .contains("0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+    );
     assert_eq!(artifact.target_sm, expected_sm);
     assert_eq!(artifact.entry, expected_entry);
     assert_eq!(artifact.sha256.len(), 64);

@@ -7,7 +7,9 @@ use super::cta_terminal::*;
 use super::plan_extract::*;
 use super::plan_prologue::*;
 use super::plan_types::*;
+use super::spec_nd::*;
 use super::spec_nd_types::*;
+use crate::tiled::prelude::*;
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::global_effects::*;
 use verikernel_model::ideal::IdealValues;
@@ -23,18 +25,6 @@ use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
 verus! {
-
-pub open spec fn tc_plan_rules(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    plan: &TcOnlinePlan,
-    pm: &TcPrologueMeta,
-) -> bool {
-    forall|ctx: TcCtaCtx| #[trigger]
-        ctx.wf() && ctx.s == *s && ctx.p == *p && ctx.l == *l && ctx.plan == *plan && ctx.pm == *pm
-            ==> tc_loop_rules(ctx)
-}
 
 proof fn lemma_tc_grid(ctx: TcCtaCtx)
     requires
@@ -95,7 +85,6 @@ pub proof fn lemma_tc_service_execution(ctx: TcCtaCtx)
         binding(&ctx.s, &ctx.l, &ctx.inp, ctx.base, ctx.mem),
         grid_geometry(&ctx.s, &ctx.l, &ctx.inp),
         async_service_configured(&ctx.l, &ctx.inp, ctx.svc),
-        tc_plan_rules(&ctx.s, &ctx.p, &ctx.l, &ctx.plan, &ctx.pm),
     ensures
         cta_service_execution(&ctx.s, &ctx.p, &ctx.l, &ctx.inp, ctx.grid_ctxs(), ctx.mem, ctx.svc),
 {
@@ -184,8 +173,7 @@ pub proof fn lemma_tc_service_execution(ctx: TcCtaCtx)
     reveal(cta_service_execution);
 }
 
-/// From a matched plan, the common executable checks and per-CTA loop rules,
-/// derive the complete kernel satisfaction predicate.
+/// Derive kernel satisfaction from the matched plan and common executable checks.
 pub proof fn lemma_tc_kernel_satisfies_spec(
     s: &OpSpec,
     p: &KernelProgram,
@@ -195,7 +183,6 @@ pub proof fn lemma_tc_kernel_satisfies_spec(
 )
     requires
         tc_plan_valid(s, p, l, kernel_lines(p), plan, pm),
-        tc_plan_rules(s, p, l, plan, pm),
         abi_valid(s, p, l),
         program_valid(p, l),
         block_register_budget(p, l),
@@ -290,6 +277,35 @@ pub proof fn lemma_tc_kernel_satisfies_spec(
         let _ = l.params@[plan.geo.q_param_id as int];
         assert(false);
     }
+}
+
+/// Certify a two-stage rescaling program using the already lowered PTX.
+pub(crate) fn verify_tc_online(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    module: &VerifiedPtxModule,
+) -> (ok: bool)
+    requires
+        verikernel_model::spec_ast_refines_program(*l, *p, *module),
+        module.lines@ == kernel_lines(p),
+    ensures
+        ok ==> satisfaction::kernel_satisfies_spec(s, p, l),
+{
+    if !check_abi_valid(s, p, l, &module.lines) || !check_program_valid(p, l, module)
+        || !check_grid_geometry(s, l) || !check_binding_realizable(s, l) {
+        return false;
+    }
+    let Some(sp) = extract_tc_online_spec(s) else {
+        return false;
+    };
+    let Some((plan, pm)) = extract_tc_online_plan(s, p, l, &module.lines, &sp) else {
+        return false;
+    };
+    proof {
+        lemma_tc_kernel_satisfies_spec(s, p, l, &plan, &pm);
+    }
+    true
 }
 
 } // verus!

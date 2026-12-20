@@ -1,5 +1,6 @@
 //! Empty-barrier arrival after retiring Stage 1.
 use super::cta_ctx::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
 use super::cta_wgmma_arrive::*;
@@ -221,6 +222,8 @@ pub proof fn lemma_hopper_step_arrive_ce(
         tc_wgmma_local_inv(ctx, pre, g),
         pre.threads[t].pc == ctx.plan.pcs.arrive_ce_pc as nat,
     ensures
+        res.1.q_phase == g.q_phase && res.1.row_scores == g.row_scores && res.1.epi == g.epi,
+        tc_arrival(ctx, g, res.1, t) && res.1.vt == g.vt,
         hopper_advance(pre, res.0, t, 1),
         res.1.th == g.th,
         hopper_step_env(ctx).step_single(pre, res.0, t),

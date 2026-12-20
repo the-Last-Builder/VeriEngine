@@ -334,6 +334,9 @@ pub proof fn lemma_hopper_step_vt_fence(
         tc_wgmma_local_inv(ctx, pre, g),
         pre.threads[t].pc == ctx.plan.lp.vt_fence_pc as nat,
     ensures
+        res.1.q_phase == g.q_phase && res.1.row_scores == g.row_scores && res.1.epi == g.epi
+            && res.1.slots == g.slots,
+        res.1.vt.iter == g.vt.iter && res.1.vt.ready == g.vt.ready,
         hopper_advance(pre, res.0, t, 1),
         res.1.th == g.th,
         hopper_step_env(ctx).step_single(pre, res.0, t),

@@ -1,5 +1,6 @@
 //! Blackwell Stage-1 zero-initialization step helpers.
 use super::cta_ctx::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_exec_ctrl::*;
 use super::cta_exec_f32::*;
 use super::cta_inv::*;
@@ -149,6 +150,8 @@ pub proof fn lemma_mma_s1_zero_step(
         0 <= t < 128 && 0 <= idx < 16,
         pre.threads[t].pc as int == ctx.plan.pcs.stage1_pc as int + idx,
     ensures
+        tc_product(ctx, g, res.1, (t, 1), false),
+        res.1.vt == g.vt && res.1.slots == g.slots,
         ({
             let (post, g2) = res;
             &&& tc_step_env(ctx).step_single(pre, post, t)

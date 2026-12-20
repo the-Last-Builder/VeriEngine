@@ -53,7 +53,9 @@ pub fn try_verify(s: &[u8], p: &[u8], l: &[u8], hints: Option<&Hints>) -> (out: 
     let advice_plan = crate::advice::plan(s, p, l, hints, &spec, &prog);
     if pipeline::verify_contraction_pipeline(&spec, &prog, &launch, &ast)
         || online::verify_online_reduce(&spec, &prog, &launch, &ast.lines)
-        || warpgroup::verify_warpgroup_pipeline(&spec, &prog, &launch, &ast, &advice_plan) {
+        || warpgroup::verify_warpgroup_pipeline(&spec, &prog, &launch, &ast, &advice_plan)
+        || tc_online::verify_prefetched_contraction(&spec, &prog, &launch, &ast)
+        || tc_online::verify::verify_tc_online(&spec, &prog, &launch, &ast) {
         return Some(ptx);
     }
     None

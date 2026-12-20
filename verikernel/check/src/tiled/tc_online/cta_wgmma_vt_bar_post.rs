@@ -186,6 +186,9 @@ pub proof fn lemma_hopper_step_vt_bar_post(ctx: TcCtaCtx, pre: CtaState, g: TcCt
             0 <= t < ctx.n_threads() ==> (#[trigger] pre.threads[t]).pc
                 == ctx.plan.lp.vt_bar_post_pc as nat,
     ensures
+        res.1.q_phase == g.q_phase && res.1.row_scores == g.row_scores && res.1.epi == g.epi
+            && res.1.slots == g.slots,
+        res.1.vt.iter == g.vt.iter,
         res.1.th == g.th,
         cta_step(
             &ctx.s,

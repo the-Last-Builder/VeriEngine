@@ -2,6 +2,7 @@
 //! advancing `gt.o_tile[oi]` via `lemma_tc_stage2_dot_chain` and exact `Samples::fold` Cuts.
 use super::cta_ctx::*;
 use super::cta_ctx_math::*;
+use super::cta_drain_matrix_effect::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
 use super::cta_mma_inv::*;
@@ -53,6 +54,8 @@ pub proof fn lemma_mma_s2_mma_step(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, 
             pre.threads[32 * gw].pc as int,
         ) is MmaS2,
     ensures
+        tc_product(ctx, g, res.1, (32 * gw, 32), false),
+        res.1.vt == g.vt && res.1.slots == g.slots,
         ({
             let (post, g2) = res;
             let pc = pre.threads[32 * gw].pc;
@@ -338,6 +341,9 @@ pub proof fn lemma_mma_s2_mma_step(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, 
     }
     lemma_s2_mma_post_local(ctx, wf, (dh, k_blk, dp, panel));
     lemma_s2_mma_post_threads(ctx, wf, (dh, k_blk, dp, panel));
+    assert(tc_product(ctx, g, g2, (32 * gw, 32), false)) by {
+        reveal(mma_update_s2_tile);
+    }
     (post, g2)
 }
 

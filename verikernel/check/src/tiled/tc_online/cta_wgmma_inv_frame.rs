@@ -79,8 +79,13 @@ pub open spec fn wgmma_frame_hyps(
     &&& (forall|t: int| 0 <= t < n ==> (#[trigger] post.bar_epoch[t]) == post.bar_epoch[0])
     &&& active_scores_unchanged(ctx, post, g, g2) && g2.vt == g.vt
     &&& post.pending_wgmmas == pre.pending_wgmmas && post.next_wgmma_group == pre.next_wgmma_group
-    &&& post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f
-        == pre.wgmma_unfenced_f && post.wgmma_unfenced_r == pre.wgmma_unfenced_r
+    &&& post.wgmma_seen_fence == pre.wgmma_seen_fence
+    &&& (forall|w: int|
+        0 <= w < geo.n_wgs && (forall|l: int|
+            0 <= l < 128 ==> hopper_pc(ctx, (#[trigger] pre.threads[128 * w + l]).pc)) ==> {
+            &&& (#[trigger] post.wgmma_unfenced_f[w]) == pre.wgmma_unfenced_f[w]
+            &&& post.wgmma_unfenced_r[w] == pre.wgmma_unfenced_r[w]
+        })
     &&& tc_hopper_vclock_wf(ctx, post)
     &&& hopper_phase_clocks(post, n)
     &&& (forall|t: int, u: int| 0 <= t < n && 0 <= u < n ==> post.vclock[t][u] >= pre.vclock[t][u])

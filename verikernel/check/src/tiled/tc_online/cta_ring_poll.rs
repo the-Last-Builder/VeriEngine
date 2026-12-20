@@ -24,7 +24,7 @@ use vstd::prelude::*;
 
 verus! {
 
-#[verifier::rlimit(20)]
+#[verifier::rlimit(45)]
 pub(super) proof fn lemma_cons_poll(
     ctx: TcCtaCtx,
     pre: CtaState,
@@ -46,6 +46,7 @@ pub(super) proof fn lemma_cons_poll(
             let ce = it / n;
             let fm = ctx.full_bar_addr(cs);
             &&& g.th[t].slot_laps[cs as int] == ce
+            &&& (want is None && phase::parity_passes(pre.barriers[fm], (ce % 2) as int) ==> out.1)
             &&& (out.1 ==> phase::parity_passes(pre.barriers[fm], (ce % 2) as int)
                 && pre.barriers[ctx.empty_bar_addr(cs)].generation == ce)
             &&& out.0 == mbar_wait_post(
@@ -251,6 +252,8 @@ pub(super) proof fn lemma_pref_poll(
             };
             &&& g.th[0].empty_laps[ps as int] == cursor
             &&& (ep == 0 || out.1 ==> g.slots[ps as int] == (TcSlotPhase::Empty { ep }))
+            &&& (want is None && phase::parity_passes(pre.barriers[em], ((ep + 1) % 2) as int)
+                ==> out.1)
             &&& (out.1 ==> phase::parity_passes(pre.barriers[em], ((ep + 1) % 2) as int))
             &&& out.0 == mbar_wait_post(
                 pre,

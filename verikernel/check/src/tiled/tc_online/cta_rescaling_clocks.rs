@@ -33,7 +33,7 @@ pub open spec fn shuffle_frame(ctx: TcCtaCtx, pre: CtaState, post: CtaState, w: 
             == pre.threads[u])
 }
 
-proof fn lemma_acquired_range(a: Seq<Map<int, nat>>, lo: int, hi: int, t: int, mb: int)
+pub(super) proof fn lemma_acquired_range(a: Seq<Map<int, nat>>, lo: int, hi: int, t: int, mb: int)
     requires
         0 <= lo <= t < hi <= a.len(),
         a[t].dom().contains(mb),
@@ -47,7 +47,7 @@ proof fn lemma_acquired_range(a: Seq<Map<int, nat>>, lo: int, hi: int, t: int, m
     }
 }
 
-proof fn lemma_shuffle_clocks(ctx: TcCtaCtx, pre: CtaState, post: CtaState, w: int)
+pub(super) proof fn lemma_shuffle_clocks(ctx: TcCtaCtx, pre: CtaState, post: CtaState, w: int)
     requires
         ctx.wf(),
         cta_state_shapes(pre, ctx.n_threads()),

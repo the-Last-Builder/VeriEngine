@@ -83,6 +83,56 @@ pub fn verify_pass_timed<'a>(
     (checked, elapsed)
 }
 
+/// Time only the second verification of a frozen submission. Assembly and
+/// frame generation are outside the measurement.
+fn time_preset<'a>(
+    label: &str,
+    sub: &'a verikernel::Submission,
+    hints: Option<&verikernel::Hints<'_>>,
+) -> (Verdict<'a>, f64) {
+    let (s, p, l) = sub.frames();
+    let warm = verify(s, p, l, hints);
+    let start = Instant::now();
+    let res = verify(s, p, l, hints);
+    let elapsed = start.elapsed();
+    eprintln!(
+        "[tiled_sota] {label} {} in {} us ({:.3} ms)",
+        format_verdict(&res.verdict),
+        elapsed.as_micros(),
+        elapsed.as_secs_f64() * 1000.0
+    );
+    assert_eq!(
+        std::mem::discriminant(&warm.verdict),
+        std::mem::discriminant(&res.verdict),
+        "{label} changed verdict after warmup"
+    );
+    assert!(elapsed.as_secs_f64() < 600.0, "{label} took {elapsed:?}");
+    (res.verdict, elapsed.as_secs_f64())
+}
+
+fn verify_preset<'a>(label: &str, sub: &'a verikernel::Submission) -> (CheckedKernel<'a>, f64) {
+    let (verdict, seconds) = time_preset(label, sub, None);
+    let Verdict::Pass(checked) = verdict else {
+        panic!(
+            "{label} failed verification with {}",
+            format_verdict(&verdict)
+        );
+    };
+    (checked, seconds)
+}
+
+fn check_preset_times(suite: &str, seconds: &[f64]) {
+    let avg = seconds.iter().sum::<f64>() / seconds.len() as f64;
+    let max = seconds.iter().copied().fold(0.0, f64::max);
+    eprintln!(
+        "[tiled_sota] {suite} n={} avg={:.3} ms max={:.3} ms",
+        seconds.len(),
+        avg * 1000.0,
+        max * 1000.0
+    );
+    assert!(avg < 60.0 && max < 600.0);
+}
+
 /// Assert that a negative-twin kernel is strictly rejected (`0` false `Pass`).
 pub fn assert_rejected(label: &str, s: &[u8], p: &[u8], l: &[u8]) {
     let res = verify(s, p, l, None);

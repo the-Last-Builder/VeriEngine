@@ -13,7 +13,6 @@ use super::plan_prologue_exec::*;
 use super::plan_types::*;
 use super::plan_wgmma::*;
 use super::plan_wgmma_exec::*;
-use super::spec_nd::*;
 use super::spec_nd_types::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::*;
@@ -440,24 +439,25 @@ fn try_extract_with_geo(
 
 /// Hint-free top-level plan extractor trying both `[Q_tiles, H, B]` and
 /// `[H, Q_tiles, B]` grid layouts with zero user hints.
-pub fn extract_tc_online_plan(
+pub(crate) fn extract_tc_online_plan(
     s: &OpSpec,
     p: &KernelProgram,
     l: &CoreLaunch,
     lines: &Vec<FlatPtxLine>,
+    sp: &TcOnlineSpec,
 ) -> (out: Option<(TcOnlinePlan, TcPrologueMeta)>)
+    requires
+        sp.valid(s),
     ensures
         out is Some ==> tc_plan_valid(s, p, l, lines@, &out->Some_0.0, &out->Some_0.1),
 {
-    let sp = extract_tc_online_spec(s)?;
-    if let Some(geo) = extract_tc_geo(s, l, &sp, lines, false) {
-        if let Some(res) = try_extract_with_geo(s, p, l, lines, sp, geo) {
+    if let Some(geo) = extract_tc_geo(s, l, sp, lines, false) {
+        if let Some(res) = try_extract_with_geo(s, p, l, lines, *sp, geo) {
             return Some(res);
         }
     }
-    let sp2 = extract_tc_online_spec(s)?;
-    if let Some(geo) = extract_tc_geo(s, l, &sp2, lines, true) {
-        return try_extract_with_geo(s, p, l, lines, sp2, geo);
+    if let Some(geo) = extract_tc_geo(s, l, sp, lines, true) {
+        return try_extract_with_geo(s, p, l, lines, *sp, geo);
     }
     None
 }

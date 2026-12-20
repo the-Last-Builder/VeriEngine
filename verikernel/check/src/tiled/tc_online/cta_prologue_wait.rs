@@ -1,6 +1,7 @@
 //! Prologue Q-wait spin loop (`q_wait_pc .. q_wait_pc + 3`) and top-level
 //! prologue step dispatcher (`0 <= pc < loop_hdr_pc`).
 use super::cta_ctx::*;
+use super::cta_drain_effect::*;
 use super::cta_exec_ctrl::*;
 use super::cta_inv::*;
 use super::cta_inv_base::*;
@@ -101,6 +102,7 @@ pub proof fn lemma_prologue_q_wait_step(
         ctx.pm.q_wait_pc as nat <= pre.threads[t].pc < (ctx.pm.q_wait_pc + 3) as nat,
         tc_step_env(ctx).step_single(pre, post, t),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, t),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     lemma_prologue_geo_facts(ctx);
@@ -185,6 +187,7 @@ proof fn lemma_prologue_register_step(
         }),
         tc_step_env(ctx).step_single(pre, post, t),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, t),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     lemma_prologue_geo_facts(ctx);
@@ -277,6 +280,7 @@ pub proof fn lemma_prologue_step_preserves(
         pre.threads[t].pc != ctx.pm.bar0_pc as nat,
         tc_step_env(ctx).step_single(pre, post, t),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, t),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     lemma_prologue_geo_facts(ctx);
@@ -386,6 +390,7 @@ pub(super) proof fn lemma_prefetch_control(
         }),
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        post.threads[0].pc <= ctx.pm.q_wait_pc,
         tc_cta_inv(ctx, post, g) && tc_prologue_scratch_inv(ctx, post, g),
 {
     hide(persist_r_ids);

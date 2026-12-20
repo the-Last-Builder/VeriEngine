@@ -1,5 +1,6 @@
 //! The leader initializes the Q barrier, each full and empty pair, then releases them.
 use super::cta_ctx::*;
+use super::cta_drain_effect::*;
 use super::cta_exec_ctrl::*;
 use super::cta_inv::*;
 use super::cta_inv_frame::*;
@@ -56,6 +57,7 @@ proof fn lemma_init_leader_fixed_step(
         }),
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, 0),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     lemma_prologue_geo_facts(ctx);
@@ -128,6 +130,7 @@ proof fn lemma_init_leader_ring_step(
         (ctx.pm.init_if_pc as nat) + 4 <= pre.threads[0].pc < (ctx.pm.bar0_pc - 2) as nat,
         tc_step_env(ctx).step_single(pre, post, 0),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, 0),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     lemma_prologue_geo_facts(ctx);
@@ -219,6 +222,7 @@ pub proof fn lemma_prologue_init_step(
         ctx.pm.init_if_pc as nat <= pre.threads[t].pc < ctx.pm.bar0_pc as nat,
         tc_step_env(ctx).step_single(pre, post, t),
     ensures
+        tc_prologue_effect(ctx, pre, post, g, g2, t),
         tc_cta_inv(ctx, post, g2) && tc_prologue_scratch_inv(ctx, post, g2),
 {
     lemma_prologue_pc_order(ctx);
