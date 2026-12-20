@@ -1,9 +1,9 @@
 //! Executable AST/domain matching helpers for 4D causal online specs.
 use super::spec_nd_types::*;
 use crate::tiled::contraction_eval::*;
-use crate::tiled::online::spec_domain::unit_range_with_zero;
+use crate::tiled::online::spec_domain::*;
 use verimath_check::model_proofs::number::*;
-use verimath_check::model_proofs::opspec::value::lemma_dy_scale;
+use verimath_check::model_proofs::opspec::value::*;
 use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::*;
 use verimath_model::opspec::expr::*;

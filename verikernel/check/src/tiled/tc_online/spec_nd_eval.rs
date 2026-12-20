@@ -2,7 +2,7 @@
 //! for `feat_dim in {64, 128}` causal online rescaled-monoid specs.
 use super::spec_nd_types::*;
 use crate::tiled::contraction_eval::*;
-use crate::tiled::online::spec_eval::lemma_horner_eq_offset;
+use crate::tiled::online::spec_eval::*;
 use verimath_check::model_proofs::analysis::*;
 use verimath_check::model_proofs::opspec::*;
 use verimath_model::analysis::Cut;

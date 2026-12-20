@@ -4,7 +4,7 @@ use super::spec_nd_types::*;
 use crate::tiled::contraction_eval::*;
 use verimath_check::model_proofs::analysis::*;
 use verimath_check::model_proofs::opspec::*;
-use verimath_check::model_proofs::opspec::value::lemma_dy_scale;
+use verimath_check::model_proofs::opspec::value::*;
 use verimath_model::CoreDy;
 use verimath_model::analysis::Cut;
 use verimath_model::number::*;

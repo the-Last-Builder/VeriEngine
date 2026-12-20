@@ -3,7 +3,7 @@ use super::spec_nd_leaf::*;
 use super::spec_nd_match::*;
 use super::spec_nd_types::*;
 use crate::tiled::contraction_eval::*;
-use crate::tiled::online::spec_domain::unit_range_with_zero;
+use crate::tiled::online::spec_domain::*;
 use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::weighted as expr_w;
 use verimath_model::opspec::expr::*;

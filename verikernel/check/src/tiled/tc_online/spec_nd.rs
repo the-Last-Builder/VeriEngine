@@ -3,9 +3,9 @@
 use super::spec_nd_cert::*;
 use super::spec_nd_match::*;
 pub use super::spec_nd_types::*;
-use crate::tiled::online::spec_domain::unit_range_with_zero;
+use crate::tiled::online::spec_domain::*;
 use verimath_check::model_proofs::number::*;
-use verimath_check::model_proofs::opspec::value::lemma_dy_scale;
+use verimath_check::model_proofs::opspec::value::*;
 use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::policy::valid_policies;
 use verimath_check::numerics::*;

@@ -1,8 +1,8 @@
 //! 4D `[B, H, S, D]` / `[B, KV, S, D]` (`D in {64, 128}`) causal online
 //! rescaled-monoid `OpSpec` descriptor, AST shape, and opaque `valid` contract.
 use crate::tiled::contraction_eval::*;
-use crate::tiled::online::spec_domain::unit_range_with_zero;
-use crate::tiled::online::spec_flat::zero_fold_const;
+use crate::tiled::online::spec_domain::*;
+use crate::tiled::online::spec_flat::*;
 use verimath_model::analysis::exponential::weighted::*;
 use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::weighted as expr_w;

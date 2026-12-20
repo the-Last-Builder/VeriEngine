@@ -4,7 +4,7 @@ use super::spec_nd_eval::*;
 use super::spec_nd_step::*;
 use super::spec_nd_types::*;
 use crate::tiled::contraction_eval::*;
-use crate::tiled::online::spec_eval_out::lemma_denotes_defined;
+use crate::tiled::online::spec_eval_out::*;
 use verimath_check::model_proofs::analysis::*;
 use verimath_model::analysis::exponential::weighted::*;
 use verimath_model::analysis::Cut;

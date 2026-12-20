@@ -11,6 +11,9 @@ use verikernel::{
 };
 use verimath::{CoreDy, Storage, Tensor};
 
+use super::flash_gqa::{
+    advance_slot_in, gmma_desc_xor128b, init_ring_bars, slot_bars, swizzled_xor128b,
+};
 use super::{
     ContractionSpecCfg, align_up, bounded_contract, contraction_2d_fold, swizzle_align, sym_range,
 };
@@ -228,31 +231,35 @@ fn build_gemm_sota_d<const D: usize>(cfg: GemmSotaCfg) -> Submission {
         let arena = k.extern_shared_b8(arena_bytes, sw_al)?;
 
         let tid_r = k.r()?;
-        let cta_n_r = k.r()?;
-        let cta_m_r = k.r()?;
-        let tid = k.read_special(tid_r, SpecialReg::TidX)?;
-        let cta_n = k.read_special(cta_n_r, SpecialReg::CtaIdX)?;
-        let cta_m = k.read_special(cta_m_r, SpecialReg::CtaIdY)?;
-
+        let sc0 = k.r()?;
+        let sc1 = k.r()?;
         let m_base_r = k.r()?;
         let n_base_r = k.r()?;
+        let tid = k.read_special(tid_r, SpecialReg::TidX)?;
+        let cta_n = k.read_special(sc0, SpecialReg::CtaIdX)?;
+        let cta_m = k.read_special(sc1, SpecialReg::CtaIdY)?;
         let m_base = k.mul_lo_u32(m_base_r, cta_m, tile_m)?;
         let n_base = k.mul_lo_u32(n_base_r, cta_n, tile_n)?;
+
+        let arena_base_r = k.r()?;
+        let arena_base = k.smem_base(arena_base_r, arena)?;
+        let full_base_r = k.r()?;
+        let empty_base_r = k.r()?;
+        let full_base = k.smem_base(full_base_r, ring.full_region())?;
+        let empty_base = k.smem_base(empty_base_r, ring.empty_region())?;
 
         let cons_threads = match cfg.kind {
             GemmScheduleKind::SingleWgPrefetch => 128u32,
             GemmScheduleKind::WarpSpecialized2Cons => 256u32,
         };
         let is_leader_p = k.pred()?;
+        let tmp_p = k.pred()?;
         let is_leader = k.setp_u32(is_leader_p, CmpOp::Eq, tid, 0)?;
         k.if_then(is_leader, |k| {
             k.mbarrier_init(epi_bar, cons_threads)?;
-            ring.init(k, 1, cons_threads)
+            init_ring_bars(k, cfg.stages, sc0, full_base, empty_base, 1, cons_threads)
         })?;
         k.bar_sync()?;
-
-        let arena_base_r = k.r()?;
-        let arena_base = k.smem_base(arena_base_r, arena)?;
 
         match cfg.kind {
             GemmScheduleKind::SingleWgPrefetch => emit_single_wg_prefetch::<D>(
@@ -262,20 +269,23 @@ fn build_gemm_sota_d<const D: usize>(cfg: GemmSotaCfg) -> Submission {
                     map_a,
                     map_b,
                     map_c,
-                    ring,
                     epi_bar,
                     tid,
                     is_leader,
+                    tmp_p,
                     arena_base,
+                    full_base,
+                    empty_base,
                     m_base,
                     n_base,
+                    sc0,
+                    sc1,
                     tile_k,
                     b_off,
                     slot_stride,
                     tx_bytes: a_bytes + b_bytes,
                     epi_off,
                     epi_blk_bytes,
-                    sw,
                 },
             ),
             GemmScheduleKind::WarpSpecialized2Cons => emit_ws2_gemm::<D>(
@@ -310,20 +320,23 @@ struct SingleWgArgs<'k> {
     map_a: verikernel::TensorMap<'k, 2>,
     map_b: verikernel::TensorMap<'k, 2>,
     map_c: verikernel::TensorMap<'k, 2>,
-    ring: MbarrierRing<'k>,
     epi_bar: verikernel::SharedB8<'k>,
     tid: Def<'k, Reg32>,
     is_leader: Def<'k, verikernel::Pred>,
+    tmp_p: Reg<'k, verikernel::Pred>,
     arena_base: Def<'k, Reg32>,
+    full_base: Def<'k, Reg32>,
+    empty_base: Def<'k, Reg32>,
     m_base: Def<'k, Reg32>,
     n_base: Def<'k, Reg32>,
+    sc0: Reg<'k, Reg32>,
+    sc1: Reg<'k, Reg32>,
     tile_k: u32,
     b_off: u32,
     slot_stride: u32,
     tx_bytes: u32,
     epi_off: u32,
     epi_blk_bytes: u32,
-    sw: SwizzleKind,
 }
 
 fn emit_single_wg_prefetch<'k, const D: usize>(
@@ -336,24 +349,20 @@ fn emit_single_wg_prefetch<'k, const D: usize>(
     let desc_a = k.ld_param_tensor_map(desc_a_r, a.map_a)?;
     let desc_b = k.ld_param_tensor_map(desc_b_r, a.map_b)?;
 
-    let full_base_r = k.r()?;
-    let empty_base_r = k.r()?;
-    let full_base = k.smem_base(full_base_r, a.ring.full_region())?;
-    let empty_base = k.smem_base(empty_base_r, a.ring.empty_region())?;
+    let sc2 = k.r()?;
+    let sc3 = k.r()?;
+    let sc4 = k.r()?;
+    let sc5 = k.r()?;
 
     // Prologue: prefetch `stages - 1` K-tiles into slots `0..stages-1`.
     let prefetch = cfg.stages - 1;
     k.if_then(a.is_leader, |k| {
-        let s_r = k.r()?;
-        let k_r = k.r()?;
-        let a_s_r = k.r()?;
-        let b_s_r = k.r()?;
         for s in 0..prefetch {
-            let s_def = k.mov_u32(s_r, s)?;
-            let (full_bar, _) = a.ring.slot_barriers(k, full_base, empty_base, s_def)?;
-            let k_off = k.mov_u32(k_r, s * a.tile_k)?;
-            let a_smem = k.add_u32(a_s_r, a.arena_base, s * a.slot_stride)?;
-            let b_smem = k.add_u32(b_s_r, a_smem, a.b_off)?;
+            let s_def = k.mov_u32(a.sc0, s)?;
+            let (full_bar, _) = slot_bars(k, sc2, sc3, a.full_base, a.empty_base, s_def)?;
+            let k_off = k.mov_u32(a.sc1, s * a.tile_k)?;
+            let a_smem = k.add_u32(sc4, a.arena_base, s * a.slot_stride)?;
+            let b_smem = k.add_u32(sc5, a_smem, a.b_off)?;
             k.tma_load_g2s(a_smem, desc_a, [k_off, a.m_base], full_bar)?;
             k.tma_load_g2s(b_smem, desc_b, [k_off, a.n_base], full_bar)?;
             k.mbarrier_arrive_expect_tx(full_bar, a.tx_bytes)?;
@@ -391,20 +400,27 @@ fn emit_single_wg_prefetch<'k, const D: usize>(
         a.tile_k,
         ([c_slot0, c_par0, p_slot0, p_par0, k_prod0], acc0),
         |k, _iv, ([c_slot, c_par, p_slot, p_par, k_prod], acc)| {
+            let lsc0 = k.r()?;
+            let lsc1 = k.r()?;
+            let lsc2 = k.r()?;
+            let lsc3 = k.r()?;
+            let lsc4 = k.r()?;
+            let loop_p = k.pred()?;
+            let da_r = k.rd()?;
+            let db_r = k.rd()?;
+            let da_s_r = k.rd()?;
+            let db_s_r = k.rd()?;
+
             // Issue next prefetched TMA (`p_slot`) BEFORE waiting on `c_slot`,
             // overlapping TMA descriptor launch with in-flight data.
-            let more_p = k.pred()?;
-            let has_more = k.setp_u32(more_p, CmpOp::Lt, k_prod, k_lim)?;
+            let has_more = k.setp_u32(loop_p, CmpOp::Lt, k_prod, k_lim)?;
             k.if_then(a.is_leader, |k| {
                 k.if_then(has_more, |k| {
                     let (p_full, p_empty) =
-                        a.ring.slot_barriers(k, full_base, empty_base, p_slot)?;
-                    let wp = k.pred()?;
-                    k.mbarrier_wait_parity(wp, p_empty, p_par)?;
-                    let pa_r = k.r()?;
-                    let pb_r = k.r()?;
-                    let pa = k.mad_lo_u32(pa_r, p_slot, a.slot_stride, a.arena_base)?;
-                    let pb = k.add_u32(pb_r, pa, a.b_off)?;
+                        slot_bars(k, lsc0, lsc1, a.full_base, a.empty_base, p_slot)?;
+                    k.mbarrier_wait_parity(loop_p, p_empty, p_par)?;
+                    let pa = k.mad_lo_u32(lsc2, p_slot, a.slot_stride, a.arena_base)?;
+                    let pb = k.add_u32(lsc3, pa, a.b_off)?;
                     k.tma_load_g2s(pa, desc_a, [k_prod, a.m_base], p_full)?;
                     k.tma_load_g2s(pb, desc_b, [k_prod, a.n_base], p_full)?;
                     k.mbarrier_arrive_expect_tx(p_full, a.tx_bytes)
@@ -412,24 +428,17 @@ fn emit_single_wg_prefetch<'k, const D: usize>(
             })?;
 
             // Wait on already-prefetched consumer slot `c_slot` and execute WGMMA.
-            let (c_full, c_empty) = a.ring.slot_barriers(k, full_base, empty_base, c_slot)?;
-            let wf = k.pred()?;
-            k.mbarrier_wait_parity(wf, c_full, c_par)?;
+            let (c_full, c_empty) = slot_bars(k, lsc0, lsc1, a.full_base, a.empty_base, c_slot)?;
+            k.mbarrier_wait_parity(loop_p, c_full, c_par)?;
 
-            let ca_r = k.r()?;
-            let cb_r = k.r()?;
-            let ca = k.mad_lo_u32(ca_r, c_slot, a.slot_stride, a.arena_base)?;
-            let cb = k.add_u32(cb_r, ca, a.b_off)?;
+            let ca = k.mad_lo_u32(lsc2, c_slot, a.slot_stride, a.arena_base)?;
+            let cb = k.add_u32(lsc3, ca, a.b_off)?;
 
-            let da_r = k.rd()?;
-            let db_r = k.rd()?;
-            let da0 = k.gmma_smem_desc(da_r, ca, a.sw)?;
-            let db0 = k.gmma_smem_desc(db_r, cb, a.sw)?;
+            let da0 = gmma_desc_xor128b(k, da_r, lsc4, ca)?;
+            let db0 = gmma_desc_xor128b(k, db_r, lsc4, cb)?;
             k.wgmma_fence()?;
 
             let mut cur_acc = acc;
-            let da_s_r = k.rd()?;
-            let db_s_r = k.rd()?;
             for ks in 0..cfg.k_steps {
                 let (da, db) = if ks == 0 {
                     (da0, db0)
@@ -447,8 +456,10 @@ fn emit_single_wg_prefetch<'k, const D: usize>(
             k.wgmma_wait_group(0)?;
             k.mbarrier_arrive(c_empty)?;
 
-            let (nc_slot, nc_par) = a.ring.advance_slot(k, c_slot, c_par)?;
-            let (np_slot, np_par) = a.ring.advance_slot(k, p_slot, p_par)?;
+            let (nc_slot, nc_par) =
+                advance_slot_in(k, cfg.stages, lsc0, lsc1, loop_p, c_slot, c_par)?;
+            let (np_slot, np_par) =
+                advance_slot_in(k, cfg.stages, lsc0, lsc1, loop_p, p_slot, p_par)?;
             let nk_prod = k.add_u32(k_prod.reg(), k_prod, a.tile_k)?;
             Ok(([nc_slot, nc_par, np_slot, np_par, nk_prod], cur_acc))
         },
@@ -459,16 +470,21 @@ fn emit_single_wg_prefetch<'k, const D: usize>(
         cfg,
         SotaEpiArgs {
             map_c: a.map_c,
+            desc_c_r: desc_a_r,
             epi_bar: a.epi_bar,
             tid: a.tid,
             leader_tid: 0,
+            tmp_p: a.tmp_p,
             arena_base: a.arena_base,
             m_base: a.m_base,
             n_base: a.n_base,
             wg_m_off: None,
             epi_off: a.epi_off,
             epi_blk_bytes: a.epi_blk_bytes,
-            sw: a.sw,
+            sc: [
+                a.sc0, a.sc1, sc2, sc3, sc4, sc5, k0_r, k_lim_r, c_slot_r, c_par_r, p_slot_r,
+                p_par_r,
+            ],
             exit_acc,
         },
     )
@@ -605,21 +621,39 @@ fn emit_ws2_gemm<'k, const D: usize>(
                 },
             )?;
 
+            let desc_c_r = k.rd()?;
+            let epi_p = k.pred()?;
+            let epi_sc = [
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+                k.r()?,
+            ];
             emit_sota_tma_epilogue::<D>(
                 k,
                 cfg,
                 SotaEpiArgs {
                     map_c: a.map_c,
+                    desc_c_r,
                     epi_bar: a.epi_bar,
                     tid: a.tid,
                     leader_tid: 128,
+                    tmp_p: epi_p,
                     arena_base: a.arena_base,
                     m_base: a.m_base,
                     n_base: a.n_base,
                     wg_m_off: Some(wg_m_off),
                     epi_off: a.epi_off,
                     epi_blk_bytes: a.epi_blk_bytes,
-                    sw: a.sw,
+                    sc: epi_sc,
                     exit_acc,
                 },
             )
@@ -629,16 +663,18 @@ fn emit_ws2_gemm<'k, const D: usize>(
 
 struct SotaEpiArgs<'k, const D: usize> {
     map_c: verikernel::TensorMap<'k, 2>,
+    desc_c_r: Reg<'k, verikernel::Reg64>,
     epi_bar: verikernel::SharedB8<'k>,
     tid: Def<'k, Reg32>,
     leader_tid: u32,
+    tmp_p: Reg<'k, verikernel::Pred>,
     arena_base: Def<'k, Reg32>,
     m_base: Def<'k, Reg32>,
     n_base: Def<'k, Reg32>,
     wg_m_off: Option<Def<'k, Reg32>>,
     epi_off: u32,
     epi_blk_bytes: u32,
-    sw: SwizzleKind,
+    sc: [Reg<'k, Reg32>; 12],
     exit_acc: [Def<'k, RegF32>; D],
 }
 
@@ -649,39 +685,24 @@ fn emit_sota_tma_epilogue<'k, const D: usize>(
     cfg: GemmSotaCfg,
     a: SotaEpiArgs<'k, D>,
 ) -> Result<()> {
-    let desc_c_r = k.rd()?;
-    let desc_c = k.ld_param_tensor_map(desc_c_r, a.map_c)?;
+    let desc_c = k.ld_param_tensor_map(a.desc_c_r, a.map_c)?;
 
-    let epi_base_r = k.r()?;
+    let [epi_base_r, st_row_r, lane_col_r, v0_r, v1_r, v2_r, v3_r, blk_base_r, col_r, st_addr_r, lin_r, swz_r] =
+        a.sc;
     let epi_base = k.add_u32(epi_base_r, a.arena_base, a.epi_off)?;
 
-    let lane_r = k.r()?;
-    let lane = k.read_special(lane_r, SpecialReg::LaneId)?;
-    let wg_tid_r = k.r()?;
-    let warp_r = k.r()?;
-    let lane_lo16_r = k.r()?;
-    let lane_hi16_r = k.r()?;
-    let warp_row_r = k.r()?;
-    let lane_col_r = k.r()?;
-
-    let wg_tid = k.and_b32(wg_tid_r, a.tid, 127)?;
-    let warp = k.shr_u32(warp_r, wg_tid, 5)?;
-    let lane_lo16 = k.and_b32(lane_lo16_r, lane, 15)?;
-    let lane_hi16 = k.shr_u32(lane_hi16_r, lane, 4)?;
-    let warp_row = k.mad_lo_u32(warp_row_r, warp, 16, lane_lo16)?;
+    let lane = k.read_special(v0_r, SpecialReg::LaneId)?;
+    let wg_tid = k.and_b32(v1_r, a.tid, 127)?;
+    let warp = k.shr_u32(v1_r, wg_tid, 5)?;
+    let lane_lo16 = k.and_b32(v2_r, lane, 15)?;
+    let lane_hi16 = k.shr_u32(v3_r, lane, 4)?;
+    let warp_row = k.mad_lo_u32(st_row_r, warp, 16, lane_lo16)?;
     let st_row = match a.wg_m_off {
-        Some(off) => {
-            let r = k.r()?;
-            k.add_u32(r, off, warp_row)?
-        }
+        Some(off) => k.add_u32(st_row_r, off, warp_row)?,
         None => warp_row,
     };
     let lane_col_bytes = k.shl_b32(lane_col_r, lane_hi16, 4)?;
 
-    let (v0_r, v1_r, v2_r, v3_r) = (k.r()?, k.r()?, k.r()?, k.r()?);
-    let blk_base_r = k.r()?;
-    let col_r = k.r()?;
-    let st_addr_r = k.r()?;
     let n_blks = cfg.n_dim / 64;
 
     for blk in 0..n_blks {
@@ -702,31 +723,27 @@ fn emit_sota_tma_epilogue<'k, const D: usize>(
                 k.add_u32(col_r, lane_col_bytes, chunk * 32)?
             };
             let st_addr =
-                k.swizzled_smem_addr(st_addr_r, blk_base, st_row, col_bytes, 128, a.sw)?;
+                swizzled_xor128b(k, st_addr_r, lin_r, swz_r, blk_base, st_row, col_bytes)?;
             k.stmatrix_x4_b16(st_addr, [v0, v1, v2, v3], false)?;
         }
     }
 
     k.fence_proxy_async_shared_cta()?;
     k.mbarrier_arrive(a.epi_bar)?;
-    let epi_wait_p = k.pred()?;
-    k.mbarrier_wait_parity(epi_wait_p, a.epi_bar, 0u32)?;
+    k.mbarrier_wait_parity(a.tmp_p, a.epi_bar, 0u32)?;
 
-    let cons_leader_p = k.pred()?;
-    let cons_leader = k.setp_u32(cons_leader_p, CmpOp::Eq, a.tid, a.leader_tid)?;
+    let cons_leader = k.setp_u32(a.tmp_p, CmpOp::Eq, a.tid, a.leader_tid)?;
     k.if_then(cons_leader, |k| {
-        let n_off_r = k.r()?;
-        let s_off_r = k.r()?;
         for blk in 0..n_blks {
             let n_coord = if blk == 0 {
                 a.n_base
             } else {
-                k.add_u32(n_off_r, a.n_base, blk * 64)?
+                k.add_u32(v0_r, a.n_base, blk * 64)?
             };
             let src_smem = if blk == 0 {
                 epi_base
             } else {
-                k.add_u32(s_off_r, epi_base, blk * a.epi_blk_bytes)?
+                k.add_u32(v1_r, epi_base, blk * a.epi_blk_bytes)?
             };
             k.tma_store_s2g(desc_c, [n_coord, a.m_base], src_smem)?;
         }
@@ -792,21 +809,21 @@ pub fn build_gemm_sota_sm120a_32x32x64_p3(m_val: u64, n_val: u64, k_val: u64) ->
         let arena = k.extern_shared_b8(arena_bytes, sw_al)?;
 
         let lane_r = k.r()?;
-        let cta_n_r = k.r()?;
-        let cta_m_r = k.r()?;
+        let sc0 = k.r()?;
+        let sc1 = k.r()?;
+        let sc2 = k.r()?;
+        let sc3 = k.r()?;
+        let sc4 = k.r()?;
+        let sc5 = k.r()?;
+        let sc6 = k.r()?;
         let lane = k.read_special(lane_r, SpecialReg::LaneId)?;
-        let cta_n = k.read_special(cta_n_r, SpecialReg::CtaIdX)?;
-        let cta_m = k.read_special(cta_m_r, SpecialReg::CtaIdY)?;
+        let cta_n = k.read_special(sc0, SpecialReg::CtaIdX)?;
+        let cta_m = k.read_special(sc1, SpecialReg::CtaIdY)?;
 
         let m_base_r = k.r()?;
         let n_base_r = k.r()?;
         let m_base = k.mul_lo_u32(m_base_r, cta_m, tile_m)?;
         let n_base = k.mul_lo_u32(n_base_r, cta_n, tile_n)?;
-
-        let is_leader_p = k.pred()?;
-        let is_leader = k.setp_u32(is_leader_p, CmpOp::Eq, lane, 0)?;
-        k.if_then(is_leader, |k| ring.init(k, 1, 32))?;
-        k.bar_sync()?;
 
         let full_r = k.r()?;
         let empty_r = k.r()?;
@@ -815,19 +832,22 @@ pub fn build_gemm_sota_sm120a_32x32x64_p3(m_val: u64, n_val: u64, k_val: u64) ->
         let empty_base = k.smem_base(empty_r, ring.empty_region())?;
         let arena_base = k.smem_base(arena_r, arena)?;
 
+        let is_leader_p = k.pred()?;
+        let is_leader = k.setp_u32(is_leader_p, CmpOp::Eq, lane, 0)?;
+        k.if_then(is_leader, |k| {
+            init_ring_bars(k, stages, sc0, full_base, empty_base, 1, 32)
+        })?;
+        k.bar_sync()?;
+
         let tx_bytes = a_bytes + b_bytes;
         let prefetch = stages - 1;
         k.if_then(is_leader, |k| {
-            let s_r = k.r()?;
-            let k_r = k.r()?;
-            let a_s_r = k.r()?;
-            let b_s_r = k.r()?;
             for s in 0..prefetch {
-                let s_def = k.mov_u32(s_r, s)?;
-                let (full_bar, _) = ring.slot_barriers(k, full_base, empty_base, s_def)?;
-                let k_off = k.mov_u32(k_r, s * tile_k)?;
-                let a_smem = k.add_u32(a_s_r, arena_base, s * slot_stride)?;
-                let b_smem = k.add_u32(b_s_r, a_smem, b_off)?;
+                let s_def = k.mov_u32(sc0, s)?;
+                let (full_bar, _) = slot_bars(k, sc2, sc3, full_base, empty_base, s_def)?;
+                let k_off = k.mov_u32(sc1, s * tile_k)?;
+                let a_smem = k.add_u32(sc4, arena_base, s * slot_stride)?;
+                let b_smem = k.add_u32(sc5, a_smem, b_off)?;
                 k.tma_load_g2s(a_smem, desc_a, [k_off, m_base], full_bar)?;
                 k.tma_load_g2s(b_smem, desc_b, [k_off, n_base], full_bar)?;
                 k.mbarrier_arrive_expect_tx(full_bar, tx_bytes)?;
@@ -836,10 +856,9 @@ pub fn build_gemm_sota_sm120a_32x32x64_p3(m_val: u64, n_val: u64, k_val: u64) ->
         })?;
 
         let lane_lo16_r = k.r()?;
-        let lane_hi16_r = k.r()?;
         let lane_col_r = k.r()?;
         let lane_lo16 = k.and_b32(lane_lo16_r, lane, 15)?;
-        let lane_hi16 = k.shr_u32(lane_hi16_r, lane, 4)?;
+        let lane_hi16 = k.shr_u32(sc0, lane, 4)?;
         let lane_col_b = k.shl_b32(lane_col_r, lane_hi16, 4)?;
 
         let k0_r = k.r()?;
@@ -872,35 +891,15 @@ pub fn build_gemm_sota_sm120a_32x32x64_p3(m_val: u64, n_val: u64, k_val: u64) ->
             tile_k,
             ([c_s0, c_p0, p_s0, p_p0, kp0], acc0),
             |k, _iv, ([c_slot, c_par, p_slot, p_par, k_prod], mut acc)| {
-                let more_p = k.pred()?;
-                let has_more = k.setp_u32(more_p, CmpOp::Lt, k_prod, k_lim)?;
-                k.if_then(is_leader, |k| {
-                    k.if_then(has_more, |k| {
-                        let (pf, pe) = ring.slot_barriers(k, full_base, empty_base, p_slot)?;
-                        let wp = k.pred()?;
-                        k.mbarrier_wait_parity(wp, pe, p_par)?;
-                        let pa_r = k.r()?;
-                        let pb_r = k.r()?;
-                        let pa = k.mad_lo_u32(pa_r, p_slot, slot_stride, arena_base)?;
-                        let pb = k.add_u32(pb_r, pa, b_off)?;
-                        k.tma_load_g2s(pa, desc_a, [k_prod, m_base], pf)?;
-                        k.tma_load_g2s(pb, desc_b, [k_prod, n_base], pf)?;
-                        k.mbarrier_arrive_expect_tx(pf, tx_bytes)
-                    })
-                })?;
-
-                let (cf, ce) = ring.slot_barriers(k, full_base, empty_base, c_slot)?;
-                let wf = k.pred()?;
-                k.mbarrier_wait_parity(wf, cf, c_par)?;
-
-                let ca_r = k.r()?;
-                let cb_r = k.r()?;
-                let ca = k.mad_lo_u32(ca_r, c_slot, slot_stride, arena_base)?;
-                let cb = k.add_u32(cb_r, ca, b_off)?;
-
-                let row_r = k.r()?;
-                let col_r = k.r()?;
-                let addr_r = k.r()?;
+                let lsc0 = k.r()?;
+                let lsc1 = k.r()?;
+                let lsc2 = k.r()?;
+                let lsc3 = k.r()?;
+                let lsc4 = k.r()?;
+                let lsc5 = k.r()?;
+                let lsc6 = k.r()?;
+                let lsc7 = k.r()?;
+                let loop_p = k.pred()?;
                 let a_regs: [[Reg<'_, Reg32>; 4]; 2] = [
                     [k.r()?, k.r()?, k.r()?, k.r()?],
                     [k.r()?, k.r()?, k.r()?, k.r()?],
@@ -910,20 +909,39 @@ pub fn build_gemm_sota_sm120a_32x32x64_p3(m_val: u64, n_val: u64, k_val: u64) ->
                     [k.r()?, k.r()?, k.r()?, k.r()?],
                 ];
 
+                let has_more = k.setp_u32(loop_p, CmpOp::Lt, k_prod, k_lim)?;
+                k.if_then(is_leader, |k| {
+                    k.if_then(has_more, |k| {
+                        let (pf, pe) = slot_bars(k, lsc0, lsc1, full_base, empty_base, p_slot)?;
+                        k.mbarrier_wait_parity(loop_p, pe, p_par)?;
+                        let pa = k.mad_lo_u32(lsc2, p_slot, slot_stride, arena_base)?;
+                        let pb = k.add_u32(lsc3, pa, b_off)?;
+                        k.tma_load_g2s(pa, desc_a, [k_prod, m_base], pf)?;
+                        k.tma_load_g2s(pb, desc_b, [k_prod, n_base], pf)?;
+                        k.mbarrier_arrive_expect_tx(pf, tx_bytes)
+                    })
+                })?;
+
+                let (cf, ce) = slot_bars(k, lsc0, lsc1, full_base, empty_base, c_slot)?;
+                k.mbarrier_wait_parity(loop_p, cf, c_par)?;
+
+                let ca = k.mad_lo_u32(lsc2, c_slot, slot_stride, arena_base)?;
+                let cb = k.add_u32(lsc3, ca, b_off)?;
+
                 for ks in 0..4u32 {
                     let col_k = if ks == 0 {
                         lane_col_b
                     } else {
-                        k.add_u32(col_r, lane_col_b, ks * 32)?
+                        k.add_u32(lsc4, lane_col_b, ks * 32)?
                     };
                     let mut a_frags = Vec::with_capacity(2);
                     for mp in 0..2u32 {
                         let r_a = if mp == 0 {
                             lane_lo16
                         } else {
-                            k.add_u32(row_r, lane_lo16, 16 * mp)?
+                            k.add_u32(lsc5, lane_lo16, 16 * mp)?
                         };
-                        let addr = k.swizzled_smem_addr(addr_r, ca, r_a, col_k, 128, sw)?;
+                        let addr = swizzled_xor128b(k, lsc6, lsc7, lsc0, ca, r_a, col_k)?;
                         a_frags.push(k.ldmatrix_x4_b16(a_regs[mp as usize], addr, false)?);
                     }
                     let mut b_frags = Vec::with_capacity(2);
@@ -931,9 +949,9 @@ pub fn build_gemm_sota_sm120a_32x32x64_p3(m_val: u64, n_val: u64, k_val: u64) ->
                         let r_b = if bp == 0 {
                             lane_lo16
                         } else {
-                            k.add_u32(row_r, lane_lo16, 16 * bp)?
+                            k.add_u32(lsc5, lane_lo16, 16 * bp)?
                         };
-                        let addr = k.swizzled_smem_addr(addr_r, cb, r_b, col_k, 128, sw)?;
+                        let addr = swizzled_xor128b(k, lsc6, lsc7, lsc0, cb, r_b, col_k)?;
                         b_frags.push(k.ldmatrix_x4_b16(b_regs[bp as usize], addr, false)?);
                     }
                     for mp in 0..2usize {
@@ -957,28 +975,18 @@ pub fn build_gemm_sota_sm120a_32x32x64_p3(m_val: u64, n_val: u64, k_val: u64) ->
                     }
                 }
                 k.mbarrier_arrive(ce)?;
-                let (nc_s, nc_p) = ring.advance_slot(k, c_slot, c_par)?;
-                let (np_s, np_p) = ring.advance_slot(k, p_slot, p_par)?;
+                let (nc_s, nc_p) = advance_slot_in(k, stages, lsc0, lsc1, loop_p, c_slot, c_par)?;
+                let (np_s, np_p) = advance_slot_in(k, stages, lsc0, lsc1, loop_p, p_slot, p_par)?;
                 let nkp = k.add_u32(k_prod.reg(), k_prod, tile_k)?;
                 Ok(([nc_s, nc_p, np_s, np_p, nkp], acc))
             },
         )?;
 
-        let quad_r = k.r()?;
-        let lmod4_r = k.r()?;
-        let pair_r = k.r()?;
-        let row_b_r = k.r()?;
-        let col_b_r = k.r()?;
-        let quad = k.shr_u32(quad_r, lane, 2)?;
-        let lmod4 = k.and_b32(lmod4_r, lane, 3)?;
-        let pair = k.shl_b32(pair_r, lmod4, 1)?;
-        let row_base = k.add_u32(row_b_r, m_base, quad)?;
-        let col_base = k.add_u32(col_b_r, n_base, pair)?;
-        let r_r = k.r()?;
-        let c_r = k.r()?;
-        let f_r = k.r()?;
-        let off_rd = k.rd()?;
-        let addr_rd = k.rd()?;
+        let quad = k.shr_u32(sc0, lane, 2)?;
+        let lmod4 = k.and_b32(sc1, lane, 3)?;
+        let pair = k.shl_b32(sc1, lmod4, 1)?;
+        let row_base = k.add_u32(sc2, m_base, quad)?;
+        let col_base = k.add_u32(sc3, n_base, pair)?;
         for mp in 0..2u32 {
             for np in 0..4u32 {
                 let base = (4 * (mp * 4 + np)) as usize;
@@ -988,16 +996,16 @@ pub fn build_gemm_sota_sm120a_32x32x64_p3(m_val: u64, n_val: u64, k_val: u64) ->
                     let rr = if r_off == 0 {
                         row_base
                     } else {
-                        k.add_u32(r_r, row_base, r_off)?
+                        k.add_u32(sc4, row_base, r_off)?
                     };
                     let cc = if c_off == 0 {
                         col_base
                     } else {
-                        k.add_u32(c_r, col_base, c_off)?
+                        k.add_u32(sc5, col_base, c_off)?
                     };
-                    let flat = k.mad_lo_u32(f_r, rr, n_val as u32, cc)?;
-                    let byte_off = k.mul_wide_u32(off_rd, flat, 2)?;
-                    let addr = k.add_u64(addr_rd, out_ptr, byte_off)?;
+                    let flat = k.mad_lo_u32(sc6, rr, n_val as u32, cc)?;
+                    let byte_off = k.mul_wide_u32(desc_a_r, flat, 2)?;
+                    let addr = k.add_u64(desc_b_r, out_ptr, byte_off)?;
                     k.st_global_f32_as_bf16(addr, exit_acc[base + i])?;
                 }
             }
