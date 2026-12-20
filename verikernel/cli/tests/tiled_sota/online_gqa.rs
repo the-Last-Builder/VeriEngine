@@ -7,13 +7,13 @@ use verikernel::{
     Result, Source, SpecialReg, TargetArch, build,
 };
 use verimath::{
-    Contract, CoreDy, CoreValueRange, Real, Storage, Tensor, TolerancePolicy, ToleranceScale,
-    Value, function,
+    Axis, Contract, CoreDy, CoreValueRange, Dim, Input, Int, Output, Port, Real, Storage, Tensor,
+    TolerancePolicy, ToleranceScale, Value, function,
 };
 
 use super::{
-    DimCfg, OnlineGqaSpecCfg, OnlineMask, build_md_online_gqa_spec_bytes, dummy_op_4d,
-    dummy_op_4d_1sym, verify_pass_timed,
+    OnlineGqaSpecCfg, OnlineMask, bounded_contract, online_gqa_4d_causal, online_gqa_4d_causal_sym,
+    online_gqa_4d_full, online_gqa_4d_sliding32_ovqk, sym_range, verify_pass_timed,
 };
 
 const INV_SQRT_128: u32 = 0x3db5_04f3;
@@ -50,10 +50,10 @@ impl MdOnlineGqaCfg {
             entry: "online_gqa_causal_sm120a",
             target: TargetArch::Sm120a,
             spec: OnlineGqaSpecCfg {
-                batch: DimCfg::Const(2),
+                batch: Axis::Const(2),
                 heads: 8,
                 kv_heads: 2,
-                seq: DimCfg::Const(128),
+                seq: Axis::Const(128),
                 seq_scalar_dim: None,
                 q_buf: 0,
                 k_buf: 1,
@@ -72,20 +72,16 @@ impl MdOnlineGqaCfg {
     }
 
     pub fn sm90a_causal_sym_tail_variant() -> Self {
+        let s_dim = Dim::new(0, 64, 512, 1);
         Self {
             entry: "online_gqa_causal_sm90a_sym",
             target: TargetArch::Sm90a,
             spec: OnlineGqaSpecCfg {
-                batch: DimCfg::Const(2),
+                batch: Axis::Const(2),
                 heads: 8,
                 kv_heads: 4,
-                seq: DimCfg::Sym {
-                    dim_id: 0,
-                    min: 64,
-                    max: 512,
-                    multiple_of: 1,
-                },
-                seq_scalar_dim: Some(0),
+                seq: Axis::Sym(s_dim),
+                seq_scalar_dim: Some(s_dim),
                 q_buf: 0,
                 k_buf: 1,
                 v_buf: 2,
@@ -107,18 +103,17 @@ pub fn build_md_online_gqa(mut cfg: MdOnlineGqaCfg) -> (Vec<u8>, Vec<u8>, Vec<u8
     if cfg.fault == OnlineFault::TightTolerance {
         cfg.spec.abs_tol = CoreDy { m: 1, e: -14 };
     }
-    let spec_bytes = build_md_online_gqa_spec_bytes(cfg.spec);
 
     let s_ex = match cfg.spec.seq {
-        DimCfg::Const(val) => DimExpr::Const { val },
-        DimCfg::Sym { dim_id, .. } => DimExpr::Dim { dim_id },
+        Axis::Const(val) => DimExpr::Const { val },
+        Axis::Sym(d) => DimExpr::Dim { dim_id: d.id },
     };
     let h_ex = DimExpr::Const {
         val: u64::from(cfg.spec.heads),
     };
     let b_ex = match cfg.spec.batch {
-        DimCfg::Const(val) => DimExpr::Const { val },
-        DimCfg::Sym { dim_id, .. } => DimExpr::Dim { dim_id },
+        Axis::Const(val) => DimExpr::Const { val },
+        Axis::Sym(d) => DimExpr::Dim { dim_id: d.id },
     };
     let grid = if cfg.swap_xy {
         [h_ex, s_ex, b_ex]
@@ -127,47 +122,140 @@ pub fn build_md_online_gqa(mut cfg: MdOnlineGqaCfg) -> (Vec<u8>, Vec<u8>, Vec<u8
     };
     let launch = LaunchConfig::new(cfg.entry, cfg.target, grid, [128, 1, 1]);
 
-    macro_rules! load_buf_4 {
-        ($k:expr, $p:expr, $bid:expr) => {{
-            let rd = $k.rd()?;
-            match $bid {
-                0 => $k.ld_param_u64(rd, $p.b0)?,
-                1 => $k.ld_param_u64(rd, $p.b1)?,
-                2 => $k.ld_param_u64(rd, $p.b2)?,
-                3 => $k.ld_param_u64(rd, $p.b3)?,
-                _ => unreachable!(),
+    let rng = sym_range(CoreDy { m: 1, e: 0 });
+    let contract = bounded_contract(cfg.spec.abs_tol);
+    let q_t = Tensor::bf16_axes([
+        cfg.spec.batch,
+        Axis::Const(u64::from(cfg.spec.heads)),
+        cfg.spec.seq,
+        Axis::Const(128),
+    ])
+    .range(rng);
+    let kv_t = Tensor::bf16_axes([
+        cfg.spec.batch,
+        Axis::Const(u64::from(cfg.spec.kv_heads)),
+        cfg.spec.seq,
+        Axis::Const(128),
+    ])
+    .range(rng);
+    let o_t = Tensor::with_axes(
+        cfg.spec.out_dtype,
+        [
+            cfg.spec.batch,
+            Axis::Const(u64::from(cfg.spec.heads)),
+            cfg.spec.seq,
+            Axis::Const(128),
+        ],
+    );
+
+    fn emit_4d<'k>(
+        k: &mut Kernel<'k>,
+        cfg: MdOnlineGqaCfg,
+        q_port: Port<'k, Input, Real, 4>,
+        k_port: Port<'k, Input, Real, 4>,
+        v_port: Port<'k, Input, Real, 4>,
+        o_port: Port<'k, Output, Real, 4>,
+        s_port: Option<Port<'k, Input, Int, 0>>,
+    ) -> Result<()> {
+        let (q_rd, k_rd, v_rd, o_rd) = (k.rd()?, k.rd()?, k.rd()?, k.rd()?);
+        let q_ptr = k.ld_param_u64(q_rd, q_port)?;
+        let k_ptr = k.ld_param_u64(k_rd, k_port)?;
+        let v_ptr = k.ld_param_u64(v_rd, v_port)?;
+        let o_ptr = k.ld_param_u64(o_rd, o_port)?;
+        let seq_reg = match s_port {
+            Some(sp) => {
+                let seq_r = k.r()?;
+                Some(k.ld_param_u32(seq_r, sp)?)
             }
-        }};
+            None => None,
+        };
+        emit_md_online_body(k, cfg, q_ptr, k_ptr, v_ptr, o_ptr, seq_reg)
     }
 
-    let sub = if cfg.spec.seq_scalar_dim.is_some() {
-        let op = dummy_op_4d_1sym();
-        build(&op, launch, |k, op| {
-            let p = op.ports();
-            let q_ptr = load_buf_4!(k, p, cfg.spec.q_buf);
-            let k_ptr = load_buf_4!(k, p, cfg.spec.k_buf);
-            let v_ptr = load_buf_4!(k, p, cfg.spec.v_buf);
-            let o_ptr = load_buf_4!(k, p, cfg.spec.o_buf);
-            let seq_r = k.r()?;
-            let seq_reg = k.ld_param_u32(seq_r, p.s_dim)?;
-            emit_md_online_body(k, cfg, q_ptr, k_ptr, v_ptr, o_ptr, Some(seq_reg))
-        })
-        .expect("build sym md online gqa")
-    } else {
-        let op = dummy_op_4d();
-        build(&op, launch, |k, op| {
-            let p = op.ports();
-            let q_ptr = load_buf_4!(k, p, cfg.spec.q_buf);
-            let k_ptr = load_buf_4!(k, p, cfg.spec.k_buf);
-            let v_ptr = load_buf_4!(k, p, cfg.spec.v_buf);
-            let o_ptr = load_buf_4!(k, p, cfg.spec.o_buf);
-            emit_md_online_body(k, cfg, q_ptr, k_ptr, v_ptr, o_ptr, None)
-        })
-        .expect("build const md online gqa")
+    let sub = match (
+        cfg.spec.mask,
+        cfg.spec.seq_scalar_dim,
+        (
+            cfg.spec.q_buf,
+            cfg.spec.k_buf,
+            cfg.spec.v_buf,
+            cfg.spec.o_buf,
+        ),
+    ) {
+        (OnlineMask::Causal, None, (0, 1, 2, 3)) => {
+            let op = online_gqa_4d_causal::freeze(
+                online_gqa_4d_causal::Tensors {
+                    q: q_t,
+                    k: kv_t,
+                    v: kv_t,
+                    o: o_t,
+                },
+                contract,
+            )
+            .expect("freeze 4d causal gqa");
+            build(&op, launch, |k, op| {
+                let p = op.ports();
+                emit_4d(k, cfg, p.q, p.k, p.v, p.o, None)
+            })
+            .expect("build const causal md online gqa")
+        }
+        (OnlineMask::Full, None, (0, 1, 2, 3)) => {
+            let op = online_gqa_4d_full::freeze(
+                online_gqa_4d_full::Tensors {
+                    q: q_t,
+                    k: kv_t,
+                    v: kv_t,
+                    o: o_t,
+                },
+                contract,
+            )
+            .expect("freeze 4d full gqa");
+            build(&op, launch, |k, op| {
+                let p = op.ports();
+                emit_4d(k, cfg, p.q, p.k, p.v, p.o, None)
+            })
+            .expect("build const full md online gqa")
+        }
+        (OnlineMask::Causal, Some(s_dim), (0, 1, 2, 3)) => {
+            let op = online_gqa_4d_causal_sym::freeze(
+                online_gqa_4d_causal_sym::Tensors {
+                    q: q_t,
+                    k: kv_t,
+                    v: kv_t,
+                    s_dim: Tensor::<Int, 0>::dim_u32(s_dim),
+                    o: o_t,
+                },
+                contract,
+            )
+            .expect("freeze 4d sym causal gqa");
+            build(&op, launch, |k, op| {
+                let p = op.ports();
+                emit_4d(k, cfg, p.q, p.k, p.v, p.o, Some(p.s_dim))
+            })
+            .expect("build sym md online gqa")
+        }
+        (OnlineMask::SlidingWindow(32), None, (2, 3, 1, 0)) => {
+            let op = online_gqa_4d_sliding32_ovqk::freeze(
+                online_gqa_4d_sliding32_ovqk::Tensors {
+                    q: q_t,
+                    k: kv_t,
+                    v: kv_t,
+                    o: o_t,
+                },
+                contract,
+            )
+            .expect("freeze 4d sliding32 ovqk gqa");
+            build(&op, launch, |k, op| {
+                let p = op.ports();
+                emit_4d(k, cfg, p.q, p.k, p.v, p.o, None)
+            })
+            .expect("build sliding32 md online gqa")
+        }
+        other => panic!("unsupported 4D online GQA spec configuration: {other:?}"),
     };
 
-    let (_, p, l) = sub.frames();
-    (spec_bytes, p.to_vec(), l.to_vec())
+    let (s, p, l) = sub.frames();
+    (s.to_vec(), p.to_vec(), l.to_vec())
 }
 
 struct DotMaskCtx<'k> {

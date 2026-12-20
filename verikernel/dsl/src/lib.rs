@@ -67,16 +67,17 @@
 mod instructions;
 
 pub use instructions::{
-    Def, Hint, Kernel, LoopState, Mbarrier, MbarrierRing, Reg, SharedArena, SharedB8, SharedSlice,
-    Source, SourceBank, TensorDescriptor, TensorMap, WgmmaAcc,
+    Def, Hint, HintSite, Kernel, LoopState, Mbarrier, MbarrierRing, Reg, SharedArena, SharedB8,
+    SharedSlice, Source, SourceBank, TensorDescriptor, TensorMap, TrackBuilder, TrackExpr,
+    WgmmaAcc,
 };
 pub use verikernel_format::hint::{
-    HintScope, Hints, Projection, ReadsFrom, Represents, ScopedRepresents, TargetSlice, Track,
-    TrackBinding,
+    HintScope, Hints, OwnedHints, OwnedTrack, Projection, ReadsFrom, Represents, ScopedRepresents,
+    TargetSlice, Track, TrackBinding,
 };
 pub use verikernel_format::{EmitError, WireError};
 use verikernel_format::{
-    encode_ptx, freeze_launch, freeze_program, freeze_spec, read_launch, read_program,
+    encode_ptx, freeze_hints, freeze_launch, freeze_program, freeze_spec, read_launch, read_program,
 };
 pub use verikernel_model::ir::{Constant, Pred, Reg32, Reg64, RegF32, SpecialReg};
 pub use verikernel_model::launch::{CmpOp, DimExpr, SwizzleKind, TargetArch};
@@ -171,6 +172,8 @@ pub enum Error {
     Program(WireError),
     /// Failed to encode or decode the frozen launch metadata frame.
     Launch(WireError),
+    /// Failed to encode the canonical advisory hints frame.
+    Hints(WireError),
     /// Failed to lower or encode canonical PTX bytes.
     Emit(EmitError),
 }
@@ -420,6 +423,9 @@ pub struct Submission {
     program: Vec<u8>,
     launch: Vec<u8>,
     observations: Vec<Represents>,
+    scoped: Vec<ScopedRepresents>,
+    reads_from: Vec<ReadsFrom>,
+    tracks: Vec<OwnedTrack>,
 }
 
 impl Submission {
@@ -428,17 +434,63 @@ impl Submission {
         (&self.contract, &self.program, &self.launch)
     }
 
-    /// Untrusted advisory hints attached during authoring.
+    /// Borrow untrusted advisory observations, scoped observations, and `ReadsFrom`
+    /// hints attached during authoring. Use [`Submission::with_hints`] or
+    /// [`Submission::hints_bytes`] to also include attached `Track` invariant DAGs.
     pub fn hints(&self) -> Hints<'_> {
         Hints {
             contract: &self.contract,
             program: &self.program,
             launch: &self.launch,
             observations: &self.observations,
-            scoped: &[],
-            reads_from: &[],
+            scoped: &self.scoped,
+            reads_from: &self.reads_from,
             tracks: &[],
         }
+    }
+
+    /// Borrow the complete 3-primitive [`Hints`] envelope (including all attached
+    /// [`Track`] invariant DAGs) for the duration of `use_hints`.
+    pub fn with_hints<R>(&self, use_hints: impl FnOnce(&Hints<'_>) -> R) -> R {
+        let track_slices: Vec<Track<'_>> = self.tracks.iter().map(OwnedTrack::as_track).collect();
+        let hints = Hints {
+            contract: &self.contract,
+            program: &self.program,
+            launch: &self.launch,
+            observations: &self.observations,
+            scoped: &self.scoped,
+            reads_from: &self.reads_from,
+            tracks: &track_slices,
+        };
+        use_hints(&hints)
+    }
+
+    /// Clone all attached 3-primitive advisory hints into an owned [`OwnedHints`] value.
+    pub fn owned_hints(&self) -> OwnedHints {
+        OwnedHints {
+            contract: self.contract.clone(),
+            program: self.program.clone(),
+            launch: self.launch.clone(),
+            observations: self.observations.clone(),
+            scoped: self.scoped.clone(),
+            reads_from: self.reads_from.clone(),
+            tracks: self
+                .tracks
+                .iter()
+                .map(|t| OwnedTrack {
+                    loop_statement: t.loop_statement,
+                    bindings: t.bindings.clone(),
+                    nodes: t.nodes.clone(),
+                    root: t.root,
+                })
+                .collect(),
+        }
+    }
+
+    /// Freeze all attached 3-primitive advisory hints into canonical `'H'` v1 wire bytes
+    /// suitable for passing to `verikernel verify --hints` or `verikernel package --hints`.
+    pub fn hints_bytes(&self) -> Result<Vec<u8>> {
+        self.with_hints(freeze_hints).map_err(Error::Hints)
     }
 
     /// Lower and encode the submission's canonical PTX preview bytes.
@@ -489,7 +541,7 @@ pub fn build<'a, F: Function>(
     author: impl for<'k> FnOnce(&mut Kernel<'k>, F::Op<'k>) -> Result<()>,
 ) -> Result<Submission> {
     let (bound, scalar_param_base) = launch.into().bind(op.data())?;
-    let (program, bound, observations) = op
+    let (program, bound, hints) = op
         .with(|ports| {
             let mut k = Kernel::new(bound, scalar_param_base, true);
             author(&mut k, ports)?;
@@ -500,7 +552,10 @@ pub fn build<'a, F: Function>(
         contract: freeze_spec(op.data()).map_err(Error::Contract)?,
         program: freeze_program(&program).map_err(Error::Program)?,
         launch: freeze_launch(&bound).map_err(Error::Launch)?,
-        observations,
+        observations: hints.observations,
+        scoped: hints.scoped,
+        reads_from: hints.reads_from,
+        tracks: hints.tracks,
     })
 }
 

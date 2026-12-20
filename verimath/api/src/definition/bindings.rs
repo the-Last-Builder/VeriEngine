@@ -105,6 +105,20 @@ impl Module<'_> {
         body(index)
     }
 
+    pub(crate) fn bind_pair(
+        self,
+        width: u32,
+        body: impl FnOnce(ValueId) -> Result<(ValueId, ValueId)>,
+    ) -> Result<(ValueId, ValueId)> {
+        let index = self.push(Expr::Local { depth: 0 })?;
+        self.bindings.borrow_mut().frames.push(Frame {
+            index: index.node,
+            width,
+        });
+        let _pop = Pop(self.bindings);
+        body(index)
+    }
+
     pub(crate) fn shift(self, owner: Option<u32>) -> Result<u32> {
         // Values made at module scope cannot contain free locals.
         let Some(index) = owner else { return Ok(0) };
@@ -201,6 +215,63 @@ impl Module<'_> {
             let orig = self.data.borrow().math.nodes[node as usize];
             if orig == (Expr::Coord { axis }) {
                 let rep = self.lift(replacement, depth)?;
+                cache.insert((node, depth), rep);
+                pending.pop();
+                continue;
+            }
+            let mut expr = orig;
+            let count = pending.len();
+            match &mut expr {
+                Expr::At { index, .. } => {
+                    let key = (index.node, depth);
+                    if let Some(&mapped) = cache.get(&key) {
+                        *index = mapped;
+                    } else {
+                        pending.push(key);
+                    }
+                }
+                _ => {
+                    edges(&mut expr, |arg, bound| {
+                        let next_depth = depth.checked_add(bound).ok_or(Error::Capacity)?;
+                        let key = (arg.node, next_depth);
+                        if let Some(&mapped) = cache.get(&key) {
+                            *arg = mapped;
+                        } else {
+                            pending.push(key);
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            if count == pending.len() {
+                let mapped = if expr == orig {
+                    ValueId { node, output: 0 }
+                } else {
+                    self.push(expr)?
+                };
+                cache.insert((node, depth), mapped);
+                pending.pop();
+            }
+        }
+        Ok(cache[&(id.node, 0)])
+    }
+
+    /// Simultaneously replace every free `Expr::Coord { axis }` with `replacements[axis]`
+    /// for `axis < replacements.len()` (outside nested `Expr::At` producer bodies),
+    /// lifting replacement locals across any intervening binders.
+    pub(crate) fn subst_coords(self, id: ValueId, replacements: &[ValueId]) -> Result<ValueId> {
+        let mut cache: BTreeMap<(u32, u32), ValueId> = BTreeMap::new();
+        let mut pending: Vec<(u32, u32)> = vec![(id.node, 0)];
+        while let Some(&(node, depth)) = pending.last() {
+            if cache.contains_key(&(node, depth)) {
+                pending.pop();
+                continue;
+            }
+            let orig = self.data.borrow().math.nodes[node as usize];
+            if let Expr::Coord { axis } = orig
+                && (axis as usize) < replacements.len()
+            {
+                let rep = self.lift(replacements[axis as usize], depth)?;
                 cache.insert((node, depth), rep);
                 pending.pop();
                 continue;

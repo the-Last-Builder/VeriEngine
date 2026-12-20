@@ -30,8 +30,12 @@ impl Parse for Output {
     }
 }
 
-struct Outputs(Vec<Output>);
-impl Parse for Outputs {
+struct AttrArgs {
+    outputs: Vec<Output>,
+    buffers: Option<Vec<Ident>>,
+}
+
+impl Parse for AttrArgs {
     fn parse(s: ParseStream<'_>) -> Result<Self> {
         let head: Ident = s.parse()?;
         if head != "outputs" {
@@ -43,7 +47,35 @@ impl Parse for Outputs {
         if list.is_empty() {
             return Err(args.error("at least one output is required"));
         }
-        Ok(Self(list.into_iter().collect()))
+        let outputs: Vec<Output> = list.into_iter().collect();
+
+        let buffers = if s.peek(Token![,]) {
+            s.parse::<Token![,]>()?;
+            if s.is_empty() {
+                None
+            } else {
+                let clause: Ident = s.parse()?;
+                if clause != "buffers" {
+                    return Err(Error::new(
+                        clause.span(),
+                        "expected optional buffers(name, ...)",
+                    ));
+                }
+                let buf_args;
+                parenthesized!(buf_args in s);
+                let buf_list = buf_args.parse_terminated(Ident::parse, Token![,])?;
+                if buf_list.is_empty() {
+                    return Err(buf_args.error("buffers(...) cannot be empty"));
+                }
+                Some(buf_list.into_iter().collect())
+            }
+        } else {
+            None
+        };
+        if !s.is_empty() {
+            return Err(s.error("unexpected trailing tokens in #[function(...)]"));
+        }
+        Ok(Self { outputs, buffers })
     }
 }
 
@@ -77,18 +109,20 @@ fn shape(ty: &mut Type) -> Result<Tokens> {
 }
 
 /// Project a module-level function. Name return positions with `outputs(y, ...)`;
-/// `next = old` shares the old input's storage. The function remains callable
-/// as an ordinary Rust helper.
+/// `next = old` shares the old input's storage. Optional `buffers(c, b, a)` assigns
+/// explicit buffer slot ordinals (`0, 1, ...`) independent of argument order.
+/// The function remains callable as an ordinary Rust helper.
 #[proc_macro_attribute]
 pub fn function(args: TokenStream, item: TokenStream) -> TokenStream {
-    let Outputs(outputs) = parse_macro_input!(args as Outputs);
+    let attr = parse_macro_input!(args as AttrArgs);
     let function = parse_macro_input!(item as Function);
-    expand(outputs, function)
+    expand(attr, function)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
 
-fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -> Result<Tokens> {
+fn expand(attr: AttrArgs, Function(attrs, vis, mut sig, body): Function) -> Result<Tokens> {
+    let outputs = attr.outputs;
     if !sig.generics.params.is_empty()
         || sig.generics.where_clause.is_some()
         || sig.unsafety.is_some()
@@ -129,6 +163,50 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
             "outputs must name each return value exactly once",
         ));
     }
+
+    // Validate explicit buffer ordering when `buffers(...)` is provided.
+    let mut reserve_stmt = quote!();
+    let mut input_slots: Vec<Tokens> = vec![quote!(::core::option::Option::None); names.len()];
+    let mut output_slots: Vec<Tokens> = vec![quote!(::core::option::Option::None); outputs.len()];
+    if let Some(buf_order) = &attr.buffers {
+        for (slot_idx, ident) in buf_order.iter().enumerate() {
+            if buf_order[..slot_idx].iter().any(|prev| prev == ident) {
+                return Err(Error::new(
+                    ident.span(),
+                    "duplicate name in buffers(...) ordering",
+                ));
+            }
+            let slot_u32 = u32::try_from(slot_idx)
+                .map_err(|_| Error::new(ident.span(), "too many buffers"))?;
+            if let Some(pos) = names.iter().position(|n| n == ident) {
+                input_slots[pos] = quote!(::core::option::Option::Some(#slot_u32));
+            } else if let Some(pos) = outputs.iter().position(|o| o.name == *ident) {
+                if outputs[pos].old.is_some() {
+                    return Err(Error::new(
+                        ident.span(),
+                        "in-place update output shares its input buffer slot; list the input name instead",
+                    ));
+                }
+                output_slots[pos] = quote!(::core::option::Option::Some(#slot_u32));
+            } else {
+                return Err(Error::new(
+                    ident.span(),
+                    "unknown parameter or output name in buffers(...)",
+                ));
+            }
+        }
+        for Output { name, old } in &outputs {
+            if old.is_none() && !buf_order.iter().any(|b| b == name) {
+                return Err(Error::new(
+                    name.span(),
+                    "every non-update output must appear in buffers(...)",
+                ));
+            }
+        }
+        let count = buf_order.len();
+        reserve_stmt = quote!(__module.reserve_buffers(#count)?;);
+    }
+
     let args: Vec<_> = (0..names.len())
         .map(|i| format_ident!("__arg{i}"))
         .collect();
@@ -184,8 +262,9 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
             quote!(__module.update(#prev, #val)?;)
         } else {
             let shape = &results[i];
+            let out_slot = &output_slots[i];
             layouts.push(quote!(pub #name: #shape::Tensor));
-            quote!(__module.output(__tensors.#name, #val)?;)
+            quote!(__module.output_at(#out_slot, __tensors.#name, #val)?;)
         });
     }
     let out: Vec<_> = outputs.iter().map(|o| &o.name).collect();
@@ -225,7 +304,8 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
             }
             pub fn freeze(__tensors: Tensors, contract: ::verimath::Contract) -> ::verimath::Result<::verimath::Frozen<Definition>> {
                 ::verimath::definition::define(contract, |__module| {
-                    #(let #args = __module.input(__tensors.#names)?;)*
+                    #reserve_stmt
+                    #(let #args = __module.input_at(#input_slots, __tensors.#names)?;)*
                     let #pattern = super::#function(#(#args),*);
                     #(#writes)*
                     ::core::result::Result::Ok(())

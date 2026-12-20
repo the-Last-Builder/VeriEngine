@@ -1,6 +1,7 @@
 use super::{
-    CmpOp, Error, Pred, Reg32, Reg64, RegF32, Represents, Result, SpecialReg, Storage, SwizzleKind,
-    TargetArch, arch_max_smem_bytes, is_valid_ptx_symbol,
+    CmpOp, Error, HintScope, OwnedTrack, Pred, ReadsFrom, Reg32, Reg64, RegF32, Represents, Result,
+    ScopedRepresents, SpecialReg, Storage, SwizzleKind, TargetArch, arch_max_smem_bytes,
+    is_valid_ptx_symbol,
 };
 use std::marker::PhantomData;
 use std::mem;
@@ -13,10 +14,12 @@ use verikernel_model::ir::{
 use verikernel_model::launch::{
     CoreLaunch, CoreParamDecl, CoreParamKind, CoreSharedDecl, SharedElemKind,
 };
-use verimath::{Int, Location, Port, Real, Reference};
+use verimath::{Int, Location, Port, Real};
 
+mod hints;
 mod pipeline;
 mod transfer;
+pub use hints::{Hint, HintSite, TrackBuilder, TrackExpr};
 pub use pipeline::{MbarrierRing, SharedArena, SharedSlice};
 pub use transfer::{Mbarrier, TensorDescriptor, TensorMap};
 
@@ -54,6 +57,7 @@ pub struct Def<'k, T> {
     reg: Reg<'k, T>,
     write: Write,
     statement: Option<u32>,
+    hint_site: Option<(u32, HintScope)>,
 }
 
 impl<'k, T> Def<'k, T> {
@@ -260,6 +264,7 @@ impl<T: Copy> Bank<T> {
         write: Write,
         writable_in: u32,
         statement: Option<u32>,
+        hint_site: Option<(u32, HintScope)>,
     ) -> Def<'k, T> {
         self.slots[reg.id as usize] = Some(Slot {
             scope: reg.scope,
@@ -270,6 +275,7 @@ impl<T: Copy> Bank<T> {
             reg,
             write,
             statement,
+            hint_site,
         }
     }
 
@@ -279,6 +285,7 @@ impl<T: Copy> Bank<T> {
         parent: &Body,
         head: Write,
         carried: bool,
+        hint_site: Option<(u32, HintScope)>,
     ) -> Result<Def<'k, T>> {
         // Rebinding also invalidates a duplicate incoming definition.
         let id = self.current(incoming)?;
@@ -289,7 +296,7 @@ impl<T: Copy> Bank<T> {
         } else {
             slot.writable_in
         };
-        Ok(self.bind(incoming.reg, head, writable_in, None))
+        Ok(self.bind(incoming.reg, head, writable_in, None, hint_site))
     }
 
     fn backedge(&self, heads: &[Def<'_, T>], next: &[Def<'_, T>]) -> Result<()> {
@@ -362,6 +369,7 @@ impl<T: Copy> Bank<T> {
 
     fn result<'k>(&mut self, body: &Body, site: u32, reg: Reg<'k, T>) -> Def<'k, T> {
         let statement = body.last_statement();
+        let hint_site = body.last_hint_site();
         let write = Write {
             scope: body.scope,
             site,
@@ -375,13 +383,27 @@ impl<T: Copy> Bank<T> {
             self.changes.push((reg.id, slot));
         }
         // Every destination was checked writable in this loop before append.
-        self.bind(reg, write, body.loop_scope, statement)
+        self.bind(reg, write, body.loop_scope, statement, hint_site)
     }
 }
 
 // Each BF16 transfer is one indivisible IR instruction. Its two PTX lines
 // define and consume this private register; no author handle can name it.
 const BF16_SCRATCH: Reg16 = Reg16 { id: 0 };
+
+#[derive(Clone, Copy, Debug, Default)]
+enum HintContext {
+    #[default]
+    TopLevel,
+    LoopBody {
+        loop_statement: u32,
+    },
+    Nested {
+        statement: u32,
+        scope: HintScope,
+        loop_statement: Option<u32>,
+    },
+}
 
 #[derive(Default)]
 struct Body {
@@ -391,12 +413,97 @@ struct Body {
     next: u32,
     depth: u32,
     uses_bf16_scratch: bool,
+    hint_ctx: HintContext,
 }
 
 impl Body {
     // Called after committing the defining instruction or structured statement.
     fn last_statement(&self) -> Option<u32> {
         (self.scope == 0).then(|| (self.stmts.len() - 1) as u32)
+    }
+
+    fn last_hint_site(&self) -> Option<(u32, HintScope)> {
+        match self.hint_ctx {
+            HintContext::TopLevel => (!self.stmts.is_empty())
+                .then(|| ((self.stmts.len() - 1) as u32, HintScope::TopLevel)),
+            HintContext::LoopBody { loop_statement } => {
+                if self.stmts.is_empty() {
+                    Some((loop_statement, HintScope::LoopHeader { loop_statement }))
+                } else {
+                    let body_statement = (self.stmts.len() - 1) as u32;
+                    Some((
+                        body_statement,
+                        HintScope::LoopBody {
+                            loop_statement,
+                            body_statement,
+                        },
+                    ))
+                }
+            }
+            HintContext::Nested {
+                statement, scope, ..
+            } => Some((statement, scope)),
+        }
+    }
+
+    fn enclosing_loop(&self) -> Option<u32> {
+        match self.hint_ctx {
+            HintContext::TopLevel => None,
+            HintContext::LoopBody { loop_statement } => Some(loop_statement),
+            HintContext::Nested { loop_statement, .. } => loop_statement,
+        }
+    }
+
+    fn child_branch_ctx(&self) -> HintContext {
+        match self.hint_ctx {
+            HintContext::TopLevel => HintContext::Nested {
+                statement: self.stmts.len() as u32,
+                scope: HintScope::TopLevel,
+                loop_statement: None,
+            },
+            HintContext::LoopBody { loop_statement } => {
+                let body_statement = self.stmts.len() as u32;
+                HintContext::Nested {
+                    statement: body_statement,
+                    scope: HintScope::LoopBody {
+                        loop_statement,
+                        body_statement,
+                    },
+                    loop_statement: Some(loop_statement),
+                }
+            }
+            nested @ HintContext::Nested { .. } => nested,
+        }
+    }
+
+    fn child_loop_ctx(&self) -> (HintContext, Option<(u32, HintScope)>) {
+        match self.hint_ctx {
+            HintContext::TopLevel => {
+                let loop_statement = self.stmts.len() as u32;
+                (
+                    HintContext::LoopBody { loop_statement },
+                    Some((loop_statement, HintScope::LoopHeader { loop_statement })),
+                )
+            }
+            HintContext::LoopBody { loop_statement } => {
+                let body_statement = self.stmts.len() as u32;
+                let scope = HintScope::LoopBody {
+                    loop_statement,
+                    body_statement,
+                };
+                (
+                    HintContext::Nested {
+                        statement: body_statement,
+                        scope,
+                        loop_statement: Some(loop_statement),
+                    },
+                    Some((body_statement, scope)),
+                )
+            }
+            nested @ HintContext::Nested {
+                statement, scope, ..
+            } => (nested, Some((statement, scope))),
+        }
     }
 }
 
@@ -407,29 +514,11 @@ fn append(body: &mut Body, inst: KernelInst) -> Result<u32> {
     Ok(site_id)
 }
 
-/// Build one suggestion without inserting an instruction or allocating a register.
-pub struct Hint<'a, 'k> {
-    result: Def<'k, RegF32>,
-    observations: &'a mut Vec<Represents>,
-    nested: &'a mut bool,
-}
-
-impl<'k> Hint<'_, 'k> {
-    /// Suggest equality of the ideal result and one frozen math element.
-    pub fn represents(self, value: Reference<'k, Real, 1>, [index]: [u32; 1]) {
-        let Some(statement) = self.result.statement else {
-            *self.nested = true;
-            return;
-        };
-        self.observations.push(Represents {
-            statement,
-            result: RegF32 {
-                id: self.result.reg.id,
-            },
-            value: value.id(),
-            index,
-        });
-    }
+pub(super) struct CollectedHints {
+    pub(super) observations: Vec<Represents>,
+    pub(super) scoped: Vec<ScopedRepresents>,
+    pub(super) reads_from: Vec<ReadsFrom>,
+    pub(super) tracks: Vec<OwnedTrack>,
 }
 
 /// Typed PTX with structured control flow. Hints never mutate the physical body.
@@ -448,6 +537,9 @@ pub struct Kernel<'k> {
     r: Bank<Reg32>,
     rd: Bank<Reg64>,
     observations: Vec<Represents>,
+    scoped: Vec<ScopedRepresents>,
+    reads_from: Vec<ReadsFrom>,
+    tracks: Vec<OwnedTrack>,
 }
 
 // The guard owns the parent body while callbacks append into an empty body.
@@ -460,6 +552,9 @@ struct Guard<'a, 'k> {
     r: Checkpoint,
     rd: Checkpoint,
     observations: usize,
+    scoped: usize,
+    reads_from: usize,
+    tracks: usize,
     nested_observation: bool,
     committed: bool,
 }
@@ -483,6 +578,9 @@ impl Drop for Guard<'_, '_> {
         } else {
             self.exit(Exit::Rollback);
             self.kernel.observations.truncate(self.observations);
+            self.kernel.scoped.truncate(self.scoped);
+            self.kernel.reads_from.truncate(self.reads_from);
+            self.kernel.tracks.truncate(self.tracks);
             self.kernel.nested_observation = self.nested_observation;
         }
         self.kernel.body = mem::take(&mut self.parent);
@@ -506,10 +604,13 @@ impl<'k> Kernel<'k> {
             r: Bank::new(),
             rd: Bank::new(),
             observations: vec![],
+            scoped: vec![],
+            reads_from: vec![],
+            tracks: vec![],
         }
     }
 
-    pub(super) fn finish(self) -> Result<(KernelProgram, CoreLaunch, Vec<Represents>)> {
+    pub(super) fn finish(self) -> Result<(KernelProgram, CoreLaunch, CollectedHints)> {
         if self.nested_observation {
             return Err(Error::NestedObservation);
         }
@@ -521,18 +622,93 @@ impl<'k> Kernel<'k> {
             reg_f_count: self.f.slots.len() as u32,
             body: self.body.stmts,
         };
-        Ok((program, self.launch, self.observations))
+        let hints = CollectedHints {
+            observations: self.observations,
+            scoped: self.scoped,
+            reads_from: self.reads_from,
+            tracks: self.tracks,
+        };
+        Ok((program, self.launch, hints))
     }
 
-    /// Observe a top-level instruction result or a returned F32 loop carry.
-    /// Observing a loop head, body definition or nested exit fails finalization
-    /// with `NestedObservation`, not the enclosing control-flow operation.
+    /// Observe an F32 definition for top-level `represents` or scoped
+    /// (`represents_point`, `represents_symbolic`, `represents_prefix`) hints.
+    /// Top-level `represents` on a nested definition fails finalization with
+    /// `NestedObservation`; scoped variants work across `TopLevel`, `LoopHeader`,
+    /// and `LoopBody`.
     pub fn hint(&mut self, result: Def<'k, RegF32>) -> Hint<'_, 'k> {
         Hint {
             result,
             observations: &mut self.observations,
+            scoped: &mut self.scoped,
             nested: &mut self.nested_observation,
         }
+    }
+
+    /// Capture the static `(statement, scope)` handle of the most recently emitted
+    /// statement in the active top-level, loop, or `warpgroup_specialize` scope.
+    pub fn hint_site(&self) -> Result<HintSite<'k>> {
+        let Some((statement, scope)) = self.body.last_hint_site() else {
+            return Err(Error::OutOfScope);
+        };
+        Ok(HintSite {
+            statement,
+            scope,
+            owner: PhantomData,
+        })
+    }
+
+    /// Attach an advisory [`ReadsFrom`] producer-consumer link with affine
+    /// generation lag `consumer_gen = generation_stride * producer_gen + generation_offset`.
+    /// Emits zero PTX instructions and never mutates the physical body.
+    pub fn hint_reads_from(
+        &mut self,
+        consumer: HintSite<'k>,
+        producer: HintSite<'k>,
+        generation_stride: i32,
+        generation_offset: i32,
+    ) {
+        self.reads_from.push(ReadsFrom {
+            consumer_statement: consumer.statement,
+            consumer_scope: consumer.scope,
+            producer_statement: producer.statement,
+            producer_scope: producer.scope,
+            generation_stride,
+            generation_offset,
+        });
+    }
+
+    /// Attach an advisory [`Track`] loop-header invariant DAG to the enclosing
+    /// top-level counted loop. Fails with `OutOfScope` if called outside a loop.
+    pub fn hint_track(
+        &mut self,
+        build: impl FnOnce(&mut TrackBuilder<'k>) -> TrackExpr<'k>,
+    ) -> Result<()> {
+        let Some(loop_statement) = self.body.enclosing_loop() else {
+            return Err(Error::OutOfScope);
+        };
+        let mut builder = TrackBuilder::new(loop_statement);
+        let root = build(&mut builder);
+        self.tracks.push(builder.finish(root));
+        Ok(())
+    }
+
+    /// Attach an advisory [`Track`] loop-header invariant DAG to the loop
+    /// identified by `loop_site` (captured at loop entry or immediately after exit).
+    pub fn hint_track_at(
+        &mut self,
+        loop_site: HintSite<'k>,
+        build: impl FnOnce(&mut TrackBuilder<'k>) -> TrackExpr<'k>,
+    ) -> Result<()> {
+        let loop_statement = match loop_site.scope {
+            HintScope::TopLevel => loop_site.statement,
+            HintScope::LoopHeader { loop_statement }
+            | HintScope::LoopBody { loop_statement, .. } => loop_statement,
+        };
+        let mut builder = TrackBuilder::new(loop_statement);
+        let root = build(&mut builder);
+        self.tracks.push(builder.finish(root));
+        Ok(())
     }
 
     /// Allocate a fresh virtual predicate register in the current scope.
@@ -562,7 +738,7 @@ impl<'k> Kernel<'k> {
         )
     }
 
-    fn nested(&mut self, scopes: u32) -> Result<Guard<'_, 'k>> {
+    fn nested(&mut self, scopes: u32, hint_ctx: HintContext) -> Result<Guard<'_, 'k>> {
         if self.body.depth >= MAX_STMT_DEPTH {
             return Err(Error::Capacity);
         }
@@ -575,6 +751,7 @@ impl<'k> Kernel<'k> {
             loop_scope: self.body.loop_scope,
             depth: self.body.depth + 1,
             next,
+            hint_ctx,
             ..Body::default()
         };
         Ok(Guard {
@@ -584,6 +761,9 @@ impl<'k> Kernel<'k> {
             r: self.r.checkpoint(),
             rd: self.rd.checkpoint(),
             observations: self.observations.len(),
+            scoped: self.scoped.len(),
+            reads_from: self.reads_from.len(),
+            tracks: self.tracks.len(),
             nested_observation: self.nested_observation,
             committed: false,
             kernel: self,
@@ -602,7 +782,8 @@ impl<'k> Kernel<'k> {
         let cond = Pred {
             id: self.p.current(cond)?,
         };
-        let mut guard = self.nested(2)?;
+        let child_ctx = self.body.child_branch_ctx();
+        let mut guard = self.nested(2, child_ctx)?;
         let site_id = guard.parent.next;
         then_arm(guard.kernel)?;
         let then_body = mem::take(&mut guard.kernel.body.stmts);
@@ -645,7 +826,8 @@ impl<'k> Kernel<'k> {
         };
         self.r.check_branch_state(&words, &self.body)?;
         self.f.check_branch_state(&floats, &self.body)?;
-        let mut guard = self.nested(2)?;
+        let child_ctx = self.body.child_branch_ctx();
+        let mut guard = self.nested(2, child_ctx)?;
         let site_id = guard.parent.next;
         for &w in &words {
             if let Some(slot) = guard.kernel.r.slots[w.reg.id as usize] {
@@ -682,11 +864,12 @@ impl<'k> Kernel<'k> {
         };
         let outer = self.body.loop_scope;
         for word in &mut words {
-            *word = self.r.bind(word.reg, join, outer, None);
+            *word = self.r.bind(word.reg, join, outer, None, None);
         }
         let statement = self.body.last_statement();
+        let hint_site = self.body.last_hint_site();
         for float in &mut floats {
-            *float = self.f.bind(float.reg, join, outer, statement);
+            *float = self.f.bind(float.reg, join, outer, statement, hint_site);
         }
         Ok((words, floats))
     }
@@ -741,7 +924,8 @@ impl<'k> Kernel<'k> {
         if iv.reg.id == limit.id || words.iter().any(|w| w.reg.id == limit.id) {
             return Err(Error::InvalidLoopState);
         }
-        let mut guard = self.nested(1)?;
+        let (child_ctx, head_hint_site) = self.body.child_loop_ctx();
+        let mut guard = self.nested(1, child_ctx)?;
         let k = &mut *guard.kernel;
         let head = Write {
             scope: k.body.scope,
@@ -749,12 +933,13 @@ impl<'k> Kernel<'k> {
         };
         k.body.loop_scope = head.scope;
         let cond_pred = Pred { id: k.pred()?.id };
-        let iv = k.r.loop_head(iv, &guard.parent, head, false)?;
+        let iv = k.r.loop_head(iv, &guard.parent, head, false, None)?;
         for word in &mut words {
-            *word = k.r.loop_head(*word, &guard.parent, head, true)?;
+            *word = k.r.loop_head(*word, &guard.parent, head, true, None)?;
         }
         for float in &mut floats {
-            *float = k.f.loop_head(*float, &guard.parent, head, true)?;
+            *float =
+                k.f.loop_head(*float, &guard.parent, head, true, head_hint_site)?;
         }
         let (next_words, next_floats) = body(k, iv, (words, floats))?;
         k.r.backedge(&words, &next_words)?;
@@ -779,13 +964,14 @@ impl<'k> Kernel<'k> {
             site: head.site,
         };
         let outer = self.body.loop_scope;
-        let iv = self.r.bind(iv.reg, exit, outer, None);
+        let iv = self.r.bind(iv.reg, exit, outer, None, None);
         for word in &mut words {
-            *word = self.r.bind(word.reg, exit, outer, None);
+            *word = self.r.bind(word.reg, exit, outer, None, None);
         }
         let statement = self.body.last_statement();
+        let hint_site = self.body.last_hint_site();
         for float in &mut floats {
-            *float = self.f.bind(float.reg, exit, outer, statement);
+            *float = self.f.bind(float.reg, exit, outer, statement, hint_site);
         }
         Ok((iv, (words, floats)))
     }

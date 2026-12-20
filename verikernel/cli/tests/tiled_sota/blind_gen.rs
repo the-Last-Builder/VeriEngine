@@ -4,26 +4,22 @@
 //! checker edits.
 
 use verikernel::{SwizzleKind, TargetArch};
-use verimath::{CoreDy, Storage};
+use verimath::{Axis, CoreDy, Dim, Storage};
 
 use super::gemm_mma::{MmaFault, MmaGemmCfg, MmaLoadOrder, build_mma_gemm};
 use super::gemm_wgmma::{ProducerOrder, WgmmaFault, WgmmaGemmCfg, build_wgmma_gemm};
 use super::online_gqa::{MdOnlineGqaCfg, OnlineFault, build_md_online_gqa};
-use super::{ContractionSpecCfg, DimCfg, OnlineGqaSpecCfg, OnlineMask, verify_pass_timed};
+use super::{ContractionSpecCfg, OnlineGqaSpecCfg, OnlineMask, verify_pass_timed};
 
 #[test]
 fn blind_gen_3d_batched_reordered_reduce_sum_scaled_sym_k_wgmma_sm90a() {
+    let k_dim = Dim::new(0, 64, 256, 64);
     let spec = ContractionSpecCfg {
-        batch: Some(DimCfg::Const(4)),
-        m: DimCfg::Const(128),
-        n: DimCfg::Const(64),
-        k: DimCfg::Sym {
-            dim_id: 0,
-            min: 64,
-            max: 256,
-            multiple_of: 64,
-        },
-        scalar_dim_id: Some(0),
+        batch: Some(Axis::Const(4)),
+        m: Axis::Const(128),
+        n: Axis::Const(64),
+        k: Axis::Sym(k_dim),
+        scalar_dim: Some(k_dim),
         lhs_buf: 2,
         rhs_buf: 1,
         out_buf: 0,
@@ -62,11 +58,11 @@ fn blind_gen_3d_batched_reordered_reduce_sum_scaled_sym_k_wgmma_sm90a() {
 #[test]
 fn blind_gen_3d_batched_reordered_scaled_mma_sm120a() {
     let spec = ContractionSpecCfg {
-        batch: Some(DimCfg::Const(2)),
-        m: DimCfg::Const(64),
-        n: DimCfg::Const(32),
-        k: DimCfg::Const(128),
-        scalar_dim_id: None,
+        batch: Some(Axis::Const(2)),
+        m: Axis::Const(64),
+        n: Axis::Const(32),
+        k: Axis::Const(128),
+        scalar_dim: None,
         lhs_buf: 2,
         rhs_buf: 0,
         out_buf: 1,
@@ -105,10 +101,10 @@ fn blind_gen_4d_reordered_sliding_window_gqa_sm120a() {
         entry: "blind_4d_reordered_sliding_win_gqa",
         target: TargetArch::Sm120a,
         spec: OnlineGqaSpecCfg {
-            batch: DimCfg::Const(2),
+            batch: Axis::Const(2),
             heads: 8,
             kv_heads: 2,
-            seq: DimCfg::Const(128),
+            seq: Axis::Const(128),
             seq_scalar_dim: None,
             q_buf: 2,
             k_buf: 3,

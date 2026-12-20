@@ -76,8 +76,18 @@ pub struct Submission { /* opaque */ }
 impl Submission {
     /// S, P and L respectively. Approve S independently of the kernel author.
     pub fn frames(&self) -> (&[u8], &[u8], &[u8]);
-    /// Untrusted advisory hints attached during authoring.
+    /// Borrow untrusted advisory observations, scoped observations, and `ReadsFrom`
+    /// hints attached during authoring. Use [`Submission::with_hints`] or
+    /// [`Submission::hints_bytes`] to also include attached `Track` invariant DAGs.
     pub fn hints(&self) -> Hints<'_>;
+    /// Borrow the complete 3-primitive [`Hints`] envelope (including all attached
+    /// [`Track`] invariant DAGs) for the duration of `use_hints`.
+    pub fn with_hints<R>(&self, use_hints: impl FnOnce(&Hints<'_>) -> R) -> R;
+    /// Clone all attached 3-primitive advisory hints into an owned [`OwnedHints`] value.
+    pub fn owned_hints(&self) -> OwnedHints;
+    /// Freeze all attached 3-primitive advisory hints into canonical `'H'` v1 wire bytes
+    /// suitable for passing to `verikernel verify --hints` or `verikernel package --hints`.
+    pub fn hints_bytes(&self) -> Result<Vec<u8>>;
     /// Lower and encode the submission's canonical PTX preview bytes.
     /// Preview bytes are unverified and must not bypass formal verification.
     pub fn ptx_bytes(&self) -> Result<Vec<u8>>;
@@ -186,6 +196,8 @@ pub enum Error {
     Program(WireError),
     /// Failed to encode or decode the frozen launch metadata frame.
     Launch(WireError),
+    /// Failed to encode the canonical advisory hints frame.
+    Hints(WireError),
     /// Failed to lower or encode canonical PTX bytes.
     Emit(EmitError),
 }
@@ -232,10 +244,25 @@ impl<'k> Kernel<'k> {
     pub fn mbarrier_arrive(&mut self, target: impl Into<Mbarrier<'k>>) -> Result<()>;
     /// Lowering retries `try_wait.parity` until the returned predicate is true.
     pub fn mbarrier_wait_parity(&mut self, dst: Reg<'k, Pred>, target: impl Into<Mbarrier<'k>>, parity: impl Into<Source<'k, Reg32>>) -> Result<Def<'k, Pred>>;
-    /// Observe a top-level instruction result or a returned F32 loop carry.
-    /// Observing a loop head, body definition or nested exit fails finalization
-    /// with `NestedObservation`, not the enclosing control-flow operation.
+    /// Observe an F32 definition for top-level `represents` or scoped
+    /// (`represents_point`, `represents_symbolic`, `represents_prefix`) hints.
+    /// Top-level `represents` on a nested definition fails finalization with
+    /// `NestedObservation`; scoped variants work across `TopLevel`, `LoopHeader`,
+    /// and `LoopBody`.
     pub fn hint(&mut self, result: Def<'k, RegF32>) -> Hint<'_, 'k>;
+    /// Capture the static `(statement, scope)` handle of the most recently emitted
+    /// statement in the active top-level, loop, or `warpgroup_specialize` scope.
+    pub fn hint_site(&self) -> Result<HintSite<'k>>;
+    /// Attach an advisory [`ReadsFrom`] producer-consumer link with affine
+    /// generation lag `consumer_gen = generation_stride * producer_gen + generation_offset`.
+    /// Emits zero PTX instructions and never mutates the physical body.
+    pub fn hint_reads_from(&mut self, consumer: HintSite<'k>, producer: HintSite<'k>, generation_stride: i32, generation_offset: i32);
+    /// Attach an advisory [`Track`] loop-header invariant DAG to the enclosing
+    /// top-level counted loop. Fails with `OutOfScope` if called outside a loop.
+    pub fn hint_track(&mut self, build: impl FnOnce(&mut TrackBuilder<'k>) -> TrackExpr<'k>) -> Result<()>;
+    /// Attach an advisory [`Track`] loop-header invariant DAG to the loop
+    /// identified by `loop_site` (captured at loop entry or immediately after exit).
+    pub fn hint_track_at(&mut self, loop_site: HintSite<'k>, build: impl FnOnce(&mut TrackBuilder<'k>) -> TrackExpr<'k>) -> Result<()>;
     /// Allocate a fresh virtual predicate register in the current scope.
     pub fn pred(&mut self) -> Result<Reg<'k, Pred>>;
     /// Compare two 32-bit unsigned operands with `setp.<op>.u32`.
@@ -449,12 +476,79 @@ pub trait SourceBank {
     type Constant: Copy;
 }
 
-/// Build one suggestion without inserting an instruction or allocating a register.
+/// Build one observation suggestion without inserting an instruction or allocating a register.
 // traits: Send, Sync
 pub struct Hint<'a, 'k> { /* opaque */ }
 impl<'k> Hint<'_, 'k> {
-    /// Suggest equality of the ideal result and one frozen math element.
+    /// Suggest equality of a top-level ideal F32 result and one rank-1 frozen math element.
     pub fn represents(self, value: Reference<'k, Real, 1>, [index]: [u32; 1]);
+    /// Suggest equality of a scoped F32 result (`TopLevel`, `LoopHeader`, or `LoopBody`)
+    /// and a frozen math value at concrete rank-1 coordinate `index`.
+    pub fn represents_point<const R: usize>(self, value: Reference<'k, Real, R>, index: u32);
+    /// Suggest equality of a scoped F32 result (`TopLevel`, `LoopHeader`, or `LoopBody`)
+    /// and a frozen math value at the active symbolic thread coordinate.
+    pub fn represents_symbolic<const R: usize>(self, value: Reference<'k, Real, R>);
+    /// Suggest equality of a scoped F32 loop-header or exit carry and the recurrence
+    /// prefix `[0..iv)` of a frozen `Reduce`/`Fold` math value.
+    pub fn represents_prefix<const R: usize>(self, value: Reference<'k, Real, R>, iv: Def<'k, Reg32>);
+}
+
+/// Static statement and scope handle captured during kernel authoring for
+/// attaching advisory [`ReadsFrom`] and [`Track`] hints without mutating PTX.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct HintSite<'k> { /* opaque */ }
+impl<'k> HintSite<'k> {
+    /// Zero-based statement ordinal within this site's static scope.
+    pub fn statement(self) -> u32;
+    /// Static program scope (`TopLevel`, `LoopHeader`, or `LoopBody`) of this site.
+    pub fn scope(self) -> HintScope;
+}
+
+/// Pure, read-only builder for a hint-local `Track` loop-header invariant DAG.
+/// Emits zero PTX instructions and never mutates the physical kernel body.
+// traits: Send, Sync
+pub struct TrackBuilder<'k> { /* opaque */ }
+impl<'k> TrackBuilder<'k> {
+    /// Bind an F32 register definition with `projection` (`Ideal`, `Decoded`, or `Bits`).
+    pub fn reg(&mut self, def: Def<'k, RegF32>, projection: Projection) -> TrackExpr<'k>;
+    /// Bind an approved value from the frozen operator math graph at the active coordinate.
+    pub fn spec_value<const R: usize>(&mut self, value: Reference<'k, Real, R>) -> TrackExpr<'k>;
+    /// Constant boolean literal node in the hint-local DAG.
+    pub fn bool_lit(&mut self, value: bool) -> TrackExpr<'k>;
+    /// Constant mathematical integer literal node in the hint-local DAG.
+    pub fn int(&mut self, value: i64) -> TrackExpr<'k>;
+    /// Constant exact dyadic real `mantissa * 2^exponent` in the hint-local DAG.
+    pub fn dyadic(&mut self, mantissa: i128, exponent: i64) -> TrackExpr<'k>;
+    /// Arithmetic negation (`-arg`).
+    pub fn neg(&mut self, arg: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Arithmetic sum (`lhs + rhs`).
+    pub fn add(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Arithmetic difference (`lhs - rhs`).
+    pub fn sub(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Arithmetic product (`lhs * rhs`).
+    pub fn mul(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Exact real quotient (`lhs / rhs`).
+    pub fn div(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Equality predicate (`lhs == rhs`).
+    pub fn eq(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Strict less-than predicate (`lhs < rhs`).
+    pub fn lt(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Less-than-or-equal predicate (`lhs <= rhs`).
+    pub fn le(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Strict greater-than predicate (`lhs > rhs`).
+    pub fn gt(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Greater-than-or-equal predicate (`lhs >= rhs`).
+    pub fn ge(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Conditional selection (`if cond { then_expr } else { else_expr }`).
+    pub fn select(&mut self, cond: TrackExpr<'k>, then_expr: TrackExpr<'k>, else_expr: TrackExpr<'k>) -> TrackExpr<'k>;
+}
+
+/// Lifetime-branded expression handle inside a [`TrackBuilder`] loop-invariant DAG.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct TrackExpr<'k> { /* opaque */ }
+impl<'k> TrackExpr<'k> {
+    /// Topological node identifier within the hint-local `Track` DAG.
+    pub fn id(self) -> ValueId;
 }
 
 /// Ordered F32 destinations for `m64nNk16`, with `D = N / 2` slots per lane.
@@ -602,6 +696,10 @@ pub use verikernel_format::hint::Projection;
 pub use verikernel_format::hint::TrackBinding;
 
 pub use verikernel_format::hint::Track;
+
+pub use verikernel_format::hint::OwnedTrack;
+
+pub use verikernel_format::hint::OwnedHints;
 
 pub use verikernel_format::WireError;
 

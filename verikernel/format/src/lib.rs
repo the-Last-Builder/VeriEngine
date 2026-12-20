@@ -30,6 +30,7 @@ pub mod program;
 mod wire;
 
 pub use emit::{encode_ptx, lower_ptx, EmitError};
+pub use hint::{freeze_hints, read_hints, OwnedHints, OwnedTrack};
 pub use launch::{freeze_launch, read_launch};
 pub use operator::{freeze_spec, read_spec};
 pub use program::{freeze_program, read_program};

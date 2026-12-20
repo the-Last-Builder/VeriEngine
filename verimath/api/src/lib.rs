@@ -42,13 +42,16 @@ pub mod graph;
 mod value;
 
 pub use graph::{CutBuilder, GraphBuilder, SlotId};
-pub use value::{Bool, Int, Real, Value};
+pub use value::{Bool, Domain, Int, Real, Value};
 pub use verimath_macros::function;
 pub use verimath_model::graph::{
     CallBinding, CallCut, CutInputSpec, CutOutputOverride, CutRegion, GraphSpec, SlotDecl,
     SlotKind, StateTransition,
 };
-pub use verimath_model::opspec::{Mode, OpSpec, Storage, TolerancePolicy, ToleranceScale, ValueId};
+pub use verimath_model::opspec::{
+    BinaryOp, DimBound, Expr, Mode, OpSpec, ReduceKind, Storage, TolerancePolicy, ToleranceScale,
+    UnaryOp, ValueId,
+};
 pub use verimath_model::{CoreDy, CoreValueRange};
 
 /// A construction error, never a judgment about kernel correctness.
@@ -64,10 +67,22 @@ pub enum Error {
     EmptyAxis {
         axis: usize,
     },
+    InvalidAxis {
+        axis: usize,
+    },
+    InvalidDim {
+        dim_id: u32,
+    },
+    InvalidBufferSlot {
+        slot: u32,
+    },
     Shape {
         axis: usize,
         expected: u64,
         actual: u64,
+    },
+    SymbolicShape {
+        axis: usize,
     },
     ScalarOutput,
     /// A recurrence-local value was used outside its binding or as a module output.
@@ -80,11 +95,77 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Static storage for an ideal `D` tensor. Rank zero denotes a scalar input.
+/// Symbolic runtime dimension bound (`min <= dim <= max`, divisible by `multiple_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dim {
+    pub id: u32,
+    pub min: u64,
+    pub max: u64,
+    pub multiple_of: u64,
+}
+
+impl Dim {
+    /// Construct a symbolic dimension with explicit bounds and divisibility.
+    pub const fn new(id: u32, min: u64, max: u64, multiple_of: u64) -> Self {
+        Self {
+            id,
+            min,
+            max,
+            multiple_of,
+        }
+    }
+
+    /// Construct a symbolic dimension with unit stride (`multiple_of = 1`).
+    pub const fn bounded(id: u32, min: u64, max: u64) -> Self {
+        Self::new(id, min, max, 1)
+    }
+
+    /// Convert to the canonical model `DimBound`.
+    pub const fn bound(self) -> DimBound {
+        DimBound {
+            min: self.min,
+            max: self.max,
+            multiple_of: self.multiple_of,
+        }
+    }
+}
+
+/// One tensor axis extent: either a concrete positive length or a symbolic runtime [`Dim`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    Const(u64),
+    Sym(Dim),
+}
+
+impl From<u64> for Axis {
+    fn from(val: u64) -> Self {
+        Self::Const(val)
+    }
+}
+
+impl From<Dim> for Axis {
+    fn from(dim: Dim) -> Self {
+        Self::Sym(dim)
+    }
+}
+
+const fn const_axes<const R: usize>(shape: [u64; R]) -> [Axis; R] {
+    let mut out = [Axis::Const(0); R];
+    let mut i = 0;
+    while i < R {
+        out[i] = Axis::Const(shape[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Static or symbolic storage declaration for an ideal `D` tensor.
+/// Rank zero denotes a scalar input.
 #[derive(Clone, Copy, Debug)]
 pub struct Tensor<D, const R: usize> {
     storage: Storage,
-    shape: [u64; R],
+    shape: [Axis; R],
+    binds_dim: Option<Dim>,
     range: Option<CoreValueRange>,
     tolerance: Option<TolerancePolicy>,
     protected: bool,
@@ -92,16 +173,28 @@ pub struct Tensor<D, const R: usize> {
 }
 
 impl<D, const R: usize> Tensor<D, R> {
-    /// Element compatibility is checked when the declaration is consumed.
+    /// Concrete static shape declaration. Element compatibility is checked on freeze.
     pub const fn new(storage: Storage, shape: [u64; R]) -> Self {
+        Self::with_axes(storage, const_axes(shape))
+    }
+
+    /// Static or symbolic shape declaration using explicit [`Axis`] extents.
+    pub const fn with_axes(storage: Storage, shape: [Axis; R]) -> Self {
         Self {
             storage,
             shape,
+            binds_dim: None,
             range: None,
             tolerance: None,
             protected: false,
             element: PhantomData,
         }
+    }
+
+    /// Replace axis `axis` with a symbolic runtime [`Dim`] (panics at const time if `axis >= R`).
+    pub const fn with_dim(mut self, axis: usize, dim: Dim) -> Self {
+        self.shape[axis] = Axis::Sym(dim);
+        self
     }
 
     /// Restrict the old value of a readable input or state.
@@ -129,6 +222,27 @@ impl<const R: usize> Tensor<Real, R> {
     }
     pub const fn bf16(shape: [u64; R]) -> Self {
         Self::new(Storage::Bf16, shape)
+    }
+    pub const fn f32_axes(shape: [Axis; R]) -> Self {
+        Self::with_axes(Storage::F32, shape)
+    }
+    pub const fn bf16_axes(shape: [Axis; R]) -> Self {
+        Self::with_axes(Storage::Bf16, shape)
+    }
+}
+
+impl Tensor<Int, 0> {
+    /// Declare a `u32` runtime scalar parameter bound to symbolic dimension `dim`.
+    pub const fn dim_u32(dim: Dim) -> Self {
+        Self {
+            storage: Storage::U32,
+            shape: [],
+            binds_dim: Some(dim),
+            range: None,
+            tolerance: None,
+            protected: false,
+            element: PhantomData,
+        }
     }
 }
 

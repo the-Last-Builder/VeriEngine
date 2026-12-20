@@ -18,8 +18,8 @@ use std::time::Instant;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use verikernel_check::{Verdict, verify};
-use verikernel_cli::{PackageSpec, package_checked_kernel, target_arch_str};
-use verikernel_format::read_launch;
+use verikernel_cli::{PackageSpec, package_checked_kernel, sha256_hex, target_arch_str};
+use verikernel_format::{OwnedHints, read_hints, read_launch};
 
 #[derive(Parser)]
 #[command(
@@ -44,6 +44,9 @@ enum Command {
         /// Path to frozen launch metadata frame (L).
         #[arg(long)]
         launch: PathBuf,
+        /// Optional path to frozen canonical hints frame (H).
+        #[arg(long)]
+        hints: Option<PathBuf>,
         /// Emit structured JSON output instead of line-oriented facts.
         #[arg(long)]
         json: bool,
@@ -64,6 +67,9 @@ struct PackageArgs {
     /// Path to frozen launch metadata frame (L).
     #[arg(long)]
     launch: PathBuf,
+    /// Optional path to frozen canonical hints frame (H).
+    #[arg(long)]
+    hints: Option<PathBuf>,
     /// Target operator name inside the consuming StepGraph.
     #[arg(long)]
     op: String,
@@ -105,6 +111,12 @@ struct CliReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     ptx_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    ptx_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hints_reused: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hints_issue: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cubin_path: Option<String>,
@@ -125,6 +137,16 @@ fn elapsed_ms(start: Instant) -> u64 {
 fn read_frame(label: &'static str, path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path)
         .map_err(|err| format!("failed to read {label} frame `{}`: {err}", path.display()))
+}
+
+fn load_optional_hints(path: Option<&Path>) -> Result<Option<OwnedHints>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let bytes = read_frame("hints", path)?;
+    let hints = read_hints(&bytes)
+        .map_err(|err| format!("failed to decode hints frame `{}`: {err:?}", path.display()))?;
+    Ok(Some(hints))
 }
 
 fn parse_dim_params(entries: &[String]) -> Result<BTreeMap<u32, u32>, String> {
@@ -183,6 +205,22 @@ fn emit_report(report: &CliReport, facts: &[String], as_json: bool) -> ExitCode 
     ExitCode::from(report.exit_code)
 }
 
+fn verify_with_optional_hints<'a>(
+    s: &'a [u8],
+    p: &'a [u8],
+    l: &'a [u8],
+    hints: Option<&OwnedHints>,
+) -> verikernel_check::Report<'a> {
+    match hints {
+        Some(owned) => {
+            let track_slices = owned.track_slices();
+            let borrowed = owned.as_hints(&track_slices);
+            verify(s, p, l, Some(&borrowed))
+        }
+        None => verify(s, p, l, None),
+    }
+}
+
 fn fail_report(
     command: &'static str,
     category: &'static str,
@@ -199,6 +237,9 @@ fn fail_report(
         target_sm: None,
         entry: None,
         ptx_bytes: None,
+        ptx_sha256: None,
+        hints_reused: None,
+        hints_issue: None,
         sha256: None,
         cubin_path: None,
         candidate_path: None,
@@ -213,6 +254,7 @@ fn run_verify(
     spec_path: &Path,
     program_path: &Path,
     launch_path: &Path,
+    hints_path: Option<&Path>,
     as_json: bool,
 ) -> ExitCode {
     let start = Instant::now();
@@ -228,9 +270,18 @@ fn run_verify(
         Ok(bytes) => bytes,
         Err(detail) => return fail_report("verify", "CallerApi", detail, start, as_json),
     };
+    let owned_hints = match load_optional_hints(hints_path) {
+        Ok(hints) => hints,
+        Err(detail) => return fail_report("verify", "CallerApi", detail, start, as_json),
+    };
 
     let verify_start = Instant::now();
-    match verify(&s, &p, &l, None).verdict {
+    let check_report = verify_with_optional_hints(&s, &p, &l, owned_hints.as_ref());
+    let hints_reused = owned_hints.as_ref().map(|_| check_report.work.reused);
+    let hints_issue = owned_hints
+        .as_ref()
+        .and_then(|_| check_report.work.issue.map(|issue| format!("{issue:?}")));
+    match check_report.verdict {
         Verdict::Pass(checked) => {
             let verify_ms = elapsed_ms(verify_start);
             let (target_sm, entry) = match read_launch(checked.frames().2) {
@@ -241,9 +292,18 @@ fn run_verify(
                 Err(_) => ("unknown".to_owned(), "unknown".to_owned()),
             };
             let ptx_bytes = checked.emit().len();
-            let facts = vec![format!(
-                "verify · target={target_sm} · entry={entry} · ptx_bytes={ptx_bytes} · {verify_ms}ms"
-            )];
+            let ptx_sha256 = sha256_hex(checked.emit());
+            let mut verify_fact = format!(
+                "verify · target={target_sm} · entry={entry} · ptx_bytes={ptx_bytes} · ptx_sha256={ptx_sha256}"
+            );
+            if let Some(reused) = hints_reused {
+                verify_fact.push_str(&format!(" · hints_reused={reused}"));
+            }
+            if let Some(issue) = &hints_issue {
+                verify_fact.push_str(&format!(" · hints_issue={issue}"));
+            }
+            verify_fact.push_str(&format!(" · {verify_ms}ms"));
+            let facts = vec![verify_fact];
             let report = CliReport {
                 command: "verify",
                 verdict: "PASS",
@@ -253,6 +313,9 @@ fn run_verify(
                 target_sm: Some(target_sm),
                 entry: Some(entry),
                 ptx_bytes: Some(ptx_bytes),
+                ptx_sha256: Some(ptx_sha256),
+                hints_reused,
+                hints_issue,
                 sha256: None,
                 cubin_path: None,
                 candidate_path: None,
@@ -278,6 +341,9 @@ fn run_verify(
                 target_sm: None,
                 entry: None,
                 ptx_bytes: None,
+                ptx_sha256: None,
+                hints_reused,
+                hints_issue,
                 sha256: None,
                 cubin_path: None,
                 candidate_path: None,
@@ -309,9 +375,18 @@ fn run_package(args: PackageArgs) -> ExitCode {
         Ok(bytes) => bytes,
         Err(detail) => return fail_report("package", "CallerApi", detail, start, as_json),
     };
+    let owned_hints = match load_optional_hints(args.hints.as_deref()) {
+        Ok(hints) => hints,
+        Err(detail) => return fail_report("package", "CallerApi", detail, start, as_json),
+    };
 
     let verify_start = Instant::now();
-    let checked = match verify(&s, &p, &l, None).verdict {
+    let check_report = verify_with_optional_hints(&s, &p, &l, owned_hints.as_ref());
+    let hints_reused = owned_hints.as_ref().map(|_| check_report.work.reused);
+    let hints_issue = owned_hints
+        .as_ref()
+        .and_then(|_| check_report.work.issue.map(|issue| format!("{issue:?}")));
+    let checked = match check_report.verdict {
         Verdict::Pass(checked) => checked,
         Verdict::Fail(violation) => {
             return fail_report(
@@ -335,6 +410,9 @@ fn run_package(args: PackageArgs) -> ExitCode {
                 target_sm: None,
                 entry: None,
                 ptx_bytes: None,
+                ptx_sha256: None,
+                hints_reused,
+                hints_issue,
                 sha256: None,
                 cubin_path: None,
                 candidate_path: None,
@@ -347,6 +425,7 @@ fn run_package(args: PackageArgs) -> ExitCode {
     };
     let verify_ms = elapsed_ms(verify_start);
     let ptx_bytes = checked.emit().len();
+    let ptx_sha256 = sha256_hex(checked.emit());
 
     let resolved_module = args
         .module_name
@@ -374,11 +453,19 @@ fn run_package(args: PackageArgs) -> ExitCode {
                 .ptxas
                 .registers
                 .map_or_else(|| "unknown".to_owned(), |r| r.to_string());
+            let mut verify_fact = format!(
+                "verify · target={} · entry={} · ptx_bytes={} · ptx_sha256={}",
+                artifact.target_sm, artifact.entry, ptx_bytes, ptx_sha256
+            );
+            if let Some(reused) = hints_reused {
+                verify_fact.push_str(&format!(" · hints_reused={reused}"));
+            }
+            if let Some(issue) = &hints_issue {
+                verify_fact.push_str(&format!(" · hints_issue={issue}"));
+            }
+            verify_fact.push_str(&format!(" · {verify_ms}ms"));
             let facts = vec![
-                format!(
-                    "verify · target={} · entry={} · ptx_bytes={} · {}ms",
-                    artifact.target_sm, artifact.entry, ptx_bytes, verify_ms
-                ),
+                verify_fact,
                 format!(
                     "package · sha256={} · cubin={} · candidate={} · regs={} · spills=0 · {}ms",
                     artifact.sha256,
@@ -397,6 +484,9 @@ fn run_package(args: PackageArgs) -> ExitCode {
                 target_sm: Some(artifact.target_sm),
                 entry: Some(artifact.entry),
                 ptx_bytes: Some(ptx_bytes),
+                ptx_sha256: Some(ptx_sha256),
+                hints_reused,
+                hints_issue,
                 sha256: Some(artifact.sha256),
                 cubin_path: Some(artifact.cubin_path.display().to_string()),
                 candidate_path: Some(artifact.candidate_path.display().to_string()),
@@ -417,8 +507,9 @@ fn main() -> ExitCode {
             spec,
             program,
             launch,
+            hints,
             json,
-        } => run_verify(&spec, &program, &launch, json),
+        } => run_verify(&spec, &program, &launch, hints.as_deref(), json),
         Command::Package(args) => run_package(args),
     }
 }

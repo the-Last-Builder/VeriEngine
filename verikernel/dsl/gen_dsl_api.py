@@ -7,7 +7,7 @@ typed PTX authoring crate (`verikernel`).
 
 Hard structural invariants enforced (fail-closed):
   1. `module_depth == 0`: zero `pub mod` items exported by `verikernel`.
-  2. `top_level_types <= 42`: exported `structs + enums + traits + type_aliases <= 42`.
+  2. `top_level_types <= 47`: exported `structs + enums + traits + type_aliases <= 47`.
   3. `top_level_fns <= 2`: only the entry-point builders (`build`, `build_unverified`)
      are exported at crate root.
   4. `strict_closure`: every type referenced in any public field, variant, trait item,
@@ -35,7 +35,7 @@ import sys
 CRATE_PKG = "verikernel"
 CRATE_NAME = "verikernel"
 HEADER_REL = pathlib.Path("verikernel/dsl/PUBLIC_API.rs")
-MAX_TOP_LEVEL_TYPES = 42
+MAX_TOP_LEVEL_TYPES = 47
 MAX_TOP_LEVEL_FNS = 2
 
 TOPOLOGICAL_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -62,6 +62,9 @@ TOPOLOGICAL_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Source",
             "SourceBank",
             "Hint",
+            "HintSite",
+            "TrackBuilder",
+            "TrackExpr",
             "WgmmaAcc",
         ),
     ),
@@ -99,6 +102,8 @@ TOPOLOGICAL_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Projection",
             "TrackBinding",
             "Track",
+            "OwnedTrack",
+            "OwnedHints",
             "WireError",
             "EmitError",
         ),

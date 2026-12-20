@@ -9,14 +9,14 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use verikernel::{Launch, SwizzleKind, TargetArch, build};
+use verikernel::{Launch, Projection, SwizzleKind, TargetArch, build};
 use verikernel_check::{Verdict, verify};
 use verikernel_cli::{
     DTypeJson, DimExprJson, KernelArgJson, LaunchActionJson, ModuleKindJson, OpCandidateJson,
     PackageError, PackageSpec, SwizzleModeJson, build_candidate, package_checked_kernel,
     parse_ptxas_report, sha256_hex,
 };
-use verikernel_format::{read_launch, read_spec};
+use verikernel_format::{read_hints, read_launch, read_spec};
 use verimath::{
     Contract, CoreDy, CoreValueRange, Real, Tensor, TolerancePolicy, ToleranceScale, Value,
     function,
@@ -426,4 +426,235 @@ fn template_kernel_candidate_json_deserializes_with_exact_schema_parity() {
     assert_eq!(decoded.modules.len(), 1);
     assert_eq!(decoded.modules[0].kind, ModuleKindJson::Cubin);
     assert_eq!(decoded.launches.len(), 1);
+}
+
+#[test]
+fn cli_hints_flag_proves_hint_erasure_and_rejects_malformed_frames() {
+    let bin = env!("CARGO_BIN_EXE_verikernel");
+    let work = fresh_temp_dir("cli-hints");
+
+    // 1. Author `add_one` with all 3 hint primitives attached via the DSL.
+    let add_op = add_one::freeze(
+        add_one::Tensors {
+            x: bounded_f32_1(),
+            y: Tensor::f32([1]),
+        },
+        add_one_contract(),
+    )
+    .unwrap();
+    let add_plain = build_verified_add_one(TargetArch::Sm120a);
+    let add_hinted = build(
+        &add_op,
+        Launch::scalar("add_one_f32", TargetArch::Sm120a),
+        |k, op| {
+            let (src, dst, val) = (k.rd()?, k.rd()?, k.f32()?);
+            let src = k.ld_param_u64(src, op.ports().x)?;
+            let dst = k.ld_param_u64(dst, op.ports().y)?;
+            let x = k.ld_global_f32(val, src)?;
+            let prod_site = k.hint_site()?;
+            let y = k.add_rn_f32(val, x, 1.0f32.to_bits())?;
+            let cons_site = k.hint_site()?;
+            k.hint(y).represents(op.math().y, [0]);
+            k.hint(y).represents_point(op.math().y, 0);
+            k.hint(y).represents_symbolic(op.math().y);
+            k.hint_reads_from(cons_site, prod_site, 1, 0);
+            k.hint_track_at(cons_site, |t| {
+                let reg_v = t.reg(y, Projection::Ideal);
+                let spec_v = t.spec_value(op.math().y);
+                t.eq(reg_v, spec_v)
+            })?;
+            k.st_global_f32(dst, y)
+        },
+    )
+    .unwrap();
+    assert_eq!(add_plain.frames(), add_hinted.frames());
+    let add_hints_bytes = add_hinted.hints_bytes().unwrap();
+    let decoded_add_hints = read_hints(&add_hints_bytes).unwrap();
+    assert_eq!(decoded_add_hints.observations.len(), 1);
+    assert_eq!(decoded_add_hints.scoped.len(), 2);
+    assert_eq!(decoded_add_hints.reads_from.len(), 1);
+    assert_eq!(decoded_add_hints.tracks.len(), 1);
+
+    // 2. Author Hopper sm_90a multi-stage WGMMA GEMM with looped 3-primitive hints.
+    let wgmma_cfg = tiled_sota::gemm_wgmma::WgmmaGemmCfg::hopper_baseline();
+    let wgmma_plain = tiled_sota::gemm_wgmma::build_wgmma_gemm_submission(wgmma_cfg, false);
+    let wgmma_hinted = tiled_sota::gemm_wgmma::build_wgmma_gemm_submission(wgmma_cfg, true);
+    assert_eq!(wgmma_plain.frames(), wgmma_hinted.frames());
+    let wgmma_hints_bytes = wgmma_hinted.hints_bytes().unwrap();
+    let decoded_wgmma_hints = read_hints(&wgmma_hints_bytes).unwrap();
+    assert_eq!(decoded_wgmma_hints.scoped.len(), 1);
+    assert_eq!(decoded_wgmma_hints.reads_from.len(), 1);
+    assert_eq!(decoded_wgmma_hints.tracks.len(), 1);
+
+    // Cross-wire each kernel's hints as a stale/foreign `'H'` frame for the other.
+    let cases = [
+        ("add_one", &add_hinted, &add_hints_bytes, &wgmma_hints_bytes),
+        (
+            "bf16_gemm",
+            &wgmma_hinted,
+            &wgmma_hints_bytes,
+            &add_hints_bytes,
+        ),
+    ];
+
+    for (op_name, sub, own_hints, foreign_hints) in cases {
+        let dir = work.join(op_name);
+        fs::create_dir_all(&dir).unwrap();
+        let (s, p, l) = sub.frames();
+        let s_path = dir.join("op.spec");
+        let p_path = dir.join("op.prog");
+        let l_path = dir.join("op.launch");
+        let own_path = dir.join("own.hints");
+        let foreign_path = dir.join("foreign.hints");
+        let corrupt_path = dir.join("corrupt.hints");
+        fs::write(&s_path, s).unwrap();
+        fs::write(&p_path, p).unwrap();
+        fs::write(&l_path, l).unwrap();
+        fs::write(&own_path, own_hints).unwrap();
+        fs::write(&foreign_path, foreign_hints).unwrap();
+        fs::write(&corrupt_path, &own_hints[..own_hints.len() - 3]).unwrap();
+
+        let mut verify_ptx_sha: Option<String> = None;
+        let mut pkg_cubin_sha: Option<String> = None;
+        let mut pkg_cubin_bytes: Option<Vec<u8>> = None;
+
+        for (tag, hint_arg) in [
+            ("absent", None),
+            ("valid", Some(&own_path)),
+            ("foreign", Some(&foreign_path)),
+        ] {
+            let mut vcmd = Command::new(bin);
+            vcmd.args([
+                "verify",
+                "--spec",
+                s_path.to_str().unwrap(),
+                "--program",
+                p_path.to_str().unwrap(),
+                "--launch",
+                l_path.to_str().unwrap(),
+                "--json",
+            ]);
+            if let Some(hp) = hint_arg {
+                vcmd.args(["--hints", hp.to_str().unwrap()]);
+            }
+            let vout = vcmd.output().unwrap();
+            assert_eq!(
+                vout.status.code(),
+                Some(0),
+                "{op_name} verify [{tag}] failed: {}",
+                String::from_utf8_lossy(&vout.stdout)
+            );
+            let vjson: serde_json::Value = serde_json::from_slice(&vout.stdout).unwrap();
+            assert_eq!(vjson["verdict"], "PASS");
+            let ptx_sha = vjson["ptx_sha256"].as_str().unwrap().to_owned();
+            assert_eq!(ptx_sha.len(), 64);
+            if let Some(ref exp) = verify_ptx_sha {
+                assert_eq!(
+                    &ptx_sha, exp,
+                    "{op_name} verify [{tag}] PTX SHA-256 drifted"
+                );
+            } else {
+                verify_ptx_sha = Some(ptx_sha);
+            }
+
+            let out_dir = dir.join(format!("pkg_{tag}"));
+            let mut pcmd = Command::new(bin);
+            pcmd.args([
+                "package",
+                "--spec",
+                s_path.to_str().unwrap(),
+                "--program",
+                p_path.to_str().unwrap(),
+                "--launch",
+                l_path.to_str().unwrap(),
+                "--op",
+                op_name,
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+                "--json",
+            ]);
+            if let Some(hp) = hint_arg {
+                pcmd.args(["--hints", hp.to_str().unwrap()]);
+            }
+            let pout = pcmd.output().unwrap();
+            assert_eq!(
+                pout.status.code(),
+                Some(0),
+                "{op_name} package [{tag}] failed: {}",
+                String::from_utf8_lossy(&pout.stdout)
+            );
+            let pjson: serde_json::Value = serde_json::from_slice(&pout.stdout).unwrap();
+            assert_eq!(pjson["verdict"], "PASS");
+            assert_eq!(
+                pjson["ptx_sha256"].as_str().unwrap(),
+                verify_ptx_sha.as_deref().unwrap()
+            );
+            let cubin_sha = pjson["sha256"].as_str().unwrap().to_owned();
+            let cubin_bytes = fs::read(pjson["cubin_path"].as_str().unwrap()).unwrap();
+            assert_eq!(sha256_hex(&cubin_bytes), cubin_sha);
+            if let Some(ref exp_sha) = pkg_cubin_sha {
+                assert_eq!(
+                    &cubin_sha, exp_sha,
+                    "{op_name} package [{tag}] cubin SHA-256 drifted"
+                );
+                assert_eq!(
+                    &cubin_bytes,
+                    pkg_cubin_bytes.as_ref().unwrap(),
+                    "{op_name} package [{tag}] cubin bytes drifted"
+                );
+            } else {
+                pkg_cubin_sha = Some(cubin_sha);
+                pkg_cubin_bytes = Some(cubin_bytes);
+            }
+        }
+
+        // Malformed/truncated hints frame must fail closed with CallerApi and emit zero cubin.
+        let bad_v = Command::new(bin)
+            .args([
+                "verify",
+                "--spec",
+                s_path.to_str().unwrap(),
+                "--program",
+                p_path.to_str().unwrap(),
+                "--launch",
+                l_path.to_str().unwrap(),
+                "--hints",
+                corrupt_path.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(bad_v.status.code(), Some(1));
+        let bad_vjson: serde_json::Value = serde_json::from_slice(&bad_v.stdout).unwrap();
+        assert_eq!(bad_vjson["verdict"], "FAIL");
+        assert_eq!(bad_vjson["category"], "CallerApi");
+
+        let bad_dir = dir.join("pkg_corrupt");
+        let bad_p = Command::new(bin)
+            .args([
+                "package",
+                "--spec",
+                s_path.to_str().unwrap(),
+                "--program",
+                p_path.to_str().unwrap(),
+                "--launch",
+                l_path.to_str().unwrap(),
+                "--hints",
+                corrupt_path.to_str().unwrap(),
+                "--op",
+                op_name,
+                "--out-dir",
+                bad_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(bad_p.status.code(), Some(1));
+        let bad_pjson: serde_json::Value = serde_json::from_slice(&bad_p.stdout).unwrap();
+        assert_eq!(bad_pjson["verdict"], "FAIL");
+        assert_eq!(bad_pjson["category"], "CallerApi");
+        assert!(!bad_dir.exists());
+    }
+
+    let _ = fs::remove_dir_all(&work);
 }

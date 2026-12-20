@@ -718,3 +718,113 @@ fn multi_slot_mbarrier_ring_producer_consumer_loop_carries_and_controls() {
         );
     }
 }
+
+#[test]
+fn scoped_three_primitive_hints_work_across_loops_and_warpgroup_specialize_and_erase_identically() {
+    use verikernel::{HintScope, Projection, SpecialReg, TargetSlice};
+    use verikernel_format::read_hints;
+
+    let build_one = |emit_hints: bool| {
+        author(|k, i, n, acc, y| {
+            let tid_r = k.r()?;
+            let tid = k.read_special(tid_r, SpecialReg::TidX)?;
+            let mut wg_prod_site = None;
+            let mut wg_cons_site = None;
+            k.warpgroup_specialize(
+                tid,
+                |k| {
+                    let r = k.r()?;
+                    let _ = k.mov_u32(r, 1)?;
+                    if emit_hints {
+                        wg_prod_site = Some(k.hint_site()?);
+                    }
+                    Ok(())
+                },
+                |k, wg| {
+                    let r = k.r()?;
+                    let _ = k.add_u32(r, wg, 1)?;
+                    if emit_hints {
+                        wg_cons_site = Some(k.hint_site()?);
+                    }
+                    Ok(())
+                },
+            )?;
+            if emit_hints && let (Some(c), Some(p)) = (wg_cons_site, wg_prod_site) {
+                k.hint_reads_from(c, p, 1, 0);
+            }
+
+            let (_, ([], [out_acc])) =
+                k.while_lt_u32(i, n, 1, ([], [acc]), |k, iv, ([], [h])| {
+                    if emit_hints {
+                        k.hint(h).represents_prefix(y, iv);
+                        k.hint_track(|t| {
+                            let reg = t.reg(h, Projection::Decoded);
+                            let spec = t.spec_value(y);
+                            let zero = t.dyadic(0, 0);
+                            let rhs = t.add(spec, zero);
+                            t.sub(reg, rhs)
+                        })?;
+                    }
+                    let prod_f = k.f32()?;
+                    let prod_val = k.mov_f32(prod_f, 0x3f80_0000)?;
+                    let prod_site = k.hint_site()?;
+                    let next = k.add_rn_f32(h.reg(), h, prod_val)?;
+                    let cons_site = k.hint_site()?;
+                    if emit_hints {
+                        k.hint(next).represents_symbolic(y);
+                        k.hint_reads_from(cons_site, prod_site, 1, -1);
+                    }
+                    Ok(([], [next]))
+                })?;
+            let loop_site = k.hint_site()?;
+            if emit_hints {
+                k.hint(out_acc).represents(y, [0]);
+                k.hint(out_acc).represents_point(y, 0);
+                k.hint_track_at(loop_site, |t| {
+                    let reg = t.reg(out_acc, Projection::Ideal);
+                    let zero = t.dyadic(0, 0);
+                    t.ge(reg, zero)
+                })?;
+            }
+            let _ = k.mov_f32(out_acc.reg(), out_acc)?;
+            Ok(())
+        })
+        .unwrap()
+    };
+
+    let plain = build_one(false);
+    let hinted = build_one(true);
+    // Strict hint erasability: identical (S, P, L) frames and identical PTX bytes.
+    assert_eq!(plain.frames(), hinted.frames());
+    assert_eq!(plain.ptx_bytes().unwrap(), hinted.ptx_bytes().unwrap());
+
+    let h = hinted.hints();
+    assert_eq!(h.observations.len(), 1);
+    assert_eq!(h.scoped.len(), 3);
+    assert_eq!(h.reads_from.len(), 2);
+    assert!(matches!(h.scoped[0].scope, HintScope::LoopHeader { .. }));
+    assert!(matches!(
+        h.scoped[0].slice,
+        TargetSlice::RecurrencePrefix { .. }
+    ));
+    assert!(matches!(h.scoped[1].scope, HintScope::LoopBody { .. }));
+    assert_eq!(h.scoped[1].slice, TargetSlice::SymbolicCoord);
+    assert_eq!(h.scoped[2].scope, HintScope::TopLevel);
+    assert_eq!(h.scoped[2].slice, TargetSlice::Point { index: 0 });
+    assert_eq!(h.reads_from[0].generation_stride, 1);
+    assert_eq!(h.reads_from[0].generation_offset, 0);
+    assert_eq!(h.reads_from[1].generation_stride, 1);
+    assert_eq!(h.reads_from[1].generation_offset, -1);
+
+    hinted.with_hints(|full| {
+        assert_eq!(full.tracks.len(), 2);
+        assert_eq!(full.tracks[0].bindings.len(), 2);
+        assert_eq!(full.tracks[1].bindings.len(), 1);
+    });
+
+    // Canonical wire round-trip via Submission::hints_bytes -> read_hints.
+    let wire = hinted.hints_bytes().unwrap();
+    let decoded = read_hints(&wire).unwrap();
+    assert_eq!(decoded, hinted.owned_hints());
+    assert_eq!(decoded.tracks.len(), 2);
+}

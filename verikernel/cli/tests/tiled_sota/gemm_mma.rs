@@ -6,12 +6,12 @@ use verikernel::{
     CmpOp, Def, DimExpr, Kernel, LaunchConfig, MbarrierRing, Reg, Reg32, Reg64, RegF32, Result,
     SpecialReg, SwizzleKind, TargetArch, build,
 };
-use verimath::{CoreDy, Storage};
+use verimath::{Axis, CoreDy, Input, Output, Port, Real, Storage, Tensor};
 
 use super::gemm_wgmma::{ProdEmitArgs, ProducerOrder, dy_to_f32_bits, emit_prod_2d, emit_prod_3d};
 use super::{
-    ContractionSpecCfg, DimCfg, align_up, build_contraction_spec_bytes, dummy_op_2d,
-    dummy_op_2d_1sym, dummy_op_3d, dummy_op_3d_1sym, swizzle_align, verify_pass_timed,
+    ContractionSpecCfg, align_up, bounded_contract, contraction_2d_fold, contraction_2d_fold_half,
+    contraction_3d_reduce_half_bca, swizzle_align, sym_range, verify_pass_timed,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,7 +123,6 @@ pub fn build_mma_gemm(cfg: MmaGemmCfg) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 }
 
 fn build_mma_gemm_d<const D: usize>(cfg: MmaGemmCfg) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let spec_bytes = build_contraction_spec_bytes(cfg.spec);
     let tile_m = 16 * cfg.m_panels;
     let tile_n = 8 * cfg.n_panels;
     let tile_k = 16 * cfg.k_steps;
@@ -147,8 +146,8 @@ fn build_mma_gemm_d<const D: usize>(cfg: MmaGemmCfg) -> (Vec<u8>, Vec<u8>, Vec<u
     };
     let gz = match cfg.spec.batch {
         None => DimExpr::Const { val: 1 },
-        Some(DimCfg::Const(b)) => DimExpr::Const { val: b },
-        Some(DimCfg::Sym { dim_id, .. }) => DimExpr::Dim { dim_id },
+        Some(Axis::Const(b)) => DimExpr::Const { val: b },
+        Some(Axis::Sym(d)) => DimExpr::Dim { dim_id: d.id },
     };
     let grid = if cfg.swap_grid_xy {
         [gm, gn, gz]
@@ -161,132 +160,124 @@ fn build_mma_gemm_d<const D: usize>(cfg: MmaGemmCfg) -> (Vec<u8>, Vec<u8>, Vec<u
         launch = launch.with_maxnreg(regs);
     }
 
-    let is_3d = cfg.spec.batch.is_some();
-    let has_sym_k = cfg.spec.scalar_dim_id.is_some();
-    let sub = match (is_3d, has_sym_k) {
-        (false, false) => {
-            let op = dummy_op_2d();
+    let rng = sym_range(cfg.spec.input_bound);
+    let contract = bounded_contract(cfg.spec.abs_tol);
+
+    struct Layout2d {
+        tile_m: u32,
+        tile_n: u32,
+        tile_k: u32,
+        arena_bytes: u32,
+        arena_align: u32,
+        slot_stride: u32,
+        b_off: u32,
+        a_bytes: u32,
+        b_bytes: u32,
+    }
+    let layout = Layout2d {
+        tile_m,
+        tile_n,
+        tile_k,
+        arena_bytes,
+        arena_align,
+        slot_stride,
+        b_off,
+        a_bytes,
+        b_bytes,
+    };
+
+    fn emit_2d<'k, const D: usize>(
+        k: &mut Kernel<'k>,
+        cfg: MmaGemmCfg,
+        l: Layout2d,
+        a_port: Port<'k, Input, Real, 2>,
+        b_port: Port<'k, Input, Real, 2>,
+        c_port: Port<'k, Output, Real, 2>,
+    ) -> Result<()> {
+        let out_rd = k.rd()?;
+        let out_ptr = k.ld_param_u64(out_rd, c_port)?;
+        let map_a = k.tensor_map_2d(a_port, [l.tile_k, l.tile_m], cfg.swizzle_a, true)?;
+        let map_b = k.tensor_map_2d(b_port, [l.tile_k, l.tile_n], cfg.swizzle_b, true)?;
+        let desc_a_r = k.rd()?;
+        let desc_b_r = k.rd()?;
+        let desc_a = k.ld_param_tensor_map(desc_a_r, map_a)?;
+        let desc_b = k.ld_param_tensor_map(desc_b_r, map_b)?;
+        let k_lim_r = k.r()?;
+        let k_lim = k.mov_u32(k_lim_r, cfg.k_val as u32)?;
+        emit_mma_body::<D>(
+            k,
+            cfg,
+            MmaBodyArgs {
+                out_ptr,
+                k_lim,
+                arena_bytes: l.arena_bytes,
+                arena_align: l.arena_align,
+                slot_stride: l.slot_stride,
+                b_off: l.b_off,
+                a_bytes: l.a_bytes,
+                b_bytes: l.b_bytes,
+            },
+            |k, args| emit_prod_2d(k, cfg.prod_order, desc_a, desc_b, args),
+        )
+    }
+
+    let sub = match (
+        cfg.spec.batch,
+        cfg.spec.use_reduce_sum,
+        cfg.spec.epilogue_scale,
+        (cfg.spec.lhs_buf, cfg.spec.rhs_buf, cfg.spec.out_buf),
+        cfg.spec.scalar_dim,
+    ) {
+        (None, false, None, (0, 1, 2), None) => {
+            let op = contraction_2d_fold::freeze(
+                contraction_2d_fold::Tensors {
+                    a: Tensor::bf16_axes([cfg.spec.m, cfg.spec.k]).range(rng),
+                    b: Tensor::bf16_axes([cfg.spec.n, cfg.spec.k]).range(rng),
+                    c: Tensor::with_axes(cfg.spec.out_dtype, [cfg.spec.m, cfg.spec.n]),
+                },
+                contract,
+            )
+            .expect("freeze 2d contraction");
             build(&op, launch, |k, op| {
                 let p = op.ports();
-                let out_ptr = {
-                    let rd = k.rd()?;
-                    match cfg.spec.out_buf {
-                        0 => k.ld_param_u64(rd, p.b0)?,
-                        1 => k.ld_param_u64(rd, p.b1)?,
-                        2 => k.ld_param_u64(rd, p.b2)?,
-                        _ => unreachable!(),
-                    }
-                };
-                let map_a = match cfg.spec.lhs_buf {
-                    0 => k.tensor_map_2d(p.b0, [tile_k, tile_m], cfg.swizzle_a, true)?,
-                    1 => k.tensor_map_2d(p.b1, [tile_k, tile_m], cfg.swizzle_a, true)?,
-                    2 => k.tensor_map_2d(p.b2, [tile_k, tile_m], cfg.swizzle_a, true)?,
-                    _ => unreachable!(),
-                };
-                let map_b = match cfg.spec.rhs_buf {
-                    0 => k.tensor_map_2d(p.b0, [tile_k, tile_n], cfg.swizzle_b, true)?,
-                    1 => k.tensor_map_2d(p.b1, [tile_k, tile_n], cfg.swizzle_b, true)?,
-                    2 => k.tensor_map_2d(p.b2, [tile_k, tile_n], cfg.swizzle_b, true)?,
-                    _ => unreachable!(),
-                };
-                let desc_a_r = k.rd()?;
-                let desc_b_r = k.rd()?;
-                let desc_a = k.ld_param_tensor_map(desc_a_r, map_a)?;
-                let desc_b = k.ld_param_tensor_map(desc_b_r, map_b)?;
-                let k_lim_r = k.r()?;
-                let k_lim = k.mov_u32(k_lim_r, cfg.k_val as u32)?;
-                emit_mma_body::<D>(
-                    k,
-                    cfg,
-                    MmaBodyArgs {
-                        out_ptr,
-                        k_lim,
-                        arena_bytes,
-                        arena_align,
-                        slot_stride,
-                        b_off,
-                        a_bytes,
-                        b_bytes,
-                    },
-                    |k, args| emit_prod_2d(k, cfg.prod_order, desc_a, desc_b, args),
-                )
+                emit_2d::<D>(k, cfg, layout, p.a, p.b, p.c)
             })
             .expect("build 2d const mma")
         }
-        (false, true) => {
-            let op = dummy_op_2d_1sym();
+        (None, false, Some(CoreDy { m: 1, e: -1 }), (0, 1, 2), None) => {
+            let op = contraction_2d_fold_half::freeze(
+                contraction_2d_fold_half::Tensors {
+                    a: Tensor::bf16_axes([cfg.spec.m, cfg.spec.k]).range(rng),
+                    b: Tensor::bf16_axes([cfg.spec.n, cfg.spec.k]).range(rng),
+                    c: Tensor::with_axes(cfg.spec.out_dtype, [cfg.spec.m, cfg.spec.n]),
+                },
+                contract,
+            )
+            .expect("freeze 2d half contraction");
             build(&op, launch, |k, op| {
                 let p = op.ports();
-                let out_ptr = {
-                    let rd = k.rd()?;
-                    match cfg.spec.out_buf {
-                        0 => k.ld_param_u64(rd, p.b0)?,
-                        1 => k.ld_param_u64(rd, p.b1)?,
-                        2 => k.ld_param_u64(rd, p.b2)?,
-                        _ => unreachable!(),
-                    }
-                };
-                let map_a = match cfg.spec.lhs_buf {
-                    0 => k.tensor_map_2d(p.b0, [tile_k, tile_m], cfg.swizzle_a, true)?,
-                    1 => k.tensor_map_2d(p.b1, [tile_k, tile_m], cfg.swizzle_a, true)?,
-                    2 => k.tensor_map_2d(p.b2, [tile_k, tile_m], cfg.swizzle_a, true)?,
-                    _ => unreachable!(),
-                };
-                let map_b = match cfg.spec.rhs_buf {
-                    0 => k.tensor_map_2d(p.b0, [tile_k, tile_n], cfg.swizzle_b, true)?,
-                    1 => k.tensor_map_2d(p.b1, [tile_k, tile_n], cfg.swizzle_b, true)?,
-                    2 => k.tensor_map_2d(p.b2, [tile_k, tile_n], cfg.swizzle_b, true)?,
-                    _ => unreachable!(),
-                };
-                let desc_a_r = k.rd()?;
-                let desc_b_r = k.rd()?;
-                let desc_a = k.ld_param_tensor_map(desc_a_r, map_a)?;
-                let desc_b = k.ld_param_tensor_map(desc_b_r, map_b)?;
-                let k_lim_r = k.r()?;
-                let k_lim = k.ld_param_u32(k_lim_r, p.d0)?;
-                emit_mma_body::<D>(
-                    k,
-                    cfg,
-                    MmaBodyArgs {
-                        out_ptr,
-                        k_lim,
-                        arena_bytes,
-                        arena_align,
-                        slot_stride,
-                        b_off,
-                        a_bytes,
-                        b_bytes,
-                    },
-                    |k, args| emit_prod_2d(k, cfg.prod_order, desc_a, desc_b, args),
-                )
+                emit_2d::<D>(k, cfg, layout, p.a, p.b, p.c)
             })
-            .expect("build 2d sym-k mma")
+            .expect("build 2d half mma")
         }
-        (true, false) => {
-            let op = dummy_op_3d();
+        (Some(batch), true, Some(CoreDy { m: 1, e: -1 }), (2, 0, 1), None) => {
+            let op = contraction_3d_reduce_half_bca::freeze(
+                contraction_3d_reduce_half_bca::Tensors {
+                    a: Tensor::bf16_axes([batch, cfg.spec.m, cfg.spec.k]).range(rng),
+                    b: Tensor::bf16_axes([batch, cfg.spec.n, cfg.spec.k]).range(rng),
+                    c: Tensor::with_axes(cfg.spec.out_dtype, [batch, cfg.spec.m, cfg.spec.n]),
+                },
+                contract,
+            )
+            .expect("freeze 3d half contraction");
             build(&op, launch, |k, op| {
                 let p = op.ports();
-                let out_ptr = {
-                    let rd = k.rd()?;
-                    match cfg.spec.out_buf {
-                        0 => k.ld_param_u64(rd, p.b0)?,
-                        1 => k.ld_param_u64(rd, p.b1)?,
-                        2 => k.ld_param_u64(rd, p.b2)?,
-                        _ => unreachable!(),
-                    }
-                };
-                let map_a = match cfg.spec.lhs_buf {
-                    0 => k.tensor_map(p.b0, [tile_k, tile_m, 1], [1, 1, 1], cfg.swizzle_a, true)?,
-                    1 => k.tensor_map(p.b1, [tile_k, tile_m, 1], [1, 1, 1], cfg.swizzle_a, true)?,
-                    2 => k.tensor_map(p.b2, [tile_k, tile_m, 1], [1, 1, 1], cfg.swizzle_a, true)?,
-                    _ => unreachable!(),
-                };
-                let map_b = match cfg.spec.rhs_buf {
-                    0 => k.tensor_map(p.b0, [tile_k, tile_n, 1], [1, 1, 1], cfg.swizzle_b, true)?,
-                    1 => k.tensor_map(p.b1, [tile_k, tile_n, 1], [1, 1, 1], cfg.swizzle_b, true)?,
-                    2 => k.tensor_map(p.b2, [tile_k, tile_n, 1], [1, 1, 1], cfg.swizzle_b, true)?,
-                    _ => unreachable!(),
-                };
+                let out_rd = k.rd()?;
+                let out_ptr = k.ld_param_u64(out_rd, p.c)?;
+                let map_a =
+                    k.tensor_map(p.a, [tile_k, tile_m, 1], [1, 1, 1], cfg.swizzle_a, true)?;
+                let map_b =
+                    k.tensor_map(p.b, [tile_k, tile_n, 1], [1, 1, 1], cfg.swizzle_b, true)?;
                 let desc_a_r = k.rd()?;
                 let desc_b_r = k.rd()?;
                 let desc_a = k.ld_param_tensor_map(desc_a_r, map_a)?;
@@ -311,59 +302,11 @@ fn build_mma_gemm_d<const D: usize>(cfg: MmaGemmCfg) -> (Vec<u8>, Vec<u8>, Vec<u
             })
             .expect("build 3d const mma")
         }
-        (true, true) => {
-            let op = dummy_op_3d_1sym();
-            build(&op, launch, |k, op| {
-                let p = op.ports();
-                let out_ptr = {
-                    let rd = k.rd()?;
-                    match cfg.spec.out_buf {
-                        0 => k.ld_param_u64(rd, p.b0)?,
-                        1 => k.ld_param_u64(rd, p.b1)?,
-                        2 => k.ld_param_u64(rd, p.b2)?,
-                        _ => unreachable!(),
-                    }
-                };
-                let map_a = match cfg.spec.lhs_buf {
-                    0 => k.tensor_map(p.b0, [tile_k, tile_m, 1], [1, 1, 1], cfg.swizzle_a, true)?,
-                    1 => k.tensor_map(p.b1, [tile_k, tile_m, 1], [1, 1, 1], cfg.swizzle_a, true)?,
-                    2 => k.tensor_map(p.b2, [tile_k, tile_m, 1], [1, 1, 1], cfg.swizzle_a, true)?,
-                    _ => unreachable!(),
-                };
-                let map_b = match cfg.spec.rhs_buf {
-                    0 => k.tensor_map(p.b0, [tile_k, tile_n, 1], [1, 1, 1], cfg.swizzle_b, true)?,
-                    1 => k.tensor_map(p.b1, [tile_k, tile_n, 1], [1, 1, 1], cfg.swizzle_b, true)?,
-                    2 => k.tensor_map(p.b2, [tile_k, tile_n, 1], [1, 1, 1], cfg.swizzle_b, true)?,
-                    _ => unreachable!(),
-                };
-                let desc_a_r = k.rd()?;
-                let desc_b_r = k.rd()?;
-                let desc_a = k.ld_param_tensor_map(desc_a_r, map_a)?;
-                let desc_b = k.ld_param_tensor_map(desc_b_r, map_b)?;
-                let k_lim_r = k.r()?;
-                let k_lim = k.ld_param_u32(k_lim_r, p.d0)?;
-                emit_mma_body::<D>(
-                    k,
-                    cfg,
-                    MmaBodyArgs {
-                        out_ptr,
-                        k_lim,
-                        arena_bytes,
-                        arena_align,
-                        slot_stride,
-                        b_off,
-                        a_bytes,
-                        b_bytes,
-                    },
-                    |k, args| emit_prod_3d(k, cfg.prod_order, desc_a, desc_b, args),
-                )
-            })
-            .expect("build 3d sym-k mma")
-        }
+        other => panic!("unsupported MMA contraction spec configuration: {other:?}"),
     };
 
-    let (_, p, l) = sub.frames();
-    (spec_bytes, p.to_vec(), l.to_vec())
+    let (s, p, l) = sub.frames();
+    (s.to_vec(), p.to_vec(), l.to_vec())
 }
 
 struct MmaBodyArgs<'k> {

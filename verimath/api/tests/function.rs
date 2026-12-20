@@ -1099,3 +1099,161 @@ fn graph_builder_records_persistent_state_transitions_and_allows_explicit_miswir
     assert!(!ok_graph.states[1].null_slot_protected);
     assert_eq!(bad_graph.states[0].write_slot, 2);
 }
+
+#[function(outputs(c), buffers(c, b, a))]
+fn batched_contraction_sym_k(
+    a: Value<Real, 3>,
+    b: Value<Real, 3>,
+    k_dim: Value<Int, 0>,
+) -> Value<Real, 3> {
+    let _ = k_dim;
+    let dom = a.domain([a.axis(0), a.axis(1), b.axis(1)]);
+    let (bi, mi, ni) = (dom.coord(0), dom.coord(1), dom.coord(2));
+    let k_len = a.extent(2, dom);
+    dom.sum_over(k_len, |k| a.gather([bi, mi, k]) * b.gather([bi, ni, k]))
+        * dom.dyadic(CoreDy { m: 1, e: -2 })
+}
+
+#[function(outputs(o), buffers(o, v, q, k))]
+fn four_d_sliding_window_gqa(
+    q: Value<Real, 4>,
+    k: Value<Real, 4>,
+    v: Value<Real, 4>,
+    s_dim: Value<Int, 0>,
+) -> Value<Real, 4> {
+    let _ = s_dim;
+    let dom = q.domain(q.axes());
+    let (b, h, i, c) = (dom.coord(0), dom.coord(1), dom.coord(2), dom.coord(3));
+    let pg = q.const_axis(1).unwrap() / k.const_axis(1).unwrap();
+    let g = h.floor_div(dom.int(pg as i64));
+    let seq = q.extent(2, dom);
+    let d_len = dom.int(128);
+    let scale = d_len.real().sqrt();
+    let zero = dom.zero();
+    dom.weighted_mean(seq, |j| {
+        let dot = zero.fold_to(d_len, |d, acc| {
+            acc + q.gather([b, h, i, d]) * k.gather([b, g, j, d])
+        });
+        let ex = (dot / scale).exp();
+        let masked = j.greater(i).or((i - j).greater_eq(dom.int(32)));
+        (masked.select(zero, ex), v.gather([b, g, j, c]))
+    })
+}
+
+#[function(outputs(out, next_state = state))]
+fn sym_3d_row_max_and_inout(
+    x: Value<Real, 3>,
+    state: Value<Real, 3>,
+) -> (Value<Real, 3>, Value<Real, 3>) {
+    let peak = x.reduce_max_axis(2).broadcast_axis_like(2, x);
+    let centered = x - peak;
+    let next = state + centered;
+    (centered, next)
+}
+
+#[test]
+fn native_nd_symbolic_dim_contraction_gqa_and_inout_freeze_cleanly() {
+    use verimath::{Axis, Dim};
+    use verimath_model::opspec::Extent;
+
+    let k_dim = Dim::new(0, 64, 256, 64);
+    let mm = batched_contraction_sym_k::freeze(
+        batched_contraction_sym_k::Tensors {
+            a: Tensor::bf16_axes([Axis::Const(4), Axis::Const(128), Axis::Sym(k_dim)]),
+            b: Tensor::bf16_axes([Axis::Const(4), Axis::Const(64), Axis::Sym(k_dim)]),
+            k_dim: Tensor::dim_u32(k_dim),
+            c: Tensor::bf16([4, 128, 64]),
+        },
+        Contract::algebraic(tolerance()),
+    )
+    .unwrap();
+    let s = mm.data();
+    assert_eq!(s.domain.dims.len(), 1);
+    assert_eq!(s.domain.dims[0], k_dim.bound());
+    assert_eq!(s.domain.scalars.len(), 1);
+    assert_eq!(s.domain.scalars[0].binds_dim, Some(0));
+    assert_eq!(s.effects.access, [Access::Out, Access::In, Access::In]);
+    assert_eq!(s.math.outputs[0].target, 0);
+    assert!(matches!(
+        s.domain.buffers[2].shape.as_slice(),
+        [
+            Extent::Const { val: 4 },
+            Extent::Const { val: 128 },
+            Extent::Dim { dim_id: 0 }
+        ]
+    ));
+    mm.with(|op| {
+        assert_eq!(op.ports().c.location(), Location::Buffer(0));
+        assert_eq!(op.ports().b.location(), Location::Buffer(1));
+        assert_eq!(op.ports().a.location(), Location::Buffer(2));
+        assert_eq!(op.ports().k_dim.location(), Location::Scalar(0));
+    })
+    .unwrap();
+
+    let seq_dim = Dim::bounded(0, 64, 512);
+    let gqa = four_d_sliding_window_gqa::freeze(
+        four_d_sliding_window_gqa::Tensors {
+            q: Tensor::bf16([2, 8, 1, 128]).with_dim(2, seq_dim),
+            k: Tensor::bf16([2, 2, 1, 128]).with_dim(2, seq_dim),
+            v: Tensor::bf16([2, 2, 1, 128]).with_dim(2, seq_dim),
+            s_dim: Tensor::dim_u32(seq_dim),
+            o: Tensor::f32([2, 8, 1, 128]).with_dim(2, seq_dim),
+        },
+        Contract::algebraic(tolerance()),
+    )
+    .unwrap();
+    let gs = gqa.data();
+    assert_eq!(gs.domain.dims.len(), 1);
+    assert_eq!(gs.domain.scalars[0].binds_dim, Some(0));
+    assert_eq!(
+        gs.effects.access,
+        [Access::Out, Access::In, Access::In, Access::In]
+    );
+    gqa.with(|op| {
+        assert_eq!(op.ports().o.location(), Location::Buffer(0));
+        assert_eq!(op.ports().v.location(), Location::Buffer(1));
+        assert_eq!(op.ports().q.location(), Location::Buffer(2));
+        assert_eq!(op.ports().k.location(), Location::Buffer(3));
+    })
+    .unwrap();
+
+    let rows_dim = Dim::new(0, 16, 1024, 16);
+    let t3 = Tensor::f32([2, 1, 64]).with_dim(1, rows_dim);
+    let st = sym_3d_row_max_and_inout::freeze(
+        sym_3d_row_max_and_inout::Tensors {
+            x: t3,
+            state: t3.protect_first(),
+            out: t3,
+        },
+        Contract::algebraic(tolerance()),
+    )
+    .unwrap();
+    assert_eq!(
+        st.data().effects.access,
+        [Access::In, Access::InOut, Access::Out]
+    );
+    assert_eq!(st.data().effects.null_slot_protected, [false, true, false]);
+    assert!(st.data().math.nodes.iter().any(|n| matches!(
+        n,
+        Expr::Reduce {
+            kind: ReduceKind::Max,
+            ..
+        }
+    )));
+
+    // Conflicting symbolic bounds for the same dim_id are rejected.
+    let bad_dim = Dim::new(0, 32, 256, 32);
+    assert_eq!(
+        batched_contraction_sym_k::freeze(
+            batched_contraction_sym_k::Tensors {
+                a: Tensor::bf16_axes([Axis::Const(4), Axis::Const(128), Axis::Sym(k_dim)]),
+                b: Tensor::bf16_axes([Axis::Const(4), Axis::Const(64), Axis::Sym(bad_dim)]),
+                k_dim: Tensor::dim_u32(k_dim),
+                c: Tensor::bf16([4, 128, 64]),
+            },
+            Contract::algebraic(tolerance()),
+        )
+        .err(),
+        Some(Error::InvalidDim { dim_id: 0 })
+    );
+}
