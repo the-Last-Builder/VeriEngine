@@ -5,19 +5,22 @@
 pub mod canonical_drain;
 pub mod consumer_frame;
 pub mod plan_extract;
+pub mod plan_valid;
 pub mod producer_frame;
 pub mod slot_ownership;
 pub mod sym;
+pub mod sym_sound;
 
 use crate::advice;
 use crate::concurrency::reg_budget::WarpgroupRegSplit;
 use crate::tiled::contraction_eval::ContractionSpec;
-use crate::tiled::pipeline_ring::*;
-use verikernel_model::ir::{FlatPtxLine, KernelProgram, Reg32, RegF32, VerifiedPtxModule};
+use crate::tiled::dot_error::DotLoopErrorPlan;
+use crate::tiled::pipeline::sym_val::*;
+use verikernel_model::ir::{FlatPtxLine, KernelProgram, Reg32, Reg64, RegF32, VerifiedPtxModule};
 use verikernel_model::launch::placement::Placement;
 use verikernel_model::launch::{CoreLaunch, SwizzleKind};
-use verikernel_model::machine::*;
 use verikernel_model::operational::ThreadContext;
+use verikernel_model::satisfaction::general;
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::*;
 use verimath_model::opspec::semantics::*;
@@ -66,12 +69,12 @@ impl WgCtx {
         &&& input_valid(&self.s, &self.inp)
         &&& grid_geometry(&self.s, &self.l, &self.inp)
         &&& binding(&self.s, &self.l, &self.inp, self.base, self.mem)
-        &&& async_service_valid(&self.l, &self.inp, self.svc)
+        &&& async_service_configured(&self.l, &self.inp, self.svc)
         &&& 0 <= self.c < grid_ctas(&self.l, &self.inp)
         &&& exists|choices: spec_fn(nat, nat) -> int|
             self.members == cta_members(
                 &self.l,
-                grid_contexts(&self.l, &self.inp, self.base, choices),
+                #[trigger] grid_contexts(&self.l, &self.inp, self.base, choices),
                 self.c,
             )
     }
@@ -139,6 +142,13 @@ impl WgLayout {
         64 * (self.tile_k as nat) * 2
     }
 
+    pub open spec fn elem_bytes(self) -> u32 {
+        match self.out_dtype {
+            Storage::Bf16 => 2u32,
+            _ => 4u32,
+        }
+    }
+
     pub open spec fn reg_split(self, l: &CoreLaunch) -> WarpgroupRegSplit {
         WarpgroupRegSplit {
             target_arch: l.target_arch,
@@ -194,6 +204,8 @@ pub struct WgStoreSite {
     pub acc_idx: u32,
     pub row_off: u32,
     pub col_off: u32,
+    pub addr_rd: Reg64,
+    pub val_f: RegF32,
 }
 
 /// One static `StMatrixX4B16` chunk site in the `TmaStoreS2g` consumer epilogue.
@@ -201,11 +213,12 @@ pub struct WgStoreSite {
 pub struct WgStMatrixSite {
     pub pc: usize,
     pub chunk: u32,
+    pub addr_r: Reg32,
     pub vals: [Reg32; 4],
 }
 
 /// Consumer epilogue plan: direct global stores or shared `stmatrix` + `tma_store_s2g`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum WgEpiloguePlan {
     GlobalStore { stores: Vec<WgStoreSite> },
     TmaStoreS2g {
@@ -231,7 +244,7 @@ pub enum WgEpiloguePlan {
 }
 
 /// Lowered `FlatPtxLine` PC skeleton for prologue, producer WG 0, and consumer WG `1..W`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct WgPcs {
     pub init_bra_pc: usize,
     pub init_sites: Vec<WgInitBarSite>,
@@ -275,6 +288,7 @@ pub struct WgPcs {
 /// Complete extracted plan for a heterogeneous warp-specialized WGMMA contraction kernel.
 pub struct WgPlan {
     pub cs: ContractionSpec,
+    pub err: DotLoopErrorPlan,
     pub layout: WgLayout,
     pub pcs: WgPcs,
     pub epilogue: WgEpiloguePlan,
@@ -317,7 +331,7 @@ pub fn verify_warpgroup_pipeline(
     requires
         ast.lines@ == kernel_lines(p),
     ensures
-        ok ==> kernel_satisfies_spec(s, p, l),
+        ok ==> general::kernel_satisfies_spec(s, p, l),
 {
     let (ok, _) = verify_warpgroup_pipeline_with_stats(s, p, l, ast, advice_plan, false);
     ok
@@ -336,7 +350,7 @@ pub fn verify_warpgroup_pipeline_with_stats(
     requires
         ast.lines@ == kernel_lines(p),
     ensures
-        res.0 ==> kernel_satisfies_spec(s, p, l),
+        res.0 ==> general::kernel_satisfies_spec(s, p, l),
 {
     let (plan_opt, stats) = plan_extract::extract_warpgroup_plan(
         s,

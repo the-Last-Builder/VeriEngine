@@ -1,8 +1,9 @@
 //! Per-slot ghost ownership frame (`SlotPhase`), epilogue ghost state (`EpiGhost`),
 //! 6-clause opaque CTA invariant (`wg_cta_inv`), initial-state lemma, and
-//! orthogonal slot/TMA async framing lemmas.
-use super::plan_extract::*;
+//! orthogonal slot/TMA async framing & step-existence lemmas.
+use super::plan_valid::*;
 use super::{WgCtx, WgPlan};
+use crate::tiled::pipeline::cta_wf::*;
 use verikernel_model::operational::MemoryEvent;
 use verikernel_model::satisfaction::general::*;
 use verimath_model::analysis::Cut;
@@ -59,10 +60,11 @@ pub ghost struct WgGhost {
     pub epi: EpiGhost,
 }
 
-/// Clause 1: CTA shapes, prologue `MbarrierInit`/`Fence`/`BarSync`, and branch histories.
+/// Clause 1: CTA shapes, `cta_threads_well_formed`, prologue `MbarrierInit`/`Fence`/`BarSync`, and branch histories.
 #[verifier::opaque]
 pub open spec fn wg_prologue_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost) -> bool {
-    cta_state_shapes(st, ctx.n_threads())
+    &&& cta_state_shapes(st, ctx.n_threads())
+    &&& cta_threads_well_formed(st)
 }
 
 /// Clause 2: `wg_reg_cap` exact conservation & `spec_wgmma_reg_cap_ok`.
@@ -119,28 +121,6 @@ pub proof fn lemma_wg_init_inv(ctx: WgCtx, plan: WgPlan) -> (g0: WgGhost)
     arbitrary()
 }
 
-/// `wg_cta_inv` implies universal architectural safety `cta_state_safe`.
-pub proof fn lemma_wg_inv_implies_safe(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost)
-    requires
-        ctx.wf(),
-        wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
-        wg_cta_inv(ctx, plan, st, g),
-    ensures
-        cta_state_safe(
-            &ctx.s,
-            &ctx.l,
-            &ctx.inp,
-            ctx.svc,
-            ctx.c,
-            ctx.place(),
-            ctx.lines(),
-            ctx.members,
-            st,
-        ),
-{
-    arbitrary()
-}
-
 /// Async TMA G2S load service preserves `wg_cta_inv` (purely local transition on one slot).
 pub proof fn lemma_slot_tma_service(
     ctx: WgCtx,
@@ -172,6 +152,38 @@ pub proof fn lemma_slot_tma_service(
     arbitrary()
 }
 
+/// Step-existence helper for `canonical_drain`: any pending TMA G2S load can be fully serviced.
+pub proof fn lemma_pending_load_can_service(
+    ctx: WgCtx,
+    plan: WgPlan,
+    pre: CtaState,
+    g: WgGhost,
+    idx: int,
+) -> (res: (CtaState, WgGhost))
+    requires
+        ctx.wf(),
+        wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
+        wg_cta_inv(ctx, plan, pre, g),
+        0 <= idx < pre.pending_loads.len(),
+    ensures
+        cta_step(
+            &ctx.s,
+            &ctx.l,
+            &ctx.inp,
+            ctx.svc,
+            ctx.c,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members,
+            pre,
+            res.0,
+        ),
+        wg_cta_inv(ctx, plan, res.0, res.1),
+        res.0.pending_loads.len() < pre.pending_loads.len(),
+{
+    arbitrary()
+}
+
 /// Async TMA S2G Phase-1 shared-memory read snapshot preserves `wg_cta_inv`.
 pub proof fn lemma_epi_tma_read(
     ctx: WgCtx,
@@ -193,6 +205,39 @@ pub proof fn lemma_epi_tma_read(
     arbitrary()
 }
 
+/// Step-existence helper for `canonical_drain`: any unread pending TMA S2G store can complete Phase 1.
+pub proof fn lemma_pending_store_can_read(
+    ctx: WgCtx,
+    plan: WgPlan,
+    pre: CtaState,
+    g: WgGhost,
+    idx: int,
+) -> (res: (CtaState, WgGhost))
+    requires
+        ctx.wf(),
+        wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
+        wg_cta_inv(ctx, plan, pre, g),
+        0 <= idx < pre.pending_stores.len(),
+        !pre.pending_stores[idx].smem_read_done,
+    ensures
+        cta_step(
+            &ctx.s,
+            &ctx.l,
+            &ctx.inp,
+            ctx.svc,
+            ctx.c,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members,
+            pre,
+            res.0,
+        ),
+        wg_cta_inv(ctx, plan, res.0, res.1),
+        res.0.pending_stores[idx].smem_read_done,
+{
+    arbitrary()
+}
+
 /// Async TMA S2G Phase-2 global-memory retirement preserves `wg_cta_inv`.
 pub proof fn lemma_epi_tma_retire(
     ctx: WgCtx,
@@ -210,6 +255,40 @@ pub proof fn lemma_epi_tma_retire(
             cta_step_tma_retire(&ctx.s, &ctx.l, &ctx.inp, ctx.members, pre, post, idx, written),
     ensures
         wg_cta_inv(ctx, plan, post, g2),
+{
+    arbitrary()
+}
+
+/// Step-existence helper for `canonical_drain`: any committed read-done TMA S2G store can retire.
+pub proof fn lemma_pending_store_can_retire(
+    ctx: WgCtx,
+    plan: WgPlan,
+    pre: CtaState,
+    g: WgGhost,
+    idx: int,
+) -> (res: (CtaState, WgGhost))
+    requires
+        ctx.wf(),
+        wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
+        wg_cta_inv(ctx, plan, pre, g),
+        0 <= idx < pre.pending_stores.len(),
+        pre.pending_stores[idx].smem_read_done,
+        pre.pending_stores[idx].group_id is Some,
+    ensures
+        cta_step(
+            &ctx.s,
+            &ctx.l,
+            &ctx.inp,
+            ctx.svc,
+            ctx.c,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members,
+            pre,
+            res.0,
+        ),
+        wg_cta_inv(ctx, plan, res.0, res.1),
+        res.0.pending_stores.len() < pre.pending_stores.len(),
 {
     arbitrary()
 }

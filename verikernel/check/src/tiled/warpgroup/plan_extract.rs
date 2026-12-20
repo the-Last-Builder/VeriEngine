@@ -1,31 +1,17 @@
 //! Static plan extraction for warp-specialized WGMMA contraction kernels.
 //! Zero kernel-name matching; hint-guided via `advice::Plan` with deterministic
 //! structural fallback when `!guided_only`.
+use super::plan_valid::*;
 use super::{WgExtractStats, WgPlan};
 use crate::advice;
 use verikernel_model::ir::{KernelProgram, VerifiedPtxModule};
 use verikernel_model::launch::CoreLaunch;
-use verikernel_model::machine::*;
+use verikernel_model::satisfaction::general::*;
+use verikernel_model::satisfaction::*;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
 verus! {
-
-/// Opaque validity predicate certifying that an extracted `WgPlan` matches
-/// `(s, p, l)`, register-pool conservation, ring geometry, symbolic register flow,
-/// WGMMA contraction error envelopes, and epilogue synchronization.
-#[verifier::opaque]
-pub open spec fn wg_plan_valid(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    plan: WgPlan,
-) -> bool {
-    &&& plan.cs.valid(s)
-    &&& plan.layout.cons_wgs >= 1
-    &&& plan.layout.stages >= 2
-    &&& plan.pcs.ret_pc < kernel_lines(p).len()
-}
 
 /// Extract and validate a `WgPlan` from `(s, p, l, ast, advice_plan)`.
 /// Returns deterministic extraction work counters for Concurrency Hint Ablation v2.

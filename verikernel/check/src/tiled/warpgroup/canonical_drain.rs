@@ -1,6 +1,6 @@
 //! Universal prefix induction, canonical finite drain schedule (`exists|ext| cta_extension`),
 //! and terminal family satisfaction (`kernel_satisfies_spec`) (owned by Worker B `@wg-consumer`).
-use super::plan_extract::*;
+use super::plan_valid::*;
 use super::slot_ownership::*;
 use super::{WgCtx, WgPlan};
 use verikernel_model::ir::KernelProgram;

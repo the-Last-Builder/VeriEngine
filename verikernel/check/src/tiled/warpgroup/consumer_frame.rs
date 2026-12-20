@@ -1,5 +1,5 @@
 //! $O(|PC_C|)$ step preservation for Consumer WG `1..W` (owned by Worker B `@wg-consumer`).
-use super::plan_extract::*;
+use super::plan_valid::*;
 use super::slot_ownership::*;
 use super::{WgCtx, WgPlan};
 use verikernel_model::satisfaction::general::*;
