@@ -475,6 +475,16 @@ pub proof fn lemma_pipe_step_wait_empty(
                 ta: TmaActive { waited_empty: true, a_state: 0, b_state: 0, expect_done: false },
                 ..g
             })
+            &&& post_spin.threads[0].pc == (plan.wait_empty_pc + 1) as nat
+                && post_ready.threads[0].pc == (plan.wait_empty_pc + 1) as nat
+            &&& (forall|u: int|
+                1 <= u < plan.rl.num_threads as int ==> post_spin.threads[u] == pre.threads[u]
+                    && post_ready.threads[u] == pre.threads[u])
+            &&& post_spin.pending_loads == pre.pending_loads
+                && post_ready.pending_loads == pre.pending_loads
+            &&& post_spin.threads[0].p[wait_pred_at(lines, plan.wait_empty_pc).id as int] == Some(
+                false,
+            )
             &&& post_ready.threads[0].p[wait_pred_at(lines, plan.wait_empty_pc).id as int] == Some(
                 true,
             )
@@ -806,6 +816,10 @@ pub proof fn lemma_pipe_step_prod_site(
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, 0) ==> p2 == post)
             &&& post.threads[0].pc == pre.threads[0].pc + 1
+            &&& (forall|u: int|
+                1 <= u < plan.rl.num_threads as int ==> post.threads[u] == pre.threads[u])
+            &&& post.pending_loads.len() <= pre.pending_loads.len() + 1
+            &&& g2.phase == 1 && g2.t_iter == g.t_iter && g2.acc_steps == g.acc_steps
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
             &&& post.pending_wgmmas == pre.pending_wgmmas
                 && post.wgmma_seen_fence == pre.wgmma_seen_fence
@@ -1051,7 +1065,8 @@ pub proof fn lemma_pipe_step_prod_site(
         plan.sym_at@[pc as int], plan.sym_at@[(pc + 1) as int], s, l, inp, place, members[0],
         ec0, post.threads[0], iv0,
     );
-    assert(cta_state_shapes(post, n) && post.consumer_cursor[0] == pre.consumer_cursor[0]) by {
+    assert(cta_state_shapes(post, n) && post.consumer_cursor[0] == pre.consumer_cursor[0]
+        && post.pending_loads.len() <= pre.pending_loads.len() + 1) by {
         reveal(cta_step_single_thread);
         reveal(pipe_ghost_ok);
     }
@@ -1120,7 +1135,9 @@ pub proof fn lemma_pipe_step_tma_service(
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
-            &&& g2.phase == 1 && g2.k_col == g.k_col
+            &&& post.threads == pre.threads
+            &&& g2.phase == 1 && g2.k_col == g.k_col && g2.t_iter == g.t_iter
+                && g2.acc_steps == g.acc_steps
             &&& post.pending_wgmmas == pre.pending_wgmmas
                 && post.wgmma_seen_fence == pre.wgmma_seen_fence
                 && post.packed_regs == pre.packed_regs
@@ -1413,6 +1430,17 @@ pub proof fn lemma_pipe_step_wait_full(
             &&& (tma_active_done(g.ta) ==> pipe_common_inv(
                 s, l, inp, base, place, lines, members, mem, plan, num_iters, post_ready, g,
             ))
+            &&& post_spin.threads[t].pc == (plan.wait_full_pc + 1) as nat
+                && (tma_active_done(g.ta) ==> post_ready.threads[t].pc == (plan.wait_full_pc + 1) as nat)
+            &&& (forall|u: int|
+                0 <= u < plan.rl.num_threads as int && u != t ==> post_spin.threads[u]
+                    == pre.threads[u] && (tma_active_done(g.ta) ==> post_ready.threads[u]
+                    == pre.threads[u]))
+            &&& post_spin.pending_loads == pre.pending_loads
+                && (tma_active_done(g.ta) ==> post_ready.pending_loads == pre.pending_loads)
+            &&& post_spin.threads[t].p[wait_pred_at(lines, plan.wait_full_pc).id as int] == Some(
+                false,
+            )
             &&& (tma_active_done(g.ta) ==> post_ready.threads[t].p[
                 wait_pred_at(lines, plan.wait_full_pc).id as int
             ] == Some(true))
@@ -1618,6 +1646,9 @@ pub proof fn lemma_pipe_step_arrive_empty(
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, t) ==> p2 == post)
             &&& post.threads[t].pc == pre.threads[t].pc + 1
+            &&& (forall|u: int|
+                0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u])
+            &&& post.pending_loads == pre.pending_loads
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
             &&& g2 == (PipeGhost {
                 rem_arrive: (g.rem_arrive - 1) as nat,

@@ -1811,6 +1811,9 @@ pub proof fn lemma_pipe_step_store(
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, t) ==> p2 == post)
             &&& post.threads[t].pc == pre.threads[t].pc + 1
+            &&& (forall|u: int|
+                0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u])
+            &&& post.pending_loads == pre.pending_loads
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
             &&& g2 == (PipeGhost {
                 store_done: g.store_done.update(t, g.store_done[t].insert(ai)),

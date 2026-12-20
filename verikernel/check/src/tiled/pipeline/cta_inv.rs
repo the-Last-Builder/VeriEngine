@@ -1837,10 +1837,49 @@ pub proof fn lemma_pipe_step_ctrl(
             let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
+            let pc = pre.threads[t].pc;
             &&& cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t)
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, t) ==> p2 == post)
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
+            &&& g2 == (if pc == plan.loop_back_pc as nat {
+                PipeGhost { t_iter: g.t_iter.update(t, g.t_iter[t] + 1), ..g }
+            } else {
+                g
+            })
+            &&& post.threads == pre.threads.update(t, spec_with_pc(pre.threads[t], post.threads[t].pc))
+            &&& (pc == plan.init_br_pc ==> post.threads[t].pc == (if t == 0 {
+                pc + 1
+            } else {
+                plan.init_join_pc as nat
+            }))
+            &&& (pc == plan.init_join_pc ==> post.threads[t].pc == pc + 1)
+            &&& (pc == plan.loop_hdr_pc ==> post.threads[t].pc == pc + 1)
+            &&& (pc == plan.loop_br_pc ==> post.threads[t].pc == (if g.t_iter[t] < num_iters {
+                pc + 1
+            } else {
+                plan.loop_exit_pc as nat
+            }))
+            &&& (pc == plan.prod_br_pc ==> post.threads[t].pc == (if t == 0 {
+                pc + 1
+            } else {
+                plan.prod_join_pc as nat
+            }))
+            &&& (pc == plan.wait_empty_pc - 1 ==> post.threads[t].pc == pc + 1)
+            &&& (pc == plan.wait_empty_pc + 1 ==> {
+                let wp = wait_pred_at(lines, plan.wait_empty_pc);
+                let ok = pre.threads[t].p[wp.id as int] == Some(true);
+                post.threads[t].pc == (if ok { pc + 1 } else { (plan.wait_empty_pc - 1) as nat })
+            })
+            &&& (pc == plan.prod_join_pc ==> post.threads[t].pc == pc + 1)
+            &&& (pc == plan.wait_full_pc - 1 ==> post.threads[t].pc == pc + 1)
+            &&& (pc == plan.wait_full_pc + 1 ==> {
+                let wp = wait_pred_at(lines, plan.wait_full_pc);
+                let ok = pre.threads[t].p[wp.id as int] == Some(true);
+                post.threads[t].pc == (if ok { pc + 1 } else { (plan.wait_full_pc - 1) as nat })
+            })
+            &&& (pc == plan.loop_back_pc ==> post.threads[t].pc == plan.loop_hdr_pc as nat)
+            &&& (pc == plan.loop_exit_pc ==> post.threads[t].pc == pc + 1)
             &&& post.pending_wgmmas == pre.pending_wgmmas
                 && post.next_wgmma_group == pre.next_wgmma_group
                 && post.wgmma_seen_fence == pre.wgmma_seen_fence

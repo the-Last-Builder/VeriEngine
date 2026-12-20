@@ -263,9 +263,13 @@ pub proof fn lemma_wgmma_extra_preserve_outside(
             _ => false,
         },
         forall|t: int|
-            0 <= t < 128 ==> post.threads[t].pc <= plan.wait_full_pc + 1 || (g2.acc_steps[t]
-                == g.acc_steps[t] && g2.t_iter[t] == g.t_iter[t] && (post.threads[t].pc
-                == pre.threads[t].pc || pre.threads[t].pc + 1 == post.threads[t].pc)),
+            0 <= t < 128 ==> post.threads[t].pc <= plan.wait_full_pc + 1 || match &plan.compute {
+                ComputeSites::Wgmma { wait_pc, .. } => post.threads[t].pc > *wait_pc,
+                _ => false,
+            } || (g2.acc_steps[t] == g.acc_steps[t] && g2.t_iter[t] == g.t_iter[t] && (
+                post.threads[t].pc == pre.threads[t].pc || pre.threads[t].pc + 1
+                    == post.threads[t].pc
+            )),
     ensures
         wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g2),
 {
@@ -593,9 +597,10 @@ pub proof fn lemma_wgmma_step_fence(
                 _ => 0usize,
             };
             &&& cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, fence_pc as nat)
-            &&& (forall|p2: CtaState| #[trigger]
-                cta_step_warpgroup(l, svc, c, place, lines, pre, p2, 0, fence_pc as nat) ==> p2
-                    == post)
+            &&& (forall|p2: CtaState, pc_any: nat|
+                pc_any == fence_pc as nat && #[trigger] cta_step_warpgroup(
+                    l, svc, c, place, lines, pre, p2, 0, pc_any,
+                ) ==> p2 == post)
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g)
             &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g)
         }),
@@ -768,9 +773,10 @@ pub proof fn lemma_wgmma_step_commit(
                 _ => 0usize,
             };
             &&& cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, commit_pc as nat)
-            &&& (forall|p2: CtaState| #[trigger]
-                cta_step_warpgroup(l, svc, c, place, lines, pre, p2, 0, commit_pc as nat) ==> p2
-                    == post)
+            &&& (forall|p2: CtaState, pc_any: nat|
+                pc_any == commit_pc as nat && #[trigger] cta_step_warpgroup(
+                    l, svc, c, place, lines, pre, p2, 0, pc_any,
+                ) ==> p2 == post)
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g)
             &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g)
         }),
@@ -1084,11 +1090,13 @@ pub proof fn lemma_wgmma_step_wait(
                 _ => 0usize,
             };
             &&& cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, wait_pc as nat)
-            &&& (forall|p2: CtaState| #[trigger]
-                cta_step_warpgroup(l, svc, c, place, lines, pre, p2, 0, wait_pc as nat) ==> p2
-                    == post)
+            &&& (forall|p2: CtaState, pc_any: nat|
+                pc_any == wait_pc as nat && #[trigger] cta_step_warpgroup(
+                    l, svc, c, place, lines, pre, p2, 0, pc_any,
+                ) ==> p2 == post)
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
             &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g2)
+            &&& g2.phase == 1 && g2.t_iter == g.t_iter
         }),
 {
     let lines = kernel_lines(p);

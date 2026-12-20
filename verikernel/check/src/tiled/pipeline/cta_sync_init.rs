@@ -319,8 +319,11 @@ pub proof fn lemma_pipe_step_init_bar(
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, 0) ==> p2 == post)
             &&& post.threads[0].pc == pre.threads[0].pc + 1
+            &&& (forall|u: int|
+                1 <= u < plan.rl.num_threads as int ==> post.threads[u] == pre.threads[u])
+            &&& post.pending_loads == pre.pending_loads
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
-            &&& g2.phase == 0
+            &&& g2.phase == 0 && g2.t_iter == g.t_iter && g2.acc_steps == g.acc_steps
             &&& post.pending_wgmmas == pre.pending_wgmmas
                 && post.wgmma_seen_fence == pre.wgmma_seen_fence
                 && post.packed_regs == pre.packed_regs
@@ -623,8 +626,12 @@ pub proof fn lemma_pipe_step_init_fence(
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, 0) ==> p2 == post)
             &&& post.threads[0].pc == pre.threads[0].pc + 1
+            &&& (forall|u: int|
+                1 <= u < plan.rl.num_threads as int ==> post.threads[u] == pre.threads[u])
+            &&& post.pending_loads == pre.pending_loads
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
-            &&& g2.phase == 0 && g2.init_fenced
+            &&& g2.phase == 0 && g2.init_fenced && g2.t_iter == g.t_iter
+                && g2.acc_steps == g.acc_steps
             &&& post.pending_wgmmas == pre.pending_wgmmas
                 && post.wgmma_seen_fence == pre.wgmma_seen_fence
                 && post.packed_regs == pre.packed_regs
@@ -817,14 +824,16 @@ proof fn lemma_barsync_step_unique(
     ensures
         forall|p2: CtaState| #[trigger]
             cta_step(s, l, inp, svc, c, place, lines, members, pre, p2) ==> p2 == post,
-        post.pending_wgmmas == pre.pending_wgmmas && post.wgmma_seen_fence == pre.wgmma_seen_fence
+        post.pending_loads == pre.pending_loads && post.pending_wgmmas == pre.pending_wgmmas
+            && post.wgmma_seen_fence == pre.wgmma_seen_fence
             && post.packed_regs == pre.packed_regs
             && post.block_branch_history == pre.block_branch_history
             && post.warp_branch_history == pre.warp_branch_history
             && post.wg_branch_history == pre.wg_branch_history
             && post.consumer_cursor == pre.consumer_cursor
             && (forall|u: int|
-                0 <= u < plan.rl.num_threads as int ==> post.bar_epoch[u] == pre.bar_epoch[u] + 1),
+                0 <= u < plan.rl.num_threads as int ==> post.bar_epoch[u] == pre.bar_epoch[u] + 1
+                    && post.threads[u].pc == (plan.barsync_pc + 1) as nat),
 {
     reveal(cta_step);
     reveal(cta_step_single_thread);
@@ -893,7 +902,11 @@ pub proof fn lemma_pipe_step_barsync(
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step(s, l, inp, svc, c, place, lines, members, pre, p2) ==> p2 == post)
             &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
-            &&& g2.phase == 1 && g2.k_col == 0
+            &&& (forall|u: int|
+                0 <= u < plan.rl.num_threads as int ==> post.threads[u].pc == (plan.barsync_pc + 1) as nat)
+            &&& post.pending_loads.len() == 0
+            &&& g2.phase == 1 && g2.k_col == 0 && g2.t_iter == g.t_iter
+                && g2.acc_steps == g.acc_steps
             &&& post.pending_wgmmas == pre.pending_wgmmas
                 && post.wgmma_seen_fence == pre.wgmma_seen_fence
                 && post.packed_regs == pre.packed_regs
