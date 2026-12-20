@@ -242,7 +242,11 @@ proof fn lemma_tma_service_reads_valid(
                 buffer_shape(s, inp, buf as int),
                 tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei),
             ) && event_at(
-                s, inp, contexts[0], e, buf,
+                s,
+                inp,
+                contexts[0],
+                e,
+                buf,
                 tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei),
             );
         let pos = tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
@@ -283,10 +287,26 @@ proof fn lemma_tma_rem0_one_dom(
         rl.valid(s, l, cs),
         cs.valid(s),
         input_valid(s, inp),
-        map_id == (if is_a { rl.a_map_id } else { rl.b_map_id }),
-        rows == (if is_a { rl.tile_m } else { rl.tile_n }),
-        sw == (if is_a { rl.swizzle_a } else { rl.swizzle_b }),
-        buf == (if is_a { rl.lhs_buf } else { rl.rhs_buf }),
+        map_id == (if is_a {
+            rl.a_map_id
+        } else {
+            rl.b_map_id
+        }),
+        rows == (if is_a {
+            rl.tile_m
+        } else {
+            rl.tile_n
+        }),
+        sw == (if is_a {
+            rl.swizzle_a
+        } else {
+            rl.swizzle_b
+        }),
+        buf == (if is_a {
+            rl.lhs_buf
+        } else {
+            rl.rhs_buf
+        }),
         ld.smem_addr >= 0 && ld.smem_addr % tma_base_align(sw) == 0,
         ld.total_bytes == 2 * (rows as nat) * (rl.tile_k as nat),
         ld.smem_addr <= a < ld.smem_addr + (ld.total_bytes as int),
@@ -329,8 +349,16 @@ proof fn lemma_tma_rem0_one_dom(
 {
     let is_3d = rl.batch_dim is Some;
     let m = l.tensor_maps@[map_id as int];
-    assert(m.box_dims@ =~= if is_3d { seq![rl.tile_k, rows, 1u32] } else { seq![rl.tile_k, rows] });
-    assert(m.elem_strides@ =~= if is_3d { seq![1u32, 1u32, 1u32] } else { seq![1u32, 1u32] });
+    assert(m.box_dims@ =~= if is_3d {
+        seq![rl.tile_k, rows, 1u32]
+    } else {
+        seq![rl.tile_k, rows]
+    });
+    assert(m.elem_strides@ =~= if is_3d {
+        seq![1u32, 1u32, 1u32]
+    } else {
+        seq![1u32, 1u32]
+    });
     let (row, kk) = lemma_swz_byte_inv_core(sw, ld.smem_addr, rows as int, rl.tile_k as int, a);
     let lin = swz_byte(a, sw);
     let ei = (lin - ld.smem_addr) / 2;
@@ -352,10 +380,18 @@ proof fn lemma_swz_even_addr(sw: SwizzleKind, base: int, ei: int)
 {
     assert(base % 2 == 0) by {
         match sw {
-            SwizzleKind::Linear => { lemma_fundamental_div_mod(base, 128); },
-            SwizzleKind::Xor32B => { lemma_fundamental_div_mod(base, 256); },
-            SwizzleKind::Xor64B => { lemma_fundamental_div_mod(base, 512); },
-            SwizzleKind::Xor128B => { lemma_fundamental_div_mod(base, 1024); },
+            SwizzleKind::Linear => {
+                lemma_fundamental_div_mod(base, 128);
+            },
+            SwizzleKind::Xor32B => {
+                lemma_fundamental_div_mod(base, 256);
+            },
+            SwizzleKind::Xor64B => {
+                lemma_fundamental_div_mod(base, 512);
+            },
+            SwizzleKind::Xor128B => {
+                lemma_fundamental_div_mod(base, 1024);
+            },
             SwizzleKind::Pad16B => {},
         }
     }
@@ -377,17 +413,29 @@ proof fn lemma_cs_input_buf_shape(
     requires
         rl.valid(s, l, cs),
         cs.valid(s),
-        buf == (if is_a { rl.lhs_buf } else { rl.rhs_buf }),
+        buf == (if is_a {
+            rl.lhs_buf
+        } else {
+            rl.rhs_buf
+        }),
     ensures
         buffer_dtype_at(s, buf as int) == Storage::Bf16,
         buffer_shape(s, inp, buf as int) =~= match rl.batch_dim {
             None => seq![
-                if is_a { cs.m_dim.eval(inp) } else { cs.n_dim.eval(inp) },
+                if is_a {
+                    cs.m_dim.eval(inp)
+                } else {
+                    cs.n_dim.eval(inp)
+                },
                 cs.k_dim.eval(inp),
             ],
             Some((_, bd)) => seq![
                 bd.eval(inp),
-                if is_a { cs.m_dim.eval(inp) } else { cs.n_dim.eval(inp) },
+                if is_a {
+                    cs.m_dim.eval(inp)
+                } else {
+                    cs.n_dim.eval(inp)
+                },
                 cs.k_dim.eval(inp),
             ],
         },
@@ -429,14 +477,34 @@ proof fn lemma_tma_rem0_one_cell(
         rl.valid(s, l, cs),
         cs.valid(s),
         input_valid(s, inp),
-        map_id == (if is_a { rl.a_map_id } else { rl.b_map_id }),
-        rows == (if is_a { rl.tile_m } else { rl.tile_n }),
-        sw == (if is_a { rl.swizzle_a } else { rl.swizzle_b }),
-        buf == (if is_a { rl.lhs_buf } else { rl.rhs_buf }),
+        map_id == (if is_a {
+            rl.a_map_id
+        } else {
+            rl.b_map_id
+        }),
+        rows == (if is_a {
+            rl.tile_m
+        } else {
+            rl.tile_n
+        }),
+        sw == (if is_a {
+            rl.swizzle_a
+        } else {
+            rl.swizzle_b
+        }),
+        buf == (if is_a {
+            rl.lhs_buf
+        } else {
+            rl.rhs_buf
+        }),
         ld.smem_addr >= 0 && ld.smem_addr % tma_base_align(sw) == 0,
         ld.total_bytes == 2 * (rows as nat) * (rl.tile_k as nat),
         k_c == (k_col as int) * (rl.tile_k as int),
-        row_c == (if is_a { rl.m_axis } else { rl.n_axis }).eval(ctx0) * (rows as int),
+        row_c == (if is_a {
+            rl.m_axis
+        } else {
+            rl.n_axis
+        }).eval(ctx0) * (rows as int),
         batch_c == match rl.batch_dim {
             None => 0int,
             Some((ba, _)) => ba.eval(ctx0),
@@ -516,9 +584,15 @@ proof fn lemma_tma_rem0_one_cell(
     hide(tma_global_pos);
     let is_3d = rl.batch_dim is Some;
     let m = l.tensor_maps@[map_id as int];
-    assert(m.box_dims@ =~= if is_3d { seq![rl.tile_k, rows, 1u32] } else { seq![rl.tile_k, rows] }
-        && m.elem_strides@ =~= if is_3d { seq![1u32, 1u32, 1u32] } else { seq![1u32, 1u32] }
-        && !matches!(sw, SwizzleKind::Pad16B) && rows > 0 && rl.tile_k > 0) by {
+    assert(m.box_dims@ =~= if is_3d {
+        seq![rl.tile_k, rows, 1u32]
+    } else {
+        seq![rl.tile_k, rows]
+    } && m.elem_strides@ =~= if is_3d {
+        seq![1u32, 1u32, 1u32]
+    } else {
+        seq![1u32, 1u32]
+    } && !matches!(sw, SwizzleKind::Pad16B) && rows > 0 && rl.tile_k > 0) by {
         reveal(RingLayout::valid);
     }
     lemma_cs_input_buf_shape(s, l, cs, inp, rl, is_a, buf);
@@ -573,10 +647,26 @@ proof fn lemma_tma_service_rem0_tile(
         input_valid(s, inp),
         placement::general_admissible(l, place),
         k_col < num_iters,
-        map_id == (if is_a { rl.a_map_id } else { rl.b_map_id }),
-        rows == (if is_a { rl.tile_m } else { rl.tile_n }),
-        sw == (if is_a { rl.swizzle_a } else { rl.swizzle_b }),
-        buf == (if is_a { rl.lhs_buf } else { rl.rhs_buf }),
+        map_id == (if is_a {
+            rl.a_map_id
+        } else {
+            rl.b_map_id
+        }),
+        rows == (if is_a {
+            rl.tile_m
+        } else {
+            rl.tile_n
+        }),
+        sw == (if is_a {
+            rl.swizzle_a
+        } else {
+            rl.swizzle_b
+        }),
+        buf == (if is_a {
+            rl.lhs_buf
+        } else {
+            rl.rhs_buf
+        }),
         (num_iters as int) * (rl.tile_k as int) <= cs.k_dim.eval(inp),
         0 <= rl.m_axis.eval(ctx0) && (rl.m_axis.eval(ctx0) + 1) * (rl.tile_m as int)
             <= cs.m_dim.eval(inp),
@@ -600,15 +690,27 @@ proof fn lemma_tma_service_rem0_tile(
             } else {
                 slot_b_addr(l, place, rl, s_cur)
             })
-            &&& ld.total_bytes == (if is_a { rl.a_bytes as nat } else { rl.b_bytes as nat })
+            &&& ld.total_bytes == (if is_a {
+                rl.a_bytes as nat
+            } else {
+                rl.b_bytes as nat
+            })
             &&& ld.coords == match rl.batch_dim {
                 None => seq![
                     (k_col as int) * (rl.tile_k as int),
-                    (if is_a { rl.m_axis } else { rl.n_axis }).eval(ctx0) * (rows as int),
+                    (if is_a {
+                        rl.m_axis
+                    } else {
+                        rl.n_axis
+                    }).eval(ctx0) * (rows as int),
                 ],
                 Some((ba, _)) => seq![
                     (k_col as int) * (rl.tile_k as int),
-                    (if is_a { rl.m_axis } else { rl.n_axis }).eval(ctx0) * (rows as int),
+                    (if is_a {
+                        rl.m_axis
+                    } else {
+                        rl.n_axis
+                    }).eval(ctx0) * (rows as int),
                     ba.eval(ctx0),
                 ],
             }
@@ -670,7 +772,11 @@ proof fn lemma_tma_service_rem0_tile(
         None => 0int,
         Some((ba, _)) => ba.eval(ctx0),
     };
-    let axis_v = (if is_a { rl.m_axis } else { rl.n_axis }).eval(ctx0);
+    let axis_v = (if is_a {
+        rl.m_axis
+    } else {
+        rl.n_axis
+    }).eval(ctx0);
     let row_c = axis_v * (rows as int);
     let k_c = (k_col as int) * (rl.tile_k as int);
     assert(k_c >= 0 && k_c + (rl.tile_k as int) <= cs.k_dim.eval(inp)) by (nonlinear_arith)
@@ -685,9 +791,12 @@ proof fn lemma_tma_service_rem0_tile(
             axis_v >= 0 && rows >= 8,
             row_c == axis_v * (rows as int),
     ;
-    assert(ld.coords =~= if is_3d { seq![k_c, row_c, batch_c] } else { seq![k_c, row_c] });
-    assert forall|ei: int|
-        0 <= ei < tma_box_elements(m.box_dims@, m.elem_strides@) implies {
+    assert(ld.coords =~= if is_3d {
+        seq![k_c, row_c, batch_c]
+    } else {
+        seq![k_c, row_c]
+    });
+    assert forall|ei: int| 0 <= ei < tma_box_elements(m.box_dims@, m.elem_strides@) implies {
         let pos = #[trigger] tma_global_pos(
             l.tensor_maps@[map_id as int].box_dims@,
             l.tensor_maps@[map_id as int].elem_strides@,
@@ -703,25 +812,37 @@ proof fn lemma_tma_service_rem0_tile(
                     mem[ga + (a - phys)],
                 ))
             &&& post.smem_ideal.get(phys) == Some(
-                (
-                    Storage::Bf16,
-                    cell_ideal_value(s, inp, ctx0, mem, pre.global_ideal, buf, pos),
-                ),
+                (Storage::Bf16, cell_ideal_value(s, inp, ctx0, mem, pre.global_ideal, buf, pos)),
             )
         })
     } by {
         lemma_swz_byte_def(ld.smem_addr + ei * 2, sw);
     }
     assert forall|a: int|
-        ld.smem_addr <= a < ld.smem_addr + (ld.total_bytes as int) implies
-        #[trigger] post.smem.dom().contains(a) by {
+        ld.smem_addr <= a < ld.smem_addr + (
+        ld.total_bytes as int) implies #[trigger] post.smem.dom().contains(a) by {
         lemma_tma_rem0_one_dom(
-            s, l, cs, inp, ctx0, mem, post, rl, is_a, map_id, rows, sw, buf, batch_c, row_c, k_c,
-            ld, a,
+            s,
+            l,
+            cs,
+            inp,
+            ctx0,
+            mem,
+            post,
+            rl,
+            is_a,
+            map_id,
+            rows,
+            sw,
+            buf,
+            batch_c,
+            row_c,
+            k_c,
+            ld,
+            a,
         );
     }
-    assert forall|r: int, kk: int|
-        0 <= r < rows as int && 0 <= kk < rl.tile_k as int implies {
+    assert forall|r: int, kk: int| 0 <= r < rows as int && 0 <= kk < rl.tile_k as int implies {
         let pos = if is_a {
             lhs_global_pos(ctx0, rl, k_col, r, kk)
         } else {
@@ -741,8 +862,27 @@ proof fn lemma_tma_service_rem0_tile(
         )
     } by {
         lemma_tma_rem0_one_cell(
-            s, l, cs, inp, ctx0, mem, pre, post, rl, k_col, is_a, map_id, rows, sw, buf, batch_c,
-            row_c, k_c, ld, r, kk,
+            s,
+            l,
+            cs,
+            inp,
+            ctx0,
+            mem,
+            pre,
+            post,
+            rl,
+            k_col,
+            is_a,
+            map_id,
+            rows,
+            sw,
+            buf,
+            batch_c,
+            row_c,
+            k_c,
+            ld,
+            r,
+            kk,
         );
         lemma_swz_byte_def(ld.smem_addr + (r * (rl.tile_k as int) + kk) * 2, sw);
     }
@@ -818,7 +958,17 @@ proof fn lemma_tma_service_rem0_inv(
                 TmaActive { b_state: 2, ..ta }
             };
             ring_active_tiles(
-                s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, next_ta, post,
+                s,
+                l,
+                inp,
+                place,
+                contexts[0],
+                mem,
+                rl,
+                num_iters,
+                k_col,
+                next_ta,
+                post,
             )
         }),
 {
@@ -839,21 +989,54 @@ proof fn lemma_tma_service_rem0_inv(
     reveal(ring_active_tiles);
     assert(post.smem_last_write =~= Map::<int, (nat, nat)>::empty());
     assert(post.smem_unpublished_generic =~= Map::<int, nat>::empty());
-    let map_id = if is_a { rl.a_map_id } else { rl.b_map_id };
-    let rows = if is_a { rl.tile_m } else { rl.tile_n };
-    let sw = if is_a { rl.swizzle_a } else { rl.swizzle_b };
-    let buf = if is_a { rl.lhs_buf } else { rl.rhs_buf };
+    let map_id = if is_a {
+        rl.a_map_id
+    } else {
+        rl.b_map_id
+    };
+    let rows = if is_a {
+        rl.tile_m
+    } else {
+        rl.tile_n
+    };
+    let sw = if is_a {
+        rl.swizzle_a
+    } else {
+        rl.swizzle_b
+    };
+    let buf = if is_a {
+        rl.lhs_buf
+    } else {
+        rl.rhs_buf
+    };
     lemma_tma_service_rem0_tile(
-        s, l, cs, inp, place, contexts[0], mem, pre, post, rl, num_iters, k_col, is_a, map_id, rows,
-        sw, buf, ld,
+        s,
+        l,
+        cs,
+        inp,
+        place,
+        contexts[0],
+        mem,
+        pre,
+        post,
+        rl,
+        num_iters,
+        k_col,
+        is_a,
+        map_id,
+        rows,
+        sw,
+        buf,
+        ld,
     );
     if is_a && ta.b_state == 2 {
         assert(tile_b_loaded(s, l, inp, place, contexts[0], mem, rl, k_col, post)) by {
             let base_b = slot_b_addr(l, place, rl, s_cur);
-            assert forall|a: int| base_b <= a < base_b + (rl.b_bytes as int) implies
-                post.smem.get(a) == pre.smem.get(a) && post.smem_ideal.get(a)
-                    == pre.smem_ideal.get(a) && post.smem_tma_sync.get(a)
-                    == pre.smem_tma_sync.get(a) && !post.smem_last_reads.dom().contains(a) by {
+            assert forall|a: int| base_b <= a < base_b + (rl.b_bytes as int) implies post.smem.get(
+                a,
+            ) == pre.smem.get(a) && post.smem_ideal.get(a) == pre.smem_ideal.get(a)
+                && post.smem_tma_sync.get(a) == pre.smem_tma_sync.get(a)
+                && !post.smem_last_reads.dom().contains(a) by {
                 assert(!(ld.smem_addr <= a < ld.smem_addr + (ld.total_bytes as int)));
             }
             assert forall|col: int, kk: int|
@@ -883,10 +1066,11 @@ proof fn lemma_tma_service_rem0_inv(
     if !is_a && ta.a_state == 2 {
         assert(tile_a_loaded(s, l, inp, place, contexts[0], mem, rl, k_col, post)) by {
             let base_a = slot_a_addr(l, place, rl, s_cur);
-            assert forall|a: int| base_a <= a < base_a + (rl.a_bytes as int) implies
-                post.smem.get(a) == pre.smem.get(a) && post.smem_ideal.get(a)
-                    == pre.smem_ideal.get(a) && post.smem_tma_sync.get(a)
-                    == pre.smem_tma_sync.get(a) && !post.smem_last_reads.dom().contains(a) by {
+            assert forall|a: int| base_a <= a < base_a + (rl.a_bytes as int) implies post.smem.get(
+                a,
+            ) == pre.smem.get(a) && post.smem_ideal.get(a) == pre.smem_ideal.get(a)
+                && post.smem_tma_sync.get(a) == pre.smem_tma_sync.get(a)
+                && !post.smem_last_reads.dom().contains(a) by {
                 assert(!(ld.smem_addr <= a < ld.smem_addr + (ld.total_bytes as int)));
             }
             assert forall|row: int, kk: int|
@@ -915,17 +1099,23 @@ proof fn lemma_tma_service_rem0_inv(
     }
     assert forall|a: int|
         slot_a_addr(l, place, rl, s_cur) <= a < slot_a_addr(l, place, rl, s_cur) + (
-            rl.a_bytes as int
-        ) && next_ta.a_state == 0 implies smem_byte_writable(
-        post.vclock[0], post.tma_acquired[0], post, a, true,
+        rl.a_bytes as int) && next_ta.a_state == 0 implies smem_byte_writable(
+        post.vclock[0],
+        post.tma_acquired[0],
+        post,
+        a,
+        true,
     ) by {
         assert(smem_byte_writable(pre.vclock[0], pre.tma_acquired[0], pre, a, true));
     }
     assert forall|a: int|
         slot_b_addr(l, place, rl, s_cur) <= a < slot_b_addr(l, place, rl, s_cur) + (
-            rl.b_bytes as int
-        ) && next_ta.b_state == 0 implies smem_byte_writable(
-        post.vclock[0], post.tma_acquired[0], post, a, true,
+        rl.b_bytes as int) && next_ta.b_state == 0 implies smem_byte_writable(
+        post.vclock[0],
+        post.tma_acquired[0],
+        post,
+        a,
+        true,
     ) by {
         assert(smem_byte_writable(pre.vclock[0], pre.tma_acquired[0], pre, a, true));
     }
@@ -963,17 +1153,19 @@ proof fn lemma_tma_service_rem0_tracking(
             let ld = pre.pending_loads[idx];
             &&& ld.mbar_addr == full_bar_addr(l, place, rl, s_cur)
             &&& ld.generation == lap
-            &&& ((ld.smem_addr == slot_a_addr(l, place, rl, s_cur)
-                && ld.total_bytes == rl.a_bytes as nat) || (ld.smem_addr == slot_b_addr(
-                l, place, rl, s_cur,
-            ) && ld.total_bytes == rl.b_bytes as nat))
+            &&& ((ld.smem_addr == slot_a_addr(l, place, rl, s_cur) && ld.total_bytes
+                == rl.a_bytes as nat) || (ld.smem_addr == slot_b_addr(l, place, rl, s_cur)
+                && ld.total_bytes == rl.b_bytes as nat))
         }),
         ring_slot_tracking(l, place, rl, num_iters, k_col, ta, rem_arrive, col_end_vc, pre),
         cta_step_tma_service(s, l, inp, contexts, pre, post, idx, chunk, reads),
     ensures
         ({
             let is_a = pre.pending_loads[idx].smem_addr == slot_a_addr(
-                l, place, rl, k_col % (rl.stages as nat),
+                l,
+                place,
+                rl,
+                k_col % (rl.stages as nat),
             );
             let next_ta = if is_a {
                 TmaActive { a_state: 2, ..ta }
@@ -981,7 +1173,15 @@ proof fn lemma_tma_service_rem0_tracking(
                 TmaActive { b_state: 2, ..ta }
             };
             ring_slot_tracking(
-                l, place, rl, num_iters, k_col, next_ta, rem_arrive, col_end_vc, post,
+                l,
+                place,
+                rl,
+                num_iters,
+                k_col,
+                next_ta,
+                rem_arrive,
+                col_end_vc,
+                post,
             )
         }),
 {
@@ -1006,19 +1206,15 @@ proof fn lemma_tma_service_rem0_tracking(
         #![trigger post.smem_tma_sync.dom().contains(a), slot_a_addr(l, place, rl, si)]
         #![trigger post.smem_last_reads.dom().contains(a), slot_a_addr(l, place, rl, si)]
         si < stgs && (slot_a_addr(l, place, rl, si) <= a < slot_a_addr(l, place, rl, si) + (
-            rl.a_bytes as int
-        ) || slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si) + (
-            rl.b_bytes as int
-        )) implies {
+        rl.a_bytes as int) || slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si) + (
+        rl.b_bytes as int)) implies {
         let done = slot_laps_done(k_col, stgs, si);
         let in_a = slot_a_addr(l, place, rl, si) <= a < slot_a_addr(l, place, rl, si) + (
-            rl.a_bytes as int
-        );
+        rl.a_bytes as int);
         let in_b = slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si) + (
-            rl.b_bytes as int
-        );
-        let cur_loaded = si == s_cur && ((in_a && next_ta.a_state == 2) || (in_b
-            && next_ta.b_state == 2));
+        rl.b_bytes as int);
+        let cur_loaded = si == s_cur && ((in_a && next_ta.a_state == 2) || (in_b && next_ta.b_state
+            == 2));
         &&& (post.smem_tma_sync.dom().contains(a) ==> {
             let (mb, ep) = post.smem_tma_sync[a];
             mb == full_bar_addr(l, place, rl, si) && (ep < done || (cur_loaded && ep == done))
@@ -1027,9 +1223,8 @@ proof fn lemma_tma_service_rem0_tracking(
             && !post.smem_last_reads.dom().contains(a))
         &&& (cur_loaded ==> !post.smem_last_reads.dom().contains(a))
         &&& (post.smem_last_reads.dom().contains(a) ==> forall|r: nat| #[trigger]
-            post.smem_last_reads[a].dom().contains(r) ==> (r as int) < n && if k_col > 0 && si == (
-                (k_col - 1) as nat
-            ) % stgs && rem_arrive > 0 {
+            post.smem_last_reads[a].dom().contains(r) ==> (r as int) < n && if k_col > 0 && si == ((
+            k_col - 1) as nat) % stgs && rem_arrive > 0 {
                 post.smem_last_reads[a][r] <= col_end_vc[r as int]
             } else {
                 done > 0 && post.smem_last_reads[a][r] <= post.barrier_phase_vclock[(
@@ -1173,7 +1368,18 @@ pub proof fn lemma_tma_service_preserve(
             Some((ba, bd)) => 0 <= ba.eval(contexts[0]) < bd.eval(inp),
         },
         ring_post_barsync_inv(
-            s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, ta, rem_arrive, col_end_vc,
+            s,
+            l,
+            inp,
+            place,
+            contexts[0],
+            mem,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            rem_arrive,
+            col_end_vc,
             pre,
         ),
         cta_step_tma_service(s, l, inp, contexts, pre, post, idx, chunk, reads),
@@ -1192,8 +1398,19 @@ pub proof fn lemma_tma_service_preserve(
             TmaActive { b_state: 2, ..ta }
         }),
         ring_post_barsync_inv(
-            s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, next_ta, rem_arrive,
-            col_end_vc, post,
+            s,
+            l,
+            inp,
+            place,
+            contexts[0],
+            mem,
+            rl,
+            num_iters,
+            k_col,
+            next_ta,
+            rem_arrive,
+            col_end_vc,
+            post,
         ),
         post.threads == pre.threads && post.ideal_regs == pre.ideal_regs && post.global_ideal
             == pre.global_ideal && post.packed_regs == pre.packed_regs && post.consumer_cursor
@@ -1232,15 +1449,17 @@ pub proof fn lemma_tma_service_preserve(
     let is_a = ld.smem_addr == slot_a_addr(l, place, rl, s_cur);
     assert(slot_a_addr(l, place, rl, s_cur) < slot_b_addr(l, place, rl, s_cur));
     let mf = full_bar_addr(l, place, rl, s_cur);
-    assert(ld.issuer == 0 && ld.mbar_addr == mf && ld.generation == lap
-        && 0 < ld.remaining_bytes <= ld.total_bytes
-        && (if is_a {
-            ta.a_state == 1 && ld.map_id == rl.a_map_id && ld.total_bytes == rl.a_bytes as nat
-        } else {
-            ta.b_state == 1 && ld.map_id == rl.b_map_id && ld.smem_addr == slot_b_addr(
-                l, place, rl, s_cur,
-            ) && ld.total_bytes == rl.b_bytes as nat
-        })) by {
+    assert(ld.issuer == 0 && ld.mbar_addr == mf && ld.generation == lap && 0 < ld.remaining_bytes
+        <= ld.total_bytes && (if is_a {
+        ta.a_state == 1 && ld.map_id == rl.a_map_id && ld.total_bytes == rl.a_bytes as nat
+    } else {
+        ta.b_state == 1 && ld.map_id == rl.b_map_id && ld.smem_addr == slot_b_addr(
+            l,
+            place,
+            rl,
+            s_cur,
+        ) && ld.total_bytes == rl.b_bytes as nat
+    })) by {
         reveal(ring_active_tiles);
     }
     let rem = (ld.remaining_bytes - chunk as nat) as nat;
@@ -1263,15 +1482,22 @@ pub proof fn lemma_tma_service_preserve(
     assert(ring_full_bars(l, place, rl, num_iters, k_col, next_ta, post)) by {
         reveal(ring_full_bars);
         reveal(ring_active_tiles);
-        assert forall|si: nat| si < stgs && si != s_cur implies
-            post.barriers[#[trigger] full_bar_addr(l, place, rl, si)]
-                == pre.barriers[full_bar_addr(l, place, rl, si)] by {
+        assert forall|si: nat|
+            si < stgs && si != s_cur implies post.barriers[#[trigger] full_bar_addr(
+            l,
+            place,
+            rl,
+            si,
+        )] == pre.barriers[full_bar_addr(l, place, rl, si)] by {
             lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, s_cur, si);
         }
     }
-    assert forall|si: nat| si < stgs implies
-        post.barriers[#[trigger] empty_bar_addr(l, place, rl, si)]
-            == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
+    assert forall|si: nat| si < stgs implies post.barriers[#[trigger] empty_bar_addr(
+        l,
+        place,
+        rl,
+        si,
+    )] == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
         lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, s_cur, si);
     }
     lemma_ring_empty_bars_frame(l, place, rl, num_iters, k_col, ta, rem_arrive, pre, post);
@@ -1280,29 +1506,54 @@ pub proof fn lemma_tma_service_preserve(
     }
     if rem > 0 {
         assert(ring_active_tiles(
-            s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, next_ta, post,
+            s,
+            l,
+            inp,
+            place,
+            contexts[0],
+            mem,
+            rl,
+            num_iters,
+            k_col,
+            next_ta,
+            post,
         )) by {
             reveal(ring_active_tiles);
             lemma_tile_loaded_frame(s, l, inp, place, contexts[0], mem, rl, k_col, pre, post);
             assert forall|a: int|
                 slot_a_addr(l, place, rl, s_cur) <= a < slot_a_addr(l, place, rl, s_cur) + (
-                    rl.a_bytes as int
-                ) && ta.a_state == 0 implies smem_byte_writable(
-                post.vclock[0], post.tma_acquired[0], post, a, true,
+                rl.a_bytes as int) && ta.a_state == 0 implies smem_byte_writable(
+                post.vclock[0],
+                post.tma_acquired[0],
+                post,
+                a,
+                true,
             ) by {
                 assert(smem_byte_writable(pre.vclock[0], pre.tma_acquired[0], pre, a, true));
             }
             assert forall|a: int|
                 slot_b_addr(l, place, rl, s_cur) <= a < slot_b_addr(l, place, rl, s_cur) + (
-                    rl.b_bytes as int
-                ) && ta.b_state == 0 implies smem_byte_writable(
-                post.vclock[0], post.tma_acquired[0], post, a, true,
+                rl.b_bytes as int) && ta.b_state == 0 implies smem_byte_writable(
+                post.vclock[0],
+                post.tma_acquired[0],
+                post,
+                a,
+                true,
             ) by {
                 assert(smem_byte_writable(pre.vclock[0], pre.tma_acquired[0], pre, a, true));
             }
         }
         lemma_ring_slot_tracking_frame(
-            l, place, rl, num_iters, k_col, ta, rem_arrive, col_end_vc, pre, post,
+            l,
+            place,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            rem_arrive,
+            col_end_vc,
+            pre,
+            post,
         );
         assert(post.events[0] =~= pre.events[0] + reads);
         assert(reads.len() == 0);
@@ -1313,16 +1564,60 @@ pub proof fn lemma_tma_service_preserve(
             reveal(binding);
         }
         lemma_tma_service_rem0_inv(
-            s, l, cs, inp, place, contexts, mem, pre, post, rl, num_iters, k_col, ta, idx, chunk,
+            s,
+            l,
+            cs,
+            inp,
+            place,
+            contexts,
+            mem,
+            pre,
+            post,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            idx,
+            chunk,
             reads,
         );
         lemma_tma_service_reads_valid(
-            s, l, cs, inp, contexts, mem, pre, post, rl, idx, chunk, reads,
-            if is_a { rl.lhs_buf } else { rl.rhs_buf },
+            s,
+            l,
+            cs,
+            inp,
+            contexts,
+            mem,
+            pre,
+            post,
+            rl,
+            idx,
+            chunk,
+            reads,
+            if is_a {
+                rl.lhs_buf
+            } else {
+                rl.rhs_buf
+            },
         );
         lemma_tma_service_rem0_tracking(
-            s, l, cs, inp, place, contexts, pre, post, rl, num_iters, k_col, ta, rem_arrive,
-            col_end_vc, idx, chunk, reads,
+            s,
+            l,
+            cs,
+            inp,
+            place,
+            contexts,
+            pre,
+            post,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            rem_arrive,
+            col_end_vc,
+            idx,
+            chunk,
+            reads,
         );
     }
     next_ta

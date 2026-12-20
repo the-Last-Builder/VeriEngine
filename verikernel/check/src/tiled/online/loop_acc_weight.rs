@@ -160,9 +160,9 @@ proof fn lemma_exec_acc_iter_weight_exp(
         s6.pc == al.dot.end_pc() + 4 && s6.mem == view.mem,
         v6.words == Map::<int, Cut>::empty(),
         al.j_r.id < s6.r.len() && al.end_r.id < s6.r.len(),
-        al.m_f.id < s6.f.len() && al.num_f.id < s6.f.len() && al.mass_f.id < s6.f.len()
-            && al.v_f.id < s6.f.len() && al.diff_f.id < s6.f.len() && al.arg_f.id < s6.f.len()
-            && al.exp_f.id < s6.f.len() && al.dot.score_f.id < s6.f.len(),
+        al.m_f.id < s6.f.len() && al.num_f.id < s6.f.len() && al.mass_f.id < s6.f.len() && al.v_f.id
+            < s6.f.len() && al.diff_f.id < s6.f.len() && al.arg_f.id < s6.f.len() && al.exp_f.id
+            < s6.f.len() && al.dot.score_f.id < s6.f.len(),
         match al.selp_present {
             Some(sf) => sf.id < s6.f.len(),
             None => true,
@@ -173,9 +173,11 @@ proof fn lemma_exec_acc_iter_weight_exp(
         },
         match al.dot.mask {
             MaskProg::Full => mask_kind.active(i_val, j_val),
-            MaskProg::CausalGt { mask_p } | MaskProg::CausalLt { mask_p }
-            | MaskProg::WindowGe { mask_p, .. } | MaskProg::WindowGt { mask_p, .. } => mask_p.id
-                < s6.p.len() && s6.p[mask_p.id as int] == Some(!mask_kind.active(i_val, j_val)),
+            MaskProg::CausalGt { mask_p }
+            | MaskProg::CausalLt { mask_p }
+            | MaskProg::WindowGe { mask_p, .. }
+            | MaskProg::WindowGt { mask_p, .. } => mask_p.id < s6.p.len() && s6.p[mask_p.id as int]
+                == Some(!mask_kind.active(i_val, j_val)),
         },
         s6.r[al.j_r.id as int] == Some(j_val),
         s6.r[al.end_r.id as int] == Some(hi),
@@ -187,7 +189,9 @@ proof fn lemma_exec_acc_iter_weight_exp(
             view_scores(view, ctx.target_arch, q_row, kv_head)[j_val],
         ),
         ideal_reg(s6, v6, al.m_f) == Some(m_ideal),
-        ideal_reg(s6, v6, al.dot.score_f) == Some(scale::ideal(view_dots(view, q_row, kv_head)[j_val])),
+        ideal_reg(s6, v6, al.dot.score_f) == Some(
+            scale::ideal(view_dots(view, q_row, kv_head)[j_val]),
+        ),
         v6.regs.get(al.v_f.id) == None,
         next_prefix(lines, ctx, init, k6, s6),
         ideal_after(lines, ctx, init, k6) == Some(v6),
@@ -271,11 +275,33 @@ proof fn lemma_exec_acc_iter_weight_exp(
         Some(sp) => {
             let mp = al.dot.mask.mask_pred()->Some_0;
             lemma_step_selp_reg(
-                lines, ctx, init, k6, s6, v6, ev6, sp, al.m_f, al.dot.score_f, mp, !act, m_word,
-                sc, m_ideal, sc_ideal,
+                lines,
+                ctx,
+                init,
+                k6,
+                s6,
+                v6,
+                ev6,
+                sp,
+                al.m_f,
+                al.dot.score_f,
+                mp,
+                !act,
+                m_word,
+                sc,
+                m_ideal,
+                sc_ideal,
             );
-            let pw = if !act { m_word } else { sc };
-            let pi = if !act { m_ideal } else { sc_ideal };
+            let pw = if !act {
+                m_word
+            } else {
+                sc
+            };
+            let pi = if !act {
+                m_ideal
+            } else {
+                sc_ideal
+            };
             let sn = spec_with_pc(spec_set_f(s6, sp.id, pw), p_pc + 1);
             let vn = ideal_step(lines, ctx, s6, v6)->Some_0;
             (1nat, sn, vn, pw, pi)
@@ -300,7 +326,17 @@ proof fn lemma_exec_acc_iter_weight_exp(
         reveal(ideal_transfer);
     }
     lemma_step_scalar_arith(
-        lines, ctx, init, k7, s7, v7, ev6, sub_inst, al.diff_f, sub_res, diff_cut,
+        lines,
+        ctx,
+        init,
+        k7,
+        s7,
+        v7,
+        ev6,
+        sub_inst,
+        al.diff_f,
+        sub_res,
+        diff_cut,
     );
     assert(spec_scalar_word(sub_inst, ctx, s7)->Ok_0 == dw);
     let s8 = spec_with_pc(
@@ -325,7 +361,17 @@ proof fn lemma_exec_acc_iter_weight_exp(
     lemma_scaled_exponent(s8, s9, v8, al.diff_f, al.arg_f, al.exp_f, 0x3fb8_aa3b, pres_i, m_ideal);
     let arg_cut = diff_cut.mul(Constant::InvLog { n: 2 }.exact());
     lemma_step_scalar_arith(
-        lines, ctx, init, k7 + 1, s8, v8, ev6, mul_inst, al.arg_f, mul_res, arg_cut,
+        lines,
+        ctx,
+        init,
+        k7 + 1,
+        s8,
+        v8,
+        ev6,
+        mul_inst,
+        al.arg_f,
+        mul_res,
+        arg_cut,
     );
     assert(spec_scalar_word(mul_inst, ctx, s8)->Ok_0 == aw);
     let v9 = write_ideal_reg(v8, al.arg_f, Some(arg_cut));
@@ -336,7 +382,17 @@ proof fn lemma_exec_acc_iter_weight_exp(
     }
     let exp_cut = diff_cut.exp();
     lemma_step_scalar_arith(
-        lines, ctx, init, k7 + 2, s9, v9, ev6, ex2_inst, al.exp_f, ex2_res, exp_cut,
+        lines,
+        ctx,
+        init,
+        k7 + 2,
+        s9,
+        v9,
+        ev6,
+        ex2_inst,
+        al.exp_f,
+        ex2_res,
+        exp_cut,
     );
     let ew = spec_scalar_word(ex2_inst, ctx, s9)->Ok_0;
     let s10 = spec_with_pc(
@@ -348,10 +404,30 @@ proof fn lemma_exec_acc_iter_weight_exp(
         Some(sz) => {
             let mp = al.dot.mask.mask_pred()->Some_0;
             lemma_step_selp_zero(
-                lines, ctx, init, k7 + 3, s10, v10, ev6, sz, al.exp_f, mp, !act, ew, exp_cut,
+                lines,
+                ctx,
+                init,
+                k7 + 3,
+                s10,
+                v10,
+                ev6,
+                sz,
+                al.exp_f,
+                mp,
+                !act,
+                ew,
+                exp_cut,
             );
-            let w_out = if !act { 0int } else { ew };
-            let wi_out = if !act { Cut::point(0real) } else { exp_cut };
+            let w_out = if !act {
+                0int
+            } else {
+                ew
+            };
+            let wi_out = if !act {
+                Cut::point(0real)
+            } else {
+                exp_cut
+            };
             let sn = spec_with_pc(spec_set_f(s10, sz.id, w_out), w_pc);
             let vn = ideal_step(lines, ctx, s10, v10)->Some_0;
             (1nat, sn, vn, w_out, wi_out)
@@ -681,8 +757,27 @@ pub(super) proof fn lemma_exec_acc_iter_weight(
     assert(v6.regs.get(al.num_f.id) == v0.regs.get(al.num_f.id) && v6.regs.get(al.mass_f.id)
         == v0.regs.get(al.mass_f.id));
     let (d_exp, s11, v11, ww, wi) = lemma_exec_acc_iter_weight_exp(
-        lines, ctx, init, view, al, mask_kind, q_row, kv_head, i_val, comp, j_val, hi, m_word,
-        m_ideal, num0, mass0, v_bits, k2 + 4, s6, v6, ev6,
+        lines,
+        ctx,
+        init,
+        view,
+        al,
+        mask_kind,
+        q_row,
+        kv_head,
+        i_val,
+        comp,
+        j_val,
+        hi,
+        m_word,
+        m_ideal,
+        num0,
+        mass0,
+        v_bits,
+        k2 + 4,
+        s6,
+        v6,
+        ev6,
     );
     assert forall|id: u32| !al.clobbers_f(id) implies #[trigger] v11.regs.get(id) == v0.regs.get(
         id,

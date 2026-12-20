@@ -265,7 +265,12 @@ pub proof fn lemma_gmma_desc_or(addr: int, swizzle: SwizzleKind)
     }
 }
 
-pub proof fn lemma_gmma_desc_add_offset(tile_addr: int, sub_off: int, delta: u64, swizzle: SwizzleKind)
+pub proof fn lemma_gmma_desc_add_offset(
+    tile_addr: int,
+    sub_off: int,
+    delta: u64,
+    swizzle: SwizzleKind,
+)
     requires
         0 <= tile_addr < 4294967296,
         tile_addr % 128 == 0,
@@ -293,7 +298,8 @@ pub proof fn lemma_gmma_desc_add_offset(tile_addr: int, sub_off: int, delta: u64
     let r = tile_addr % 262144;
     assert(r % 128 == 0 && 0 <= r <= 262144 - 128);
     assert((tile_addr + sub_off) % 262144 == r + sub_off);
-    assert((tile_addr + sub_off + 16 * (delta as int)) % 262144 == r + sub_off + 16 * (delta as int));
+    assert((tile_addr + sub_off + 16 * (delta as int)) % 262144 == r + sub_off + 16 * (
+    delta as int));
     assert(((tile_addr + sub_off + 16 * (delta as int)) % 262144) / 16 == ((tile_addr + sub_off)
         % 262144) / 16 + (delta as int));
     let sw_p = swizzle_period_bytes(swizzle);

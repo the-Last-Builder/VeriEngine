@@ -210,9 +210,25 @@ proof fn lemma_tma_load_issue_inv(
         placement::general_admissible(l, place),
         k_col < num_iters,
         ta.waited_empty,
-        if is_a { ta.a_state == 0 } else { ta.b_state == 0 },
+        if is_a {
+            ta.a_state == 0
+        } else {
+            ta.b_state == 0
+        },
         ring_post_barsync_inv(
-            s, l, inp, place, ctx0, mem, rl, num_iters, k_col, ta, rem_arrive, col_end_vc, pre,
+            s,
+            l,
+            inp,
+            place,
+            ctx0,
+            mem,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            rem_arrive,
+            col_end_vc,
+            pre,
         ),
         cta_state_shapes(post, rl.num_threads as nat),
         ({
@@ -224,13 +240,25 @@ proof fn lemma_tma_load_issue_inv(
             } else {
                 slot_b_addr(l, place, rl, s_cur)
             };
-            let bytes: nat = if is_a { rl.a_bytes as nat } else { rl.b_bytes as nat };
+            let bytes: nat = if is_a {
+                rl.a_bytes as nat
+            } else {
+                rl.b_bytes as nat
+            };
             let mb = full_bar_addr(l, place, rl, s_cur);
-            let map_id = if is_a { rl.a_map_id } else { rl.b_map_id };
+            let map_id = if is_a {
+                rl.a_map_id
+            } else {
+                rl.b_map_id
+            };
             &&& cvals == match rl.batch_dim {
                 None => seq![
                     (k_col as int) * (rl.tile_k as int),
-                    (if is_a { rl.m_axis } else { rl.n_axis }).eval(ctx0) * ((if is_a {
+                    (if is_a {
+                        rl.m_axis
+                    } else {
+                        rl.n_axis
+                    }).eval(ctx0) * ((if is_a {
                         rl.tile_m
                     } else {
                         rl.tile_n
@@ -238,7 +266,11 @@ proof fn lemma_tma_load_issue_inv(
                 ],
                 Some((ba, _)) => seq![
                     (k_col as int) * (rl.tile_k as int),
-                    (if is_a { rl.m_axis } else { rl.n_axis }).eval(ctx0) * ((if is_a {
+                    (if is_a {
+                        rl.m_axis
+                    } else {
+                        rl.n_axis
+                    }).eval(ctx0) * ((if is_a {
                         rl.tile_m
                     } else {
                         rl.tile_n
@@ -281,7 +313,18 @@ proof fn lemma_tma_load_issue_inv(
                 TmaActive { b_state: 1, ..ta }
             };
             ring_post_barsync_inv(
-                s, l, inp, place, ctx0, mem, rl, num_iters, k_col, next_ta, rem_arrive, col_end_vc,
+                s,
+                l,
+                inp,
+                place,
+                ctx0,
+                mem,
+                rl,
+                num_iters,
+                k_col,
+                next_ta,
+                rem_arrive,
+                col_end_vc,
                 post,
             )
         }),
@@ -315,23 +358,38 @@ proof fn lemma_tma_load_issue_inv(
         lemma_tile_loaded_frame(s, l, inp, place, ctx0, mem, rl, k_col, pre, post);
         assert forall|a: int|
             slot_a_addr(l, place, rl, s_cur) <= a < slot_a_addr(l, place, rl, s_cur) + (
-                rl.a_bytes as int
-            ) && next_ta.a_state == 0 implies smem_byte_writable(
-            post.vclock[0], post.tma_acquired[0], post, a, true,
+            rl.a_bytes as int) && next_ta.a_state == 0 implies smem_byte_writable(
+            post.vclock[0],
+            post.tma_acquired[0],
+            post,
+            a,
+            true,
         ) by {
             assert(smem_byte_writable(pre.vclock[0], pre.tma_acquired[0], pre, a, true));
         }
         assert forall|a: int|
             slot_b_addr(l, place, rl, s_cur) <= a < slot_b_addr(l, place, rl, s_cur) + (
-                rl.b_bytes as int
-            ) && next_ta.b_state == 0 implies smem_byte_writable(
-            post.vclock[0], post.tma_acquired[0], post, a, true,
+            rl.b_bytes as int) && next_ta.b_state == 0 implies smem_byte_writable(
+            post.vclock[0],
+            post.tma_acquired[0],
+            post,
+            a,
+            true,
         ) by {
             assert(smem_byte_writable(pre.vclock[0], pre.tma_acquired[0], pre, a, true));
         }
     }
-    assert(ring_slot_tracking(l, place, rl, num_iters, k_col, next_ta, rem_arrive, col_end_vc, post))
-        by {
+    assert(ring_slot_tracking(
+        l,
+        place,
+        rl,
+        num_iters,
+        k_col,
+        next_ta,
+        rem_arrive,
+        col_end_vc,
+        post,
+    )) by {
         reveal(ring_slot_tracking);
     }
 }
@@ -393,7 +451,11 @@ pub proof fn lemma_tma_load_issue_step(
             pre,
         ),
         ta.waited_empty,
-        if is_a { ta.a_state == 0 } else { ta.b_state == 0 },
+        if is_a {
+            ta.a_state == 0
+        } else {
+            ta.b_state == 0
+        },
         pre.pending_wgmmas.len() == 0,
         pre.threads[0].pc < lines.len(),
         match lines[pre.threads[0].pc as int] {
@@ -408,10 +470,24 @@ pub proof fn lemma_tma_load_issue_step(
             } => m2 == map_id && d2 == desc_rd && ds2 == dst_smem && cs2@ == coords && mb2 == mbar,
             _ => false,
         },
-        map_id == (if is_a { rl.a_map_id } else { rl.b_map_id }),
-        contexts[0].params_u64.dom().contains(if is_a { rl.a_param_id } else { rl.b_param_id }),
+        map_id == (if is_a {
+            rl.a_map_id
+        } else {
+            rl.b_map_id
+        }),
+        contexts[0].params_u64.dom().contains(
+            if is_a {
+                rl.a_param_id
+            } else {
+                rl.b_param_id
+            },
+        ),
         spec_current_rd(pre.threads[0], desc_rd) == Ok(
-            contexts[0].params_u64[if is_a { rl.a_param_id } else { rl.b_param_id }] as int,
+            contexts[0].params_u64[if is_a {
+                rl.a_param_id
+            } else {
+                rl.b_param_id
+            }] as int,
         ),
         spec_current_r(pre.threads[0], dst_smem) == Ok(
             if is_a {
@@ -423,7 +499,11 @@ pub proof fn lemma_tma_load_issue_step(
         resolve_mbar_target(l, place, pre.threads[0], mbar) == Some(
             full_bar_addr(l, place, rl, k_col % (rl.stages as nat)),
         ),
-        coords.len() == (if rl.batch_dim is Some { 3nat } else { 2nat }),
+        coords.len() == (if rl.batch_dim is Some {
+            3nat
+        } else {
+            2nat
+        }),
         spec_current_r(pre.threads[0], coords[0]) == Ok((k_col as int) * (rl.tile_k as int)),
         spec_current_r(pre.threads[0], coords[1]) == Ok(
             if is_a {
@@ -491,14 +571,30 @@ pub proof fn lemma_tma_load_issue_step(
     } else {
         slot_b_addr(l, place, rl, s_cur)
     };
-    let bytes: nat = if is_a { rl.a_bytes as nat } else { rl.b_bytes as nat };
+    let bytes: nat = if is_a {
+        rl.a_bytes as nat
+    } else {
+        rl.b_bytes as nat
+    };
     let mb = full_bar_addr(l, place, rl, s_cur);
     let m = l.tensor_maps@[map_id as int];
-    let rows = if is_a { rl.tile_m } else { rl.tile_n };
+    let rows = if is_a {
+        rl.tile_m
+    } else {
+        rl.tile_n
+    };
     let is_3d = rl.batch_dim is Some;
     lemma_tma_box_2d_3d(is_3d, rows, rl.tile_k, 0, 0, 0, 0, 0);
-    assert(m.box_dims@ =~= if is_3d { seq![rl.tile_k, rows, 1u32] } else { seq![rl.tile_k, rows] });
-    assert(m.elem_strides@ =~= if is_3d { seq![1u32, 1u32, 1u32] } else { seq![1u32, 1u32] });
+    assert(m.box_dims@ =~= if is_3d {
+        seq![rl.tile_k, rows, 1u32]
+    } else {
+        seq![rl.tile_k, rows]
+    });
+    assert(m.elem_strides@ =~= if is_3d {
+        seq![1u32, 1u32, 1u32]
+    } else {
+        seq![1u32, 1u32]
+    });
     assert(tma_box_bytes(Storage::Bf16, m.box_dims@, m.elem_strides@) == bytes);
     let cvals = Seq::new(
         coords.len(),
@@ -507,27 +603,48 @@ pub proof fn lemma_tma_load_issue_step(
     assert(cvals =~= match rl.batch_dim {
         None => seq![
             (k_col as int) * (rl.tile_k as int),
-            (if is_a { rl.m_axis } else { rl.n_axis }).eval(ctx0) * (rows as int),
+            (if is_a {
+                rl.m_axis
+            } else {
+                rl.n_axis
+            }).eval(ctx0) * (rows as int),
         ],
         Some((ba, _)) => seq![
             (k_col as int) * (rl.tile_k as int),
-            (if is_a { rl.m_axis } else { rl.n_axis }).eval(ctx0) * (rows as int),
+            (if is_a {
+                rl.m_axis
+            } else {
+                rl.n_axis
+            }).eval(ctx0) * (rows as int),
             ba.eval(ctx0),
         ],
     });
-    assert((k_col as int) * (rl.tile_k as int) + (rl.tile_k as int) <= (num_iters as int)
-        * (rl.tile_k as int)) by (nonlinear_arith)
+    assert((k_col as int) * (rl.tile_k as int) + (rl.tile_k as int) <= (num_iters as int) * (
+    rl.tile_k as int)) by (nonlinear_arith)
         requires
             0 <= k_col < num_iters,
             rl.tile_k >= 16,
     ;
-    assert(((if is_a { rl.m_axis } else { rl.n_axis }).eval(ctx0) + 1) * (rows as int)
-        == (if is_a { rl.m_axis } else { rl.n_axis }).eval(ctx0) * (rows as int) + (rows as int))
-        by (nonlinear_arith);
+    assert(((if is_a {
+        rl.m_axis
+    } else {
+        rl.n_axis
+    }).eval(ctx0) + 1) * (rows as int) == (if is_a {
+        rl.m_axis
+    } else {
+        rl.n_axis
+    }).eval(ctx0) * (rows as int) + (rows as int)) by (nonlinear_arith);
     assert(tma_box_in_bounds(
-        buffer_shape(s, inp, m.buf_id as int), cvals, m.box_dims@, m.elem_strides@,
+        buffer_shape(s, inp, m.buf_id as int),
+        cvals,
+        m.box_dims@,
+        m.elem_strides@,
     ));
-    let pid = if is_a { rl.a_param_id } else { rl.b_param_id };
+    let pid = if is_a {
+        rl.a_param_id
+    } else {
+        rl.b_param_id
+    };
     assert(l.params@[pid as int].kind == (CoreParamKind::TensorMap { map_id }));
     assert(tma_param_holds_map(l, ctx0, map_id, spec_current_rd(th, desc_rd)->Ok_0));
     let _ = placement::general_binding(l, place, rl.arena_region);
@@ -542,7 +659,11 @@ pub proof fn lemma_tma_load_issue_step(
     }
     assert(smem_free_of_pending_loads(pre.pending_loads, smem_addr, bytes) && forall|a: int|
         smem_addr <= a < smem_addr + bytes ==> #[trigger] smem_byte_writable(
-            pre.vclock[0], pre.tma_acquired[0], pre, a, true,
+            pre.vclock[0],
+            pre.tma_acquired[0],
+            pre,
+            a,
+            true,
         )) by {
         reveal(ring_active_tiles);
     }
@@ -565,12 +686,43 @@ pub proof fn lemma_tma_load_issue_step(
         ..pre
     };
     lemma_tma_load_issue_cta(
-        s, l, inp, place, lines, contexts, pre, map_id, desc_rd, dst_smem, coords, mbar, smem_addr,
-        bytes, mb, cvals, post,
+        s,
+        l,
+        inp,
+        place,
+        lines,
+        contexts,
+        pre,
+        map_id,
+        desc_rd,
+        dst_smem,
+        coords,
+        mbar,
+        smem_addr,
+        bytes,
+        mb,
+        cvals,
+        post,
     );
     lemma_tma_load_issue_inv(
-        s, l, cs, inp, place, ctx0, mem, pre, post, rl, num_iters, k_col, ta, rem_arrive,
-        col_end_vc, is_a, th.pc, cvals,
+        s,
+        l,
+        cs,
+        inp,
+        place,
+        ctx0,
+        mem,
+        pre,
+        post,
+        rl,
+        num_iters,
+        k_col,
+        ta,
+        rem_arrive,
+        col_end_vc,
+        is_a,
+        th.pc,
+        cvals,
     );
     post
 }
@@ -697,27 +849,25 @@ pub proof fn lemma_mbar_expect_tx_step(
     } else {
         pre.pending_loads[1].remaining_bytes
     };
-    assert(pre.barriers.dom().contains(mf) && barrier_visible_to(pre, 0, mf)
-        && (pre.barrier_phase_vclock.dom().contains((mf, lap)) ==> pre.barrier_phase_vclock[(
-            mf,
-            lap,
-        )].len() == n)) by {
+    assert(pre.barriers.dom().contains(mf) && barrier_visible_to(pre, 0, mf) && (
+    pre.barrier_phase_vclock.dom().contains((mf, lap)) ==> pre.barrier_phase_vclock[(mf, lap)].len()
+        == n)) by {
         reveal(ring_bar_vis);
     }
-    assert(rem_a <= rl.a_bytes as nat && rem_b <= rl.b_bytes as nat
-        && (ta.a_state != 2 ==> rem_a > 0) && (ta.b_state != 2 ==> rem_b > 0)) by {
+    assert(rem_a <= rl.a_bytes as nat && rem_b <= rl.b_bytes as nat && (ta.a_state != 2 ==> rem_a
+        > 0) && (ta.b_state != 2 ==> rem_b > 0)) by {
         reveal(ring_active_tiles);
     }
     assert(pre.barriers[mf].address == mf && pre.barriers[mf].expected == 1
         && pre.barriers[mf].generation == lap && pre.barriers[mf].observed
-        && pre.barriers[mf].pending == 1 && pre.barriers[mf].debt == -(((rl.a_bytes as int)
-        - (rem_a as int)) + ((rl.b_bytes as int) - (rem_b as int)))) by {
+        && pre.barriers[mf].pending == 1 && pre.barriers[mf].debt == -(((rl.a_bytes as int) - (
+    rem_a as int)) + ((rl.b_bytes as int) - (rem_b as int)))) by {
         reveal(ring_full_bars);
     }
     let b = pre.barriers[mf];
-    assert(phase::valid(b) && phase::in_range(tx_bytes as int)
-        && phase::in_range(b.debt + tx_bytes as int) && b.debt + tx_bytes as int == (rem_a as int)
-        + (rem_b as int));
+    assert(phase::valid(b) && phase::in_range(tx_bytes as int) && phase::in_range(
+        b.debt + tx_bytes as int,
+    ) && b.debt + tx_bytes as int == (rem_a as int) + (rem_b as int));
     let next_b = phase::change(b, phase::Change::Arrive(tx_bytes))->Some_0;
     assert(phase::change(b, phase::Change::Arrive(tx_bytes)) == Some(next_b));
     let key = (mf, b.generation);
@@ -749,7 +899,18 @@ pub proof fn lemma_mbar_expect_tx_step(
         ..pre
     };
     lemma_mbar_expect_tx_cta(
-        s, l, inp, place, lines, contexts, pre, target, tx_bytes, mf, next_b, post,
+        s,
+        l,
+        inp,
+        place,
+        lines,
+        contexts,
+        pre,
+        target,
+        tx_bytes,
+        mf,
+        next_b,
+        post,
     );
     let next_ta = TmaActive { expect_done: true, ..ta };
     assert(post.barriers.dom() =~= pre.barriers.dom());
@@ -761,15 +922,22 @@ pub proof fn lemma_mbar_expect_tx_step(
     lemma_ring_bar_vis_preserve(l, place, rl, pre, post);
     assert(ring_full_bars(l, place, rl, num_iters, k_col, next_ta, post)) by {
         reveal(ring_full_bars);
-        assert forall|si: nat| si < stgs && si != s_cur implies
-            post.barriers[#[trigger] full_bar_addr(l, place, rl, si)]
-                == pre.barriers[full_bar_addr(l, place, rl, si)] by {
+        assert forall|si: nat|
+            si < stgs && si != s_cur implies post.barriers[#[trigger] full_bar_addr(
+            l,
+            place,
+            rl,
+            si,
+        )] == pre.barriers[full_bar_addr(l, place, rl, si)] by {
             lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, s_cur, si);
         }
     }
-    assert forall|si: nat| si < stgs implies
-        post.barriers[#[trigger] empty_bar_addr(l, place, rl, si)]
-            == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
+    assert forall|si: nat| si < stgs implies post.barriers[#[trigger] empty_bar_addr(
+        l,
+        place,
+        rl,
+        si,
+    )] == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
         lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, s_cur, si);
     }
     assert forall|si: nat, g: nat|
@@ -786,17 +954,56 @@ pub proof fn lemma_mbar_expect_tx_step(
         reveal(ring_empty_bars);
     }
     lemma_ring_active_tiles_mono(
-        s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, ta, pre, post,
+        s,
+        l,
+        inp,
+        place,
+        contexts[0],
+        mem,
+        rl,
+        num_iters,
+        k_col,
+        ta,
+        pre,
+        post,
     );
-    assert(ring_active_tiles(s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, next_ta, post))
-        by {
+    assert(ring_active_tiles(
+        s,
+        l,
+        inp,
+        place,
+        contexts[0],
+        mem,
+        rl,
+        num_iters,
+        k_col,
+        next_ta,
+        post,
+    )) by {
         reveal(ring_active_tiles);
     }
     lemma_ring_slot_tracking_frame(
-        l, place, rl, num_iters, k_col, ta, rem_arrive, col_end_vc, pre, post,
+        l,
+        place,
+        rl,
+        num_iters,
+        k_col,
+        ta,
+        rem_arrive,
+        col_end_vc,
+        pre,
+        post,
     );
     assert(ring_slot_tracking(
-        l, place, rl, num_iters, k_col, next_ta, rem_arrive, col_end_vc, post,
+        l,
+        place,
+        rl,
+        num_iters,
+        k_col,
+        next_ta,
+        rem_arrive,
+        col_end_vc,
+        post,
     )) by {
         reveal(ring_slot_tracking);
     }

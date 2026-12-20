@@ -38,7 +38,6 @@ use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 use vstd::set_lib::*;
 
-
 verus! {
 
 /// Exact inverse of `acc_local_coord(kind, lt, ai)` on `[0, tile_m) x [0, tile_n)`.
@@ -61,12 +60,7 @@ pub open spec fn local_coord_owner(kind: PipelineKind, r_loc: int, c_loc: int) -
     }
 }
 
-pub proof fn lemma_local_coord_bijection(
-    kind: PipelineKind,
-    rl: RingLayout,
-    r_loc: int,
-    c_loc: int,
-)
+pub proof fn lemma_local_coord_bijection(kind: PipelineKind, rl: RingLayout, r_loc: int, c_loc: int)
     requires
         match kind {
             PipelineKind::WgmmaSs { n_dim, .. } => rl.num_threads == 128 && rl.tile_m == 64
@@ -96,8 +90,8 @@ pub proof fn lemma_local_coord_bijection(
             let c8 = c_loc % 8;
             let pair = c8 / 2;
             let sub = c8 % 2;
-            assert(0 <= warp < 4 && 0 <= group < 2 && 0 <= quad < 8 && 0 <= pair < 4 && 0 <= sub
-                < 2 && 0 <= blk8 < (n_dim as int) / 8);
+            assert(0 <= warp < 4 && 0 <= group < 2 && 0 <= quad < 8 && 0 <= pair < 4 && 0 <= sub < 2
+                && 0 <= blk8 < (n_dim as int) / 8);
             assert(t == 32 * warp + 4 * quad + pair && i == 4 * blk8 + 2 * group + sub);
             assert(t / 32 == warp && (t % 32) / 4 == quad && t % 4 == pair);
             assert(i / 4 == blk8 && (i % 4) / 2 == group && i % 2 == sub);
@@ -132,12 +126,7 @@ pub proof fn lemma_local_coord_bijection(
     }
 }
 
-pub proof fn lemma_local_coord_injective(
-    kind: PipelineKind,
-    rl: RingLayout,
-    lt: int,
-    ai: nat,
-)
+pub proof fn lemma_local_coord_injective(kind: PipelineKind, rl: RingLayout, lt: int, ai: nat)
     requires
         match kind {
             PipelineKind::WgmmaSs { n_dim, .. } => rl.num_threads == 128 && rl.tile_m == 64
@@ -166,8 +155,8 @@ pub proof fn lemma_local_coord_injective(
             let blk8 = (ai as int) / 4;
             let group = ((ai as int) % 4) / 2;
             let sub = (ai as int) % 2;
-            assert(0 <= warp < 4 && 0 <= quad < 8 && 0 <= pair < 4 && 0 <= group < 2 && 0 <= sub
-                < 2 && 0 <= blk8 < (n_dim as int) / 8);
+            assert(0 <= warp < 4 && 0 <= quad < 8 && 0 <= pair < 4 && 0 <= group < 2 && 0 <= sub < 2
+                && 0 <= blk8 < (n_dim as int) / 8);
             assert(r_loc == 16 * warp + 8 * group + quad && c_loc == 8 * blk8 + 2 * pair + sub);
             assert(r_loc / 16 == warp && (r_loc % 16) / 8 == group && (r_loc % 16) % 8 == quad);
             assert(c_loc / 8 == blk8 && (c_loc % 8) / 2 == pair && (c_loc % 8) % 2 == sub);
@@ -256,8 +245,16 @@ pub open spec fn pipe_owner_of(
 ) -> (int, int, int) {
     let num_acc = plan.kind.num_acc();
     let is_3d = plan.rl.batch_dim is Some;
-    let r = if is_3d { 1int } else { 0int };
-    let b_v = if is_3d { pos[0] } else { 0int };
+    let r = if is_3d {
+        1int
+    } else {
+        0int
+    };
+    let b_v = if is_3d {
+        pos[0]
+    } else {
+        0int
+    };
     let row = pos[r];
     let col = pos[r + 1];
     let c = cta_of_tile(
@@ -279,7 +276,11 @@ pub open spec fn pipe_owner_of(
 
 pub open spec fn pipe_ideal_of(inp: &InputState, plan: &PipelinePlan, pos: Shape) -> Cut {
     let is_3d = plan.rl.batch_dim is Some;
-    let r = if is_3d { 1int } else { 0int };
+    let r = if is_3d {
+        1int
+    } else {
+        0int
+    };
     let k_full = plan.cs.k_dim.eval(inp) as nat;
     plan.cs.epilogue.apply_cut(
         Cut::point(
@@ -365,8 +366,16 @@ proof fn lemma_terminal_owner_one(
     let contexts = grid_contexts(l, inp, base, choices);
     let num_acc = plan.kind.num_acc();
     let is_3d = plan.rl.batch_dim is Some;
-    let r = if is_3d { 1int } else { 0int };
-    let b_v = if is_3d { pos[0] } else { 0int };
+    let r = if is_3d {
+        1int
+    } else {
+        0int
+    };
+    let b_v = if is_3d {
+        pos[0]
+    } else {
+        0int
+    };
     let row = pos[r];
     let col = pos[r + 1];
     let cm = row / (plan.rl.tile_m as int);
@@ -377,8 +386,8 @@ proof fn lemma_terminal_owner_one(
     lemma_mod_bound(row, plan.rl.tile_m as int);
     lemma_fundamental_div_mod(col, plan.rl.tile_n as int);
     lemma_mod_bound(col, plan.rl.tile_n as int);
-    assert(0 <= cm && cm * (plan.rl.tile_m as int) < plan.cs.m_dim.eval(inp)
-        && 0 <= cn && cn * (plan.rl.tile_n as int) < plan.cs.n_dim.eval(inp)) by (nonlinear_arith)
+    assert(0 <= cm && cm * (plan.rl.tile_m as int) < plan.cs.m_dim.eval(inp) && 0 <= cn && cn * (
+    plan.rl.tile_n as int) < plan.cs.n_dim.eval(inp)) by (nonlinear_arith)
         requires
             0 <= row < plan.cs.m_dim.eval(inp),
             0 <= col < plan.cs.n_dim.eval(inp),
@@ -396,17 +405,17 @@ proof fn lemma_terminal_owner_one(
     let members = cta_members(l, contexts, c);
     lemma_cta_of_tile_eval(s, p, l, inp, plan, members[0], c, cm, cn, b_v);
     assert(acc_global_pos(plan.rl, plan.kind, members[0], lt, ai) =~= pos);
-    assert(exists|si: int| 0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).acc_idx == ai as u32)
-        by {
+    assert(exists|si: int|
+        0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).acc_idx == ai as u32) by {
         assert(has_store_site(plan.store_sites@, ai as u32));
         reveal(has_store_site);
     }
-    let si = choose|si: int| 0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).acc_idx == ai as u32;
+    let si = choose|si: int|
+        0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).acc_idx == ai as u32;
     assert(plan.store_sites@[si].pc < plan.ret_pc);
     lemma_stores_before_all(plan.store_sites@, num_acc as int, plan.ret_pc as nat);
     assert(ghosts[c].store_done[lt].contains(ai) && ghosts[c].store_ev_idx[lt][ai] == (
-        cta_runs[c].last().events[lt].len() as int
-    ) - (num_acc as int) + si) by {
+    cta_runs[c].last().events[lt].len() as int) - (num_acc as int) + si) by {
         reveal(pipe_store_tail_ok);
         let _ = cta_runs[c].last().threads[lt];
     }
@@ -472,15 +481,13 @@ proof fn lemma_terminal_event_one(
                     )
             } else {
                 exists|pos: Shape|
-                    inside(buffer_shape(s, inp, out_buf as int), pos)
-                        && pipe_owner_of(l, inp, plan, cta_runs, pos) == (c, lt, i) && event_at(
-                        s,
+                    inside(buffer_shape(s, inp, out_buf as int), pos) && pipe_owner_of(
+                        l,
                         inp,
-                        base,
-                        e,
-                        out_buf,
+                        plan,
+                        cta_runs,
                         pos,
-                    )
+                    ) == (c, lt, i) && event_at(s, inp, base, e, out_buf, pos)
             }
         }),
 {
@@ -501,8 +508,8 @@ proof fn lemma_terminal_event_one(
     if e.is_write {
         let ai = choose|ai: nat|
             ai < num_acc && ghosts[c].store_done[lt].contains(ai)
-                && ghosts[c].store_ev_idx[lt].dom().contains(ai)
-                && ghosts[c].store_ev_idx[lt][ai] == i && event_at(
+                && ghosts[c].store_ev_idx[lt].dom().contains(ai) && ghosts[c].store_ev_idx[lt][ai]
+                == i && event_at(
                 s,
                 inp,
                 base,
@@ -518,7 +525,8 @@ proof fn lemma_terminal_event_one(
         |
             0 <= k < num_acc ==> (#[trigger] plan.store_sites@[k]).pc < plan.ret_pc) && exists|
             si: int,
-        | 0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).acc_idx == ai as u32) by {
+        |
+            0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).acc_idx == ai as u32) by {
             reveal(PipelinePlan::sites_valid);
             assert(has_store_site(plan.store_sites@, ai as u32));
             reveal(has_store_site);
@@ -526,17 +534,34 @@ proof fn lemma_terminal_event_one(
         let si = choose|si: int|
             0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).acc_idx == ai as u32;
         lemma_stores_before_all(plan.store_sites@, num_acc as int, plan.ret_pc as nat);
-        let r = if plan.rl.batch_dim is Some { 1int } else { 0int };
+        let r = if plan.rl.batch_dim is Some {
+            1int
+        } else {
+            0int
+        };
         let (r_loc, c_loc) = acc_local_coord(plan.kind, lt, ai);
         let row = plan.rl.m_axis.eval(members[0]) * (plan.rl.tile_m as int) + r_loc;
         let col = plan.rl.n_axis.eval(members[0]) * (plan.rl.tile_n as int) + c_loc;
-        lemma_fundamental_div_mod_converse(row, plan.rl.tile_m as int, plan.rl.m_axis.eval(members[0]), r_loc);
-        lemma_fundamental_div_mod_converse(col, plan.rl.tile_n as int, plan.rl.n_axis.eval(members[0]), c_loc);
+        lemma_fundamental_div_mod_converse(
+            row,
+            plan.rl.tile_m as int,
+            plan.rl.m_axis.eval(members[0]),
+            r_loc,
+        );
+        lemma_fundamental_div_mod_converse(
+            col,
+            plan.rl.tile_n as int,
+            plan.rl.n_axis.eval(members[0]),
+            c_loc,
+        );
         assert(pos[r] == row && pos[r + 1] == col);
-        assert(local_coord_owner(plan.kind, row % (plan.rl.tile_m as int), col % (plan.rl.tile_n as int)) == (lt, ai));
+        assert(local_coord_owner(
+            plan.kind,
+            row % (plan.rl.tile_m as int),
+            col % (plan.rl.tile_n as int),
+        ) == (lt, ai));
         assert(ghosts[c].store_ev_idx[lt][ai] == (cta_runs[c].last().events[lt].len() as int) - (
-            num_acc as int
-        ) + si) by {
+        num_acc as int) + si) by {
             reveal(pipe_store_tail_ok);
             let _ = cta_runs[c].last().threads[lt];
         }
@@ -583,14 +608,13 @@ proof fn lemma_terminal_global_ideal_one(
         cta_runs[c].last().global_ideal.dom().contains(a),
     ensures
         exists|pos: Shape|
-            inside(buffer_shape(s, inp, plan.cs.out_buf as int), pos)
-                && pipe_owner_of(l, inp, plan, cta_runs, pos).0 == c && a == cell_address(
-                s,
+            inside(buffer_shape(s, inp, plan.cs.out_buf as int), pos) && pipe_owner_of(
+                l,
                 inp,
-                base,
-                plan.cs.out_buf,
+                plan,
+                cta_runs,
                 pos,
-            ),
+            ).0 == c && a == cell_address(s, inp, base, plan.cs.out_buf, pos),
 {
     reveal(PipelinePlan::geo_valid);
     assert(input_valid(s, inp)) by {
@@ -615,12 +639,26 @@ proof fn lemma_terminal_global_ideal_one(
     let pos = acc_global_pos(plan.rl, plan.kind, members[0], lt, ai);
     lemma_local_coord_injective(plan.kind, plan.rl, lt, ai);
     lemma_cta_of_tile_inv(s, p, l, inp, plan, members[0], c);
-    let r = if plan.rl.batch_dim is Some { 1int } else { 0int };
+    let r = if plan.rl.batch_dim is Some {
+        1int
+    } else {
+        0int
+    };
     let (r_loc, c_loc) = acc_local_coord(plan.kind, lt, ai);
     let row = plan.rl.m_axis.eval(members[0]) * (plan.rl.tile_m as int) + r_loc;
     let col = plan.rl.n_axis.eval(members[0]) * (plan.rl.tile_n as int) + c_loc;
-    lemma_fundamental_div_mod_converse(row, plan.rl.tile_m as int, plan.rl.m_axis.eval(members[0]), r_loc);
-    lemma_fundamental_div_mod_converse(col, plan.rl.tile_n as int, plan.rl.n_axis.eval(members[0]), c_loc);
+    lemma_fundamental_div_mod_converse(
+        row,
+        plan.rl.tile_m as int,
+        plan.rl.m_axis.eval(members[0]),
+        r_loc,
+    );
+    lemma_fundamental_div_mod_converse(
+        col,
+        plan.rl.tile_n as int,
+        plan.rl.n_axis.eval(members[0]),
+        c_loc,
+    );
     assert(pos[r] == row && pos[r + 1] == col);
     assert(inside(buffer_shape(s, inp, out_buf as int), pos)) by {
         assert(0 <= row < plan.cs.m_dim.eval(inp)) by (nonlinear_arith)
@@ -764,7 +802,20 @@ pub proof fn lemma_pipe_terminal_family(
             &&& quantity::agrees(ref_v, Some(ideal_of(pos)))
         }
     } by {
-        lemma_terminal_owner_one(s, p, l, inp, base, mem, choices, svc, plan, cta_runs, ghosts, pos);
+        lemma_terminal_owner_one(
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            cta_runs,
+            ghosts,
+            pos,
+        );
     }
     assert forall|c: int, lt: int, i: int|
         0 <= c < cta_runs.len() && 0 <= lt < block_threads(l) as int && 0 <= i
@@ -773,14 +824,7 @@ pub proof fn lemma_pipe_terminal_family(
         &&& valid_event_data(e)
         &&& if !e.is_write {
             exists|rb: u32, rp: Shape|
-                rb != out_buf && readable_buffer(s, rb as int) && event_at(
-                    s,
-                    inp,
-                    base,
-                    e,
-                    rb,
-                    rp,
-                )
+                rb != out_buf && readable_buffer(s, rb as int) && event_at(s, inp, base, e, rb, rp)
         } else {
             exists|pos: Shape|
                 inside(buffer_shape(s, inp, out_buf as int), pos) && owner_of(pos) == (c, lt, i)
@@ -788,16 +832,42 @@ pub proof fn lemma_pipe_terminal_family(
         }
     } by {
         lemma_terminal_event_one(
-            s, p, l, inp, base, mem, choices, svc, plan, cta_runs, ghosts, c, lt, i,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            cta_runs,
+            ghosts,
+            c,
+            lt,
+            i,
         );
     }
     assert forall|c: int, a: int|
-        0 <= c < cta_runs.len() && #[trigger] cta_runs[c].last().global_ideal.dom().contains(a)
-        implies exists|pos: Shape|
+        0 <= c < cta_runs.len() && #[trigger] cta_runs[c].last().global_ideal.dom().contains(
+            a,
+        ) implies exists|pos: Shape|
         inside(buffer_shape(s, inp, out_buf as int), pos) && owner_of(pos).0 == c && a
             == cell_address(s, inp, base, out_buf, pos) by {
         lemma_terminal_global_ideal_one(
-            s, p, l, inp, base, mem, choices, svc, plan, cta_runs, ghosts, c, a,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            cta_runs,
+            ghosts,
+            c,
+            a,
         );
     }
     lemma_cta_family_to_obligations(

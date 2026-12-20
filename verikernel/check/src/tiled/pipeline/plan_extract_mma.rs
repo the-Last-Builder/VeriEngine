@@ -21,22 +21,25 @@ fn check_tma_coords(
 ) -> (ok: bool)
     ensures
         ok == match batch_dim {
-            None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len()
-                && (coords@[1].id as int) < sym.r@.len() && sym.r@[coords@[0].id as int]
-                == SymU32::LoopK && sym.r@[coords@[1].id as int] == (SymU32::TileBase { axis, tile }),
-            Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len()
-                && (coords@[1].id as int) < sym.r@.len() && (coords@[2].id as int) < sym.r@.len()
-                && sym.r@[coords@[0].id as int] == SymU32::LoopK
-                && sym.r@[coords@[1].id as int] == (SymU32::TileBase { axis, tile })
-                && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
+            None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len() && (
+            coords@[1].id as int) < sym.r@.len() && sym.r@[coords@[0].id as int] == SymU32::LoopK
+                && sym.r@[coords@[1].id as int] == (SymU32::TileBase { axis, tile }),
+            Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len() && (
+            coords@[1].id as int) < sym.r@.len() && (coords@[2].id as int) < sym.r@.len()
+                && sym.r@[coords@[0].id as int] == SymU32::LoopK && sym.r@[coords@[1].id as int]
+                == (SymU32::TileBase { axis, tile }) && sym.r@[coords@[2].id as int] == SymU32::Cta(
+                ba,
+            ),
         },
 {
     match batch_dim {
-        None => coords.len() == 2 && (coords[0].id as usize) < sym.r.len() && (coords[1].id
-            as usize) < sym.r.len() && eq_sym_u32(sym.r[coords[0].id as usize], SymU32::LoopK)
-            && eq_sym_u32(sym.r[coords[1].id as usize], SymU32::TileBase { axis, tile }),
-        Some((ba, _)) => coords.len() == 3 && (coords[0].id as usize) < sym.r.len() && (coords[1].id
-            as usize) < sym.r.len() && (coords[2].id as usize) < sym.r.len() && eq_sym_u32(
+        None => coords.len() == 2 && (coords[0].id as usize) < sym.r.len() && (
+        coords[1].id as usize) < sym.r.len() && eq_sym_u32(
+            sym.r[coords[0].id as usize],
+            SymU32::LoopK,
+        ) && eq_sym_u32(sym.r[coords[1].id as usize], SymU32::TileBase { axis, tile }),
+        Some((ba, _)) => coords.len() == 3 && (coords[0].id as usize) < sym.r.len() && (
+        coords[1].id as usize) < sym.r.len() && (coords[2].id as usize) < sym.r.len() && eq_sym_u32(
             sym.r[coords[0].id as usize],
             SymU32::LoopK,
         ) && eq_sym_u32(sym.r[coords[1].id as usize], SymU32::TileBase { axis, tile })
@@ -58,28 +61,25 @@ pub open spec fn prod_site_matches(
             },
         ) => map_id == rl.a_map_id && (desc_rd.id as int) < sym.rd@.len()
             && sym.rd@[desc_rd.id as int] == (SymU64::TmaDesc {
-                param_id: rl.a_param_id,
-                map_id: rl.a_map_id,
-            }) && (dst_smem.id as int) < sym.r@.len() && sym.r@[dst_smem.id as int] == (
-            SymU32::SmemAddr {
-                region: rl.arena_region,
-                slot_stride: rl.slot_stride,
-                const_off: rl.a_off,
-            }
-        ) && mbar_target_matches(sym, mbar, rl.full_region, 8, 0) && match rl.batch_dim {
-            None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len()
-                && (coords@[1].id as int) < sym.r@.len() && sym.r@[coords@[0].id as int]
-                == SymU32::LoopK && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                    axis: rl.m_axis,
-                    tile: rl.tile_m,
-                }),
-            Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len()
-                && (coords@[1].id as int) < sym.r@.len() && (coords@[2].id as int) < sym.r@.len()
-                && sym.r@[coords@[0].id as int] == SymU32::LoopK
+            param_id: rl.a_param_id,
+            map_id: rl.a_map_id,
+        }) && (dst_smem.id as int) < sym.r@.len() && sym.r@[dst_smem.id as int] == (
+        SymU32::SmemAddr {
+            region: rl.arena_region,
+            slot_stride: rl.slot_stride,
+            const_off: rl.a_off,
+        }) && mbar_target_matches(sym, mbar, rl.full_region, 8, 0) && match rl.batch_dim {
+            None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len() && (
+            coords@[1].id as int) < sym.r@.len() && sym.r@[coords@[0].id as int] == SymU32::LoopK
                 && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                    axis: rl.m_axis,
-                    tile: rl.tile_m,
-                }) && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
+                axis: rl.m_axis,
+                tile: rl.tile_m,
+            }),
+            Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len() && (
+            coords@[1].id as int) < sym.r@.len() && (coords@[2].id as int) < sym.r@.len()
+                && sym.r@[coords@[0].id as int] == SymU32::LoopK && sym.r@[coords@[1].id as int]
+                == (SymU32::TileBase { axis: rl.m_axis, tile: rl.tile_m })
+                && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
         },
         (
             ProducerOp::TmaB,
@@ -88,28 +88,25 @@ pub open spec fn prod_site_matches(
             },
         ) => map_id == rl.b_map_id && (desc_rd.id as int) < sym.rd@.len()
             && sym.rd@[desc_rd.id as int] == (SymU64::TmaDesc {
-                param_id: rl.b_param_id,
-                map_id: rl.b_map_id,
-            }) && (dst_smem.id as int) < sym.r@.len() && sym.r@[dst_smem.id as int] == (
-            SymU32::SmemAddr {
-                region: rl.arena_region,
-                slot_stride: rl.slot_stride,
-                const_off: rl.b_off,
-            }
-        ) && mbar_target_matches(sym, mbar, rl.full_region, 8, 0) && match rl.batch_dim {
-            None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len()
-                && (coords@[1].id as int) < sym.r@.len() && sym.r@[coords@[0].id as int]
-                == SymU32::LoopK && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                    axis: rl.n_axis,
-                    tile: rl.tile_n,
-                }),
-            Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len()
-                && (coords@[1].id as int) < sym.r@.len() && (coords@[2].id as int) < sym.r@.len()
-                && sym.r@[coords@[0].id as int] == SymU32::LoopK
+            param_id: rl.b_param_id,
+            map_id: rl.b_map_id,
+        }) && (dst_smem.id as int) < sym.r@.len() && sym.r@[dst_smem.id as int] == (
+        SymU32::SmemAddr {
+            region: rl.arena_region,
+            slot_stride: rl.slot_stride,
+            const_off: rl.b_off,
+        }) && mbar_target_matches(sym, mbar, rl.full_region, 8, 0) && match rl.batch_dim {
+            None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len() && (
+            coords@[1].id as int) < sym.r@.len() && sym.r@[coords@[0].id as int] == SymU32::LoopK
                 && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                    axis: rl.n_axis,
-                    tile: rl.tile_n,
-                }) && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
+                axis: rl.n_axis,
+                tile: rl.tile_n,
+            }),
+            Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len() && (
+            coords@[1].id as int) < sym.r@.len() && (coords@[2].id as int) < sym.r@.len()
+                && sym.r@[coords@[0].id as int] == SymU32::LoopK && sym.r@[coords@[1].id as int]
+                == (SymU32::TileBase { axis: rl.n_axis, tile: rl.tile_n })
+                && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
         },
         (
             ProducerOp::ExpectTx,
@@ -126,7 +123,7 @@ pub open spec fn prod_site_matches(
 }
 
 /// Walk `(wait_empty_pc + 2 .. prod_join_pc)`, matching `{TmaA, TmaB, ExpectTx}` in any order.
-pub fn walk_prod_sites(
+pub(super) fn walk_prod_sites(
     p: &KernelProgram,
     l: &CoreLaunch,
     env: &SymEnv,
@@ -151,8 +148,8 @@ pub fn walk_prod_sites(
             &&& sa[start as int] == cur_in
             &&& (forall|k: int| 0 <= k < start ==> sa[k] == old(sym_at)@[k])
             &&& (forall|k: int| start <= k < prod_join_pc ==> sym_dims_ok(#[trigger] sa[k], p))
-            &&& start <= ps[0].pc && ps[0].pc < ps[1].pc && ps[1].pc < ps[2].pc
-                && ps[2].pc < prod_join_pc
+            &&& start <= ps[0].pc && ps[0].pc < ps[1].pc && ps[1].pc < ps[2].pc && ps[2].pc
+                < prod_join_pc
             &&& ps[0].op != ps[1].op && ps[0].op != ps[2].op && ps[1].op != ps[2].op
             &&& (forall|i: int|
                 0 <= i < 3 ==> {
@@ -198,8 +195,19 @@ pub fn walk_prod_sites(
             pc > start ==> sym_at@[start as int] == cur_in,
             (rl.a_bytes as int) + (rl.b_bytes as int) <= 1_048_575,
             sites@.len() <= 3,
-            sites@.len() == (if seen_a { 1nat } else { 0nat }) + (if seen_b { 1nat } else { 0nat })
-                + (if seen_tx { 1nat } else { 0nat }),
+            sites@.len() == (if seen_a {
+                1nat
+            } else {
+                0nat
+            }) + (if seen_b {
+                1nat
+            } else {
+                0nat
+            }) + (if seen_tx {
+                1nat
+            } else {
+                0nat
+            }),
             forall|k: int| 0 <= k < start ==> sym_at@[k] == old(sym_at)@[k],
             forall|k: int| start <= k < pc ==> sym_dims_ok(#[trigger] sym_at@[k], p),
             forall|i: int, j: int|
@@ -212,10 +220,19 @@ pub fn walk_prod_sites(
                     &&& (s_i.op is TmaA ==> seen_a)
                     &&& (s_i.op is TmaB ==> seen_b)
                     &&& (s_i.op is ExpectTx ==> seen_tx)
-                    &&& prod_site_matches(*rl, lines@[s_i.pc as int], sym_at@[s_i.pc as int], s_i.op)
+                    &&& prod_site_matches(
+                        *rl,
+                        lines@[s_i.pc as int],
+                        sym_at@[s_i.pc as int],
+                        s_i.op,
+                    )
                     &&& sym_subsumes(
                         sym_at@[s_i.pc as int],
-                        if s_i.pc + 1 == pc { cur } else { sym_at@[(s_i.pc + 1) as int] },
+                        if s_i.pc + 1 == pc {
+                            cur
+                        } else {
+                            sym_at@[(s_i.pc + 1) as int]
+                        },
                     )
                 },
             forall|q: int|
@@ -283,7 +300,9 @@ pub fn walk_prod_sites(
                 let ghost old_cur = cur;
                 let ghost old_sites = sites@;
                 let next = cur.clone_file();
-                proof { lemma_sym_subsumes_eq(cur, next); }
+                proof {
+                    lemma_sym_subsumes_eq(cur, next);
+                }
                 sym_at.push(cur);
                 cur = next;
                 sites.push(ProducerSite { pc, op });
@@ -292,15 +311,15 @@ pub fn walk_prod_sites(
                     assert(sites@[idx].pc == pc);
                     assert forall|q: int|
                         start <= q < pc + 1 && !(exists|i: int|
-                            0 <= i < sites@.len() && (#[trigger] sites@[i]).pc == q) implies
-                        pure_line_at(
-                            l,
-                            *env,
-                            #[trigger] lines@[q],
-                            sym_at@[q],
-                            sym_next_at(sym_at@, cur, (pc + 1) as usize, q),
-                            false,
-                        ) by {
+                            0 <= i < sites@.len() && (#[trigger] sites@[i]).pc
+                                == q) implies pure_line_at(
+                        l,
+                        *env,
+                        #[trigger] lines@[q],
+                        sym_at@[q],
+                        sym_next_at(sym_at@, cur, (pc + 1) as usize, q),
+                        false,
+                    ) by {
                         assert(q != pc);
                         assert(!(exists|i: int|
                             0 <= i < old_sites.len() && (#[trigger] old_sites[i]).pc == q)) by {
@@ -320,9 +339,7 @@ pub fn walk_prod_sites(
                 }
                 pc += 1;
             },
-            FlatPtxLine::Inst {
-                inst: KernelInst::MbarrierArriveExpectTx { target, tx_bytes },
-            } => {
+            FlatPtxLine::Inst { inst: KernelInst::MbarrierArriveExpectTx { target, tx_bytes } } => {
                 if seen_tx || *tx_bytes != rl.a_bytes + rl.b_bytes || !check_mbar_target_exec(
                     &cur,
                     *target,
@@ -337,7 +354,9 @@ pub fn walk_prod_sites(
                 let ghost old_cur = cur;
                 let ghost old_sites = sites@;
                 let next = cur.clone_file();
-                proof { lemma_sym_subsumes_eq(cur, next); }
+                proof {
+                    lemma_sym_subsumes_eq(cur, next);
+                }
                 sym_at.push(cur);
                 cur = next;
                 sites.push(ProducerSite { pc, op: ProducerOp::ExpectTx });
@@ -346,15 +365,15 @@ pub fn walk_prod_sites(
                     assert(sites@[idx].pc == pc);
                     assert forall|q: int|
                         start <= q < pc + 1 && !(exists|i: int|
-                            0 <= i < sites@.len() && (#[trigger] sites@[i]).pc == q) implies
-                        pure_line_at(
-                            l,
-                            *env,
-                            #[trigger] lines@[q],
-                            sym_at@[q],
-                            sym_next_at(sym_at@, cur, (pc + 1) as usize, q),
-                            false,
-                        ) by {
+                            0 <= i < sites@.len() && (#[trigger] sites@[i]).pc
+                                == q) implies pure_line_at(
+                        l,
+                        *env,
+                        #[trigger] lines@[q],
+                        sym_at@[q],
+                        sym_next_at(sym_at@, cur, (pc + 1) as usize, q),
+                        false,
+                    ) by {
                         assert(q != pc);
                         assert(!(exists|i: int|
                             0 <= i < old_sites.len() && (#[trigger] old_sites[i]).pc == q)) by {
@@ -387,13 +406,17 @@ pub fn walk_prod_sites(
     }
     proof {
         assert forall|q: int|
-            start <= q < prod_join_pc && q != sites@[0].pc && q != sites@[1].pc
-                && q != sites@[2].pc implies pure_line_at(
+            start <= q < prod_join_pc && q != sites@[0].pc && q != sites@[1].pc && q
+                != sites@[2].pc implies pure_line_at(
             l,
             *env,
             #[trigger] lines@[q],
             sym_at@[q],
-            if q + 1 == prod_join_pc { cur } else { sym_at@[q + 1] },
+            if q + 1 == prod_join_pc {
+                cur
+            } else {
+                sym_at@[q + 1]
+            },
             false,
         ) by {
             assert(!(exists|i: int| 0 <= i < sites@.len() && (#[trigger] sites@[i]).pc == q));
@@ -425,8 +448,16 @@ spec fn walk_mma_inv(
     start: usize,
     pc: usize,
 ) -> bool {
-    let row_kind_b = if n_panels == 1 { LocalMatRow::Lane8 } else { LocalMatRow::Lane16 };
-    let b_panels: nat = if n_panels == 1 { 1nat } else { (n_panels / 2) as nat };
+    let row_kind_b = if n_panels == 1 {
+        LocalMatRow::Lane8
+    } else {
+        LocalMatRow::Lane16
+    };
+    let b_panels: nat = if n_panels == 1 {
+        1nat
+    } else {
+        (n_panels / 2) as nat
+    };
     &&& mma_loads_sorted(loads)
     &&& mma_loads_steps_disjoint(loads, steps)
     &&& mma_steps_sorted(steps)
@@ -436,11 +467,25 @@ spec fn walk_mma_inv(
             let ld = #[trigger] loads[i];
             let sym = sym_at[ld.pc as int];
             let next_sym = sym_next_at(sym_at, cur, pc, ld.pc as int);
-            let off_base = if ld.is_a { rl.a_off } else { rl.b_off };
-            let sw = if ld.is_a { rl.swizzle_a } else { rl.swizzle_b };
-            let rk = if ld.is_a { LocalMatRow::Lane16 } else { row_kind_b };
+            let off_base = if ld.is_a {
+                rl.a_off
+            } else {
+                rl.b_off
+            };
+            let sw = if ld.is_a {
+                rl.swizzle_a
+            } else {
+                rl.swizzle_b
+            };
+            let rk = if ld.is_a {
+                LocalMatRow::Lane16
+            } else {
+                row_kind_b
+            };
             &&& start <= ld.pc < pc
-            &&& (if ld.is_a { (ld.panel as nat) < m_panels as nat } else {
+            &&& (if ld.is_a {
+                (ld.panel as nat) < m_panels as nat
+            } else {
                 (ld.panel as nat) < b_panels
             })
             &&& (ld.ks as nat) < k_steps as nat
@@ -489,8 +534,8 @@ spec fn walk_mma_inv(
             &&& start <= st.pc < pc
             &&& (st.mp as nat) < m_panels as nat && (st.np as nat) < n_panels as nat
             &&& (st.ks as nat) < k_steps as nat
-            &&& (st.ks as int) < next_ks[((st.mp as int) * (n_panels as int) + (st.np as int))]
-                as int
+            &&& (st.ks as int) < next_ks[((st.mp as int) * (n_panels as int) + (
+            st.np as int))] as int
             &&& (st.a_load_idx as int) < loads.len()
             &&& (st.b_load_idx as int) < loads.len()
             &&& a_ld.is_a && a_ld.panel == st.mp && a_ld.ks == st.ks
@@ -517,8 +562,8 @@ spec fn walk_mma_inv(
             }
         })
     &&& (forall|mp: int, np: int, ks: int|
-        0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= ks
-            < next_ks[mp * (n_panels as int) + np] as int ==> #[trigger] has_mma_step(
+        0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= ks < next_ks[mp * (
+        n_panels as int) + np] as int ==> #[trigger] has_mma_step(
             steps,
             mp as u32,
             np as u32,
@@ -561,14 +606,31 @@ proof fn lemma_walk_mma_step_load(
         (pc as int) < usize::MAX as int,
         old_sa.len() == pc,
         walk_mma_inv(
-            l, env, rl, acc_regs, m_panels, n_panels, k_steps, lines, old_sa, cur, old_loads,
-            steps, next_ks, start, pc,
+            l,
+            env,
+            rl,
+            acc_regs,
+            m_panels,
+            n_panels,
+            k_steps,
+            lines,
+            old_sa,
+            cur,
+            old_loads,
+            steps,
+            next_ks,
+            start,
+            pc,
         ),
         item.pc == pc && (item.ks as nat) < k_steps as nat,
         if item.is_a {
             (item.panel as nat) < m_panels as nat
         } else {
-            (item.panel as nat) < (if n_panels == 1 { 1nat } else { (n_panels / 2) as nat })
+            (item.panel as nat) < (if n_panels == 1 {
+                1nat
+            } else {
+                (n_panels / 2) as nat
+            })
         },
         item.dst_r4[0].id != item.dst_r4[1].id && item.dst_r4[0].id != item.dst_r4[2].id
             && item.dst_r4[0].id != item.dst_r4[3].id && item.dst_r4[1].id != item.dst_r4[2].id
@@ -578,8 +640,11 @@ proof fn lemma_walk_mma_step_load(
         cur.r@[item.addr_r.id as int] == (SymU32::SmemSwzAddr {
             region: rl.arena_region,
             slot_stride: rl.slot_stride,
-            tile_off: ((if item.is_a { rl.a_off } else { rl.b_off }) as int + (item.panel as int)
-                * 32 * (rl.tile_k as int)) as u32,
+            tile_off: ((if item.is_a {
+                rl.a_off
+            } else {
+                rl.b_off
+            }) as int + (item.panel as int) * 32 * (rl.tile_k as int)) as u32,
             row_kind: if item.is_a {
                 LocalMatRow::Lane16
             } else if n_panels == 1 {
@@ -589,7 +654,11 @@ proof fn lemma_walk_mma_step_load(
             },
             row_bytes: (2 * (rl.tile_k as int)) as u32,
             col_off: (32 * (item.ks as int)) as u32,
-            swizzle: if item.is_a { rl.swizzle_a } else { rl.swizzle_b },
+            swizzle: if item.is_a {
+                rl.swizzle_a
+            } else {
+                rl.swizzle_b
+            },
         }),
         lines[pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::LdMatrixX4B16 {
@@ -598,18 +667,27 @@ proof fn lemma_walk_mma_step_load(
                 trans: false,
             },
         }),
-        next.r@.len() == cur.r@.len() && next.rd@ == cur.rd@ && next.p@ == cur.p@
-            && next.f@ == cur.f@,
-        forall|r: int| 0 <= r < cur.r@.len() ==> #[trigger] ldmatrix_r_slot_ok(
-            cur,
-            next,
-            item.dst_r4,
-            r,
-        ),
+        next.r@.len() == cur.r@.len() && next.rd@ == cur.rd@ && next.p@ == cur.p@ && next.f@
+            == cur.f@,
+        forall|r: int|
+            0 <= r < cur.r@.len() ==> #[trigger] ldmatrix_r_slot_ok(cur, next, item.dst_r4, r),
     ensures
         walk_mma_inv(
-            l, env, rl, acc_regs, m_panels, n_panels, k_steps, lines, old_sa.push(cur), next,
-            old_loads.push(item), steps, next_ks, start, (pc + 1) as usize,
+            l,
+            env,
+            rl,
+            acc_regs,
+            m_panels,
+            n_panels,
+            k_steps,
+            lines,
+            old_sa.push(cur),
+            next,
+            old_loads.push(item),
+            steps,
+            next_ks,
+            start,
+            (pc + 1) as usize,
         ),
 {
     reveal(walk_mma_inv);
@@ -622,31 +700,35 @@ proof fn lemma_walk_mma_step_load(
         let sym = new_sa[ld.pc as int];
         let nsym = sym_next_at(new_sa, next, (pc + 1) as usize, ld.pc as int);
         &&& start <= ld.pc < pc + 1
-        &&& nsym.r@.len() == sym.r@.len() && nsym.rd@ == sym.rd@ && nsym.p@ == sym.p@
-            && nsym.f@ == sym.f@
-        &&& (forall|r: int| 0 <= r < sym.r@.len() ==> #[trigger] ldmatrix_r_slot_ok(
-            sym,
-            nsym,
-            ld.dst_r4,
-            r,
-        ))
+        &&& nsym.r@.len() == sym.r@.len() && nsym.rd@ == sym.rd@ && nsym.p@ == sym.p@ && nsym.f@
+            == sym.f@
+        &&& (forall|r: int|
+            0 <= r < sym.r@.len() ==> #[trigger] ldmatrix_r_slot_ok(sym, nsym, ld.dst_r4, r))
     } by {
         if i < idx {
             let ld = old_loads[i];
             assert(sym_next_at(new_sa, next, (pc + 1) as usize, ld.pc as int) == sym_next_at(
-                old_sa, cur, pc, ld.pc as int,
+                old_sa,
+                cur,
+                pc,
+                ld.pc as int,
             ));
         }
     }
     assert forall|i: int| 0 <= i < steps.len() implies {
         let st = #[trigger] steps[i];
-        sym_subsumes(new_sa[st.pc as int], sym_next_at(new_sa, next, (pc + 1) as usize, st.pc as int))
-            && new_loads[st.a_load_idx as int] == old_loads[st.a_load_idx as int]
+        sym_subsumes(
+            new_sa[st.pc as int],
+            sym_next_at(new_sa, next, (pc + 1) as usize, st.pc as int),
+        ) && new_loads[st.a_load_idx as int] == old_loads[st.a_load_idx as int]
             && new_loads[st.b_load_idx as int] == old_loads[st.b_load_idx as int]
     } by {
         let st = steps[i];
         assert(sym_next_at(new_sa, next, (pc + 1) as usize, st.pc as int) == sym_next_at(
-            old_sa, cur, pc, st.pc as int,
+            old_sa,
+            cur,
+            pc,
+            st.pc as int,
         ));
     }
     assert forall|q: int|
@@ -701,8 +783,21 @@ proof fn lemma_walk_mma_step_sync(
         1 <= m_panels <= 2 && 1 <= n_panels <= 4 && 1 <= k_steps <= 4,
         old_nks.len() == (m_panels as nat) * (n_panels as nat),
         walk_mma_inv(
-            l, env, rl, acc_regs, m_panels, n_panels, k_steps, lines, old_sa, cur, loads,
-            old_steps, old_nks, start, pc,
+            l,
+            env,
+            rl,
+            acc_regs,
+            m_panels,
+            n_panels,
+            k_steps,
+            lines,
+            old_sa,
+            cur,
+            loads,
+            old_steps,
+            old_nks,
+            start,
+            pc,
         ),
         item.pc == pc && (item.mp as nat) < m_panels as nat && (item.np as nat) < n_panels as nat
             && (item.ks as nat) < k_steps as nat,
@@ -742,10 +837,24 @@ proof fn lemma_walk_mma_step_sync(
         }),
     ensures
         walk_mma_inv(
-            l, env, rl, acc_regs, m_panels, n_panels, k_steps, lines, old_sa.push(cur), next,
-            loads, old_steps.push(item),
-            old_nks.update((item.mp as int) * (n_panels as int) + (item.np as int), (item.ks + 1) as u32),
-            start, (pc + 1) as usize,
+            l,
+            env,
+            rl,
+            acc_regs,
+            m_panels,
+            n_panels,
+            k_steps,
+            lines,
+            old_sa.push(cur),
+            next,
+            loads,
+            old_steps.push(item),
+            old_nks.update(
+                (item.mp as int) * (n_panels as int) + (item.np as int),
+                (item.ks + 1) as u32,
+            ),
+            start,
+            (pc + 1) as usize,
         ),
 {
     reveal(walk_mma_inv);
@@ -758,7 +867,10 @@ proof fn lemma_walk_mma_step_sync(
     assert forall|i: int| 0 <= i < loads.len() implies {
         let ld = #[trigger] loads[i];
         sym_next_at(new_sa, next, (pc + 1) as usize, ld.pc as int) == sym_next_at(
-            old_sa, cur, pc, ld.pc as int,
+            old_sa,
+            cur,
+            pc,
+            ld.pc as int,
         )
     } by {};
     assert(0 <= pidx < old_nks.len()) by (nonlinear_arith)
@@ -772,7 +884,10 @@ proof fn lemma_walk_mma_step_sync(
         let st = #[trigger] new_steps[i];
         &&& start <= st.pc < pc + 1
         &&& (st.ks as int) < new_nks[(st.mp as int) * (n_panels as int) + (st.np as int)] as int
-        &&& sym_subsumes(new_sa[st.pc as int], sym_next_at(new_sa, next, (pc + 1) as usize, st.pc as int))
+        &&& sym_subsumes(
+            new_sa[st.pc as int],
+            sym_next_at(new_sa, next, (pc + 1) as usize, st.pc as int),
+        )
     } by {
         if i < idx {
             let st = old_steps[i];
@@ -785,13 +900,16 @@ proof fn lemma_walk_mma_step_sync(
                     old_nks.len() == (m_panels as nat) * (n_panels as nat),
             ;
             assert(sym_next_at(new_sa, next, (pc + 1) as usize, st.pc as int) == sym_next_at(
-                old_sa, cur, pc, st.pc as int,
+                old_sa,
+                cur,
+                pc,
+                st.pc as int,
             ));
         }
     }
     assert forall|mp2: int, np2: int, ks2: int|
-        0 <= mp2 < m_panels as int && 0 <= np2 < n_panels as int && 0 <= ks2
-            < new_nks[mp2 * (n_panels as int) + np2] as int implies #[trigger] has_mma_step(
+        0 <= mp2 < m_panels as int && 0 <= np2 < n_panels as int && 0 <= ks2 < new_nks[mp2 * (
+        n_panels as int) + np2] as int implies #[trigger] has_mma_step(
         new_steps,
         mp2 as u32,
         np2 as u32,
@@ -823,8 +941,8 @@ proof fn lemma_walk_mma_step_sync(
             assert(ks2 < old_nks[k_idx] as int);
             assert(has_mma_step(old_steps, mp2 as u32, np2 as u32, ks2 as u32));
             let j = choose|j: int|
-                0 <= j < old_steps.len() && old_steps[j].mp == mp2 as u32
-                    && old_steps[j].np == np2 as u32 && old_steps[j].ks == ks2 as u32;
+                0 <= j < old_steps.len() && old_steps[j].mp == mp2 as u32 && old_steps[j].np
+                    == np2 as u32 && old_steps[j].ks == ks2 as u32;
             assert(new_steps[j] == old_steps[j]);
         }
     }
@@ -877,14 +995,40 @@ proof fn lemma_walk_mma_step_pure(
         (pc as int) < usize::MAX as int,
         old_sa.len() == pc,
         walk_mma_inv(
-            l, env, rl, acc_regs, m_panels, n_panels, k_steps, lines, old_sa, cur, loads, steps,
-            next_ks, start, pc,
+            l,
+            env,
+            rl,
+            acc_regs,
+            m_panels,
+            n_panels,
+            k_steps,
+            lines,
+            old_sa,
+            cur,
+            loads,
+            steps,
+            next_ks,
+            start,
+            pc,
         ),
         pure_line_at(l, env, lines[pc as int], cur, next, false),
     ensures
         walk_mma_inv(
-            l, env, rl, acc_regs, m_panels, n_panels, k_steps, lines, old_sa.push(cur), next,
-            loads, steps, next_ks, start, (pc + 1) as usize,
+            l,
+            env,
+            rl,
+            acc_regs,
+            m_panels,
+            n_panels,
+            k_steps,
+            lines,
+            old_sa.push(cur),
+            next,
+            loads,
+            steps,
+            next_ks,
+            start,
+            (pc + 1) as usize,
         ),
 {
     reveal(walk_mma_inv);
@@ -913,13 +1057,18 @@ proof fn lemma_walk_mma_step_pure(
         false,
     ) by {
         if q < pc {
-            assert(sym_next_at(new_sa, next, (pc + 1) as usize, q) == sym_next_at(old_sa, cur, pc, q));
+            assert(sym_next_at(new_sa, next, (pc + 1) as usize, q) == sym_next_at(
+                old_sa,
+                cur,
+                pc,
+                q,
+            ));
         }
     }
 }
 
 /// Walk the `MmaSync` compute region `(wait_full_pc + 2 .. arrive_empty_pc)`.
-pub fn walk_compute_mma(
+pub(super) fn walk_compute_mma(
     p: &KernelProgram,
     l: &CoreLaunch,
     env: &SymEnv,
@@ -997,7 +1146,11 @@ pub fn walk_compute_mma(
     } else {
         LocalMatRow::Lane16
     };
-    let b_panels: u32 = if n_panels == 1 { 1 } else { n_panels / 2 };
+    let b_panels: u32 = if n_panels == 1 {
+        1
+    } else {
+        n_panels / 2
+    };
     assert((m_panels as int) * (n_panels as int) * (k_steps as int) <= 32) by (nonlinear_arith)
         requires
             1 <= m_panels <= 2 && 1 <= n_panels <= 4 && 1 <= k_steps <= 4,
@@ -1027,8 +1180,16 @@ pub fn walk_compute_mma(
                 && rl.slot_stride <= 1_048_576,
             rl.a_bytes == 2 * rl.tile_m * rl.tile_k && rl.b_bytes == 2 * rl.tile_n * rl.tile_k,
             acc_regs@.len() == 4 * (m_panels as nat) * (n_panels as nat),
-            row_kind_b == (if n_panels == 1 { LocalMatRow::Lane8 } else { LocalMatRow::Lane16 }),
-            b_panels as nat == (if n_panels == 1 { 1nat } else { (n_panels / 2) as nat }),
+            row_kind_b == (if n_panels == 1 {
+                LocalMatRow::Lane8
+            } else {
+                LocalMatRow::Lane16
+            }),
+            b_panels as nat == (if n_panels == 1 {
+                1nat
+            } else {
+                (n_panels / 2) as nat
+            }),
             total_steps as nat == (m_panels as nat) * (n_panels as nat) * (k_steps as nat),
             num_panels as nat == (m_panels as nat) * (n_panels as nat),
             next_ks@.len() == num_panels,
@@ -1036,8 +1197,21 @@ pub fn walk_compute_mma(
             forall|k: int| start <= k < pc ==> sym_dims_ok(#[trigger] sym_at@[k], p),
             forall|j: int| 0 <= j < loads@.len() ==> (#[trigger] loads@[j]).pc < pc,
             walk_mma_inv(
-                l, *env, *rl, acc_regs@, m_panels, n_panels, k_steps, lines@, sym_at@, cur,
-                loads@, steps@, next_ks@, start, pc,
+                l,
+                *env,
+                *rl,
+                acc_regs@,
+                m_panels,
+                n_panels,
+                k_steps,
+                lines@,
+                sym_at@,
+                cur,
+                loads@,
+                steps@,
+                next_ks@,
+                start,
+                pc,
             ),
         decreases arrive_empty_pc - pc,
     {
@@ -1063,16 +1237,28 @@ pub fn walk_compute_mma(
                     invariant
                         0 <= ks <= k_steps <= 4 && rl.tile_k == 16 * k_steps,
                         1 <= m_panels <= 2 && 1 <= b_panels <= 2,
-                        rl.a_off + rl.a_bytes <= rl.b_off && rl.b_off + rl.b_bytes
-                            <= rl.slot_stride && rl.slot_stride <= 1_048_576,
+                        rl.a_off + rl.a_bytes <= rl.b_off && rl.b_off + rl.b_bytes <= rl.slot_stride
+                            && rl.slot_stride <= 1_048_576,
                         rl.a_bytes == 2 * rl.tile_m * rl.tile_k && rl.b_bytes == 2 * rl.tile_n
                             * rl.tile_k,
                         rl.tile_m == 16 * m_panels && rl.tile_n == 8 * n_panels,
                         matched is Some ==> {
                             let (ia, pan, k_v) = matched->Some_0;
-                            let ob = if ia { rl.a_off } else { rl.b_off };
-                            let sw = if ia { rl.swizzle_a } else { rl.swizzle_b };
-                            let rk = if ia { LocalMatRow::Lane16 } else { row_kind_b };
+                            let ob = if ia {
+                                rl.a_off
+                            } else {
+                                rl.b_off
+                            };
+                            let sw = if ia {
+                                rl.swizzle_a
+                            } else {
+                                rl.swizzle_b
+                            };
+                            let rk = if ia {
+                                LocalMatRow::Lane16
+                            } else {
+                                row_kind_b
+                            };
                             &&& (k_v as nat) < k_steps as nat
                             &&& (if ia {
                                 (pan as nat) < m_panels as nat
@@ -1082,8 +1268,8 @@ pub fn walk_compute_mma(
                             &&& addr_sym == (SymU32::SmemSwzAddr {
                                 region: rl.arena_region,
                                 slot_stride: rl.slot_stride,
-                                tile_off: (ob as int + (pan as int) * 32 * (rl.tile_k as int))
-                                    as u32,
+                                tile_off: (ob as int + (pan as int) * 32 * (
+                                rl.tile_k as int)) as u32,
                                 row_kind: rk,
                                 row_bytes: (2 * (rl.tile_k as int)) as u32,
                                 col_off: (32 * (k_v as int)) as u32,
@@ -1100,9 +1286,21 @@ pub fn walk_compute_mma(
                             rl.a_off <= 1_048_576,
                             matched is Some ==> {
                                 let (ia, pan, k_v) = matched->Some_0;
-                                let ob = if ia { rl.a_off } else { rl.b_off };
-                                let sw = if ia { rl.swizzle_a } else { rl.swizzle_b };
-                                let rk = if ia { LocalMatRow::Lane16 } else { row_kind_b };
+                                let ob = if ia {
+                                    rl.a_off
+                                } else {
+                                    rl.b_off
+                                };
+                                let sw = if ia {
+                                    rl.swizzle_a
+                                } else {
+                                    rl.swizzle_b
+                                };
+                                let rk = if ia {
+                                    LocalMatRow::Lane16
+                                } else {
+                                    row_kind_b
+                                };
                                 &&& (k_v as nat) < k_steps as nat
                                 &&& (if ia {
                                     (pan as nat) < m_panels as nat
@@ -1112,8 +1310,8 @@ pub fn walk_compute_mma(
                                 &&& addr_sym == (SymU32::SmemSwzAddr {
                                     region: rl.arena_region,
                                     slot_stride: rl.slot_stride,
-                                    tile_off: (ob as int + (pan as int) * 32 * (rl.tile_k as int))
-                                        as u32,
+                                    tile_off: (ob as int + (pan as int) * 32 * (
+                                    rl.tile_k as int)) as u32,
                                     row_kind: rk,
                                     row_bytes: (2 * (rl.tile_k as int)) as u32,
                                     col_off: (32 * (k_v as int)) as u32,
@@ -1148,9 +1346,21 @@ pub fn walk_compute_mma(
                             rl.b_off <= 1_048_576,
                             matched is Some ==> {
                                 let (ia, pan, k_v) = matched->Some_0;
-                                let ob = if ia { rl.a_off } else { rl.b_off };
-                                let sw = if ia { rl.swizzle_a } else { rl.swizzle_b };
-                                let rk = if ia { LocalMatRow::Lane16 } else { row_kind_b };
+                                let ob = if ia {
+                                    rl.a_off
+                                } else {
+                                    rl.b_off
+                                };
+                                let sw = if ia {
+                                    rl.swizzle_a
+                                } else {
+                                    rl.swizzle_b
+                                };
+                                let rk = if ia {
+                                    LocalMatRow::Lane16
+                                } else {
+                                    row_kind_b
+                                };
                                 &&& (k_v as nat) < k_steps as nat
                                 &&& (if ia {
                                     (pan as nat) < m_panels as nat
@@ -1160,8 +1370,8 @@ pub fn walk_compute_mma(
                                 &&& addr_sym == (SymU32::SmemSwzAddr {
                                     region: rl.arena_region,
                                     slot_stride: rl.slot_stride,
-                                    tile_off: (ob as int + (pan as int) * 32 * (rl.tile_k as int))
-                                        as u32,
+                                    tile_off: (ob as int + (pan as int) * 32 * (
+                                    rl.tile_k as int)) as u32,
                                     row_kind: rk,
                                     row_bytes: (2 * (rl.tile_k as int)) as u32,
                                     col_off: (32 * (k_v as int)) as u32,
@@ -1200,8 +1410,13 @@ pub fn walk_compute_mma(
                 next.r.set(dst_r4[2].id as usize, SymU32::Unknown);
                 next.r.set(dst_r4[3].id as usize, SymU32::Unknown);
                 proof {
-                    assert forall|r: int| 0 <= r < cur.r@.len() implies #[trigger]
-                        ldmatrix_r_slot_ok(cur, next, dst_r4, r) by {};
+                    assert forall|r: int|
+                        0 <= r < cur.r@.len() implies #[trigger] ldmatrix_r_slot_ok(
+                        cur,
+                        next,
+                        dst_r4,
+                        r,
+                    ) by {};
                 }
                 sym_at.push(cur);
                 cur = next;
@@ -1209,8 +1424,23 @@ pub fn walk_compute_mma(
                 loads.push(item);
                 proof {
                     lemma_walk_mma_step_load(
-                        l, *env, *rl, acc_regs@, m_panels, n_panels, k_steps, lines@, old_sa,
-                        old_cur, cur, old_loads, steps@, next_ks@, start, pc, item,
+                        l,
+                        *env,
+                        *rl,
+                        acc_regs@,
+                        m_panels,
+                        n_panels,
+                        k_steps,
+                        lines@,
+                        old_sa,
+                        old_cur,
+                        cur,
+                        old_loads,
+                        steps@,
+                        next_ks@,
+                        start,
+                        pc,
+                        item,
                     );
                 }
                 pc += 1;
@@ -1221,18 +1451,19 @@ pub fn walk_compute_mma(
                 let mut mp: u32 = 0;
                 while mp < m_panels && found_panel.is_none()
                     invariant
-                        0 <= mp <= m_panels <= 2 && (n_panels == 1 || n_panels == 2 || n_panels == 4),
+                        0 <= mp <= m_panels <= 2 && (n_panels == 1 || n_panels == 2 || n_panels
+                            == 4),
                         acc_regs@.len() == 4 * (m_panels as nat) * (n_panels as nat),
                         found_panel is Some ==> {
                             let (pm, pn) = found_panel->Some_0;
                             let base = 4 * ((pm as int) * (n_panels as int) + (pn as int));
-                            (pm as nat) < m_panels as nat && (pn as nat) < n_panels as nat
-                                && d_f4@ == seq![
-                                    acc_regs@[base],
-                                    acc_regs@[base + 1],
-                                    acc_regs@[base + 2],
-                                    acc_regs@[base + 3],
-                                ] && c_f4@ == d_f4@
+                            (pm as nat) < m_panels as nat && (pn as nat) < n_panels as nat && d_f4@
+                                == seq![
+                                acc_regs@[base],
+                                acc_regs@[base + 1],
+                                acc_regs@[base + 2],
+                                acc_regs@[base + 3],
+                            ] && c_f4@ == d_f4@
                         },
                     decreases m_panels - mp,
                 {
@@ -1247,19 +1478,19 @@ pub fn walk_compute_mma(
                                 let base = 4 * ((pm as int) * (n_panels as int) + (pn as int));
                                 (pm as nat) < m_panels as nat && (pn as nat) < n_panels as nat
                                     && d_f4@ == seq![
-                                        acc_regs@[base],
-                                        acc_regs@[base + 1],
-                                        acc_regs@[base + 2],
-                                        acc_regs@[base + 3],
-                                    ] && c_f4@ == d_f4@
+                                    acc_regs@[base],
+                                    acc_regs@[base + 1],
+                                    acc_regs@[base + 2],
+                                    acc_regs@[base + 3],
+                                ] && c_f4@ == d_f4@
                             },
                         decreases n_panels - np,
                     {
                         let base = (4 * (mp * n_panels + np)) as usize;
                         if d_f4[0].id == acc_regs[base].id && d_f4[1].id == acc_regs[base + 1].id
-                            && d_f4[2].id == acc_regs[base + 2].id && d_f4[3].id
-                            == acc_regs[base + 3].id && c_f4[0].id == d_f4[0].id && c_f4[1].id
-                            == d_f4[1].id && c_f4[2].id == d_f4[2].id && c_f4[3].id == d_f4[3].id {
+                            && d_f4[2].id == acc_regs[base + 2].id && d_f4[3].id == acc_regs[base
+                            + 3].id && c_f4[0].id == d_f4[0].id && c_f4[1].id == d_f4[1].id
+                            && c_f4[2].id == d_f4[2].id && c_f4[3].id == d_f4[3].id {
                             proof {
                                 assert(d_f4@ =~= seq![
                                     acc_regs@[base as int],
@@ -1281,8 +1512,16 @@ pub fn walk_compute_mma(
                 if ks >= k_steps {
                     return None;
                 }
-                let want_bp: u32 = if n_panels == 1 { 0 } else { pn / 2 };
-                let want_bh: u32 = if n_panels == 1 { 0 } else { pn % 2 };
+                let want_bp: u32 = if n_panels == 1 {
+                    0
+                } else {
+                    pn / 2
+                };
+                let want_bh: u32 = if n_panels == 1 {
+                    0
+                } else {
+                    pn % 2
+                };
                 // Find most recent matching A load and B load whose dst regs remained unwritten.
                 let mut a_idx_opt: Option<usize> = None;
                 let mut b_idx_opt: Option<usize> = None;
@@ -1295,8 +1534,8 @@ pub fn walk_compute_mma(
                         a_idx_opt is Some ==> {
                             let ai = a_idx_opt->Some_0 as int;
                             let a_ld = loads@[ai];
-                            0 <= ai < loads@.len() && a_ld.is_a && a_ld.panel == pm && a_ld.ks
-                                == ks && a_ld.dst_r4@ == a_r4@ && a_ld.pc < pc && (forall|pc2: int|
+                            0 <= ai < loads@.len() && a_ld.is_a && a_ld.panel == pm && a_ld.ks == ks
+                                && a_ld.dst_r4@ == a_r4@ && a_ld.pc < pc && (forall|pc2: int|
                                 a_ld.pc < pc2 < pc ==> !line_writes_r(
                                     #[trigger] lines@[pc2],
                                     a_ld.dst_r4[0].id,
@@ -1312,8 +1551,8 @@ pub fn walk_compute_mma(
                             } else {
                                 [b_ld.dst_r4[1], b_ld.dst_r4[3]]
                             };
-                            0 <= bi < loads@.len() && !b_ld.is_a && b_ld.panel == want_bp
-                                && b_ld.ks == ks && br@ == b_r2@ && b_ld.pc < pc && (forall|pc2: int|
+                            0 <= bi < loads@.len() && !b_ld.is_a && b_ld.panel == want_bp && b_ld.ks
+                                == ks && br@ == b_r2@ && b_ld.pc < pc && (forall|pc2: int|
                                 b_ld.pc < pc2 < pc ==> !line_writes_r(
                                     #[trigger] lines@[pc2],
                                     br[0].id,
@@ -1371,7 +1610,9 @@ pub fn walk_compute_mma(
                 let ghost old_nks = next_ks@;
                 next_ks.set(pidx, ks + 1);
                 let next = cur.clone_file();
-                proof { lemma_sym_subsumes_eq(cur, next); }
+                proof {
+                    lemma_sym_subsumes_eq(cur, next);
+                }
                 sym_at.push(cur);
                 cur = next;
                 let item = MmaStepSite {
@@ -1394,8 +1635,23 @@ pub fn walk_compute_mma(
                 steps.push(item);
                 proof {
                     lemma_walk_mma_step_sync(
-                        l, *env, *rl, acc_regs@, m_panels, n_panels, k_steps, lines@, old_sa,
-                        old_cur, cur, loads@, old_steps, old_nks, start, pc, item,
+                        l,
+                        *env,
+                        *rl,
+                        acc_regs@,
+                        m_panels,
+                        n_panels,
+                        k_steps,
+                        lines@,
+                        old_sa,
+                        old_cur,
+                        cur,
+                        loads@,
+                        old_steps,
+                        old_nks,
+                        start,
+                        pc,
+                        item,
                     );
                 }
                 pc += 1;
@@ -1408,15 +1664,29 @@ pub fn walk_compute_mma(
                 cur = next;
                 proof {
                     lemma_walk_mma_step_pure(
-                        l, *env, *rl, acc_regs@, m_panels, n_panels, k_steps, lines@, old_sa,
-                        old_cur, cur, loads@, steps@, next_ks@, start, pc,
+                        l,
+                        *env,
+                        *rl,
+                        acc_regs@,
+                        m_panels,
+                        n_panels,
+                        k_steps,
+                        lines@,
+                        old_sa,
+                        old_cur,
+                        cur,
+                        loads@,
+                        steps@,
+                        next_ks@,
+                        start,
+                        pc,
                     );
                 }
                 pc += 1;
             },
         }
     }
-    if loads.len() == 0 || steps.len() != total_steps {
+    if loads.is_empty() || steps.len() != total_steps {
         return None;
     }
     let mut pi: usize = 0;
@@ -1437,8 +1707,13 @@ pub fn walk_compute_mma(
     proof {
         reveal(walk_mma_inv);
         assert forall|mp: int, np: int, ks: int|
-            0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= ks < k_steps as int
-            implies #[trigger] has_mma_step(steps_v, mp as u32, np as u32, ks as u32) by {
+            0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= ks
+                < k_steps as int implies #[trigger] has_mma_step(
+            steps_v,
+            mp as u32,
+            np as u32,
+            ks as u32,
+        ) by {
             reveal(has_mma_step);
             let k_idx = mp * (n_panels as int) + np;
             assert(0 <= k_idx < num_panels);
@@ -1461,13 +1736,21 @@ pub fn walk_compute_mma(
             let sa_ext = sym_at@.push(cur);
             assert forall|i: int| 0 <= i < loads_v.len() implies {
                 let pc = (#[trigger] loads_v[i]).pc;
-                sa_ext[pc as int] == sym_at@[pc as int] && sa_ext[(pc + 1) as int]
-                    == sym_next_at(sym_at@, cur, arrive_empty_pc, pc as int)
+                sa_ext[pc as int] == sym_at@[pc as int] && sa_ext[(pc + 1) as int] == sym_next_at(
+                    sym_at@,
+                    cur,
+                    arrive_empty_pc,
+                    pc as int,
+                )
             } by {}
             assert forall|i: int| 0 <= i < steps_v.len() implies {
                 let pc = (#[trigger] steps_v[i]).pc;
-                sa_ext[pc as int] == sym_at@[pc as int] && sa_ext[(pc + 1) as int]
-                    == sym_next_at(sym_at@, cur, arrive_empty_pc, pc as int)
+                sa_ext[pc as int] == sym_at@[pc as int] && sa_ext[(pc + 1) as int] == sym_next_at(
+                    sym_at@,
+                    cur,
+                    arrive_empty_pc,
+                    pc as int,
+                )
             } by {}
         }
         assert forall|q: int|
@@ -1476,7 +1759,11 @@ pub fn walk_compute_mma(
             *env,
             #[trigger] lines@[q],
             sym_at@[q],
-            if q + 1 == arrive_empty_pc { cur } else { sym_at@[q + 1] },
+            if q + 1 == arrive_empty_pc {
+                cur
+            } else {
+                sym_at@[q + 1]
+            },
             false,
         ) by {
             assert(!(exists|i: int| 0 <= i < loads_v.len() && (#[trigger] loads_v[i]).pc == q)) by {

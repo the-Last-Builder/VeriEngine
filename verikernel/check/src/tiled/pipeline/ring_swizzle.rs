@@ -21,9 +21,9 @@ pub(super) proof fn lemma_offset_bound(sh: Shape, p: Shape)
         let sh1 = sh.skip(1);
         let p1 = p.skip(1);
         lemma_offset_bound(sh1, p1);
-        assert(0 <= p[0] * (size(sh1) as int) + offset(sh1, p1) < (sh[0] as int) * (
-            size(sh1) as int
-        )) by (nonlinear_arith)
+        assert(0 <= p[0] * (size(sh1) as int) + offset(sh1, p1) < (sh[0] as int) * (size(
+            sh1,
+        ) as int)) by (nonlinear_arith)
             requires
                 0 <= p[0] < sh[0],
                 0 <= offset(sh1, p1) < size(sh1) as int,
@@ -164,8 +164,8 @@ pub(super) proof fn lemma_tile_idx_decomp(base: int, rows: int, tile_k: int, x: 
     let kk = ei % tile_k;
     lemma_fundamental_div_mod(ei, tile_k);
     lemma_mod_bound(ei, tile_k);
-    assert(0 <= ei < rows * tile_k && 0 <= row < rows && ei == row * tile_k + kk
-        && base + row * rb + 2 * kk == base + 2 * ei) by (nonlinear_arith)
+    assert(0 <= ei < rows * tile_k && 0 <= row < rows && ei == row * tile_k + kk && base + row * rb
+        + 2 * kk == base + 2 * ei) by (nonlinear_arith)
         requires
             0 <= rel < 2 * rows * tile_k,
             rel == 2 * ei + off,
@@ -295,10 +295,18 @@ pub(super) proof fn lemma_swz_byte_inv_core(
     let rb = 2 * tile_k;
     assert(base % 16 == 0) by {
         match sw {
-            SwizzleKind::Linear => { lemma_fundamental_div_mod(base, 128); },
-            SwizzleKind::Xor32B => { lemma_fundamental_div_mod(base, 256); },
-            SwizzleKind::Xor64B => { lemma_fundamental_div_mod(base, 512); },
-            SwizzleKind::Xor128B => { lemma_fundamental_div_mod(base, 1024); },
+            SwizzleKind::Linear => {
+                lemma_fundamental_div_mod(base, 128);
+            },
+            SwizzleKind::Xor32B => {
+                lemma_fundamental_div_mod(base, 256);
+            },
+            SwizzleKind::Xor64B => {
+                lemma_fundamental_div_mod(base, 512);
+            },
+            SwizzleKind::Xor128B => {
+                lemma_fundamental_div_mod(base, 1024);
+            },
             SwizzleKind::Pad16B => {},
         }
     }

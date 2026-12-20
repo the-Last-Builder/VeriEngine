@@ -103,7 +103,11 @@ pub proof fn lemma_parity_resolves(
         ({
             let pbit = ((ec.iter / ec.stages) % 2) as int;
             transaction::resolve_parity(th, par) == Some(
-                if want is RingParity { pbit } else { 1 - pbit },
+                if want is RingParity {
+                    pbit
+                } else {
+                    1 - pbit
+                },
             )
         }),
 {
@@ -137,7 +141,12 @@ pub proof fn lemma_sym_agrees_wait_pred(
         post_sym.r@ == pre_sym.r@ && post_sym.rd@ == pre_sym.rd@ && post_sym.f@ == pre_sym.f@,
         post_sym.p@.len() == pre_sym.p@.len(),
         forall|k: int|
-            0 <= k < pre_sym.p@.len() ==> #[trigger] wait_pred_slot_ok(pre_sym, post_sym, pred.id, k),
+            0 <= k < pre_sym.p@.len() ==> #[trigger] wait_pred_slot_ok(
+                pre_sym,
+                post_sym,
+                pred.id,
+                k,
+            ),
     ensures
         post_sym.agrees(
             s,
@@ -196,8 +205,7 @@ pub proof fn lemma_sym_agrees_wait_pred(
     ) {
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th2.f[i]
             == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut) && (
-            sym_f32_needs_override(ec, post_sym.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)
-        ),
+        sym_f32_needs_override(ec, post_sym.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)),
         None => true,
     } by {
         let _ = pre_sym.f@[i];
@@ -237,8 +245,8 @@ pub proof fn lemma_sync_inst_frame_fields(
         post.smem_last_write == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads,
         post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
             == pre.smem_unpublished_generic,
-        post.ideal_regs == pre.ideal_regs && post.global_ideal == pre.global_ideal
-            && post.events == pre.events,
+        post.ideal_regs == pre.ideal_regs && post.global_ideal == pre.global_ideal && post.events
+            == pre.events,
         match lines[pre.threads[t].pc as int] {
             FlatPtxLine::Inst { inst: KernelInst::TmaLoadG2S { .. } } => true,
             _ => post.pending_loads == pre.pending_loads,
@@ -251,18 +259,18 @@ pub proof fn lemma_sync_inst_frame_fields(
         post.pending_stores == pre.pending_stores && post.pending_wgmmas == pre.pending_wgmmas,
         post.wgmma_seen_fence == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs,
         post.bar_epoch == pre.bar_epoch,
-        post.block_branch_history == pre.block_branch_history
-            && post.warp_branch_history == pre.warp_branch_history
-            && post.wg_branch_history == pre.wg_branch_history,
+        post.block_branch_history == pre.block_branch_history && post.warp_branch_history
+            == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history,
         forall|u: int|
             0 <= u < contexts.len() && u != t ==> post.vclock[u] == pre.vclock[u]
-                && post.tma_acquired[u] == pre.tma_acquired[u]
-                && post.consumer_cursor[u] == pre.consumer_cursor[u],
+                && post.tma_acquired[u] == pre.tma_acquired[u] && post.consumer_cursor[u]
+                == pre.consumer_cursor[u],
         forall|addr: int| #[trigger]
-            pre.barriers.dom().contains(addr) && pre.barriers[addr].observed ==> post.barriers.dom()
-                .contains(addr) && (match lines[pre.threads[t].pc as int] {
-                FlatPtxLine::Inst { inst: KernelInst::MbarrierWaitParity { .. } } =>
-                    post.barriers[addr].observed,
+            pre.barriers.dom().contains(addr) && pre.barriers[addr].observed
+                ==> post.barriers.dom().contains(addr) && (match lines[pre.threads[t].pc as int] {
+                FlatPtxLine::Inst {
+                    inst: KernelInst::MbarrierWaitParity { .. },
+                } => post.barriers[addr].observed,
                 _ => true,
             }),
 {
@@ -322,11 +330,23 @@ pub proof fn lemma_pipe_step_init_bar(
             &&& (forall|u: int|
                 1 <= u < plan.rl.num_threads as int ==> post.threads[u] == pre.threads[u])
             &&& post.pending_loads == pre.pending_loads
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g2,
+            )
             &&& g2.phase == 0 && g2.t_iter == g.t_iter && g2.acc_steps == g.acc_steps
-            &&& post.pending_wgmmas == pre.pending_wgmmas
-                && post.wgmma_seen_fence == pre.wgmma_seen_fence
-                && post.packed_regs == pre.packed_regs
+            &&& post.pending_wgmmas == pre.pending_wgmmas && post.wgmma_seen_fence
+                == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
         }),
 {
     let lines = kernel_lines(p);
@@ -335,8 +355,16 @@ pub proof fn lemma_pipe_step_init_bar(
     let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
     let st = plan.init_sites@[site_idx];
     let si = st.slot as nat;
-    let reg = if st.is_full { plan.rl.full_region } else { plan.rl.empty_region };
-    let expected = if st.is_full { 1u32 } else { plan.rl.num_threads };
+    let reg = if st.is_full {
+        plan.rl.full_region
+    } else {
+        plan.rl.empty_region
+    };
+    let expected = if st.is_full {
+        1u32
+    } else {
+        plan.rl.num_threads
+    };
     let addr = if st.is_full {
         full_bar_addr(l, place, plan.rl, si)
     } else {
@@ -349,13 +377,17 @@ pub proof fn lemma_pipe_step_init_bar(
     lemma_ring_regions_disjoint(s, l, &plan.cs, place, plan.rl);
     assert(plan.init_br_pc < st.pc < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc
         && plan.init_join_pc < plan.barsync_pc && plan.barsync_pc < plan.wait_full_pc
-        && plan.wait_full_pc < plan.loop_exit_pc
-        && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
-        && si < plan.rl.stages as nat && lines[st.pc as int] == (FlatPtxLine::Inst {
-            inst: KernelInst::MbarrierInit { target: st.target, expected_arrivals: expected },
-        }) && mbar_target_matches(
-            plan.sym_at@[st.pc as int], st.target, reg, 0, ((st.slot as int) * 8) as u32,
-        ) && sym_subsumes(plan.sym_at@[st.pc as int], plan.sym_at@[(st.pc + 1) as int])
+        && plan.wait_full_pc < plan.loop_exit_pc && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc
+        + 1 == lines.len() && si < plan.rl.stages as nat && lines[st.pc as int] == (
+    FlatPtxLine::Inst {
+        inst: KernelInst::MbarrierInit { target: st.target, expected_arrivals: expected },
+    }) && mbar_target_matches(
+        plan.sym_at@[st.pc as int],
+        st.target,
+        reg,
+        0,
+        ((st.slot as int) * 8) as u32,
+    ) && sym_subsumes(plan.sym_at@[st.pc as int], plan.sym_at@[(st.pc + 1) as int])
         && init_sites_sorted(plan.init_sites@) && plan.store_sites@.len() == plan.kind.num_acc())
         by {
         reveal(PipelinePlan::sites_valid);
@@ -364,14 +396,32 @@ pub proof fn lemma_pipe_step_init_bar(
     let ec0 = thread_eval_ctx(l, inp, plan, g, 0);
     let iv0 = IdealValues { regs: pre.ideal_regs[0], words: pre.global_ideal };
     assert(cta_state_shapes(pre, plan.rl.num_threads as nat) && plan.sym_at@[st.pc as int].agrees(
-        s, l, inp, place, members[0], ec0, pre.threads[0], iv0,
+        s,
+        l,
+        inp,
+        place,
+        members[0],
+        ec0,
+        pre.threads[0],
+        iv0,
     )) by {
         reveal(pipe_ghost_ok);
         let _ = pre.threads[0];
     }
     lemma_mbar_target_resolves(
-        s, l, inp, place, members[0], ec0, plan.sym_at@[st.pc as int], pre.threads[0], iv0,
-        st.target, reg, 0, ((st.slot as int) * 8) as u32,
+        s,
+        l,
+        inp,
+        place,
+        members[0],
+        ec0,
+        plan.sym_at@[st.pc as int],
+        pre.threads[0],
+        iv0,
+        st.target,
+        reg,
+        0,
+        ((st.slot as int) * 8) as u32,
     );
     assert(resolve_mbar_target(l, place, pre.threads[0], st.target) == Some(addr));
     assert(!pre.barriers.dom().contains(addr) && !g.init_fenced) by {
@@ -381,9 +431,15 @@ pub proof fn lemma_pipe_step_init_bar(
         if pre.barriers.dom().contains(addr) {
             let si2 = choose|si2: nat|
                 si2 < plan.rl.stages as nat && ((g.init_full.contains(si2) && addr == full_bar_addr(
-                    l, place, plan.rl, si2,
+                    l,
+                    place,
+                    plan.rl,
+                    si2,
                 )) || (g.init_empty.contains(si2) && addr == empty_bar_addr(
-                    l, place, plan.rl, si2,
+                    l,
+                    place,
+                    plan.rl,
+                    si2,
                 )));
             lemma_ring_bar_addrs_distinct(s, l, &plan.cs, place, plan.rl, si, si2);
             if st.is_full {
@@ -391,16 +447,16 @@ pub proof fn lemma_pipe_step_init_bar(
                 assert(phase0_init_full_ok(plan, pre.threads[0].pc, g, si));
                 let j = choose|j: int|
                     0 <= j < plan.init_sites@.len() && (#[trigger] plan.init_sites@[j]).is_full
-                        && plan.init_sites@[j].slot == si as u32
-                        && (plan.init_sites@[j].pc as nat) < pre.threads[0].pc;
+                        && plan.init_sites@[j].slot == si as u32 && (plan.init_sites@[j].pc as nat)
+                        < pre.threads[0].pc;
                 assert(j < site_idx || site_idx < j);
             } else {
                 assert(si2 == si && g.init_empty.contains(si));
                 assert(phase0_init_empty_ok(plan, pre.threads[0].pc, g, si));
                 let j = choose|j: int|
                     0 <= j < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[j]).is_full
-                        && plan.init_sites@[j].slot == si as u32
-                        && (plan.init_sites@[j].pc as nat) < pre.threads[0].pc;
+                        && plan.init_sites@[j].slot == si as u32 && (plan.init_sites@[j].pc as nat)
+                        < pre.threads[0].pc;
                 assert(j < site_idx || site_idx < j);
             }
         }
@@ -409,7 +465,18 @@ pub proof fn lemma_pipe_step_init_bar(
         reveal(pipe_ghost_ok);
         reveal(pipe_phase0_bars_ok);
         lemma_ring_init_mbar_step(
-            s, l, &plan.cs, inp, place, lines, members, pre, plan.rl, addr, expected, st.target,
+            s,
+            l,
+            &plan.cs,
+            inp,
+            place,
+            lines,
+            members,
+            pre,
+            plan.rl,
+            addr,
+            expected,
+            st.target,
         )
     };
     assert(forall|p2: CtaState| #[trigger]
@@ -423,24 +490,56 @@ pub proof fn lemma_pipe_step_init_bar(
         PipeGhost { init_empty: g.init_empty.insert(si), ..g }
     };
     lemma_sym_agrees_with_pc(
-        plan.sym_at@[st.pc as int], s, l, inp, place, members[0], ec0, pre.threads[0],
-        (st.pc + 1) as nat, iv0,
+        plan.sym_at@[st.pc as int],
+        s,
+        l,
+        inp,
+        place,
+        members[0],
+        ec0,
+        pre.threads[0],
+        (st.pc + 1) as nat,
+        iv0,
     );
     lemma_sym_subsumes_agrees(
-        plan.sym_at@[st.pc as int], plan.sym_at@[(st.pc + 1) as int], s, l, inp, place, members[0],
-        ec0, post.threads[0], iv0,
+        plan.sym_at@[st.pc as int],
+        plan.sym_at@[(st.pc + 1) as int],
+        s,
+        l,
+        inp,
+        place,
+        members[0],
+        ec0,
+        post.threads[0],
+        iv0,
     );
     assert(pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, post, g2)) by {
         reveal(pipe_ghost_ok);
         let _ = pre.threads[0];
         assert forall|u: int| 0 <= u < plan.rl.num_threads as int implies pipe_ghost_thread_ok(
-            s, l, inp, place, lines, members, mem, plan, num_iters, post, #[trigger] post.threads[u],
-            g2, u,
+            s,
+            l,
+            inp,
+            place,
+            lines,
+            members,
+            mem,
+            plan,
+            num_iters,
+            post,
+            #[trigger] post.threads[u],
+            g2,
+            u,
         ) by {
             let _ = pre.threads[u];
             assert(thread_eval_ctx(l, inp, plan, g2, u) == thread_eval_ctx(l, inp, plan, g, u));
             assert forall|ai: int| 0 <= ai < plan.kind.num_acc() implies #[trigger] acc_elem_ok(
-                plan, inp, members[0], g2, u, ai,
+                plan,
+                inp,
+                members[0],
+                g2,
+                u,
+                ai,
             ) by {
                 assert(acc_elem_ok(plan, inp, members[0], g, u, ai));
             }
@@ -452,12 +551,19 @@ pub proof fn lemma_pipe_step_init_bar(
         let stgs = plan.rl.stages as nat;
         let _ = pre.threads[0];
         assert forall|u: int| 0 <= u < n implies pipe_phase0_thread_ok(
-            plan, post, #[trigger] post.threads[u], g2, u,
+            plan,
+            post,
+            #[trigger] post.threads[u],
+            g2,
+            u,
         ) by {
             let _ = pre.threads[u];
         }
         assert forall|s2: nat| s2 < stgs implies #[trigger] phase0_init_full_ok(
-            plan, post.threads[0].pc, g2, s2,
+            plan,
+            post.threads[0].pc,
+            g2,
+            s2,
         ) by {
             assert(phase0_init_full_ok(plan, pre.threads[0].pc, g, s2));
             if st.is_full && s2 == si {
@@ -466,25 +572,28 @@ pub proof fn lemma_pipe_step_init_bar(
                 if g2.init_full.contains(s2) {
                     let j = choose|j: int|
                         0 <= j < plan.init_sites@.len() && (#[trigger] plan.init_sites@[j]).is_full
-                            && plan.init_sites@[j].slot == s2 as u32
-                            && (plan.init_sites@[j].pc as nat) < pre.threads[0].pc;
+                            && plan.init_sites@[j].slot == s2 as u32 && (
+                        plan.init_sites@[j].pc as nat) < pre.threads[0].pc;
                     assert((plan.init_sites@[j].pc as nat) < post.threads[0].pc);
                 }
                 if exists|j: int|
                     0 <= j < plan.init_sites@.len() && (#[trigger] plan.init_sites@[j]).is_full
-                        && plan.init_sites@[j].slot == s2 as u32
-                        && (plan.init_sites@[j].pc as nat) < post.threads[0].pc {
+                        && plan.init_sites@[j].slot == s2 as u32 && (plan.init_sites@[j].pc as nat)
+                        < post.threads[0].pc {
                     let j = choose|j: int|
                         0 <= j < plan.init_sites@.len() && (#[trigger] plan.init_sites@[j]).is_full
-                            && plan.init_sites@[j].slot == s2 as u32
-                            && (plan.init_sites@[j].pc as nat) < post.threads[0].pc;
+                            && plan.init_sites@[j].slot == s2 as u32 && (
+                        plan.init_sites@[j].pc as nat) < post.threads[0].pc;
                     assert(j != site_idx);
                     assert((plan.init_sites@[j].pc as nat) < pre.threads[0].pc);
                 }
             }
         }
         assert forall|s2: nat| s2 < stgs implies #[trigger] phase0_init_empty_ok(
-            plan, post.threads[0].pc, g2, s2,
+            plan,
+            post.threads[0].pc,
+            g2,
+            s2,
         ) by {
             assert(phase0_init_empty_ok(plan, pre.threads[0].pc, g, s2));
             if !st.is_full && s2 == si {
@@ -492,21 +601,19 @@ pub proof fn lemma_pipe_step_init_bar(
             } else {
                 if g2.init_empty.contains(s2) {
                     let j = choose|j: int|
-                        0 <= j < plan.init_sites@.len()
-                            && !(#[trigger] plan.init_sites@[j]).is_full
-                            && plan.init_sites@[j].slot == s2 as u32
-                            && (plan.init_sites@[j].pc as nat) < pre.threads[0].pc;
+                        0 <= j < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[j]).is_full
+                            && plan.init_sites@[j].slot == s2 as u32 && (
+                        plan.init_sites@[j].pc as nat) < pre.threads[0].pc;
                     assert((plan.init_sites@[j].pc as nat) < post.threads[0].pc);
                 }
                 if exists|j: int|
                     0 <= j < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[j]).is_full
-                        && plan.init_sites@[j].slot == s2 as u32
-                        && (plan.init_sites@[j].pc as nat) < post.threads[0].pc {
+                        && plan.init_sites@[j].slot == s2 as u32 && (plan.init_sites@[j].pc as nat)
+                        < post.threads[0].pc {
                     let j = choose|j: int|
-                        0 <= j < plan.init_sites@.len()
-                            && !(#[trigger] plan.init_sites@[j]).is_full
-                            && plan.init_sites@[j].slot == s2 as u32
-                            && (plan.init_sites@[j].pc as nat) < post.threads[0].pc;
+                        0 <= j < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[j]).is_full
+                            && plan.init_sites@[j].slot == s2 as u32 && (
+                        plan.init_sites@[j].pc as nat) < post.threads[0].pc;
                     assert(j != site_idx);
                     assert((plan.init_sites@[j].pc as nat) < pre.threads[0].pc);
                 }
@@ -516,52 +623,95 @@ pub proof fn lemma_pipe_step_init_bar(
     assert(pipe_phase0_bars_ok(l, place, plan, post, g2)) by {
         reveal(pipe_phase0_bars_ok);
         let stgs = plan.rl.stages as nat;
-        assert forall|a: int| #[trigger] post.barriers.dom().contains(a) <==> exists|s2: nat|
-            s2 < stgs && ((g2.init_full.contains(s2) && a == full_bar_addr(l, place, plan.rl, s2))
-                || (g2.init_empty.contains(s2) && a == empty_bar_addr(l, place, plan.rl, s2))) by {
+        assert forall|a: int| #[trigger]
+            post.barriers.dom().contains(a) <==> exists|s2: nat|
+                s2 < stgs && ((g2.init_full.contains(s2) && a == full_bar_addr(
+                    l,
+                    place,
+                    plan.rl,
+                    s2,
+                )) || (g2.init_empty.contains(s2) && a == empty_bar_addr(
+                    l,
+                    place,
+                    plan.rl,
+                    s2,
+                ))) by {
             if a == addr {
                 assert(si < stgs && ((g2.init_full.contains(si) && a == full_bar_addr(
-                    l, place, plan.rl, si,
+                    l,
+                    place,
+                    plan.rl,
+                    si,
                 )) || (g2.init_empty.contains(si) && a == empty_bar_addr(l, place, plan.rl, si))));
             } else {
                 if pre.barriers.dom().contains(a) {
                     let s2 = choose|s2: nat|
                         s2 < stgs && ((g.init_full.contains(s2) && a == full_bar_addr(
-                            l, place, plan.rl, s2,
+                            l,
+                            place,
+                            plan.rl,
+                            s2,
                         )) || (g.init_empty.contains(s2) && a == empty_bar_addr(
-                            l, place, plan.rl, s2,
+                            l,
+                            place,
+                            plan.rl,
+                            s2,
                         )));
                     assert(s2 < stgs && ((g2.init_full.contains(s2) && a == full_bar_addr(
-                        l, place, plan.rl, s2,
+                        l,
+                        place,
+                        plan.rl,
+                        s2,
                     )) || (g2.init_empty.contains(s2) && a == empty_bar_addr(
-                        l, place, plan.rl, s2,
+                        l,
+                        place,
+                        plan.rl,
+                        s2,
                     ))));
                 }
                 if exists|s2: nat|
                     s2 < stgs && ((g2.init_full.contains(s2) && a == full_bar_addr(
-                        l, place, plan.rl, s2,
+                        l,
+                        place,
+                        plan.rl,
+                        s2,
                     )) || (g2.init_empty.contains(s2) && a == empty_bar_addr(
-                        l, place, plan.rl, s2,
+                        l,
+                        place,
+                        plan.rl,
+                        s2,
                     ))) {
                     let s2 = choose|s2: nat|
                         s2 < stgs && ((g2.init_full.contains(s2) && a == full_bar_addr(
-                            l, place, plan.rl, s2,
+                            l,
+                            place,
+                            plan.rl,
+                            s2,
                         )) || (g2.init_empty.contains(s2) && a == empty_bar_addr(
-                            l, place, plan.rl, s2,
+                            l,
+                            place,
+                            plan.rl,
+                            s2,
                         )));
                     assert(s2 < stgs && ((g.init_full.contains(s2) && a == full_bar_addr(
-                        l, place, plan.rl, s2,
+                        l,
+                        place,
+                        plan.rl,
+                        s2,
                     )) || (g.init_empty.contains(s2) && a == empty_bar_addr(
-                        l, place, plan.rl, s2,
+                        l,
+                        place,
+                        plan.rl,
+                        s2,
                     ))));
                 }
             }
         }
         assert forall|s2: nat| s2 < stgs && g2.init_full.contains(s2) implies {
             let mf = #[trigger] full_bar_addr(l, place, plan.rl, s2);
-            post.barriers[mf] == phase::start(mf, 1)
-                && post.barrier_init_owner.dom().contains(mf) && post.barrier_init_owner[mf] == 0
-                && post.barrier_released.dom().contains(mf) && !post.barrier_released[mf]
+            post.barriers[mf] == phase::start(mf, 1) && post.barrier_init_owner.dom().contains(mf)
+                && post.barrier_init_owner[mf] == 0 && post.barrier_released.dom().contains(mf)
+                && !post.barrier_released[mf]
         } by {
             lemma_ring_bar_addrs_distinct(s, l, &plan.cs, place, plan.rl, si, s2);
         }
@@ -629,12 +779,24 @@ pub proof fn lemma_pipe_step_init_fence(
             &&& (forall|u: int|
                 1 <= u < plan.rl.num_threads as int ==> post.threads[u] == pre.threads[u])
             &&& post.pending_loads == pre.pending_loads
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
-            &&& g2.phase == 0 && g2.init_fenced && g2.t_iter == g.t_iter
-                && g2.acc_steps == g.acc_steps
-            &&& post.pending_wgmmas == pre.pending_wgmmas
-                && post.wgmma_seen_fence == pre.wgmma_seen_fence
-                && post.packed_regs == pre.packed_regs
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g2,
+            )
+            &&& g2.phase == 0 && g2.init_fenced && g2.t_iter == g.t_iter && g2.acc_steps
+                == g.acc_steps
+            &&& post.pending_wgmmas == pre.pending_wgmmas && post.wgmma_seen_fence
+                == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
         }),
 {
     let lines = kernel_lines(p);
@@ -646,19 +808,17 @@ pub proof fn lemma_pipe_step_init_fence(
         reveal(PipelinePlan::geo_valid);
     }
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
-    assert(pre.threads.len() == plan.rl.num_threads as nat
-        && pre.vclock.len() == plan.rl.num_threads as nat
-        && pre.vclock[0].len() == plan.rl.num_threads as nat) by {
+    assert(pre.threads.len() == plan.rl.num_threads as nat && pre.vclock.len()
+        == plan.rl.num_threads as nat && pre.vclock[0].len() == plan.rl.num_threads as nat) by {
         reveal(pipe_ghost_ok);
     }
     assert(plan.init_br_pc < fpc && fpc < plan.init_join_pc && plan.init_join_pc < plan.barsync_pc
         && plan.barsync_pc < plan.wait_full_pc && plan.wait_full_pc < plan.loop_exit_pc
-        && plan.loop_exit_pc < plan.ret_pc
-        && plan.ret_pc + 1 == lines.len() && lines[fpc as int] == (FlatPtxLine::Inst {
-            inst: KernelInst::FenceMbarrierInitReleaseCluster,
-        }) && sym_subsumes(plan.sym_at@[fpc as int], plan.sym_at@[(fpc + 1) as int])
+        && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len() && lines[fpc as int]
+        == (FlatPtxLine::Inst { inst: KernelInst::FenceMbarrierInitReleaseCluster })
+        && sym_subsumes(plan.sym_at@[fpc as int], plan.sym_at@[(fpc + 1) as int])
         && plan.store_sites@.len() == plan.kind.num_acc() && (forall|i: int|
-            0 <= i < plan.init_sites@.len() ==> (#[trigger] plan.init_sites@[i]).pc < fpc)) by {
+        0 <= i < plan.init_sites@.len() ==> (#[trigger] plan.init_sites@[i]).pc < fpc)) by {
         reveal(PipelinePlan::sites_valid);
     }
     let th0 = pre.threads[0];
@@ -673,8 +833,8 @@ pub proof fn lemma_pipe_step_init_fence(
     let g2 = PipeGhost { init_fenced: true, ..g };
     assert(cta_step_single_thread(s, l, inp, place, lines, members, pre, post, 0) && forall|
         p2: CtaState,
-    | #[trigger] cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, 0) ==> p2
-        == post) by {
+    | #[trigger]
+        cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, 0) ==> p2 == post) by {
         reveal(cta_step_single_thread);
         reveal(pipe_ghost_ok);
         reveal(pipe_phase0_bars_ok);
@@ -686,23 +846,56 @@ pub proof fn lemma_pipe_step_init_fence(
         let _ = pre.threads[0];
     }
     lemma_sym_agrees_with_pc(
-        plan.sym_at@[fpc as int], s, l, inp, place, members[0], ec0, th0, (fpc + 1) as nat, iv0,
+        plan.sym_at@[fpc as int],
+        s,
+        l,
+        inp,
+        place,
+        members[0],
+        ec0,
+        th0,
+        (fpc + 1) as nat,
+        iv0,
     );
     lemma_sym_subsumes_agrees(
-        plan.sym_at@[fpc as int], plan.sym_at@[(fpc + 1) as int], s, l, inp, place, members[0],
-        ec0, post.threads[0], iv0,
+        plan.sym_at@[fpc as int],
+        plan.sym_at@[(fpc + 1) as int],
+        s,
+        l,
+        inp,
+        place,
+        members[0],
+        ec0,
+        post.threads[0],
+        iv0,
     );
     assert(pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, post, g2)) by {
         reveal(pipe_ghost_ok);
         let _ = pre.threads[0];
         assert forall|u: int| 0 <= u < plan.rl.num_threads as int implies pipe_ghost_thread_ok(
-            s, l, inp, place, lines, members, mem, plan, num_iters, post, #[trigger] post.threads[u],
-            g2, u,
+            s,
+            l,
+            inp,
+            place,
+            lines,
+            members,
+            mem,
+            plan,
+            num_iters,
+            post,
+            #[trigger] post.threads[u],
+            g2,
+            u,
         ) by {
             let _ = pre.threads[u];
             assert(thread_eval_ctx(l, inp, plan, g2, u) == thread_eval_ctx(l, inp, plan, g, u));
             assert forall|ai: int| 0 <= ai < plan.kind.num_acc() implies #[trigger] acc_elem_ok(
-                plan, inp, members[0], g2, u, ai,
+                plan,
+                inp,
+                members[0],
+                g2,
+                u,
+                ai,
             ) by {
                 assert(acc_elem_ok(plan, inp, members[0], g, u, ai));
             }
@@ -714,51 +907,61 @@ pub proof fn lemma_pipe_step_init_fence(
         let stgs = plan.rl.stages as nat;
         let _ = pre.threads[0];
         assert forall|u: int| 0 <= u < n implies pipe_phase0_thread_ok(
-            plan, post, #[trigger] post.threads[u], g2, u,
+            plan,
+            post,
+            #[trigger] post.threads[u],
+            g2,
+            u,
         ) by {
             let _ = pre.threads[u];
         }
         assert forall|si: nat| si < stgs implies #[trigger] phase0_init_full_ok(
-            plan, post.threads[0].pc, g2, si,
+            plan,
+            post.threads[0].pc,
+            g2,
+            si,
         ) by {
             assert(phase0_init_full_ok(plan, pre.threads[0].pc, g, si));
             if g2.init_full.contains(si) {
                 let i = choose|i: int|
                     0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).is_full
-                        && plan.init_sites@[i].slot == si as u32
-                        && (plan.init_sites@[i].pc as nat) < pre.threads[0].pc;
+                        && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                        < pre.threads[0].pc;
                 assert((plan.init_sites@[i].pc as nat) < post.threads[0].pc);
             }
             if exists|i: int|
                 0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).is_full
-                    && plan.init_sites@[i].slot == si as u32
-                    && (plan.init_sites@[i].pc as nat) < post.threads[0].pc {
+                    && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                    < post.threads[0].pc {
                 let i = choose|i: int|
                     0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).is_full
-                        && plan.init_sites@[i].slot == si as u32
-                        && (plan.init_sites@[i].pc as nat) < post.threads[0].pc;
+                        && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                        < post.threads[0].pc;
                 assert((plan.init_sites@[i].pc as nat) < fpc as nat);
             }
         }
         assert forall|si: nat| si < stgs implies #[trigger] phase0_init_empty_ok(
-            plan, post.threads[0].pc, g2, si,
+            plan,
+            post.threads[0].pc,
+            g2,
+            si,
         ) by {
             assert(phase0_init_empty_ok(plan, pre.threads[0].pc, g, si));
             if g2.init_empty.contains(si) {
                 let i = choose|i: int|
                     0 <= i < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[i]).is_full
-                        && plan.init_sites@[i].slot == si as u32
-                        && (plan.init_sites@[i].pc as nat) < pre.threads[0].pc;
+                        && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                        < pre.threads[0].pc;
                 assert((plan.init_sites@[i].pc as nat) < post.threads[0].pc);
             }
             if exists|i: int|
                 0 <= i < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[i]).is_full
-                    && plan.init_sites@[i].slot == si as u32
-                    && (plan.init_sites@[i].pc as nat) < post.threads[0].pc {
+                    && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                    < post.threads[0].pc {
                 let i = choose|i: int|
                     0 <= i < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[i]).is_full
-                        && plan.init_sites@[i].slot == si as u32
-                        && (plan.init_sites@[i].pc as nat) < post.threads[0].pc;
+                        && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                        < post.threads[0].pc;
                 assert((plan.init_sites@[i].pc as nat) < fpc as nat);
             }
         }
@@ -772,8 +975,8 @@ pub proof fn lemma_pipe_step_init_fence(
             &&& post.barriers[mf] == phase::start(mf, 1)
             &&& post.barrier_init_owner.dom().contains(mf) && post.barrier_init_owner[mf] == 0
             &&& post.barrier_released.dom().contains(mf) && post.barrier_released[mf]
-            &&& post.barrier_release_clock.dom().contains(mf)
-                && post.barrier_release_clock[mf] <= post.vclock[0][0]
+            &&& post.barrier_release_clock.dom().contains(mf) && post.barrier_release_clock[mf]
+                <= post.vclock[0][0]
         } by {
             let mf = full_bar_addr(l, place, plan.rl, si);
             assert(pre.barriers.dom().contains(mf));
@@ -783,8 +986,8 @@ pub proof fn lemma_pipe_step_init_fence(
             &&& post.barriers[me] == phase::start(me, plan.rl.num_threads as nat)
             &&& post.barrier_init_owner.dom().contains(me) && post.barrier_init_owner[me] == 0
             &&& post.barrier_released.dom().contains(me) && post.barrier_released[me]
-            &&& post.barrier_release_clock.dom().contains(me)
-                && post.barrier_release_clock[me] <= post.vclock[0][0]
+            &&& post.barrier_release_clock.dom().contains(me) && post.barrier_release_clock[me]
+                <= post.vclock[0][0]
         } by {
             let me = empty_bar_addr(l, place, plan.rl, si);
             assert(pre.barriers.dom().contains(me));
@@ -815,8 +1018,8 @@ proof fn lemma_barsync_step_unique(
         plan.barsync_pc < lines.len(),
         lines[plan.barsync_pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync }),
         cta_state_shapes(pre, plan.rl.num_threads as nat),
-        pre.pending_loads.len() == 0 && pre.pending_stores.len() == 0
-            && pre.pending_wgmmas.len() == 0,
+        pre.pending_loads.len() == 0 && pre.pending_stores.len() == 0 && pre.pending_wgmmas.len()
+            == 0,
         forall|u: int|
             0 <= u < plan.rl.num_threads as int ==> (#[trigger] pre.threads[u]).pc
                 == plan.barsync_pc as nat,
@@ -825,15 +1028,12 @@ proof fn lemma_barsync_step_unique(
         forall|p2: CtaState| #[trigger]
             cta_step(s, l, inp, svc, c, place, lines, members, pre, p2) ==> p2 == post,
         post.pending_loads == pre.pending_loads && post.pending_wgmmas == pre.pending_wgmmas
-            && post.wgmma_seen_fence == pre.wgmma_seen_fence
-            && post.packed_regs == pre.packed_regs
-            && post.block_branch_history == pre.block_branch_history
-            && post.warp_branch_history == pre.warp_branch_history
-            && post.wg_branch_history == pre.wg_branch_history
-            && post.consumer_cursor == pre.consumer_cursor
-            && (forall|u: int|
-                0 <= u < plan.rl.num_threads as int ==> post.bar_epoch[u] == pre.bar_epoch[u] + 1
-                    && post.threads[u].pc == (plan.barsync_pc + 1) as nat),
+            && post.wgmma_seen_fence == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
+            && post.block_branch_history == pre.block_branch_history && post.warp_branch_history
+            == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history
+            && post.consumer_cursor == pre.consumer_cursor && (forall|u: int|
+            0 <= u < plan.rl.num_threads as int ==> post.bar_epoch[u] == pre.bar_epoch[u] + 1
+                && post.threads[u].pc == (plan.barsync_pc + 1) as nat),
 {
     reveal(cta_step);
     reveal(cta_step_single_thread);
@@ -901,15 +1101,28 @@ pub proof fn lemma_pipe_step_barsync(
             &&& cta_step(s, l, inp, svc, c, place, lines, members, pre, post)
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step(s, l, inp, svc, c, place, lines, members, pre, p2) ==> p2 == post)
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g2,
+            )
             &&& (forall|u: int|
-                0 <= u < plan.rl.num_threads as int ==> post.threads[u].pc == (plan.barsync_pc + 1) as nat)
+                0 <= u < plan.rl.num_threads as int ==> post.threads[u].pc == (plan.barsync_pc
+                    + 1) as nat)
             &&& post.pending_loads.len() == 0
-            &&& g2.phase == 1 && g2.k_col == 0 && g2.t_iter == g.t_iter
-                && g2.acc_steps == g.acc_steps
-            &&& post.pending_wgmmas == pre.pending_wgmmas
-                && post.wgmma_seen_fence == pre.wgmma_seen_fence
-                && post.packed_regs == pre.packed_regs
+            &&& g2.phase == 1 && g2.k_col == 0 && g2.t_iter == g.t_iter && g2.acc_steps
+                == g.acc_steps
+            &&& post.pending_wgmmas == pre.pending_wgmmas && post.wgmma_seen_fence
+                == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
         }),
 {
     let lines = kernel_lines(p);
@@ -925,24 +1138,25 @@ pub proof fn lemma_pipe_step_barsync(
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
     assert(plan.init_fence_pc < bpc && bpc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc
         && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-        && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
-        && plan.prod_sites[0].pc < plan.prod_sites[1].pc
-        && plan.prod_sites[1].pc < plan.prod_sites[2].pc
+        && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc && plan.prod_sites[0].pc
+        < plan.prod_sites[1].pc && plan.prod_sites[1].pc < plan.prod_sites[2].pc
         && plan.prod_sites[2].pc < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc
         && plan.wait_full_pc + 1 < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
-        && plan.loop_back_pc < plan.loop_exit_pc && plan.loop_exit_pc < plan.ret_pc
-        && plan.ret_pc + 1 == lines.len() && lines[bpc as int] == (FlatPtxLine::Inst {
-            inst: KernelInst::BarSync,
-        }) && sym_subsumes(plan.sym_at@[bpc as int], plan.next_sym_after(bpc))
-        && sym_entry_compat(plan.pre_loop_sym, plan.sym_at@[plan.loop_hdr_pc as int])
-        && plan.store_sites@.len() == plan.kind.num_acc() && (forall|i: int|
-            0 <= i < plan.init_sites@.len() ==> (#[trigger] plan.init_sites@[i]).pc < bpc)
-        && (forall|si: u32, is_full: bool|
-            (si as nat) < stgs ==> #[trigger] has_init_site(plan.init_sites@, si, is_full))) by {
+        && plan.loop_back_pc < plan.loop_exit_pc && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc
+        + 1 == lines.len() && lines[bpc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
+        && sym_subsumes(plan.sym_at@[bpc as int], plan.next_sym_after(bpc)) && sym_entry_compat(
+        plan.pre_loop_sym,
+        plan.sym_at@[plan.loop_hdr_pc as int],
+    ) && plan.store_sites@.len() == plan.kind.num_acc() && (forall|i: int|
+        0 <= i < plan.init_sites@.len() ==> (#[trigger] plan.init_sites@[i]).pc < bpc) && (forall|
+        si: u32,
+        is_full: bool,
+    |
+        (si as nat) < stgs ==> #[trigger] has_init_site(plan.init_sites@, si, is_full))) by {
         reveal(PipelinePlan::sites_valid);
     }
-    assert(g.init_fenced && forall|si: nat| si < stgs ==> g.init_full.contains(si)
-        && g.init_empty.contains(si)) by {
+    assert(g.init_fenced && forall|si: nat|
+        si < stgs ==> g.init_full.contains(si) && g.init_empty.contains(si)) by {
         reveal(pipe_phase0_threads_ok);
         reveal(has_init_site);
         let _ = pre.threads[0];
@@ -961,12 +1175,24 @@ pub proof fn lemma_pipe_step_barsync(
         reveal(pipe_phase0_bars_ok);
         let _ = pre.threads[0];
         lemma_barsync_establishes_ring_inv(
-            s, l, &plan.cs, inp, svc, c, place, lines, members, mem, pre, plan.rl, num_iters,
+            s,
+            l,
+            &plan.cs,
+            inp,
+            svc,
+            c,
+            place,
+            lines,
+            members,
+            mem,
+            pre,
+            plan.rl,
+            num_iters,
             bpc as nat,
         )
     };
-    assert(cta_state_shapes(pre, n) && pre.pending_loads.len() == 0
-        && pre.pending_stores.len() == 0 && pre.pending_wgmmas.len() == 0) by {
+    assert(cta_state_shapes(pre, n) && pre.pending_loads.len() == 0 && pre.pending_stores.len() == 0
+        && pre.pending_wgmmas.len() == 0) by {
         reveal(pipe_ghost_ok);
         reveal(pipe_phase0_bars_ok);
     }
@@ -976,37 +1202,78 @@ pub proof fn lemma_pipe_step_barsync(
         reveal(pipe_ghost_ok);
         reveal(pipe_phase0_threads_ok);
         assert forall|u: int| 0 <= u < n implies pipe_ghost_thread_ok(
-            s, l, inp, place, lines, members, mem, plan, num_iters, post, #[trigger] post.threads[u],
-            g2, u,
+            s,
+            l,
+            inp,
+            place,
+            lines,
+            members,
+            mem,
+            plan,
+            num_iters,
+            post,
+            #[trigger] post.threads[u],
+            g2,
+            u,
         ) by {
             let _ = pre.threads[u];
             let ec = thread_eval_ctx(l, inp, plan, g2, u);
             assert(ec == thread_eval_ctx(l, inp, plan, g, u));
             assert forall|ai: int| 0 <= ai < plan.kind.num_acc() implies #[trigger] acc_elem_ok(
-                plan, inp, members[0], g2, u, ai,
+                plan,
+                inp,
+                members[0],
+                g2,
+                u,
+                ai,
             ) by {
                 assert(acc_elem_ok(plan, inp, members[0], g, u, ai));
             }
             let iv = IdealValues { regs: post.ideal_regs[u], words: post.global_ideal };
             lemma_sym_agrees_with_pc(
-                plan.sym_at@[bpc as int], s, l, inp, place, members[u], ec, pre.threads[u],
-                (bpc + 1) as nat, iv,
+                plan.sym_at@[bpc as int],
+                s,
+                l,
+                inp,
+                place,
+                members[u],
+                ec,
+                pre.threads[u],
+                (bpc + 1) as nat,
+                iv,
             );
             lemma_sym_subsumes_agrees(
-                plan.sym_at@[bpc as int], plan.next_sym_after(bpc), s, l, inp, place, members[u],
-                ec, post.threads[u], iv,
+                plan.sym_at@[bpc as int],
+                plan.next_sym_after(bpc),
+                s,
+                l,
+                inp,
+                place,
+                members[u],
+                ec,
+                post.threads[u],
+                iv,
             );
             if bpc + 1 == plan.loop_hdr_pc {
                 lemma_sym_entry_agrees(
-                    plan.pre_loop_sym, plan.sym_at@[plan.loop_hdr_pc as int], s, l, inp, place,
-                    members[u], ec, post.threads[u], iv,
+                    plan.pre_loop_sym,
+                    plan.sym_at@[plan.loop_hdr_pc as int],
+                    s,
+                    l,
+                    inp,
+                    place,
+                    members[u],
+                    ec,
+                    post.threads[u],
+                    iv,
                 );
             }
         }
     }
     assert(plan.wait_full_pc + 1 < col_advance_pc(plan) && col_advance_pc(plan)
-        <= plan.arrive_empty_pc && plan.wait_full_pc + 1 < compute_last_pc(plan)
-        && compute_last_pc(plan) < plan.arrive_empty_pc) by {
+        <= plan.arrive_empty_pc && plan.wait_full_pc + 1 < compute_last_pc(plan) && compute_last_pc(
+        plan,
+    ) < plan.arrive_empty_pc) by {
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
     }
@@ -1014,7 +1281,15 @@ pub proof fn lemma_pipe_step_barsync(
         reveal(pipe_phase1_ok);
         reveal(pipe_phase0_threads_ok);
         assert forall|u: int| 0 <= u < n implies pipe_phase1_thread_ok(
-            l, place, lines, plan, num_iters, post, #[trigger] post.threads[u], g2, u,
+            l,
+            place,
+            lines,
+            plan,
+            num_iters,
+            post,
+            #[trigger] post.threads[u],
+            g2,
+            u,
         ) by {
             let _ = pre.threads[u];
             assert(post.threads[u].pc == bpc + 1 && bpc + 1 <= plan.loop_hdr_pc);
@@ -1022,8 +1297,7 @@ pub proof fn lemma_pipe_step_barsync(
                 == Seq::<(nat, bool)>::empty());
             assert(expected_branch_hist(plan.loop_br_pc, 0, false, false, plan.kind is WgmmaSs)
                 == Seq::<(nat, bool)>::empty());
-            assert forall|si: nat| si < stgs implies
-                slot_laps_done(0nat, stgs, si) == 0nat by {}
+            assert forall|si: nat| si < stgs implies slot_laps_done(0nat, stgs, si) == 0nat by {}
         }
     }
     assert(pre.threads.len() == n && post.threads.len() == n) by {

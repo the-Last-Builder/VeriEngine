@@ -21,7 +21,6 @@ use verimath_model::CoreDy;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
-
 verus! {
 
 // ============================================================================
@@ -232,15 +231,15 @@ pub proof fn lemma_sym_backedge_agrees(
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th.f[i] == Some(
             bits,
         ) && ideal_reg(th, iv, RegF32 { id: i as u32 }) == Some(cut) && (sym_f32_needs_override(
-            ec2, hdr.f@[i],
+            ec2,
+            hdr.f@[i],
         ) ==> iv.regs.get(i as u32) == Some(cut)),
         None => true,
     } by {
         assert(match eval_sym_f32(ec, back.f@[i]) {
             Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th.f[i]
                 == Some(bits) && ideal_reg(th, iv, RegF32 { id: i as u32 }) == Some(cut) && (
-                sym_f32_needs_override(ec, back.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)
-            ),
+            sym_f32_needs_override(ec, back.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)),
             None => true,
         });
     }
@@ -277,15 +276,15 @@ proof fn lemma_plan_branch_is_known(
         0 <= bpc < lines.len(),
         lines[bpc] is BranchIf,
     ensures
-        bpc == plan.init_br_pc || bpc == plan.prod_br_pc || bpc == plan.wait_empty_pc + 1
-            || bpc == plan.wait_full_pc + 1 || bpc == plan.loop_br_pc,
+        bpc == plan.init_br_pc || bpc == plan.prod_br_pc || bpc == plan.wait_empty_pc + 1 || bpc
+            == plan.wait_full_pc + 1 || bpc == plan.loop_br_pc,
 {
     reveal(PipelinePlan::sites_valid);
     reveal(PipelinePlan::compute_valid);
     reveal(mma_compute_sites_ok);
     reveal(PipelinePlan::pure_lines_valid);
-    if !(bpc == plan.init_br_pc || bpc == plan.prod_br_pc || bpc == plan.wait_empty_pc + 1
-        || bpc == plan.wait_full_pc + 1 || bpc == plan.loop_br_pc) {
+    if !(bpc == plan.init_br_pc || bpc == plan.prod_br_pc || bpc == plan.wait_empty_pc + 1 || bpc
+        == plan.wait_full_pc + 1 || bpc == plan.loop_br_pc) {
         assert(plan.is_pure_pc(bpc as usize)) by {
             if exists|i: int| 0 <= i < plan.init_sites@.len() && plan.init_sites@[i].pc == bpc {
                 let i = choose|i: int|
@@ -347,8 +346,10 @@ proof fn lemma_plan_loop_branch_controls(
     assert(guards::join(lines, bpc) == plan.loop_exit_pc as int);
     match (plan.kind, &plan.compute) {
         (PipelineKind::WgmmaSs { .. }, ComputeSites::Wgmma { fence_pc, .. }) => {
-            assert(bpc < *fence_pc < plan.loop_exit_pc
-                && line_in_scope(lines[*fence_pc as int], CollectiveScope::Warpgroup));
+            assert(bpc < *fence_pc < plan.loop_exit_pc && line_in_scope(
+                lines[*fence_pc as int],
+                CollectiveScope::Warpgroup,
+            ));
             assert forall|i: int| bpc < i < plan.loop_exit_pc as int implies !line_in_scope(
                 #[trigger] lines[i],
                 CollectiveScope::Block,
@@ -356,11 +357,21 @@ proof fn lemma_plan_loop_branch_controls(
                 let iu = i as usize;
                 if plan.is_pure_pc(iu) {
                     lemma_pure_line_no_collective(
-                        l, plan.env, lines[i], plan.sym_at@[i], plan.next_sym_after(iu), false,
+                        l,
+                        plan.env,
+                        lines[i],
+                        plan.sym_at@[i],
+                        plan.next_sym_after(iu),
+                        false,
                         CollectiveScope::Block,
                     );
                     lemma_pure_line_no_collective(
-                        l, plan.env, lines[i], plan.sym_at@[i], plan.next_sym_after(iu), false,
+                        l,
+                        plan.env,
+                        lines[i],
+                        plan.sym_at@[i],
+                        plan.next_sym_after(iu),
+                        false,
                         CollectiveScope::Warp,
                     );
                 }
@@ -368,8 +379,10 @@ proof fn lemma_plan_loop_branch_controls(
         },
         (PipelineKind::MmaSync { .. }, ComputeSites::Mma { loads, .. }) => {
             let l0 = loads@[0].pc;
-            assert(bpc < l0 < plan.loop_exit_pc
-                && line_in_scope(lines[l0 as int], CollectiveScope::Warp));
+            assert(bpc < l0 < plan.loop_exit_pc && line_in_scope(
+                lines[l0 as int],
+                CollectiveScope::Warp,
+            ));
             assert forall|i: int| bpc < i < plan.loop_exit_pc as int implies !line_in_scope(
                 #[trigger] lines[i],
                 CollectiveScope::Block,
@@ -377,11 +390,21 @@ proof fn lemma_plan_loop_branch_controls(
                 let iu = i as usize;
                 if plan.is_pure_pc(iu) {
                     lemma_pure_line_no_collective(
-                        l, plan.env, lines[i], plan.sym_at@[i], plan.next_sym_after(iu), false,
+                        l,
+                        plan.env,
+                        lines[i],
+                        plan.sym_at@[i],
+                        plan.next_sym_after(iu),
+                        false,
                         CollectiveScope::Block,
                     );
                     lemma_pure_line_no_collective(
-                        l, plan.env, lines[i], plan.sym_at@[i], plan.next_sym_after(iu), false,
+                        l,
+                        plan.env,
+                        lines[i],
+                        plan.sym_at@[i],
+                        plan.next_sym_after(iu),
+                        false,
                         CollectiveScope::Warpgroup,
                     );
                 }
@@ -404,15 +427,14 @@ pub proof fn lemma_plan_rl_kind_valid(
         plan.valid(s, p, l, lines),
     ensures
         match plan.kind {
-            PipelineKind::WgmmaSs { n_dim, k_steps } => plan.rl.num_threads == 128
-                && plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16
-                || n_dim == 32 || n_dim == 64) && (k_steps == 1 || k_steps == 2 || k_steps == 4)
-                && plan.rl.tile_k == 16 * k_steps,
+            PipelineKind::WgmmaSs { n_dim, k_steps } => plan.rl.num_threads == 128 && plan.rl.tile_m
+                == 64 && plan.rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16 || n_dim == 32
+                || n_dim == 64) && (k_steps == 1 || k_steps == 2 || k_steps == 4) && plan.rl.tile_k
+                == 16 * k_steps,
             PipelineKind::MmaSync { m_panels, n_panels, k_steps } => plan.rl.num_threads == 32 && (
-                m_panels == 1 || m_panels == 2
-            ) && (n_panels == 1 || n_panels == 2 || n_panels == 4) && (k_steps == 1 || k_steps == 2
-                || k_steps == 4) && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8
-                * n_panels && plan.rl.tile_k == 16 * k_steps,
+            m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
+                && (k_steps == 1 || k_steps == 2 || k_steps == 4) && plan.rl.tile_m == 16 * m_panels
+                && plan.rl.tile_n == 8 * n_panels && plan.rl.tile_k == 16 * k_steps,
         },
 {
     reveal(PipelinePlan::compute_valid);
@@ -489,8 +511,8 @@ pub proof fn lemma_plan_branch_controls(
         0 <= bpc < lines.len(),
         lines[bpc] is BranchIf,
     ensures
-        bpc == plan.init_br_pc || bpc == plan.prod_br_pc || bpc == plan.wait_empty_pc + 1
-            || bpc == plan.wait_full_pc + 1 || bpc == plan.loop_br_pc,
+        bpc == plan.init_br_pc || bpc == plan.prod_br_pc || bpc == plan.wait_empty_pc + 1 || bpc
+            == plan.wait_full_pc + 1 || bpc == plan.loop_br_pc,
         scope is Block ==> !branch_controls_scope(lines, bpc, scope),
         bpc != plan.loop_br_pc ==> !branch_controls_scope(lines, bpc, scope),
         bpc == plan.loop_br_pc ==> (match plan.kind {
@@ -515,12 +537,18 @@ pub proof fn lemma_plan_branch_controls(
             assert(!(lines[prev_pc as int] is Branch)) by {
                 if prev_pc != plan.init_fence_pc {
                     assert(plan.is_pure_pc(prev_pc)) by {
-                        if exists|k: int| 0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == prev_pc {
-                            let k = choose|k: int| 0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == prev_pc;
+                        if exists|k: int|
+                            0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == prev_pc {
+                            let k = choose|k: int|
+                                0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc
+                                    == prev_pc;
                             assert(plan.init_sites@[k].pc < plan.init_fence_pc);
                         }
-                        if exists|k: int| 0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == prev_pc {
-                            let k = choose|k: int| 0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == prev_pc;
+                        if exists|k: int|
+                            0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == prev_pc {
+                            let k = choose|k: int|
+                                0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc
+                                    == prev_pc;
                             assert(plan.store_sites@[k].pc > plan.loop_exit_pc);
                         }
                         if is_compute_pc(&plan.compute, prev_pc) {
@@ -528,8 +556,13 @@ pub proof fn lemma_plan_branch_controls(
                         }
                     }
                     lemma_pure_line_no_collective(
-                        l, plan.env, lines[prev_pc as int], plan.sym_at@[prev_pc as int],
-                        plan.next_sym_after(prev_pc), false, scope,
+                        l,
+                        plan.env,
+                        lines[prev_pc as int],
+                        plan.sym_at@[prev_pc as int],
+                        plan.next_sym_after(prev_pc),
+                        false,
+                        scope,
                     );
                 }
             }
@@ -542,8 +575,10 @@ pub proof fn lemma_plan_branch_controls(
                 0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == i) {
                 let iu = i as usize;
                 assert(plan.is_pure_pc(iu)) by {
-                    if exists|k: int| 0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == iu {
-                        let k = choose|k: int| 0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == iu;
+                    if exists|k: int|
+                        0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == iu {
+                        let k = choose|k: int|
+                            0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == iu;
                         assert(plan.store_sites@[k].pc > plan.loop_exit_pc);
                     }
                     if is_compute_pc(&plan.compute, iu) {
@@ -551,7 +586,12 @@ pub proof fn lemma_plan_branch_controls(
                     }
                 }
                 lemma_pure_line_no_collective(
-                    l, plan.env, lines[i], plan.sym_at@[i], plan.next_sym_after(iu), false,
+                    l,
+                    plan.env,
+                    lines[i],
+                    plan.sym_at@[i],
+                    plan.next_sym_after(iu),
+                    false,
                     scope,
                 );
             }
@@ -561,12 +601,16 @@ pub proof fn lemma_plan_branch_controls(
             let prev_pc = (plan.prod_join_pc - 1) as usize;
             if prev_pc != plan.prod_sites[2].pc {
                 assert(plan.is_pure_pc(prev_pc)) by {
-                    if exists|k: int| 0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == prev_pc {
-                        let k = choose|k: int| 0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == prev_pc;
+                    if exists|k: int|
+                        0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == prev_pc {
+                        let k = choose|k: int|
+                            0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == prev_pc;
                         assert(plan.init_sites@[k].pc < plan.init_fence_pc);
                     }
-                    if exists|k: int| 0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == prev_pc {
-                        let k = choose|k: int| 0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == prev_pc;
+                    if exists|k: int|
+                        0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == prev_pc {
+                        let k = choose|k: int|
+                            0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == prev_pc;
                         assert(plan.store_sites@[k].pc > plan.loop_exit_pc);
                     }
                     if is_compute_pc(&plan.compute, prev_pc) {
@@ -574,8 +618,13 @@ pub proof fn lemma_plan_branch_controls(
                     }
                 }
                 lemma_pure_line_no_collective(
-                    l, plan.env, lines[prev_pc as int], plan.sym_at@[prev_pc as int],
-                    plan.next_sym_after(prev_pc), false, scope,
+                    l,
+                    plan.env,
+                    lines[prev_pc as int],
+                    plan.sym_at@[prev_pc as int],
+                    plan.next_sym_after(prev_pc),
+                    false,
+                    scope,
                 );
             }
         }
@@ -585,15 +634,19 @@ pub proof fn lemma_plan_branch_controls(
         ) by {
             let iu = i as usize;
             if iu != plan.wait_empty_pc - 1 && iu != plan.wait_empty_pc && iu != plan.wait_empty_pc
-                + 1 && iu != plan.prod_sites[0].pc && iu != plan.prod_sites[1].pc
-                && iu != plan.prod_sites[2].pc {
+                + 1 && iu != plan.prod_sites[0].pc && iu != plan.prod_sites[1].pc && iu
+                != plan.prod_sites[2].pc {
                 assert(plan.is_pure_pc(iu)) by {
-                    if exists|k: int| 0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == iu {
-                        let k = choose|k: int| 0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == iu;
+                    if exists|k: int|
+                        0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == iu {
+                        let k = choose|k: int|
+                            0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == iu;
                         assert(plan.init_sites@[k].pc < plan.init_fence_pc);
                     }
-                    if exists|k: int| 0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == iu {
-                        let k = choose|k: int| 0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == iu;
+                    if exists|k: int|
+                        0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == iu {
+                        let k = choose|k: int|
+                            0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == iu;
                         assert(plan.store_sites@[k].pc > plan.loop_exit_pc);
                     }
                     if is_compute_pc(&plan.compute, iu) {
@@ -601,7 +654,13 @@ pub proof fn lemma_plan_branch_controls(
                     }
                 }
                 lemma_pure_line_no_collective(
-                    l, plan.env, lines[i], plan.sym_at@[i], plan.next_sym_after(iu), false, scope,
+                    l,
+                    plan.env,
+                    lines[i],
+                    plan.sym_at@[i],
+                    plan.next_sym_after(iu),
+                    false,
+                    scope,
                 );
             }
         }

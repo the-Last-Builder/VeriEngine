@@ -3,8 +3,8 @@
 //! summaries (`conflict_free`, `grid_event_data`, `cta_global_ideal_unique`,
 //! `accesses_allowed`, `store_coverage`, `ideal_image_matches`, `run_obligations`).
 use crate::spec_laws::interference::*;
-use verikernel_model::effects::{self, element};
 use verikernel_model::effects::*;
+use verikernel_model::effects::{self, element};
 use verikernel_model::global_effects::*;
 use verikernel_model::ideal;
 use verikernel_model::ideal::IdealValues;
@@ -73,12 +73,7 @@ proof fn lemma_load_matches_le_bytes(d: Storage, mem: Map<int, int>, addr: int, 
     }
 }
 
-proof fn lemma_merged_ideal_lookup(
-    cta_runs: Seq<Seq<CtaState>>,
-    c: int,
-    a: int,
-    val: Cut,
-)
+proof fn lemma_merged_ideal_lookup(cta_runs: Seq<Seq<CtaState>>, c: int, a: int, val: Cut)
     requires
         cta_global_ideal_unique(cta_runs),
         0 <= c < cta_runs.len(),
@@ -98,8 +93,8 @@ proof fn lemma_merged_ideal_lookup(
         assert(cta_global_ideal_unique(pref)) by {
             assert forall|c1: int, c2: int, x: int|
                 0 <= c1 < pref.len() && 0 <= c2 < pref.len() && c1 != c2 implies !(
-                pref[c1].last().global_ideal.dom().contains(x)
-                    && pref[c2].last().global_ideal.dom().contains(x)) by {
+            pref[c1].last().global_ideal.dom().contains(x)
+                && pref[c2].last().global_ideal.dom().contains(x)) by {
                 assert(pref[c1] == cta_runs[c1] && pref[c2] == cta_runs[c2]);
             }
         }
@@ -203,9 +198,9 @@ proof fn lemma_offset_in_range(sh: Shape, p: Shape)
         let p1 = p.skip(1);
         assert(inside(sh1, p1));
         lemma_offset_in_range(sh1, p1);
-        assert(0 <= p[0] * (size(sh1) as int) + offset(sh1, p1) < (sh[0] as int) * (
-            size(sh1) as int
-        )) by (nonlinear_arith)
+        assert(0 <= p[0] * (size(sh1) as int) + offset(sh1, p1) < (sh[0] as int) * (size(
+            sh1,
+        ) as int)) by (nonlinear_arith)
             requires
                 0 <= p[0] < sh[0],
                 0 <= offset(sh1, p1) < size(sh1) as int,
@@ -271,14 +266,15 @@ pub proof fn lemma_cta_family_to_obligations(
         binding(s, l, inp, base, mem),
         contexts.len() == grid_threads(l, inp) > 0,
         block_threads(l) > 0,
-        forall|t: int| 0 <= t < contexts.len() ==> (#[trigger] contexts[t]).params_u64 == base.params_u64,
+        forall|t: int|
+            0 <= t < contexts.len() ==> (#[trigger] contexts[t]).params_u64 == base.params_u64,
         cta_runs.len() == grid_ctas(l, inp),
         forall|c: int|
-            0 <= c < cta_runs.len() ==> (#[trigger] cta_runs[c]).len() >= 1 && cta_runs[c].last().events.len()
-                == block_threads(l),
+            0 <= c < cta_runs.len() ==> (#[trigger] cta_runs[c]).len() >= 1
+                && cta_runs[c].last().events.len() == block_threads(l),
         // Every output cell has a unique owning write event `(c, lt, i)` and matching ideal Cut.
-        forall|pos: Shape|
-            #[trigger] inside(buffer_shape(s, inp, out_buf as int), pos) ==> {
+        forall|pos: Shape| #[trigger]
+            inside(buffer_shape(s, inp, out_buf as int), pos) ==> {
                 let (c, lt, i) = owner_of(pos);
                 let d = buffer_dtype_at(s, out_buf as int);
                 &&& 0 <= c < cta_runs.len()
@@ -297,8 +293,9 @@ pub proof fn lemma_cta_family_to_obligations(
                         Some(pol) => value_within(&pol, d.decode(bits), ref_v),
                         None => false,
                     }
-                    &&& cta_runs[c].last().global_ideal.get(cell_address(s, inp, base, out_buf, pos))
-                        == Some(ideal_of(pos))
+                    &&& cta_runs[c].last().global_ideal.get(
+                        cell_address(s, inp, base, out_buf, pos),
+                    ) == Some(ideal_of(pos))
                     &&& quantity::agrees(ref_v, Some(ideal_of(pos)))
                 }
             },
@@ -512,8 +509,8 @@ pub proof fn lemma_cta_family_to_obligations(
     assert(cta_global_ideal_unique(cta_runs)) by {
         assert forall|c1: int, c2: int, a: int|
             0 <= c1 < cta_runs.len() && 0 <= c2 < cta_runs.len() && c1 != c2 implies !(
-            cta_runs[c1].last().global_ideal.dom().contains(a)
-                && cta_runs[c2].last().global_ideal.dom().contains(a)) by {
+        cta_runs[c1].last().global_ideal.dom().contains(a)
+            && cta_runs[c2].last().global_ideal.dom().contains(a)) by {
             if cta_runs[c1].last().global_ideal.dom().contains(a)
                 && cta_runs[c2].last().global_ideal.dom().contains(a) {
                 let p1 = choose|pos: Shape|
@@ -541,9 +538,9 @@ pub proof fn lemma_cta_family_to_obligations(
 
     // 4. `store_coverage`.
     assert(store_coverage(s, inp, contexts[0], flat)) by {
-        assert forall|bid: u32, pos: Shape|
-            #[trigger] cell(s, inp, bid, pos) && !protected_location(s, bid as int, pos) implies
-            exists|k: int|
+        assert forall|bid: u32, pos: Shape| #[trigger]
+            cell(s, inp, bid, pos) && !protected_location(s, bid as int, pos) implies exists|k: int|
+
             0 <= k < flat.len() && #[trigger] flat[k].is_write && event_at(
                 s,
                 inp,
@@ -625,11 +622,7 @@ pub proof fn lemma_cta_family_to_obligations(
             ThreadState { mem: after, ..init },
             IdealValues { words, ..ideal::empty_ideal() },
         )
-        &&& run_obligations(
-            s,
-            inp,
-            &observation(s, inp, contexts[0], after, traces, Storage::F32),
-        )
+        &&& run_obligations(s, inp, &observation(s, inp, contexts[0], after, traces, Storage::F32))
     } by {
         lemma_cta_family_completion_obligations(
             s,
@@ -685,8 +678,8 @@ proof fn lemma_cta_family_completion_obligations(
         cta_global_ideal_unique(cta_runs),
         store_coverage(s, inp, contexts[0], grid_events(cta_family_traces(l, inp, cta_runs))),
         grid_completion(mem, after, cta_family_traces(l, inp, cta_runs)),
-        forall|pos: Shape|
-            #[trigger] inside(buffer_shape(s, inp, out_buf as int), pos) ==> {
+        forall|pos: Shape| #[trigger]
+            inside(buffer_shape(s, inp, out_buf as int), pos) ==> {
                 let (c, lt, i) = owner_of(pos);
                 let d = buffer_dtype_at(s, out_buf as int);
                 &&& 0 <= c < cta_runs.len()
@@ -705,8 +698,9 @@ proof fn lemma_cta_family_completion_obligations(
                         Some(pol) => value_within(&pol, d.decode(bits), ref_v),
                         None => false,
                     }
-                    &&& cta_runs[c].last().global_ideal.get(cell_address(s, inp, base, out_buf, pos))
-                        == Some(ideal_of(pos))
+                    &&& cta_runs[c].last().global_ideal.get(
+                        cell_address(s, inp, base, out_buf, pos),
+                    ) == Some(ideal_of(pos))
                     &&& quantity::agrees(ref_v, Some(ideal_of(pos)))
                 }
             },
@@ -880,8 +874,8 @@ proof fn lemma_cta_family_effects(
                 && cta_runs[c].last().events.len() == block_threads(l),
         store_coverage(s, inp, contexts[0], grid_events(cta_family_traces(l, inp, cta_runs))),
         grid_completion(mem, after, cta_family_traces(l, inp, cta_runs)),
-        forall|pos: Shape|
-            #[trigger] inside(buffer_shape(s, inp, out_buf as int), pos) ==> {
+        forall|pos: Shape| #[trigger]
+            inside(buffer_shape(s, inp, out_buf as int), pos) ==> {
                 let (c, lt, i) = owner_of(pos);
                 &&& 0 <= c < cta_runs.len()
                 &&& 0 <= lt < block_threads(l) as int
@@ -894,17 +888,21 @@ proof fn lemma_cta_family_effects(
                 < cta_runs[c].last().events[lt].len() ==> {
                 let e = #[trigger] cta_runs[c].last().events[lt][i];
                 e.is_write ==> exists|pos: Shape|
-                    inside(buffer_shape(s, inp, out_buf as int), pos) && owner_of(pos) == (
-                        c,
-                        lt,
-                        i,
-                    ) && event_at(s, inp, base, e, out_buf, pos)
+                    inside(buffer_shape(s, inp, out_buf as int), pos) && owner_of(pos) == (c, lt, i)
+                        && event_at(s, inp, base, e, out_buf, pos)
             },
     ensures
         effects_satisfied(
             s,
             inp,
-            &observation(s, inp, contexts[0], after, cta_family_traces(l, inp, cta_runs), Storage::F32),
+            &observation(
+                s,
+                inp,
+                contexts[0],
+                after,
+                cta_family_traces(l, inp, cta_runs),
+                Storage::F32,
+            ),
         ),
 {
     let b = block_threads(l) as int;
@@ -914,38 +912,40 @@ proof fn lemma_cta_family_effects(
     let obs = observation(s, inp, contexts[0], after, traces, Storage::F32);
     reveal(binding);
     assert(effects_satisfied(s, inp, &obs)) by {
-        assert forall|bi: u32, pos: Shape| #![trigger (obs.writes)(bi, pos)] {
-            let w = (obs.writes)(bi, pos);
-            if (bi as int) < s.domain.buffers@.len() {
-                let sh = buffer_shape(s, inp, bi as int);
-                if inside(sh, pos) {
-                    match access_at(s, bi as int) {
-                        Some(Access::In) => w == 0nat && (obs.bits)(bi, pos) == old_bits(
-                            inp,
-                            bi as int,
-                            pos,
-                        ),
-                        Some(Access::Out) => if null_slot_protected_at(s, bi as int) && pos.len()
-                            > 0 && pos[0] == 0 {
-                            w == 0nat
-                        } else {
-                            w == 1nat
-                        },
-                        Some(Access::InOut) => if null_slot_protected_at(s, bi as int)
-                            && pos.len() > 0 && pos[0] == 0 {
-                            w == 0nat && (obs.bits)(bi, pos) == old_bits(inp, bi as int, pos)
-                        } else {
-                            w == 1nat
-                        },
-                        None => false,
+        assert forall|bi: u32, pos: Shape|
+            #![trigger (obs.writes)(bi, pos)]
+            {
+                let w = (obs.writes)(bi, pos);
+                if (bi as int) < s.domain.buffers@.len() {
+                    let sh = buffer_shape(s, inp, bi as int);
+                    if inside(sh, pos) {
+                        match access_at(s, bi as int) {
+                            Some(Access::In) => w == 0nat && (obs.bits)(bi, pos) == old_bits(
+                                inp,
+                                bi as int,
+                                pos,
+                            ),
+                            Some(Access::Out) => if null_slot_protected_at(s, bi as int)
+                                && pos.len() > 0 && pos[0] == 0 {
+                                w == 0nat
+                            } else {
+                                w == 1nat
+                            },
+                            Some(Access::InOut) => if null_slot_protected_at(s, bi as int)
+                                && pos.len() > 0 && pos[0] == 0 {
+                                w == 0nat && (obs.bits)(bi, pos) == old_bits(inp, bi as int, pos)
+                            } else {
+                                w == 1nat
+                            },
+                            None => false,
+                        }
+                    } else {
+                        w == 0nat
                     }
                 } else {
                     w == 0nat
                 }
-            } else {
-                w == 0nat
-            }
-        } by {
+            } by {
             assert(!null_slot_protected_at(s, out_buf as int));
             let ws = write_indices(s, inp, contexts[0], flat, bi, pos);
             if (bi as int) < s.domain.buffers@.len() && inside(buffer_shape(s, inp, bi as int), pos)
@@ -998,22 +998,13 @@ proof fn lemma_cta_family_effects(
                                 out_buf,
                                 pos2,
                             );
-                        lemma_binding_cells_disjoint(
-                            s,
-                            l,
-                            inp,
-                            base,
-                            mem,
-                            bi,
-                            pos,
-                            out_buf,
-                            p_w,
-                        );
+                        lemma_binding_cells_disjoint(s, l, inp, base, mem, bi, pos, out_buf, p_w);
                         let a_bi = cell_address(s, inp, base, bi, pos);
                         let a_out = cell_address(s, inp, base, out_buf, p_w);
                         assert(a_bi == a_out && flat[k].addr == a_bi);
-                        assert(element::width(buffer_dtype_at(s, bi as int)) > 0
-                            && element::width(buffer_dtype_at(s, out_buf as int)) > 0) by {
+                        assert(element::width(buffer_dtype_at(s, bi as int)) > 0 && element::width(
+                            buffer_dtype_at(s, out_buf as int),
+                        ) > 0) by {
                             reveal(parameters_valid);
                             let _p_bi = l.params@[bi as int];
                             let _p_out = l.params@[out_buf as int];
@@ -1025,8 +1016,10 @@ proof fn lemma_cta_family_effects(
                 }
                 assert(ws =~= Set::<int>::empty());
                 assert(ws.len() == 0nat);
-                if (bi as int) < s.domain.buffers@.len()
-                    && inside(buffer_shape(s, inp, bi as int), pos) {
+                if (bi as int) < s.domain.buffers@.len() && inside(
+                    buffer_shape(s, inp, bi as int),
+                    pos,
+                ) {
                     assert(bi != out_buf);
                     assert(cell(s, inp, bi, pos));
                     assert(readable_buffer(s, bi as int));
@@ -1048,8 +1041,10 @@ proof fn lemma_cta_family_effects(
                         assert(mem.dom().contains(ga) && mem.dom().contains(ga + 1)
                             && mem.dom().contains(ga + 2) && mem.dom().contains(ga + 3));
                     }
-                    assert forall|a: int| ga <= a < ga + wd && #[trigger] mem.dom().contains(a)
-                        implies after.dom().contains(a) && after[a] == mem[a] by {
+                    assert forall|a: int|
+                        ga <= a < ga + wd && #[trigger] mem.dom().contains(
+                            a,
+                        ) implies after.dom().contains(a) && after[a] == mem[a] by {
                         assert(grid_byte_effect(mem, after, traces, a));
                         if exists|t: int| thread_writes_byte(traces, t, a) {
                             let t = choose|t: int| thread_writes_byte(traces, t, a);
@@ -1063,8 +1058,14 @@ proof fn lemma_cta_family_effects(
                                     c == t / b && lt == t % b,
                             ;
                             let p_w = choose|pos2: Shape|
-                                inside(out_sh, pos2) && owner_of(pos2) == (c, lt, i)
-                                    && event_at(s, inp, base, traces[t][i], out_buf, pos2);
+                                inside(out_sh, pos2) && owner_of(pos2) == (c, lt, i) && event_at(
+                                    s,
+                                    inp,
+                                    base,
+                                    traces[t][i],
+                                    out_buf,
+                                    pos2,
+                                );
                             lemma_binding_cells_disjoint(
                                 s,
                                 l,
@@ -1085,8 +1086,8 @@ proof fn lemma_cta_family_effects(
                             assert(after.dom().contains(ga) && after[ga] == mem[ga]);
                             assert(after.dom().contains(ga + 1) && after[ga + 1] == mem[ga + 1]);
                         } else {
-                            assert(ga <= ga < ga + wd && ga <= ga + 1 < ga + wd && ga <= ga + 2
-                                < ga + wd && ga <= ga + 3 < ga + wd);
+                            assert(ga <= ga < ga + wd && ga <= ga + 1 < ga + wd && ga <= ga + 2 < ga
+                                + wd && ga <= ga + 3 < ga + wd);
                             assert(after.dom().contains(ga) && after[ga] == mem[ga]);
                             assert(after.dom().contains(ga + 1) && after[ga + 1] == mem[ga + 1]);
                             assert(after.dom().contains(ga + 2) && after[ga + 2] == mem[ga + 2]);

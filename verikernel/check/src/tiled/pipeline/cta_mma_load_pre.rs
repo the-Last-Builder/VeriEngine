@@ -44,15 +44,27 @@ pub open spec fn mma_load_col_swz_ok(
     q: int,
     col: int,
 ) -> bool {
-    let k_prev: nat = if li == 0 { k_col } else { (k_col - 1) as nat };
+    let k_prev: nat = if li == 0 {
+        k_col
+    } else {
+        (k_col - 1) as nat
+    };
     let s_prev = k_prev % (rl.stages as nat);
-    let sw = if ld.is_a { rl.swizzle_a } else { rl.swizzle_b };
+    let sw = if ld.is_a {
+        rl.swizzle_a
+    } else {
+        rl.swizzle_b
+    };
     let base_slot = if ld.is_a {
         slot_a_addr(l, place, rl, s_prev)
     } else {
         slot_b_addr(l, place, rl, s_prev)
     };
-    let tile_rows = if ld.is_a { rl.tile_m as int } else { rl.tile_n as int };
+    let tile_rows = if ld.is_a {
+        rl.tile_m as int
+    } else {
+        rl.tile_n as int
+    };
     mma_row_col_ok(sw, base_slot, tile_rows, rl.tile_k as int, n_panels, ld, q, r_q, col)
 }
 
@@ -86,12 +98,16 @@ proof fn lemma_mma_load_pre_one_row(
             let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            let k_prev: nat = if li == 0 { g.k_col } else { (g.k_col - 1) as nat };
+            let k_prev: nat = if li == 0 {
+                g.k_col
+            } else {
+                (g.k_col - 1) as nat
+            };
             &&& pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, pre, g)
             &&& g.phase == 1 && (li > 0 ==> g.k_col > 0) && g.t_iter[q] == k_prev
             &&& match &plan.compute {
-                ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len()
-                    && pre.threads[q].pc == loads@[li].pc as nat,
+                ComputeSites::Mma { loads, .. } => 0 <= li < loads@.len() && pre.threads[q].pc
+                    == loads@[li].pc as nat,
                 _ => false,
             }
         }),
@@ -100,22 +116,50 @@ proof fn lemma_mma_load_pre_one_row(
             let place = (svc.placements)(c);
             let n_panels = plan.kind->MmaSync_n_panels;
             let ld = plan.compute->Mma_loads@[li];
-            let k_prev: nat = if li == 0 { g.k_col } else { (g.k_col - 1) as nat };
+            let k_prev: nat = if li == 0 {
+                g.k_col
+            } else {
+                (g.k_col - 1) as nat
+            };
             let s_prev = k_prev % (plan.rl.stages as nat);
-            let sw = if ld.is_a { plan.rl.swizzle_a } else { plan.rl.swizzle_b };
+            let sw = if ld.is_a {
+                plan.rl.swizzle_a
+            } else {
+                plan.rl.swizzle_b
+            };
             let base_slot = if ld.is_a {
                 slot_a_addr(l, place, plan.rl, s_prev)
             } else {
                 slot_b_addr(l, place, plan.rl, s_prev)
             };
-            let tile_rows = if ld.is_a { plan.rl.tile_m as int } else { plan.rl.tile_n as int };
-            let tile_bytes = if ld.is_a { plan.rl.a_bytes as int } else { plan.rl.b_bytes as int };
+            let tile_rows = if ld.is_a {
+                plan.rl.tile_m as int
+            } else {
+                plan.rl.tile_n as int
+            };
+            let tile_bytes = if ld.is_a {
+                plan.rl.a_bytes as int
+            } else {
+                plan.rl.b_bytes as int
+            };
             let range = placement::general_binding(l, place, plan.rl.arena_region)->Some_0;
             let w_ws = mma_warp0_ws(pre);
             let r = warp_mat::rows(w_ws, ld.addr_r);
-            let rk = if !ld.is_a && n_panels == 1 { LocalMatRow::Lane8 } else { LocalMatRow::Lane16 };
-            let row_in_tile = if rk is Lane8 { q % 8 } else { 16 * (ld.panel as int) + (q % 16) };
-            let col_k = 16 * (ld.ks as int) + (if q >= 16 { 8int } else { 0int });
+            let rk = if !ld.is_a && n_panels == 1 {
+                LocalMatRow::Lane8
+            } else {
+                LocalMatRow::Lane16
+            };
+            let row_in_tile = if rk is Lane8 {
+                q % 8
+            } else {
+                16 * (ld.panel as int) + (q % 16)
+            };
+            let col_k = 16 * (ld.ks as int) + (if q >= 16 {
+                8int
+            } else {
+                0int
+            });
             &&& spec_current_r(w_ws.threads[q], ld.addr_r) == Ok(r[q])
             &&& r[q] == tma_swizzle_addr(
                 base_slot + (row_in_tile * (plan.rl.tile_k as int) + col_k) * 2,
@@ -126,7 +170,16 @@ proof fn lemma_mma_load_pre_one_row(
             &&& base_slot <= r[q] && r[q] + 16 <= base_slot + tile_bytes
             &&& (forall|col: int|
                 0 <= col < 8 ==> #[trigger] mma_load_col_swz_ok(
-                    l, place, plan.rl, n_panels, ld, g.k_col, li, r[q], q, col,
+                    l,
+                    place,
+                    plan.rl,
+                    n_panels,
+                    ld,
+                    g.k_col,
+                    li,
+                    r[q],
+                    q,
+                    col,
                 ))
         }),
 {
@@ -142,7 +195,11 @@ proof fn lemma_mma_load_pre_one_row(
     let loads = plan.compute->Mma_loads@;
     let ld = loads[li];
     let stgs = plan.rl.stages as nat;
-    let k_prev: nat = if li == 0 { g.k_col } else { (g.k_col - 1) as nat };
+    let k_prev: nat = if li == 0 {
+        g.k_col
+    } else {
+        (g.k_col - 1) as nat
+    };
     let s_prev = k_prev % stgs;
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, q);
@@ -154,55 +211,89 @@ proof fn lemma_mma_load_pre_one_row(
     lemma_ring_regions_disjoint(s, l, &plan.cs, place, plan.rl);
     lemma_ring_bytes_bound(s, l, &plan.cs, place, plan.rl);
     lemma_slot_spans_disjoint(s, l, &plan.cs, place, plan.rl, s_prev, s_prev);
-    assert((if ld.is_a { (ld.panel as nat) < m_panels as nat } else {
-        (ld.panel as nat) < (if n_panels == 1 { 1nat } else { (n_panels / 2) as nat })
-    }) && (ld.ks as nat) < k_steps as nat
-        && (ld.addr_r.id as int) < plan.sym_at@[ld.pc as int].r@.len()
-        && plan.sym_at@[ld.pc as int].r@[ld.addr_r.id as int] == (SymU32::SmemSwzAddr {
-            region: plan.rl.arena_region,
-            slot_stride: plan.rl.slot_stride,
-            tile_off: ((if ld.is_a { plan.rl.a_off } else { plan.rl.b_off }) as int + (
-                ld.panel as int
-            ) * 32 * (plan.rl.tile_k as int)) as u32,
-            row_kind: if ld.is_a {
-                LocalMatRow::Lane16
-            } else if n_panels == 1 {
-                LocalMatRow::Lane8
-            } else {
-                LocalMatRow::Lane16
-            },
-            row_bytes: (2 * (plan.rl.tile_k as int)) as u32,
-            col_off: (32 * (ld.ks as int)) as u32,
-            swizzle: if ld.is_a { plan.rl.swizzle_a } else { plan.rl.swizzle_b },
-        })) by {
+    assert((if ld.is_a {
+        (ld.panel as nat) < m_panels as nat
+    } else {
+        (ld.panel as nat) < (if n_panels == 1 {
+            1nat
+        } else {
+            (n_panels / 2) as nat
+        })
+    }) && (ld.ks as nat) < k_steps as nat && (ld.addr_r.id as int)
+        < plan.sym_at@[ld.pc as int].r@.len() && plan.sym_at@[ld.pc as int].r@[ld.addr_r.id as int]
+        == (SymU32::SmemSwzAddr {
+        region: plan.rl.arena_region,
+        slot_stride: plan.rl.slot_stride,
+        tile_off: ((if ld.is_a {
+            plan.rl.a_off
+        } else {
+            plan.rl.b_off
+        }) as int + (ld.panel as int) * 32 * (plan.rl.tile_k as int)) as u32,
+        row_kind: if ld.is_a {
+            LocalMatRow::Lane16
+        } else if n_panels == 1 {
+            LocalMatRow::Lane8
+        } else {
+            LocalMatRow::Lane16
+        },
+        row_bytes: (2 * (plan.rl.tile_k as int)) as u32,
+        col_off: (32 * (ld.ks as int)) as u32,
+        swizzle: if ld.is_a {
+            plan.rl.swizzle_a
+        } else {
+            plan.rl.swizzle_b
+        },
+    })) by {
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
         reveal(mma_compute_sites_ok);
         let _ = loads[li];
     }
-    let sw = if ld.is_a { plan.rl.swizzle_a } else { plan.rl.swizzle_b };
+    let sw = if ld.is_a {
+        plan.rl.swizzle_a
+    } else {
+        plan.rl.swizzle_b
+    };
     let base_slot = if ld.is_a {
         slot_a_addr(l, place, plan.rl, s_prev)
     } else {
         slot_b_addr(l, place, plan.rl, s_prev)
     };
-    let tile_rows = if ld.is_a { plan.rl.tile_m as int } else { plan.rl.tile_n as int };
-    let tile_bytes = if ld.is_a { plan.rl.a_bytes as int } else { plan.rl.b_bytes as int };
+    let tile_rows = if ld.is_a {
+        plan.rl.tile_m as int
+    } else {
+        plan.rl.tile_n as int
+    };
+    let tile_bytes = if ld.is_a {
+        plan.rl.a_bytes as int
+    } else {
+        plan.rl.b_bytes as int
+    };
     let ecq = thread_eval_ctx(l, inp, plan, g, q);
     let ivq = IdealValues { regs: pre.ideal_regs[q], words: pre.global_ideal };
-    assert(cta_state_shapes(pre, 32)
-        && plan.sym_at@[ld.pc as int].agrees(s, l, inp, place, members[q], ecq, pre.threads[q], ivq))
-        by {
+    assert(cta_state_shapes(pre, 32) && plan.sym_at@[ld.pc as int].agrees(
+        s,
+        l,
+        inp,
+        place,
+        members[q],
+        ecq,
+        pre.threads[q],
+        ivq,
+    )) by {
         reveal(pipe_ghost_ok);
         let _ = pre.threads[q];
     }
-    let off_base = if ld.is_a { plan.rl.a_off } else { plan.rl.b_off };
+    let off_base = if ld.is_a {
+        plan.rl.a_off
+    } else {
+        plan.rl.b_off
+    };
     assert((off_base as int) + (ld.panel as int) * 32 * (plan.rl.tile_k as int) <= 524288)
         by (nonlinear_arith)
         requires
             (off_base as int) + tile_bytes <= (plan.rl.slot_stride as int) && (
-                plan.rl.slot_stride as int
-            ) <= 524288,
+            plan.rl.slot_stride as int) <= 524288,
             tile_bytes == 2 * tile_rows * (plan.rl.tile_k as int),
             plan.rl.tile_k == 16 * k_steps && k_steps >= 1,
             if ld.is_a {
@@ -217,11 +308,28 @@ proof fn lemma_mma_load_pre_one_row(
     let v = eval_sym_u32(s, l, inp, place, members[q], ecq, sym_v)->Some_0;
     assert(eval_sym_u32(s, l, inp, place, members[q], ecq, sym_v) == Some(v));
     lemma_agrees_r(
-        &plan.sym_at@[ld.pc as int], s, l, inp, place, members[q], ecq, pre.threads[q], ivq,
-        ld.addr_r, v,
+        &plan.sym_at@[ld.pc as int],
+        s,
+        l,
+        inp,
+        place,
+        members[q],
+        ecq,
+        pre.threads[q],
+        ivq,
+        ld.addr_r,
+        v,
     );
     lemma_mma_load_row_addr(
-        sw, base_slot, tile_rows, plan.rl.tile_k as int, tile_bytes, n_panels, k_steps, ld, q,
+        sw,
+        base_slot,
+        tile_rows,
+        plan.rl.tile_k as int,
+        tile_bytes,
+        n_panels,
+        k_steps,
+        ld,
+        q,
     );
     let range = placement::general_binding(l, place, plan.rl.arena_region)->Some_0;
     assert(range.base <= base_slot && base_slot + tile_bytes <= range.base + range.bytes)
@@ -229,10 +337,10 @@ proof fn lemma_mma_load_pre_one_row(
         requires
             0 <= (s_prev as int) < (plan.rl.stages as int),
             (plan.rl.stages as int) * (plan.rl.slot_stride as int) <= range.bytes as int,
-            0 <= (off_base as int) && (off_base as int) + tile_bytes <= (plan.rl.slot_stride as int),
+            0 <= (off_base as int) && (off_base as int) + tile_bytes <= (
+            plan.rl.slot_stride as int),
             base_slot == (range.base as int) + (s_prev as int) * (plan.rl.slot_stride as int) + (
-                off_base as int
-            ),
+            off_base as int),
     ;
     let w_ws = mma_warp0_ws(pre);
     let r = warp_mat::rows(w_ws, ld.addr_r);
@@ -241,11 +349,27 @@ proof fn lemma_mma_load_pre_one_row(
     assert(w_ws.threads[q] == pre.threads[q] && spec_current_r(w_ws.threads[q], ld.addr_r) == Ok(v)
         && r[q] == v);
     assert forall|col: int| 0 <= col < 8 implies #[trigger] mma_load_col_swz_ok(
-        l, place, plan.rl, n_panels, ld, g.k_col, li, r[q], q, col,
+        l,
+        place,
+        plan.rl,
+        n_panels,
+        ld,
+        g.k_col,
+        li,
+        r[q],
+        q,
+        col,
     ) by {
         assert(mma_row_col_ok(
-            sw, base_slot, tile_rows, plan.rl.tile_k as int, n_panels, ld, q,
-            mma_row_addr_expr(sw, base_slot, plan.rl.tile_k as int, n_panels, ld, q), col,
+            sw,
+            base_slot,
+            tile_rows,
+            plan.rl.tile_k as int,
+            n_panels,
+            ld,
+            q,
+            mma_row_addr_expr(sw, base_slot, plan.rl.tile_k as int, n_panels, ld, q),
+            col,
         ));
     }
 }
@@ -263,7 +387,8 @@ proof fn lemma_warp_mat_valid_and_footprint(
         w_ws.threads.len() == 32,
         range.base + range.bytes <= 4294967296,
         range.base <= base_slot && base_slot + tile_bytes <= range.base + range.bytes,
-        forall|a: int| base_slot <= a < base_slot + tile_bytes ==> #[trigger] smem.dom().contains(a),
+        forall|a: int|
+            base_slot <= a < base_slot + tile_bytes ==> #[trigger] smem.dom().contains(a),
         ({
             let r = warp_mat::rows(w_ws, addr_r);
             forall|q: int|
@@ -281,14 +406,15 @@ proof fn lemma_warp_mat_valid_and_footprint(
     let r = warp_mat::rows(w_ws, addr_r);
     let halves = smem_halves(smem);
     assert(warp_mat::valid_rows(range, w_ws, addr_r)) by {
-        assert forall|q: int| 0 <= q < 32 implies spec_current_r(w_ws.threads[q], addr_r) == Ok(r[q])
-            && r[q] % 16 == 0 && range.base <= r[q] && r[q] + 16 <= range.base + range.bytes by {
+        assert forall|q: int| 0 <= q < 32 implies spec_current_r(w_ws.threads[q], addr_r) == Ok(
+            r[q],
+        ) && r[q] % 16 == 0 && range.base <= r[q] && r[q] + 16 <= range.base + range.bytes by {
             let _ = r[q];
         }
     }
     assert(warp_mat::footprint(r).subset_of(halves.dom())) by {
-        assert forall|a: int| #[trigger] warp_mat::footprint(r).contains(a) implies
-            halves.dom().contains(a) by {
+        assert forall|a: int| #[trigger]
+            warp_mat::footprint(r).contains(a) implies halves.dom().contains(a) by {
             let q = choose|q: int| warp_mat::in_row(r, q, a);
             let _ = r[q];
             assert(base_slot <= a && a + 2 <= base_slot + tile_bytes && a + 2 <= 4294967296);
@@ -327,7 +453,18 @@ pub proof fn lemma_mma_load_pre_rows(
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
             &&& match &plan.compute {
@@ -341,16 +478,24 @@ pub proof fn lemma_mma_load_pre_rows(
         ({
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            let k_prev: nat = if li == 0 { g.k_col } else { (g.k_col - 1) as nat };
+            let k_prev: nat = if li == 0 {
+                g.k_col
+            } else {
+                (g.k_col - 1) as nat
+            };
             let s_prev = k_prev % (plan.rl.stages as nat);
             &&& (li == 0 ==> g.k_col < num_iters && tma_active_done(g.ta) && g.rem_arrive == 0
                 && pre.barriers[full_bar_addr(l, place, plan.rl, s_prev)].observed)
-            &&& (li > 0 ==> 0 < g.k_col <= num_iters && g.ta == tma_active_idle()
-                && g.rem_arrive == 32 && g.t_iter[0] == k_prev)
+            &&& (li > 0 ==> 0 < g.k_col <= num_iters && g.ta == tma_active_idle() && g.rem_arrive
+                == 32 && g.t_iter[0] == k_prev)
             &&& k_prev < num_iters
         }),
         ({
-            let k_prev: nat = if li == 0 { g.k_col } else { (g.k_col - 1) as nat };
+            let k_prev: nat = if li == 0 {
+                g.k_col
+            } else {
+                (g.k_col - 1) as nat
+            };
             forall|lane: int|
                 0 <= lane < 32 ==> (#[trigger] g.t_iter[lane]) == k_prev
                     && pre.warp_branch_history[lane] == pre.warp_branch_history[0] && (li > 0
@@ -359,7 +504,11 @@ pub proof fn lemma_mma_load_pre_rows(
         ({
             let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
             let place = (svc.placements)(c);
-            let k_prev: nat = if li == 0 { g.k_col } else { (g.k_col - 1) as nat };
+            let k_prev: nat = if li == 0 {
+                g.k_col
+            } else {
+                (g.k_col - 1) as nat
+            };
             prev_tiles_data_ok(s, l, inp, place, members[0], mem, plan.rl, k_prev, pre)
         }),
         ({
@@ -380,14 +529,22 @@ pub proof fn lemma_mma_load_pre_rows(
             let place = (svc.placements)(c);
             let n_panels = plan.kind->MmaSync_n_panels;
             let ld = plan.compute->Mma_loads@[li];
-            let k_prev: nat = if li == 0 { g.k_col } else { (g.k_col - 1) as nat };
+            let k_prev: nat = if li == 0 {
+                g.k_col
+            } else {
+                (g.k_col - 1) as nat
+            };
             let s_prev = k_prev % (plan.rl.stages as nat);
             let base_slot = if ld.is_a {
                 slot_a_addr(l, place, plan.rl, s_prev)
             } else {
                 slot_b_addr(l, place, plan.rl, s_prev)
             };
-            let tile_bytes: nat = if ld.is_a { plan.rl.a_bytes as nat } else { plan.rl.b_bytes as nat };
+            let tile_bytes: nat = if ld.is_a {
+                plan.rl.a_bytes as nat
+            } else {
+                plan.rl.b_bytes as nat
+            };
             let w_ws = mma_warp0_ws(pre);
             let r = warp_mat::rows(w_ws, ld.addr_r);
             let vc_w = vclock_join_range(pre.vclock, 0, 32, 32);
@@ -398,11 +555,24 @@ pub proof fn lemma_mma_load_pre_rows(
                     &&& smem_free_of_pending_loads(pre.pending_loads, r[q], 16)
                     &&& (forall|a: int|
                         r[q] <= a < r[q] + 16 ==> #[trigger] smem_byte_readable(
-                            vc_w, acq_w, pre, a, false,
+                            vc_w,
+                            acq_w,
+                            pre,
+                            a,
+                            false,
                         ))
                     &&& (forall|col: int|
                         0 <= col < 8 ==> #[trigger] mma_load_col_swz_ok(
-                            l, place, plan.rl, n_panels, ld, g.k_col, li, r[q], q, col,
+                            l,
+                            place,
+                            plan.rl,
+                            n_panels,
+                            ld,
+                            g.k_col,
+                            li,
+                            r[q],
+                            q,
+                            col,
                         ))
                 }
         }),
@@ -435,14 +605,14 @@ pub proof fn lemma_mma_load_pre_rows(
     lemma_ring_regions_disjoint(s, l, &plan.cs, place, plan.rl);
     lemma_ring_bytes_bound(s, l, &plan.cs, place, plan.rl);
     assert(plan.barsync_pc < plan.loop_br_pc && plan.loop_br_pc < plan.wait_full_pc
-        && plan.wait_full_pc + 1 < loads[0].pc && col_advance_pc(plan) == loads[0].pc
-        && loads[0].pc < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
-        && plan.loop_back_pc < plan.loop_exit_pc && plan.wait_full_pc + 1 < ld.pc
-        && ld.pc < plan.arrive_empty_pc && (li > 0 ==> loads[0].pc < ld.pc)
-        && ld.dst_r4[0].id != ld.dst_r4[1].id && ld.dst_r4[0].id != ld.dst_r4[2].id
-        && ld.dst_r4[0].id != ld.dst_r4[3].id && ld.dst_r4[1].id != ld.dst_r4[2].id
-        && ld.dst_r4[1].id != ld.dst_r4[3].id && ld.dst_r4[2].id != ld.dst_r4[3].id && (forall|j: int|
-            0 <= j < 4 ==> (ld.dst_r4[j].id as int) < plan.sym_at@[ld.pc as int].r@.len())) by {
+        && plan.wait_full_pc + 1 < loads[0].pc && col_advance_pc(plan) == loads[0].pc && loads[0].pc
+        < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc
+        < plan.loop_exit_pc && plan.wait_full_pc + 1 < ld.pc && ld.pc < plan.arrive_empty_pc && (li
+        > 0 ==> loads[0].pc < ld.pc) && ld.dst_r4[0].id != ld.dst_r4[1].id && ld.dst_r4[0].id
+        != ld.dst_r4[2].id && ld.dst_r4[0].id != ld.dst_r4[3].id && ld.dst_r4[1].id
+        != ld.dst_r4[2].id && ld.dst_r4[1].id != ld.dst_r4[3].id && ld.dst_r4[2].id
+        != ld.dst_r4[3].id && (forall|j: int|
+        0 <= j < 4 ==> (ld.dst_r4[j].id as int) < plan.sym_at@[ld.pc as int].r@.len())) by {
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
         reveal(mma_compute_sites_ok);
@@ -456,13 +626,19 @@ pub proof fn lemma_mma_load_pre_rows(
             let _ = pre.threads[0];
         }
     }
-    let k_prev: nat = if li == 0 { g.k_col } else { (g.k_col - 1) as nat };
+    let k_prev: nat = if li == 0 {
+        g.k_col
+    } else {
+        (g.k_col - 1) as nat
+    };
     let s_prev = k_prev % stgs;
     let lap_prev = k_prev / stgs;
     assert forall|lane: int| 0 <= lane < 32 implies (#[trigger] g.t_iter[lane]) == k_prev
         && pre.warp_branch_history[lane] == pre.warp_branch_history[0] && (li > 0
         ==> !g.t_arrived[lane]) && tma_has_acquired(
-        pre.tma_acquired[lane], full_bar_addr(l, place, plan.rl, s_prev), lap_prev,
+        pre.tma_acquired[lane],
+        full_bar_addr(l, place, plan.rl, s_prev),
+        lap_prev,
     ) by {
         reveal(pipe_phase1_ok);
         let _ = pre.threads[0];
@@ -473,11 +649,13 @@ pub proof fn lemma_mma_load_pre_rows(
         assert(li > 0 ==> !g.t_arrived[lane]);
         assert(thread_passed_wait_full(lines, plan, pre, lane));
         assert(tma_has_acquired(
-            pre.tma_acquired[lane], full_bar_addr(l, place, plan.rl, s_prev), lap_prev,
+            pre.tma_acquired[lane],
+            full_bar_addr(l, place, plan.rl, s_prev),
+            lap_prev,
         ));
     }
-    assert forall|lane: int| 0 <= lane < 32 implies
-        #[trigger] pre.warp_branch_history[lane] == pre.warp_branch_history[0] by {
+    assert forall|lane: int| 0 <= lane < 32 implies #[trigger] pre.warp_branch_history[lane]
+        == pre.warp_branch_history[0] by {
         let _ = g.t_iter[lane];
     }
     assert forall|lane: int| 0 <= lane < 32 && li > 0 implies !#[trigger] g.t_arrived[lane] by {
@@ -486,7 +664,7 @@ pub proof fn lemma_mma_load_pre_rows(
     assert(k_prev < num_iters && (li == 0 ==> g.k_col < num_iters && tma_active_done(g.ta)
         && g.rem_arrive == 0 && pre.barriers[full_bar_addr(l, place, plan.rl, s_prev)].observed)
         && (li > 0 ==> 0 < g.k_col <= num_iters && g.ta == tma_active_idle() && g.rem_arrive == 32
-            && g.t_iter[0] == k_prev)) by {
+        && g.t_iter[0] == k_prev)) by {
         reveal(pipe_ghost_ok);
         reveal(pipe_phase1_ok);
         let _ = pre.threads[0];
@@ -494,8 +672,12 @@ pub proof fn lemma_mma_load_pre_rows(
         assert(thread_passed_wait_full(lines, plan, pre, 0));
         if li == 0 {
             assert(g.t_iter[0] == g.k_col);
-            assert(g.k_col < num_iters && tma_active_done(g.ta)
-                && pre.barriers[full_bar_addr(l, place, plan.rl, s_prev)].observed);
+            assert(g.k_col < num_iters && tma_active_done(g.ta) && pre.barriers[full_bar_addr(
+                l,
+                place,
+                plan.rl,
+                s_prev,
+            )].observed);
             if g.k_col > 0 {
                 assert forall|lane: int| 0 <= lane < 32 implies g.t_arrived[lane] by {
                     let _ = pre.threads[lane];
@@ -523,14 +705,26 @@ pub proof fn lemma_mma_load_pre_rows(
             reveal(prev_tiles_data_ok);
         }
     }
-    let sw = if ld.is_a { plan.rl.swizzle_a } else { plan.rl.swizzle_b };
+    let sw = if ld.is_a {
+        plan.rl.swizzle_a
+    } else {
+        plan.rl.swizzle_b
+    };
     let base_slot = if ld.is_a {
         slot_a_addr(l, place, plan.rl, s_prev)
     } else {
         slot_b_addr(l, place, plan.rl, s_prev)
     };
-    let tile_rows = if ld.is_a { plan.rl.tile_m as int } else { plan.rl.tile_n as int };
-    let tile_bytes = if ld.is_a { plan.rl.a_bytes as int } else { plan.rl.b_bytes as int };
+    let tile_rows = if ld.is_a {
+        plan.rl.tile_m as int
+    } else {
+        plan.rl.tile_n as int
+    };
+    let tile_bytes = if ld.is_a {
+        plan.rl.a_bytes as int
+    } else {
+        plan.rl.b_bytes as int
+    };
     let range = placement::general_binding(l, place, plan.rl.arena_region)->Some_0;
     let w_ws = mma_warp0_ws(pre);
     let r = warp_mat::rows(w_ws, ld.addr_r);
@@ -542,29 +736,39 @@ pub proof fn lemma_mma_load_pre_rows(
         let i = choose|i: int| placement::names(l.shared_regions@, plan.rl.arena_region, i);
         let _ = place.offsets[i];
     }
-    assert(cta_state_shapes(pre, 32) && pre.pending_loads.len() == 0
-        && pre.smem_last_write == Map::<int, (nat, nat)>::empty()) by {
+    assert(cta_state_shapes(pre, 32) && pre.pending_loads.len() == 0 && pre.smem_last_write
+        == Map::<int, (nat, nat)>::empty()) by {
         reveal(pipe_ghost_ok);
         reveal(pipe_phase1_ok);
         reveal(ring_active_tiles);
     }
     lemma_tma_acq_join_ge(
-        pre.tma_acquired, 0, 32, 0, full_bar_addr(l, place, plan.rl, s_prev), lap_prev,
+        pre.tma_acquired,
+        0,
+        32,
+        0,
+        full_bar_addr(l, place, plan.rl, s_prev),
+        lap_prev,
     );
     assert(warp_mat::destinations(w_ws, ld.dst_r4)) by {
         reveal(pipe_ghost_ok);
         reveal(SymRegFile::agrees);
         assert forall|lane: int| 0 <= lane < 32 implies {
             let n = (#[trigger] w_ws.threads[lane]).r.len();
-            ld.dst_r4[0].id < n && ld.dst_r4[1].id < n && ld.dst_r4[2].id < n
-                && ld.dst_r4[3].id < n
+            ld.dst_r4[0].id < n && ld.dst_r4[1].id < n && ld.dst_r4[2].id < n && ld.dst_r4[3].id < n
         } by {
             let _ = pre.threads[lane];
             assert(w_ws.threads[lane] == pre.threads[lane]);
         }
     }
-    assert forall|a: int| base_slot <= a < base_slot + tile_bytes implies #[trigger]
-        smem_byte_readable(vc_w, acq_w, pre, a, false) by {
+    assert forall|a: int|
+        base_slot <= a < base_slot + tile_bytes implies #[trigger] smem_byte_readable(
+        vc_w,
+        acq_w,
+        pre,
+        a,
+        false,
+    ) by {
         reveal(smem_byte_readable);
         reveal(prev_tiles_data_ok);
         reveal(pipe_phase1_ok);
@@ -578,7 +782,9 @@ pub proof fn lemma_mma_load_pre_rows(
                 assert(ep <= lap_prev);
             } else {
                 assert(ep < slot_laps_done(g.k_col, stgs, s_prev) && slot_laps_done(
-                    g.k_col, stgs, s_prev,
+                    g.k_col,
+                    stgs,
+                    s_prev,
                 ) == lap_prev + 1);
             }
         }
@@ -590,16 +796,12 @@ pub proof fn lemma_mma_load_pre_rows(
             (stgs as int) * (plan.rl.slot_stride as int) <= range.bytes as int,
             if ld.is_a {
                 0 <= (plan.rl.a_off as int) && (plan.rl.a_off as int) + tile_bytes <= (
-                    plan.rl.slot_stride as int
-                ) && base_slot == (range.base as int) + (s_prev as int) * (
-                    plan.rl.slot_stride as int
-                ) + (plan.rl.a_off as int)
+                plan.rl.slot_stride as int) && base_slot == (range.base as int) + (s_prev as int)
+                    * (plan.rl.slot_stride as int) + (plan.rl.a_off as int)
             } else {
                 0 <= (plan.rl.b_off as int) && (plan.rl.b_off as int) + tile_bytes <= (
-                    plan.rl.slot_stride as int
-                ) && base_slot == (range.base as int) + (s_prev as int) * (
-                    plan.rl.slot_stride as int
-                ) + (plan.rl.b_off as int)
+                plan.rl.slot_stride as int) && base_slot == (range.base as int) + (s_prev as int)
+                    * (plan.rl.slot_stride as int) + (plan.rl.b_off as int)
             },
     ;
     assert forall|q: int| #![trigger r[q]] 0 <= q < 32 implies {
@@ -612,19 +814,41 @@ pub proof fn lemma_mma_load_pre_rows(
             r[q] <= a < r[q] + 16 ==> #[trigger] smem_byte_readable(vc_w, acq_w, pre, a, false))
         &&& (forall|col: int|
             0 <= col < 8 ==> #[trigger] mma_load_col_swz_ok(
-                l, place, plan.rl, n_panels, ld, g.k_col, li, r[q], q, col,
+                l,
+                place,
+                plan.rl,
+                n_panels,
+                ld,
+                g.k_col,
+                li,
+                r[q],
+                q,
+                col,
             ))
     } by {
         lemma_mma_load_pre_one_row(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, li, q);
         assert forall|a: int| r[q] <= a < r[q] + 16 implies #[trigger] smem_byte_readable(
-            vc_w, acq_w, pre, a, false,
+            vc_w,
+            acq_w,
+            pre,
+            a,
+            false,
         ) by {}
         assert forall|col: int| 0 <= col < 8 implies #[trigger] mma_load_col_swz_ok(
-            l, place, plan.rl, n_panels, ld, g.k_col, li, r[q], q, col,
+            l,
+            place,
+            plan.rl,
+            n_panels,
+            ld,
+            g.k_col,
+            li,
+            r[q],
+            q,
+            col,
         ) by {}
     }
-    assert forall|a: int| base_slot <= a < base_slot + tile_bytes implies #[trigger]
-        pre.smem.dom().contains(a) by {
+    assert forall|a: int|
+        base_slot <= a < base_slot + tile_bytes implies #[trigger] pre.smem.dom().contains(a) by {
         reveal(prev_tiles_data_ok);
     }
     lemma_warp_mat_valid_and_footprint(range, base_slot, tile_bytes, w_ws, ld.addr_r, pre.smem);
@@ -655,12 +879,20 @@ proof fn lemma_mma_load_elem_mem_bytes(
         async_service_configured(l, inp, svc),
         0 <= c < grid_ctas(l, inp),
         k_prev < (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat,
-        0 <= line < (if is_a { plan.rl.tile_m as int } else { plan.rl.tile_n as int }),
+        0 <= line < (if is_a {
+            plan.rl.tile_m as int
+        } else {
+            plan.rl.tile_n as int
+        }),
         0 <= kk < plan.rl.tile_k as int,
     ensures
         ({
             let ctx0 = cta_members(l, grid_contexts(l, inp, base, choices), c)[0];
-            let buf = if is_a { plan.rl.lhs_buf } else { plan.rl.rhs_buf };
+            let buf = if is_a {
+                plan.rl.lhs_buf
+            } else {
+                plan.rl.rhs_buf
+            };
             let pos = if is_a {
                 lhs_global_pos(ctx0, plan.rl, k_prev, line, kk)
             } else {
@@ -679,16 +911,19 @@ proof fn lemma_mma_load_elem_mem_bytes(
     let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
-    assert(plan.rl.valid(s, l, &plan.cs) && plan.cs.valid(s) && input_valid(s, inp)
-        && (num_iters as int) * (plan.rl.tile_k as int) == plan.cs.k_dim.eval(inp)) by {
+    assert(plan.rl.valid(s, l, &plan.cs) && plan.cs.valid(s) && input_valid(s, inp) && (
+    num_iters as int) * (plan.rl.tile_k as int) == plan.cs.k_dim.eval(inp)) by {
         reveal(PipelinePlan::geo_valid);
         reveal(binding);
         lemma_fundamental_div_mod(plan.cs.k_dim.eval(inp), plan.rl.tile_k as int);
         assert((num_iters as int) * (plan.rl.tile_k as int) == (plan.rl.tile_k as int) * (
-            num_iters as int
-        )) by (nonlinear_arith);
+        num_iters as int)) by (nonlinear_arith);
     }
-    let buf = if is_a { plan.rl.lhs_buf } else { plan.rl.rhs_buf };
+    let buf = if is_a {
+        plan.rl.lhs_buf
+    } else {
+        plan.rl.rhs_buf
+    };
     let pos = if is_a {
         lhs_global_pos(members[0], plan.rl, k_prev, line, kk)
     } else {
@@ -769,7 +1004,18 @@ pub proof fn lemma_mma_load_pre_elems(
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
             &&& match &plan.compute {
@@ -783,7 +1029,11 @@ pub proof fn lemma_mma_load_pre_elems(
             let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
             let n_panels = plan.kind->MmaSync_n_panels;
             let ld = plan.compute->Mma_loads@[li];
-            let k_prev: nat = if li == 0 { g.k_col } else { (g.k_col - 1) as nat };
+            let k_prev: nat = if li == 0 {
+                g.k_col
+            } else {
+                (g.k_col - 1) as nat
+            };
             let w_ws = mma_warp0_ws(pre);
             let r = warp_mat::rows(w_ws, ld.addr_r);
             let halves = smem_halves(pre.smem);
@@ -791,7 +1041,11 @@ pub proof fn lemma_mma_load_pre_elems(
                 0 <= lane < 32 && 0 <= j < 4 && 0 <= h < 2 ==> {
                     let ma = #[trigger] warp_mat::matrix_addr(r, false, lane, j, h);
                     let (line, kk) = mma_load_elem(n_panels, ld, lane, j, h);
-                    let buf = if ld.is_a { plan.rl.lhs_buf } else { plan.rl.rhs_buf };
+                    let buf = if ld.is_a {
+                        plan.rl.lhs_buf
+                    } else {
+                        plan.rl.rhs_buf
+                    };
                     let pos = if ld.is_a {
                         lhs_global_pos(members[0], plan.rl, k_prev, line, kk)
                     } else {
@@ -817,25 +1071,40 @@ pub proof fn lemma_mma_load_pre_elems(
     let place = (svc.placements)(c);
     let n_panels = plan.kind->MmaSync_n_panels;
     let ld = plan.compute->Mma_loads@[li];
-    let k_prev: nat = if li == 0 { g.k_col } else { (g.k_col - 1) as nat };
+    let k_prev: nat = if li == 0 {
+        g.k_col
+    } else {
+        (g.k_col - 1) as nat
+    };
     let s_prev = k_prev % (plan.rl.stages as nat);
     lemma_mma_load_pre_rows(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, li);
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
-    let sw = if ld.is_a { plan.rl.swizzle_a } else { plan.rl.swizzle_b };
+    let sw = if ld.is_a {
+        plan.rl.swizzle_a
+    } else {
+        plan.rl.swizzle_b
+    };
     let base_slot = if ld.is_a {
         slot_a_addr(l, place, plan.rl, s_prev)
     } else {
         slot_b_addr(l, place, plan.rl, s_prev)
     };
-    let tile_rows = if ld.is_a { plan.rl.tile_m as int } else { plan.rl.tile_n as int };
+    let tile_rows = if ld.is_a {
+        plan.rl.tile_m as int
+    } else {
+        plan.rl.tile_n as int
+    };
     let w_ws = mma_warp0_ws(pre);
     let r = warp_mat::rows(w_ws, ld.addr_r);
     let halves = smem_halves(pre.smem);
-    assert forall|lane: int, j: int, h: int|
-        0 <= lane < 32 && 0 <= j < 4 && 0 <= h < 2 implies {
+    assert forall|lane: int, j: int, h: int| 0 <= lane < 32 && 0 <= j < 4 && 0 <= h < 2 implies {
         let ma = #[trigger] warp_mat::matrix_addr(r, false, lane, j, h);
         let (line, kk) = mma_load_elem(n_panels, ld, lane, j, h);
-        let buf = if ld.is_a { plan.rl.lhs_buf } else { plan.rl.rhs_buf };
+        let buf = if ld.is_a {
+            plan.rl.lhs_buf
+        } else {
+            plan.rl.rhs_buf
+        };
         let pos = if ld.is_a {
             lhs_global_pos(members[0], plan.rl, k_prev, line, kk)
         } else {
@@ -856,9 +1125,21 @@ pub proof fn lemma_mma_load_pre_elems(
         assert(0 <= q < 32 && 0 <= t_idx < 8);
         assert((q >= 16) <==> (j / 2 == 1));
         assert(q % 8 == g_idx && q % 16 == 8 * (j % 2) + g_idx);
-        let rk = if !ld.is_a && n_panels == 1 { LocalMatRow::Lane8 } else { LocalMatRow::Lane16 };
-        let row_in_tile = if rk is Lane8 { q % 8 } else { 16 * (ld.panel as int) + (q % 16) };
-        let col_k = 16 * (ld.ks as int) + (if q >= 16 { 8int } else { 0int });
+        let rk = if !ld.is_a && n_panels == 1 {
+            LocalMatRow::Lane8
+        } else {
+            LocalMatRow::Lane16
+        };
+        let row_in_tile = if rk is Lane8 {
+            q % 8
+        } else {
+            16 * (ld.panel as int) + (q % 16)
+        };
+        let col_k = 16 * (ld.ks as int) + (if q >= 16 {
+            8int
+        } else {
+            0int
+        });
         let (line, kk) = mma_load_elem(n_panels, ld, lane, j, h);
         assert(line == row_in_tile && kk == col_k + t_idx);
         let _ = r[q];
@@ -866,7 +1147,11 @@ pub proof fn lemma_mma_load_pre_elems(
         let ma = warp_mat::matrix_addr(r, false, lane, j, h);
         assert(ma == r[q] + 2 * t_idx);
         assert(ma == tma_swizzle_addr(base_slot + (line * (plan.rl.tile_k as int) + kk) * 2, sw));
-        let buf = if ld.is_a { plan.rl.lhs_buf } else { plan.rl.rhs_buf };
+        let buf = if ld.is_a {
+            plan.rl.lhs_buf
+        } else {
+            plan.rl.rhs_buf
+        };
         let pos = if ld.is_a {
             lhs_global_pos(members[0], plan.rl, k_prev, line, kk)
         } else {
@@ -876,7 +1161,20 @@ pub proof fn lemma_mma_load_pre_elems(
         assert(pre.smem.get(ma) == Some(mem[ga]) && pre.smem.get(ma + 1) == Some(mem[ga + 1]));
         assert(0 <= line < tile_rows && 0 <= kk < plan.rl.tile_k as int);
         lemma_mma_load_elem_mem_bytes(
-            s, p, l, inp, base, mem, choices, svc, plan, c, k_prev, ld.is_a, line, kk,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            k_prev,
+            ld.is_a,
+            line,
+            kk,
         );
         assert(halves.dom().contains(ma) && halves[ma] as int == mem[ga] + 256 * mem[ga + 1]);
     }

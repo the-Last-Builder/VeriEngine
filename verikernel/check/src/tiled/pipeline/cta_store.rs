@@ -62,8 +62,7 @@ proof fn lemma_agrees_frame_mem_h_words(
     assert forall|i: int| 0 <= i < st.f@.len() implies match eval_sym_f32(ec, #[trigger] st.f@[i]) {
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th2.f[i]
             == Some(bits) && ideal_reg(th2, iv2, RegF32 { id: i as u32 }) == Some(cut) && (
-            sym_f32_needs_override(ec, st.f@[i]) ==> iv2.regs.get(i as u32) == Some(cut)
-        ),
+        sym_f32_needs_override(ec, st.f@[i]) ==> iv2.regs.get(i as u32) == Some(cut)),
         None => true,
     } by {
         let reg = RegF32 { id: i as u32 };
@@ -142,7 +141,11 @@ proof fn lemma_offset_size_2d_3d(
         },
     ensures
         ({
-            let flat_pos = if is_3d { (bv * m + row) * n + col } else { row * n + col };
+            let flat_pos = if is_3d {
+                (bv * m + row) * n + col
+            } else {
+                row * n + col
+            };
             &&& offset(sh, pos) == flat_pos
             &&& 0 <= flat_pos < size(sh) as int
         }),
@@ -241,11 +244,19 @@ proof fn lemma_store_elem_eval_eq(
         (dr == 0 && extra_bytes == dc * eb) || (dr > 0 && extra_bytes == (dr * n + dc) * eb),
     ensures
         ({
-            let flat_pos = if is_3d { (bv * m + row) * n + col } else { row * n + col };
+            let flat_pos = if is_3d {
+                (bv * m + row) * n + col
+            } else {
+                row * n + col
+            };
             elem_eval * eb + extra_bytes == flat_pos * eb
         }),
 {
-    let flat_pos = if is_3d { (bv * m + row) * n + col } else { row * n + col };
+    let flat_pos = if is_3d {
+        (bv * m + row) * n + col
+    } else {
+        row * n + col
+    };
     assert(elem_eval == flat_pos - dr * n - dc) by (nonlinear_arith)
         requires
             if is_3d {
@@ -304,13 +315,12 @@ proof fn lemma_store_addr_facts(
                 PipelineKind::MmaSync { .. } => 0u32,
             };
             &&& match plan.kind {
-                PipelineKind::WgmmaSs { n_dim, .. } => plan.rl.num_threads == 128
-                    && plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim && (n_dim == 8 || n_dim
-                    == 16 || n_dim == 32 || n_dim == 64),
-                PipelineKind::MmaSync { m_panels, n_panels, .. } => plan.rl.num_threads == 32
-                    && (m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2
-                    || n_panels == 4) && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8
-                    * n_panels,
+                PipelineKind::WgmmaSs { n_dim, .. } => plan.rl.num_threads == 128 && plan.rl.tile_m
+                    == 64 && plan.rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16 || n_dim == 32
+                    || n_dim == 64),
+                PipelineKind::MmaSync { m_panels, n_panels, .. } => plan.rl.num_threads == 32 && (
+                m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
+                    && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels,
             }
             &&& ctx.params_u64 == base.params_u64 && ctx.coords.tid_x as int == t
             &&& ctx.coords.lane_id as int == t % 32
@@ -324,8 +334,8 @@ proof fn lemma_store_addr_facts(
             &&& match plan.rl.batch_dim {
                 None => plan.cs.batch_dims@.len() == 0 && sh =~= seq![m, n],
                 Some((ba, bd)) => plan.cs.batch_dims@.len() == 1 && plan.cs.batch_dims@[0] == bd
-                    && ba.eval(ctx) == ba.eval(ctx0)
-                    && sh =~= seq![bd.eval(inp), m, n] && 0 <= ba.eval(ctx0) < bd.eval(inp),
+                    && ba.eval(ctx) == ba.eval(ctx0) && sh =~= seq![bd.eval(inp), m, n] && 0
+                    <= ba.eval(ctx0) < bd.eval(inp),
             }
             &&& 0 <= plan.rl.m_axis.eval(ctx0)
             &&& (plan.rl.m_axis.eval(ctx0) + 1) * (plan.rl.tile_m as int) <= m
@@ -374,28 +384,25 @@ proof fn lemma_store_addr_facts(
             == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
             && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels,
     } && ctx.params_u64 == base.params_u64 && ctx.coords.tid_x as int == t
-        && ctx.coords.lane_id as int == t % 32 && plan.rl.m_axis.eval(ctx)
-        == plan.rl.m_axis.eval(ctx0) && plan.rl.n_axis.eval(ctx) == plan.rl.n_axis.eval(ctx0)
-        && match plan.rl.batch_dim {
-            None => true,
-            Some((ba, _)) => ba.eval(ctx) == ba.eval(ctx0),
-        }) by {
+        && ctx.coords.lane_id as int == t % 32 && plan.rl.m_axis.eval(ctx) == plan.rl.m_axis.eval(
+        ctx0,
+    ) && plan.rl.n_axis.eval(ctx) == plan.rl.n_axis.eval(ctx0) && match plan.rl.batch_dim {
+        None => true,
+        Some((ba, _)) => ba.eval(ctx) == ba.eval(ctx0),
+    }) by {
         lemma_plan_rl_kind_valid(plan, s, p, l, kernel_lines(p));
         lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, t);
     }
-    assert(plan.env_matches() && input_valid(s, inp) && plan.rl.out_buf == out_buf
-        && (out_buf as int) < s.domain.buffers@.len()
-        && buffer_dtype_at(s, out_buf as int) == plan.cs.out_dtype
-        && (plan.cs.out_dtype is Bf16 || plan.cs.out_dtype is F32)
-        && buffer_interval(s, l, inp, base, out_buf)
-        && match plan.rl.batch_dim {
-            None => plan.cs.batch_dims@.len() == 0 && sh =~= seq![m, n],
-            Some((ba, bd)) => plan.cs.batch_dims@.len() == 1 && plan.cs.batch_dims@[0] == bd
-                && sh =~= seq![bd.eval(inp), m, n] && 0 <= ba.eval(ctx0) < bd.eval(inp),
-        } && 0 <= plan.rl.m_axis.eval(ctx0)
-        && (plan.rl.m_axis.eval(ctx0) + 1) * (plan.rl.tile_m as int) <= m
-        && 0 <= plan.rl.n_axis.eval(ctx0)
-        && (plan.rl.n_axis.eval(ctx0) + 1) * (plan.rl.tile_n as int) <= n) by {
+    assert(plan.env_matches() && input_valid(s, inp) && plan.rl.out_buf == out_buf && (
+    out_buf as int) < s.domain.buffers@.len() && buffer_dtype_at(s, out_buf as int)
+        == plan.cs.out_dtype && (plan.cs.out_dtype is Bf16 || plan.cs.out_dtype is F32)
+        && buffer_interval(s, l, inp, base, out_buf) && match plan.rl.batch_dim {
+        None => plan.cs.batch_dims@.len() == 0 && sh =~= seq![m, n],
+        Some((ba, bd)) => plan.cs.batch_dims@.len() == 1 && plan.cs.batch_dims@[0] == bd && sh
+            =~= seq![bd.eval(inp), m, n] && 0 <= ba.eval(ctx0) < bd.eval(inp),
+    } && 0 <= plan.rl.m_axis.eval(ctx0) && (plan.rl.m_axis.eval(ctx0) + 1) * (plan.rl.tile_m as int)
+        <= m && 0 <= plan.rl.n_axis.eval(ctx0) && (plan.rl.n_axis.eval(ctx0) + 1) * (
+    plan.rl.tile_n as int) <= n) by {
         lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
         reveal(PipelinePlan::geo_valid);
         reveal(binding);
@@ -414,9 +421,9 @@ proof fn lemma_store_addr_facts(
             },
         }
     }
-    assert(plan.store_sites@[si].acc_idx < plan.kind.num_acc()
-        && (plan.store_sites@[si].addr_rd.id as int)
-            < plan.sym_at@[plan.store_sites@[si].pc as int].rd@.len()
+    assert(plan.store_sites@[si].acc_idx < plan.kind.num_acc() && (
+    plan.store_sites@[si].addr_rd.id as int)
+        < plan.sym_at@[plan.store_sites@[si].pc as int].rd@.len()
         && match plan.sym_at@[plan.store_sites@[si].pc as int].rd@[plan.store_sites@[si].addr_rd.id as int] {
         SymU64::GlobalOutAddr { buf_id, elem, elem_bytes, extra_bytes } => {
             let (want_r, want_c) = plan.kind.acc_offset(plan.store_sites@[si].acc_idx as nat);
@@ -564,7 +571,17 @@ proof fn lemma_store_elem_flat_pos(
             lemma_offset_size_2d_3d(false, 1, 0, m, n, row, col, sh, pos);
             assert(elem.eval(inp, ctx) == (row - dr) * n + (col - dc));
             lemma_store_elem_eval_eq(
-                false, 0, m, n, row, col, dr, dc, eb, elem.eval(inp, ctx), extra_bytes as int,
+                false,
+                0,
+                m,
+                n,
+                row,
+                col,
+                dr,
+                dc,
+                eb,
+                elem.eval(inp, ctx),
+                extra_bytes as int,
             );
         },
         Some((ba, bd)) => {
@@ -572,7 +589,17 @@ proof fn lemma_store_elem_flat_pos(
             lemma_offset_size_2d_3d(true, bd.eval(inp), bv, m, n, row, col, sh, pos);
             assert(elem.eval(inp, ctx) == (bv * m + (row - dr)) * n + (col - dc));
             lemma_store_elem_eval_eq(
-                true, bv, m, n, row, col, dr, dc, eb, elem.eval(inp, ctx), extra_bytes as int,
+                true,
+                bv,
+                m,
+                n,
+                row,
+                col,
+                dr,
+                dc,
+                eb,
+                elem.eval(inp, ctx),
+                extra_bytes as int,
             );
         },
     }
@@ -610,12 +637,12 @@ proof fn lemma_store_addr_eq_body(
                 PipelineKind::MmaSync { .. } => 0u32,
             };
             &&& match plan.kind {
-                PipelineKind::WgmmaSs { n_dim, .. } => plan.rl.num_threads == 128
-                    && plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16
-                    || n_dim == 32 || n_dim == 64),
+                PipelineKind::WgmmaSs { n_dim, .. } => plan.rl.num_threads == 128 && plan.rl.tile_m
+                    == 64 && plan.rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16 || n_dim == 32
+                    || n_dim == 64),
                 PipelineKind::MmaSync { m_panels, n_panels, .. } => plan.rl.num_threads == 32 && (
-                    m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels
-                    == 4) && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels,
+                m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
+                    && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels,
             }
             &&& plan.env_matches()
             &&& plan.rl.out_buf == out_buf
@@ -670,7 +697,12 @@ proof fn lemma_store_addr_eq_body(
             let eb = element::width(plan.cs.out_dtype) as int;
             &&& (st.addr_rd.id as int) < plan.sym_at@[st.pc as int].rd@.len()
             &&& eval_sym_u64(
-                l, inp, place, ctx, ec, plan.sym_at@[st.pc as int].rd@[st.addr_rd.id as int],
+                l,
+                inp,
+                place,
+                ctx,
+                ec,
+                plan.sym_at@[st.pc as int].rd@[st.addr_rd.id as int],
             ) == Some(ga)
             &&& inside(buffer_shape(s, inp, out_buf as int), pos)
             &&& cell(s, inp, out_buf, pos)
@@ -695,7 +727,13 @@ proof fn lemma_store_addr_eq_body(
                 batch_axis: None,
                 m_dim: DimSource::Const(1),
                 n_dim: DimSource::Const(1),
-                row: ThreadRowSpec { axis: GridAxis::X, tile: 1, warp_mul: 0, use_quad: false, extra_row: 0 },
+                row: ThreadRowSpec {
+                    axis: GridAxis::X,
+                    tile: 1,
+                    warp_mul: 0,
+                    use_quad: false,
+                    extra_row: 0,
+                },
                 col: ThreadColSpec { axis: GridAxis::X, tile: 1, use_pair: false, extra_col: 0 },
             },
             0u64,
@@ -742,8 +780,8 @@ proof fn lemma_store_addr_eq_body(
         assert(plan.env.out_elem_bytes as int == eb && ctx.params_u64.dom().contains(out_buf));
     }
     let sz = size(sh) as int;
-    assert(buffer_end(s, inp, base, out_buf) == b0 + eb * sz
-        && buffer_end(s, inp, base, out_buf) <= 18446744073709551616) by {
+    assert(buffer_end(s, inp, base, out_buf) == b0 + eb * sz && buffer_end(s, inp, base, out_buf)
+        <= 18446744073709551616) by {
         if plan.cs.out_dtype is Bf16 {
             assert(eb == 2 && buffer_end(s, inp, base, out_buf) == b0 + 2 * sz);
         } else {
@@ -790,7 +828,12 @@ proof fn lemma_store_addr_eq(
             let eb = element::width(plan.cs.out_dtype) as int;
             &&& (st.addr_rd.id as int) < plan.sym_at@[st.pc as int].rd@.len()
             &&& eval_sym_u64(
-                l, inp, place, members[t], ec, plan.sym_at@[st.pc as int].rd@[st.addr_rd.id as int],
+                l,
+                inp,
+                place,
+                members[t],
+                ec,
+                plan.sym_at@[st.pc as int].rd@[st.addr_rd.id as int],
             ) == Some(ga)
             &&& inside(buffer_shape(s, inp, out_buf as int), pos)
             &&& cell(s, inp, out_buf, pos)
@@ -822,14 +865,20 @@ proof fn lemma_store_value_ok(
         input_valid(s, inp),
         0 <= t < plan.rl.num_threads as int,
         (ai_u32 as nat) < plan.kind.num_acc(),
-        g.acc_words.len() == plan.rl.num_threads as nat && g.acc_words[t].len() == plan.kind.num_acc(),
-        g.acc_ideals.len() == plan.rl.num_threads as nat && g.acc_ideals[t].len() == plan.kind.num_acc(),
-        g.acc_steps.len() == plan.rl.num_threads as nat && g.acc_steps[t].len() == plan.kind.num_acc(),
+        g.acc_words.len() == plan.rl.num_threads as nat && g.acc_words[t].len()
+            == plan.kind.num_acc(),
+        g.acc_ideals.len() == plan.rl.num_threads as nat && g.acc_ideals[t].len()
+            == plan.kind.num_acc(),
+        g.acc_steps.len() == plan.rl.num_threads as nat && g.acc_steps[t].len()
+            == plan.kind.num_acc(),
         num_iters == (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat,
         g.acc_steps[t][ai_u32 as int] == num_iters * plan.kind.k_steps(),
         plan.rl.tile_k as nat == 16nat * plan.kind.k_steps(),
         acc_elem_ok(plan, inp, ctx0, g, t, ai_u32 as int),
-        inside(buffer_shape(s, inp, plan.cs.out_buf as int), acc_global_pos(plan.rl, plan.kind, ctx0, t, ai_u32 as nat)),
+        inside(
+            buffer_shape(s, inp, plan.cs.out_buf as int),
+            acc_global_pos(plan.rl, plan.kind, ctx0, t, ai_u32 as nat),
+        ),
         ({
             let ec = thread_eval_ctx(l, inp, plan, g, t);
             let exp_f = match plan.env.scale_bits {
@@ -848,7 +897,13 @@ proof fn lemma_store_value_ok(
             let col = plan.rl.n_axis.eval(ctx0) * (plan.rl.tile_n as int) + c_loc;
             let k_full = plan.cs.k_dim.eval(inp) as nat;
             let raw = contraction_exact_real(
-                inp, plan.cs.lhs_buf as int, plan.cs.rhs_buf as int, batch, row, col, k_full,
+                inp,
+                plan.cs.lhs_buf as int,
+                plan.cs.rhs_buf as int,
+                batch,
+                row,
+                col,
+                k_full,
             );
             let ideal_c = plan.cs.epilogue.apply_cut(Cut::point(raw));
             let ref_v = eval_expr(s, inp, pos, Seq::empty(), &s.math.outputs@[0].body);
@@ -883,13 +938,23 @@ proof fn lemma_store_value_ok(
     let scale_abs = match plan.cs.epilogue {
         EpilogueOp::Identity => CoreDy { m: 1, e: 0 },
         EpilogueOp::Scale { factor } => CoreDy {
-            m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+            m: if factor.m < 0 {
+                (-factor.m) as i128
+            } else {
+                factor.m
+            },
             e: factor.e,
         },
     };
     let ev = out_expr_eval(s, inp, pos);
     let raw = contraction_exact_real(
-        inp, plan.cs.lhs_buf as int, plan.cs.rhs_buf as int, batch, row, col, k_full,
+        inp,
+        plan.cs.lhs_buf as int,
+        plan.cs.rhs_buf as int,
+        batch,
+        row,
+        col,
+        k_full,
     );
     let raw_cut = Cut::point(raw);
     let ideal_c = plan.cs.epilogue.apply_cut(raw_cut);
@@ -901,27 +966,29 @@ proof fn lemma_store_value_ok(
     }
     assert((plan.cs.out_dtype is Bf16 || plan.cs.out_dtype is F32) && plan.env_matches()
         && plan.err.sound(
-            l.target_arch,
-            plan.cs.bound_lhs,
-            plan.cs.bound_rhs,
-            plan.cs.out_dtype,
-            plan.cs.k_dim.max_val(),
-            plan.cs.abs_tol,
-            has_scale,
-            scale_abs,
-        ) && plan.cs.out_dtype == buffer_dtype_at(s, plan.cs.out_buf as int)
-        && resolved_policy(s, plan.cs.out_buf as int) == Some(
-            TolerancePolicy::Bounded {
-                abs_tol: plan.cs.abs_tol,
-                rel_tol: plan.cs.rel_tol,
-                scale: plan.cs.scale,
-            },
-        )) by {
+        l.target_arch,
+        plan.cs.bound_lhs,
+        plan.cs.bound_rhs,
+        plan.cs.out_dtype,
+        plan.cs.k_dim.max_val(),
+        plan.cs.abs_tol,
+        has_scale,
+        scale_abs,
+    ) && plan.cs.out_dtype == buffer_dtype_at(s, plan.cs.out_buf as int) && resolved_policy(
+        s,
+        plan.cs.out_buf as int,
+    ) == Some(
+        TolerancePolicy::Bounded {
+            abs_tol: plan.cs.abs_tol,
+            rel_tol: plan.cs.rel_tol,
+            scale: plan.cs.scale,
+        },
+    )) by {
         reveal(PipelinePlan::geo_valid);
     }
     assert(batch =~= pos.subrange(0, plan.cs.batch_dims@.len() as int) && ev is Real
-        && ev->Real_0.valid && ev->Real_0.mag >= 0real
-        && ev->Real_0.x == plan.cs.epilogue.apply_real(raw)) by {
+        && ev->Real_0.valid && ev->Real_0.mag >= 0real && ev->Real_0.x
+        == plan.cs.epilogue.apply_real(raw)) by {
         reveal(PipelinePlan::geo_valid);
         let inp_v = *inp;
         assert(input_valid(s, &inp_v));
@@ -930,11 +997,14 @@ proof fn lemma_store_value_ok(
             Some(_) => assert(plan.cs.batch_dims@.len() == 1),
         }
         let bsh = eval_dims(plan.cs.batch_dims@, &inp_v);
-        assert(buffer_shape(s, &inp_v, plan.cs.out_buf as int) == bsh.push(plan.cs.m_dim.eval(&inp_v)).push(plan.cs.n_dim.eval(&inp_v)));
+        assert(buffer_shape(s, &inp_v, plan.cs.out_buf as int) == bsh.push(
+            plan.cs.m_dim.eval(&inp_v),
+        ).push(plan.cs.n_dim.eval(&inp_v)));
         assert(inside(bsh.push(plan.cs.m_dim.eval(&inp_v)).push(plan.cs.n_dim.eval(&inp_v)), pos));
         assert(ev == out_expr_eval(s, &inp_v, pos));
         assert(pos.subrange(0, plan.cs.batch_dims@.len() as int) =~= batch);
-        assert(pos[plan.cs.batch_dims@.len() as int] == row && pos[(plan.cs.batch_dims@.len() + 1) as int] == col);
+        assert(pos[plan.cs.batch_dims@.len() as int] == row && pos[(plan.cs.batch_dims@.len()
+            + 1) as int] == col);
     }
     lemma_fundamental_div_mod(plan.cs.k_dim.eval(inp), plan.rl.tile_k as int);
     assert(16nat * stp == k_full) by (nonlinear_arith)
@@ -968,18 +1038,32 @@ proof fn lemma_store_value_ok(
                     bm >= 0real && es >= 0real && mc >= 0real && omc >= 0real,
                     ar <= (stp as real) * bm,
                     ad <= (stp as real) * es,
-                    (plan.err.steps_max as real) * bm + (plan.err.steps_max as real) * es + bm <= mc,
+                    (plan.err.steps_max as real) * bm + (plan.err.steps_max as real) * es + bm
+                        <= mc,
                     1real * mc + 0real <= omc,
                     aw <= ar + ad,
             ;
             lemma_dot_output_ok(
-                &plan.err, l.target_arch, plan.cs.bound_lhs, plan.cs.bound_rhs, plan.cs.out_dtype,
-                plan.cs.k_dim.max_val(), plan.cs.abs_tol, plan.cs.rel_tol, plan.cs.scale, false,
-                scale_abs, f_bits, exact_out, exact_mag,
+                &plan.err,
+                l.target_arch,
+                plan.cs.bound_lhs,
+                plan.cs.bound_rhs,
+                plan.cs.out_dtype,
+                plan.cs.k_dim.max_val(),
+                plan.cs.abs_tol,
+                plan.cs.rel_tol,
+                plan.cs.scale,
+                false,
+                scale_abs,
+                f_bits,
+                exact_out,
+                exact_mag,
             );
         },
         (EpilogueOp::Scale { factor }, Some(sb)) => {
-            assert(Storage::F32.finite(sb as int) && Storage::F32.decode(sb as int) == real_dy(factor));
+            assert(Storage::F32.finite(sb as int) && Storage::F32.decode(sb as int) == real_dy(
+                factor,
+            ));
             assert(abs(Storage::F32.decode(sb as int)) == real_dy(scale_abs)) by {
                 lemma_dy_scale(factor);
                 lemma_dy_scale(scale_abs);
@@ -1004,12 +1088,25 @@ proof fn lemma_store_value_ok(
                 }
             }
             let y_bits = lemma_dot_scale_step(
-                &plan.err, l.target_arch, plan.cs.bound_lhs, plan.cs.bound_rhs, plan.cs.out_dtype,
-                plan.cs.k_dim.max_val(), plan.cs.abs_tol, scale_abs, sb as int, stp, w, raw,
+                &plan.err,
+                l.target_arch,
+                plan.cs.bound_lhs,
+                plan.cs.bound_rhs,
+                plan.cs.out_dtype,
+                plan.cs.k_dim.max_val(),
+                plan.cs.abs_tol,
+                scale_abs,
+                sb as int,
+                stp,
+                w,
+                raw,
             );
             assert(f_bits == y_bits) by {
-                assert(mul_rn_f32(l.target_arch, w, sb as int) == ScalarResult::Finite(set![y_bits]));
-                assert(exists|y: int| mul_rn_f32(l.target_arch, w, sb as int) == ScalarResult::Finite(set![y]));
+                assert(mul_rn_f32(l.target_arch, w, sb as int) == ScalarResult::Finite(
+                    set![y_bits],
+                ));
+                assert(exists|y: int|
+                    mul_rn_f32(l.target_arch, w, sb as int) == ScalarResult::Finite(set![y]));
                 let sw = scaled_word_for(l.target_arch, w, Some(sb));
                 assert(mul_rn_f32(l.target_arch, w, sb as int) == ScalarResult::Finite(set![sw]));
                 assert(set![sw] == set![y_bits]);
@@ -1025,9 +1122,20 @@ proof fn lemma_store_value_ok(
             assert(f_cut == ideal_c && ideal_c == Cut::point(exact_out));
             assert(quantity::agrees(ev, Some(ideal_c)));
             lemma_dot_output_ok(
-                &plan.err, l.target_arch, plan.cs.bound_lhs, plan.cs.bound_rhs, plan.cs.out_dtype,
-                plan.cs.k_dim.max_val(), plan.cs.abs_tol, plan.cs.rel_tol, plan.cs.scale, true,
-                scale_abs, f_bits, exact_out, exact_mag,
+                &plan.err,
+                l.target_arch,
+                plan.cs.bound_lhs,
+                plan.cs.bound_rhs,
+                plan.cs.out_dtype,
+                plan.cs.k_dim.max_val(),
+                plan.cs.abs_tol,
+                plan.cs.rel_tol,
+                plan.cs.scale,
+                true,
+                scale_abs,
+                f_bits,
+                exact_out,
+                exact_mag,
             );
         },
         _ => {},
@@ -1095,9 +1203,8 @@ proof fn lemma_store_step_exec(
             &&& cta_state_shapes(post, members.len())
             &&& post.threads.len() == pre.threads.len() && post.events.len() == pre.events.len()
             &&& post.threads[t].pc == th.pc + 1
-            &&& post.threads[t].r == th.r && post.threads[t].rd == th.rd
-                && post.threads[t].p == th.p && post.threads[t].f == th.f
-                && post.threads[t].h.len() == th.h.len()
+            &&& post.threads[t].r == th.r && post.threads[t].rd == th.rd && post.threads[t].p
+                == th.p && post.threads[t].f == th.f && post.threads[t].h.len() == th.h.len()
             &&& (forall|u: int|
                 0 <= u < members.len() && u != t ==> post.threads[u] == pre.threads[u]
                     && post.events[u] == pre.events[u])
@@ -1105,24 +1212,20 @@ proof fn lemma_store_step_exec(
             &&& post.ideal_regs == pre.ideal_regs
             &&& post.global_ideal == pre.global_ideal.insert(ga, ideal_c)
             &&& post.pending_loads == pre.pending_loads && post.pending_stores == pre.pending_stores
-                && post.pending_wgmmas == pre.pending_wgmmas
-                && post.wgmma_seen_fence == pre.wgmma_seen_fence
-                && post.packed_regs == pre.packed_regs
-            &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-                && post.smem_last_write == pre.smem_last_write
-                && post.smem_last_reads == pre.smem_last_reads
-                && post.smem_tma_sync == pre.smem_tma_sync
-                && post.smem_unpublished_generic == pre.smem_unpublished_generic
-                && post.barriers == pre.barriers && post.barrier_init_owner == pre.barrier_init_owner
-                && post.barrier_released == pre.barrier_released
-                && post.barrier_release_clock == pre.barrier_release_clock
-                && post.barrier_phase_vclock == pre.barrier_phase_vclock
-                && post.barrier_phase_tma == pre.barrier_phase_tma
-                && post.vclock == pre.vclock && post.tma_acquired == pre.tma_acquired
-                && post.consumer_cursor == pre.consumer_cursor && post.bar_epoch == pre.bar_epoch
-                && post.block_branch_history == pre.block_branch_history
-                && post.warp_branch_history == pre.warp_branch_history
-                && post.wg_branch_history == pre.wg_branch_history
+                && post.pending_wgmmas == pre.pending_wgmmas && post.wgmma_seen_fence
+                == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
+            &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.smem_last_write
+                == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
+                && post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+                == pre.smem_unpublished_generic && post.barriers == pre.barriers
+                && post.barrier_init_owner == pre.barrier_init_owner && post.barrier_released
+                == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock
+                && post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
+                == pre.barrier_phase_tma && post.vclock == pre.vclock && post.tma_acquired
+                == pre.tma_acquired && post.consumer_cursor == pre.consumer_cursor && post.bar_epoch
+                == pre.bar_epoch && post.block_branch_history == pre.block_branch_history
+                && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+                == pre.wg_branch_history
             &&& ev.is_write && ev.addr == ga && ev.width == element::width(out_dtype)
             &&& valid_event_data(ev) && le_bytes_to_bits(ev.bytes) == stored_bits
             &&& match out_dtype {
@@ -1138,7 +1241,10 @@ proof fn lemma_store_step_exec(
     let inst = lines[th.pc as int]->Inst_inst;
     let step_idx = pre.events[t].len();
     let pre_iv = IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal };
-    let next_iv = IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal.insert(ga, ideal_c) };
+    let next_iv = IdealValues {
+        regs: pre.ideal_regs[t],
+        words: pre.global_ideal.insert(ga, ideal_c),
+    };
     assert(ideal_transfer(inst, th, pre_iv) == Some(next_iv));
     let (next_th, ev, stored_bits) = match out_dtype {
         Storage::F32 => {
@@ -1204,7 +1310,18 @@ proof fn lemma_store_step_exec(
             lemma_le_bytes_roundtrip(h, true);
             (next_th, ev, h)
         },
-        _ => (th, MemoryEvent { step_index: 0, pc: 0, is_write: false, addr: 0, width: 0, bytes: Seq::empty() }, 0),
+        _ => (
+            th,
+            MemoryEvent {
+                step_index: 0,
+                pc: 0,
+                is_write: false,
+                addr: 0,
+                width: 0,
+                bytes: Seq::empty(),
+            },
+            0,
+        ),
     };
     let post = CtaState {
         threads: pre.threads.update(t, next_th),
@@ -1230,13 +1347,11 @@ proof fn lemma_store_sites_acc_injective(sites: Seq<OutStoreSite>, n: nat)
     ensures
         forall|i: int, j: int|
             0 <= i < n && 0 <= j < n && i != j ==> (#[trigger] sites[i]).acc_idx != (
-            #[trigger] sites[j]
-        ).acc_idx,
+            #[trigger] sites[j]).acc_idx,
 {
     reveal(has_store_site);
     assert forall|i: int, j: int| 0 <= i < n && 0 <= j < n && i != j implies (
-        #[trigger] sites[i]
-    ).acc_idx != (#[trigger] sites[j]).acc_idx by {
+    #[trigger] sites[i]).acc_idx != (#[trigger] sites[j]).acc_idx by {
         if sites[i].acc_idx == sites[j].acc_idx {
             let full = vstd::set_lib::set_int_range(0, n as int);
             let idxs = full.remove(j);
@@ -1293,7 +1408,11 @@ proof fn lemma_acc_global_pos_ne(
     lemma_local_coord_injective(kind, rl, t, ai);
     lemma_local_coord_injective(kind, rl, u, a2);
     if pos2 == pos {
-        let r_idx = if rl.batch_dim is Some { 1int } else { 0int };
+        let r_idx = if rl.batch_dim is Some {
+            1int
+        } else {
+            0int
+        };
         assert(pos2[r_idx] == pos[r_idx] && pos2[r_idx + 1] == pos[r_idx + 1]);
         assert(r1 == r2 && c1 == c2);
         assert(local_coord_owner(kind, r1, c1) == (t, ai));
@@ -1327,12 +1446,12 @@ proof fn lemma_store_stores_ok_post(
         plan.rl.num_threads as nat == g.store_done.len(),
         plan.rl.num_threads as nat == g.store_ev_idx.len(),
         match plan.kind {
-            PipelineKind::WgmmaSs { n_dim, .. } => plan.rl.num_threads == 128
-                && plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16
-                || n_dim == 32 || n_dim == 64),
-            PipelineKind::MmaSync { m_panels, n_panels, .. } => plan.rl.num_threads == 32
-                && (m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels
-                == 4) && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels,
+            PipelineKind::WgmmaSs { n_dim, .. } => plan.rl.num_threads == 128 && plan.rl.tile_m
+                == 64 && plan.rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16 || n_dim == 32
+                || n_dim == 64),
+            PipelineKind::MmaSync { m_panels, n_panels, .. } => plan.rl.num_threads == 32 && (
+            m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
+                && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels,
         },
         0 <= t < plan.rl.num_threads as int,
         0 <= si < plan.kind.num_acc() as int,
@@ -1353,7 +1472,12 @@ proof fn lemma_store_stores_ok_post(
             let row = plan.rl.m_axis.eval(ctx0) * (plan.rl.tile_m as int) + r_loc;
             let col = plan.rl.n_axis.eval(ctx0) * (plan.rl.tile_n as int) + c_loc;
             let raw = contraction_exact_real(
-                inp, plan.cs.lhs_buf as int, plan.cs.rhs_buf as int, batch, row, col,
+                inp,
+                plan.cs.lhs_buf as int,
+                plan.cs.rhs_buf as int,
+                batch,
+                row,
+                col,
                 plan.cs.k_dim.eval(inp) as nat,
             );
             &&& g2 == (PipeGhost {
@@ -1405,7 +1529,12 @@ proof fn lemma_store_stores_ok_post(
         let col = plan.rl.n_axis.eval(ctx0) * (plan.rl.tile_n as int) + c_loc;
         let raw_cut = Cut::point(
             contraction_exact_real(
-                inp, plan.cs.lhs_buf as int, plan.cs.rhs_buf as int, batch, row, col,
+                inp,
+                plan.cs.lhs_buf as int,
+                plan.cs.rhs_buf as int,
+                batch,
+                row,
+                col,
                 plan.cs.k_dim.eval(inp) as nat,
             ),
         );
@@ -1472,8 +1601,8 @@ proof fn lemma_store_events_post(
         plan.store_sites@.len() == plan.kind.num_acc(),
         store_sites_sorted(plan.store_sites@),
         forall|k: int|
-            0 <= k < plan.kind.num_acc() as int && k != si ==> (#[trigger] plan.store_sites@[k]).acc_idx
-                != plan.store_sites@[si].acc_idx,
+            0 <= k < plan.kind.num_acc() as int && k != si ==> (
+            #[trigger] plan.store_sites@[k]).acc_idx != plan.store_sites@[si].acc_idx,
         plan.loop_exit_pc < plan.store_sites@[si].pc,
         plan.store_sites@[si].acc_idx < plan.kind.num_acc(),
         pre.threads[t].pc == plan.store_sites@[si].pc as nat,
@@ -1532,13 +1661,25 @@ proof fn lemma_store_events_post(
             &&& valid_event_data(e)
             &&& if !e.is_write {
                 exists|rb: u32, rp: Shape|
-                    rb != out_buf && readable_buffer(s, rb as int) && event_at(s, inp, base, e, rb, rp)
+                    rb != out_buf && readable_buffer(s, rb as int) && event_at(
+                        s,
+                        inp,
+                        base,
+                        e,
+                        rb,
+                        rp,
+                    )
             } else {
                 exists|a2: nat|
                     a2 < num_acc && g2.store_done[u].contains(a2)
                         && g2.store_ev_idx[u].dom().contains(a2) && g2.store_ev_idx[u][a2] == i
                         && event_at(
-                        s, inp, base, e, out_buf, acc_global_pos(plan.rl, plan.kind, ctx0, u, a2),
+                        s,
+                        inp,
+                        base,
+                        e,
+                        out_buf,
+                        acc_global_pos(plan.rl, plan.kind, ctx0, u, a2),
                     )
             }
         } by {
@@ -1553,7 +1694,12 @@ proof fn lemma_store_events_post(
                         a2 < num_acc && g.store_done[u].contains(a2)
                             && g.store_ev_idx[u].dom().contains(a2) && g.store_ev_idx[u][a2] == i
                             && event_at(
-                            s, inp, base, e, out_buf, acc_global_pos(plan.rl, plan.kind, ctx0, u, a2),
+                            s,
+                            inp,
+                            base,
+                            e,
+                            out_buf,
+                            acc_global_pos(plan.rl, plan.kind, ctx0, u, a2),
                         );
                     assert(u == t ==> a2 != ai);
                     assert(g2.store_done[u].contains(a2) && g2.store_ev_idx[u][a2] == i);
@@ -1564,10 +1710,15 @@ proof fn lemma_store_events_post(
     assert(pipe_global_ideal_dom_ok(s, inp, base, ctx0, plan, post, g2)) by {
         reveal(pipe_global_ideal_dom_ok);
         assert forall|a: int| #[trigger] post.global_ideal.dom().contains(a) implies exists|
-            u: int, a2: nat,
+            u: int,
+            a2: nat,
         |
             0 <= u < n && a2 < num_acc && g2.store_done[u].contains(a2) && a == cell_address(
-                s, inp, base, out_buf, acc_global_pos(plan.rl, plan.kind, ctx0, u, a2),
+                s,
+                inp,
+                base,
+                out_buf,
+                acc_global_pos(plan.rl, plan.kind, ctx0, u, a2),
             ) by {
             if a == ga {
                 assert(0 <= t < n && ai < num_acc && g2.store_done[t].contains(ai));
@@ -1575,7 +1726,11 @@ proof fn lemma_store_events_post(
                 assert(pre.global_ideal.dom().contains(a));
                 let (u, a2) = choose|u: int, a2: nat|
                     0 <= u < n && a2 < num_acc && g.store_done[u].contains(a2) && a == cell_address(
-                        s, inp, base, out_buf, acc_global_pos(plan.rl, plan.kind, ctx0, u, a2),
+                        s,
+                        inp,
+                        base,
+                        out_buf,
+                        acc_global_pos(plan.rl, plan.kind, ctx0, u, a2),
                     );
                 assert(g2.store_done[u].contains(a2));
             }
@@ -1589,34 +1744,32 @@ proof fn lemma_store_events_post(
                 g2.store_done[u] == Set::<nat>::empty()
             } else {
                 &&& (forall|k: int|
-                    0 <= k < num_acc ==> (
-                        g2.store_done[u].contains(plan.store_sites@[k].acc_idx as nat) <==> (
-                            #[trigger] plan.store_sites@[k]
-                        ).pc < pcu
-                    ))
+                    0 <= k < num_acc ==> (g2.store_done[u].contains(
+                        plan.store_sites@[k].acc_idx as nat,
+                    ) <==> (#[trigger] plan.store_sites@[k]).pc < pcu))
                 &&& (forall|k: int|
-                    0 <= k < num_acc && (#[trigger] plan.store_sites@[k]).pc < pcu ==>
-                        g2.store_ev_idx[u][plan.store_sites@[k].acc_idx as nat]
-                            == (post.events[u].len() as int) - stores_before(
-                            plan.store_sites@, num_acc as int, pcu,
-                        ) + k)
+                    0 <= k < num_acc && (#[trigger] plan.store_sites@[k]).pc < pcu
+                        ==> g2.store_ev_idx[u][plan.store_sites@[k].acc_idx as nat] == (
+                    post.events[u].len() as int) - stores_before(
+                        plan.store_sites@,
+                        num_acc as int,
+                        pcu,
+                    ) + k)
             }
         } by {
             let _ = pre.threads[u];
             if u == t {
-                assert forall|k: int| 0 <= k < num_acc implies (
-                    g2.store_done[t].contains(plan.store_sites@[k].acc_idx as nat) <==> (
-                        #[trigger] plan.store_sites@[k]
-                    ).pc < pc + 1
-                ) by {
+                assert forall|k: int| 0 <= k < num_acc implies (g2.store_done[t].contains(
+                    plan.store_sites@[k].acc_idx as nat,
+                ) <==> (#[trigger] plan.store_sites@[k]).pc < pc + 1) by {
                     if k != si {
                         assert(plan.store_sites@[k].acc_idx != st.acc_idx);
                     }
                 }
                 assert forall|k: int|
-                    0 <= k < num_acc && (#[trigger] plan.store_sites@[k]).pc < pc + 1 implies
-                    g2.store_ev_idx[t][plan.store_sites@[k].acc_idx as nat]
-                        == (post.events[t].len() as int) - (si + 1) + k by {
+                    0 <= k < num_acc && (#[trigger] plan.store_sites@[k]).pc < pc
+                        + 1 implies g2.store_ev_idx[t][plan.store_sites@[k].acc_idx as nat] == (
+                post.events[t].len() as int) - (si + 1) + k by {
                     if k != si {
                         assert(plan.store_sites@[k].acc_idx != st.acc_idx);
                         assert(plan.store_sites@[k].pc < pc);
@@ -1653,11 +1806,10 @@ proof fn lemma_store_ghost_phase1_post(
         plan.sym_at@.len() == lines.len(),
         plan.barsync_pc < plan.loop_hdr_pc && plan.loop_br_pc == plan.loop_hdr_pc + 2
             && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 1 < plan.arrive_empty_pc
-            && plan.arrive_empty_pc < plan.loop_back_pc
-            && plan.loop_exit_pc == plan.loop_back_pc + 1,
+            && plan.wait_empty_pc + 1 < plan.prod_join_pc && plan.prod_join_pc + 1
+            < plan.wait_full_pc && plan.wait_full_pc + 1 < plan.arrive_empty_pc
+            && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_exit_pc == plan.loop_back_pc
+            + 1,
         plan.loop_exit_pc < plan.store_sites@[si].pc < plan.ret_pc,
         plan.ret_pc + 1 == lines.len(),
         sym_subsumes(
@@ -1678,28 +1830,23 @@ proof fn lemma_store_ghost_phase1_post(
         post.ideal_regs == pre.ideal_regs,
         post.pending_loads == pre.pending_loads && post.pending_stores == pre.pending_stores
             && post.pending_wgmmas == pre.pending_wgmmas,
-        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-            && post.smem_last_write == pre.smem_last_write
-            && post.smem_last_reads == pre.smem_last_reads
-            && post.smem_tma_sync == pre.smem_tma_sync
-            && post.smem_unpublished_generic == pre.smem_unpublished_generic
-            && post.barriers == pre.barriers && post.barrier_init_owner == pre.barrier_init_owner
-            && post.barrier_released == pre.barrier_released
-            && post.barrier_release_clock == pre.barrier_release_clock
-            && post.barrier_phase_vclock == pre.barrier_phase_vclock
-            && post.barrier_phase_tma == pre.barrier_phase_tma
-            && post.vclock == pre.vclock && post.tma_acquired == pre.tma_acquired
-            && post.consumer_cursor == pre.consumer_cursor && post.bar_epoch == pre.bar_epoch
-            && post.block_branch_history == pre.block_branch_history
-            && post.warp_branch_history == pre.warp_branch_history
-            && post.wg_branch_history == pre.wg_branch_history,
+        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.smem_last_write
+            == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
+            && post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+            == pre.smem_unpublished_generic && post.barriers == pre.barriers
+            && post.barrier_init_owner == pre.barrier_init_owner && post.barrier_released
+            == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock
+            && post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
+            == pre.barrier_phase_tma && post.vclock == pre.vclock && post.tma_acquired
+            == pre.tma_acquired && post.consumer_cursor == pre.consumer_cursor && post.bar_epoch
+            == pre.bar_epoch && post.block_branch_history == pre.block_branch_history
+            && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+            == pre.wg_branch_history,
         g2.phase == g.phase && g2.k_col == g.k_col && g2.ta == g.ta && g2.rem_arrive == g.rem_arrive
-            && g2.col_end_vc == g.col_end_vc && g2.t_iter == g.t_iter
-            && g2.t_arrived == g.t_arrived && g2.acc_words == g.acc_words
-            && g2.acc_ideals == g.acc_ideals && g2.acc_steps == g.acc_steps
-            && g2.init_full == g.init_full && g2.init_empty == g.init_empty
-            && g2.init_fenced == g.init_fenced
-            && g2.store_done.len() == g.store_done.len()
+            && g2.col_end_vc == g.col_end_vc && g2.t_iter == g.t_iter && g2.t_arrived == g.t_arrived
+            && g2.acc_words == g.acc_words && g2.acc_ideals == g.acc_ideals && g2.acc_steps
+            == g.acc_steps && g2.init_full == g.init_full && g2.init_empty == g.init_empty
+            && g2.init_fenced == g.init_fenced && g2.store_done.len() == g.store_done.len()
             && g2.store_ev_idx.len() == g.store_ev_idx.len(),
         pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, pre, g),
         pipe_phase1_ok(s, l, inp, place, lines, members[0], mem, plan, num_iters, pre, g),
@@ -1713,27 +1860,60 @@ proof fn lemma_store_ghost_phase1_post(
     assert(pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, post, g2)) by {
         reveal(pipe_ghost_ok);
         assert forall|u: int| 0 <= u < n implies pipe_ghost_thread_ok(
-            s, l, inp, place, lines, members, mem, plan, num_iters, post, #[trigger] post.threads[u],
-            g2, u,
+            s,
+            l,
+            inp,
+            place,
+            lines,
+            members,
+            mem,
+            plan,
+            num_iters,
+            post,
+            #[trigger] post.threads[u],
+            g2,
+            u,
         ) by {
             let _ = pre.threads[u];
             let ecu = thread_eval_ctx(l, inp, plan, g, u);
             assert(thread_eval_ctx(l, inp, plan, g2, u) == ecu);
             assert forall|a2: int| 0 <= a2 < num_acc implies #[trigger] acc_elem_ok(
-                plan, inp, members[0], g2, u, a2,
+                plan,
+                inp,
+                members[0],
+                g2,
+                u,
+                a2,
             ) by {
                 assert(acc_elem_ok(plan, inp, members[0], g, u, a2));
             }
             let pre_ivu = IdealValues { regs: pre.ideal_regs[u], words: pre.global_ideal };
             let post_ivu = IdealValues { regs: post.ideal_regs[u], words: post.global_ideal };
             lemma_agrees_frame_mem_h_words(
-                plan.sym_at@[pre.threads[u].pc as int], s, l, inp, place, members[u], ecu,
-                pre.threads[u], post.threads[u], pre_ivu, post_ivu,
+                plan.sym_at@[pre.threads[u].pc as int],
+                s,
+                l,
+                inp,
+                place,
+                members[u],
+                ecu,
+                pre.threads[u],
+                post.threads[u],
+                pre_ivu,
+                post_ivu,
             );
             if u == t {
                 lemma_sym_subsumes_agrees(
-                    plan.sym_at@[pc as int], plan.sym_at@[(pc + 1) as int], s, l, inp, place,
-                    members[t], ecu, post.threads[t], post_ivu,
+                    plan.sym_at@[pc as int],
+                    plan.sym_at@[(pc + 1) as int],
+                    s,
+                    l,
+                    inp,
+                    place,
+                    members[t],
+                    ecu,
+                    post.threads[t],
+                    post_ivu,
                 );
             }
         }
@@ -1746,11 +1926,31 @@ proof fn lemma_store_ghost_phase1_post(
             assert(g.k_col == num_iters);
         }
         lemma_ring_inv_frame(
-            s, l, inp, place, members[0], mem, plan.rl, num_iters, g2.k_col, g2.ta, g2.rem_arrive,
-            g2.col_end_vc, pre, post,
+            s,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan.rl,
+            num_iters,
+            g2.k_col,
+            g2.ta,
+            g2.rem_arrive,
+            g2.col_end_vc,
+            pre,
+            post,
         );
         assert forall|u: int| 0 <= u < n implies pipe_phase1_thread_ok(
-            l, place, lines, plan, num_iters, post, #[trigger] post.threads[u], g2, u,
+            l,
+            place,
+            lines,
+            plan,
+            num_iters,
+            post,
+            #[trigger] post.threads[u],
+            g2,
+            u,
         ) by {
             let _ = pre.threads[u];
         }
@@ -1817,7 +2017,20 @@ pub proof fn lemma_pipe_step_store(
             &&& (forall|u: int|
                 0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u])
             &&& post.pending_loads == pre.pending_loads
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g2,
+            )
             &&& g2 == (PipeGhost {
                 store_done: g.store_done.update(t, g.store_done[t].insert(ai)),
                 store_ev_idx: g.store_ev_idx.update(
@@ -1826,9 +2039,8 @@ pub proof fn lemma_pipe_step_store(
                 ),
                 ..g
             })
-            &&& post.pending_wgmmas == pre.pending_wgmmas
-                && post.wgmma_seen_fence == pre.wgmma_seen_fence
-                && post.packed_regs == pre.packed_regs
+            &&& post.pending_wgmmas == pre.pending_wgmmas && post.wgmma_seen_fence
+                == pre.wgmma_seen_fence && post.packed_regs == pre.packed_regs
         }),
 {
     let lines = kernel_lines(p);
@@ -1846,16 +2058,17 @@ pub proof fn lemma_pipe_step_store(
     let pos = acc_global_pos(plan.rl, plan.kind, members[0], t, ai);
     let out_buf = plan.cs.out_buf;
     let ga = cell_address(s, inp, base, out_buf, pos);
-    assert(plan.rl.valid(s, l, &plan.cs) && plan.cs.valid(s) && input_valid(s, inp)
-        && num_iters >= 1 && plan.rl.tile_k as nat == 16nat * k_steps && k_steps >= 1
-        && buffer_dtype_at(s, out_buf as int) == plan.cs.out_dtype
-        && resolved_policy(s, out_buf as int) == Some(
-            TolerancePolicy::Bounded {
-                abs_tol: plan.cs.abs_tol,
-                rel_tol: plan.cs.rel_tol,
-                scale: plan.cs.scale,
-            },
-        )) by {
+    assert(plan.rl.valid(s, l, &plan.cs) && plan.cs.valid(s) && input_valid(s, inp) && num_iters
+        >= 1 && plan.rl.tile_k as nat == 16nat * k_steps && k_steps >= 1 && buffer_dtype_at(
+        s,
+        out_buf as int,
+    ) == plan.cs.out_dtype && resolved_policy(s, out_buf as int) == Some(
+        TolerancePolicy::Bounded {
+            abs_tol: plan.cs.abs_tol,
+            rel_tol: plan.cs.rel_tol,
+            scale: plan.cs.scale,
+        },
+    )) by {
         reveal(PipelinePlan::geo_valid);
         reveal(binding);
         let inp_v = *inp;
@@ -1875,8 +2088,7 @@ pub proof fn lemma_pipe_step_store(
             },
             (PipelineKind::MmaSync { m_panels, n_panels, .. }, ComputeSites::Mma { .. }) => {
                 assert(m_panels <= 2 && n_panels <= 4 && num_acc == 4nat * (m_panels as nat) * (
-                    n_panels as nat
-                ));
+                n_panels as nat));
             },
             _ => assert(false),
         }
@@ -1887,48 +2099,53 @@ pub proof fn lemma_pipe_step_store(
         && plan.wait_full_pc + 1 < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
         && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < pc && pc < plan.ret_pc
         && plan.sym_at@.len() == lines.len() && plan.ret_pc + 1 == lines.len()
-        && plan.store_sites@.len() == num_acc && ai < num_acc
-        && store_sites_sorted(plan.store_sites@)
-        && (forall|k: int|
-            0 <= k < num_acc as int && k != si ==> (#[trigger] plan.store_sites@[k]).acc_idx
-                != plan.store_sites@[si].acc_idx)
-        && sym_subsumes(plan.sym_at@[pc as int], plan.sym_at@[(pc + 1) as int])
-        && (st.val_f.id as int) < plan.sym_at@[pc as int].f@.len()
+        && plan.store_sites@.len() == num_acc && ai < num_acc && store_sites_sorted(
+        plan.store_sites@,
+    ) && (forall|k: int|
+        0 <= k < num_acc as int && k != si ==> (#[trigger] plan.store_sites@[k]).acc_idx
+            != plan.store_sites@[si].acc_idx) && sym_subsumes(
+        plan.sym_at@[pc as int],
+        plan.sym_at@[(pc + 1) as int],
+    ) && (st.val_f.id as int) < plan.sym_at@[pc as int].f@.len()
         && plan.sym_at@[pc as int].f@[st.val_f.id as int] == (match plan.env.scale_bits {
-            None => SymF32::Acc(st.acc_idx),
-            Some(sb) => SymF32::ScaledAcc { idx: st.acc_idx, factor_bits: sb },
-        }) && match plan.cs.out_dtype {
-            Storage::F32 => lines[pc as int] == (FlatPtxLine::Inst {
-                inst: KernelInst::StGlobalF32 { addr_rd: st.addr_rd, val_f: st.val_f },
-            }),
-            Storage::Bf16 => match lines[pc as int] {
-                FlatPtxLine::Inst {
-                    inst: KernelInst::StGlobalF32AsBf16 { addr_rd, val_f, .. },
-                } => addr_rd == st.addr_rd && val_f == st.val_f,
-                _ => false,
-            },
+        None => SymF32::Acc(st.acc_idx),
+        Some(sb) => SymF32::ScaledAcc { idx: st.acc_idx, factor_bits: sb },
+    }) && match plan.cs.out_dtype {
+        Storage::F32 => lines[pc as int] == (FlatPtxLine::Inst {
+            inst: KernelInst::StGlobalF32 { addr_rd: st.addr_rd, val_f: st.val_f },
+        }),
+        Storage::Bf16 => match lines[pc as int] {
+            FlatPtxLine::Inst {
+                inst: KernelInst::StGlobalF32AsBf16 { addr_rd, val_f, .. },
+            } => addr_rd == st.addr_rd && val_f == st.val_f,
             _ => false,
-        }) by {
+        },
+        _ => false,
+    }) by {
         reveal(PipelinePlan::sites_valid);
         let _ = plan.store_sites@[si];
         lemma_store_sites_acc_injective(plan.store_sites@, num_acc);
     }
     let ect = thread_eval_ctx(l, inp, plan, g, t);
     let ivt = IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal };
-    assert(g.phase == 1 && cta_state_shapes(pre, n)
-        && g.store_done.len() == n && g.store_ev_idx.len() == n
-        && g.acc_words.len() == n && g.acc_words[t].len() == num_acc
-        && g.acc_ideals.len() == n && g.acc_ideals[t].len() == num_acc
-        && g.acc_steps.len() == n && g.acc_steps[t].len() == num_acc
-        && g.acc_steps[t][ai as int] == num_iters * k_steps
-        && acc_elem_ok(plan, inp, members[0], g, t, ai as int)
-        && plan.sym_at@[pc as int].agrees(s, l, inp, place, members[t], ect, pre.threads[t], ivt)
-        && match lines[pc as int] {
-            FlatPtxLine::Inst { inst: KernelInst::StGlobalF32AsBf16 { tmp_h, .. } } => (
-                tmp_h.id as int
-            ) < pre.threads[t].h.len(),
-            _ => true,
-        }) by {
+    assert(g.phase == 1 && cta_state_shapes(pre, n) && g.store_done.len() == n
+        && g.store_ev_idx.len() == n && g.acc_words.len() == n && g.acc_words[t].len() == num_acc
+        && g.acc_ideals.len() == n && g.acc_ideals[t].len() == num_acc && g.acc_steps.len() == n
+        && g.acc_steps[t].len() == num_acc && g.acc_steps[t][ai as int] == num_iters * k_steps
+        && acc_elem_ok(plan, inp, members[0], g, t, ai as int) && plan.sym_at@[pc as int].agrees(
+        s,
+        l,
+        inp,
+        place,
+        members[t],
+        ect,
+        pre.threads[t],
+        ivt,
+    ) && match lines[pc as int] {
+        FlatPtxLine::Inst { inst: KernelInst::StGlobalF32AsBf16 { tmp_h, .. } } => (tmp_h.id as int)
+            < pre.threads[t].h.len(),
+        _ => true,
+    }) by {
         reveal(pipe_ghost_ok);
         let _ = pre.threads[t];
         let _ = plan.store_sites@[si];
@@ -1945,21 +2162,51 @@ pub proof fn lemma_pipe_step_store(
     assert(ect.acc_has_override[ai as int]);
     lemma_store_addr_eq(s, p, l, inp, base, mem, choices, svc, plan, c, t, si, ect);
     lemma_agrees_rd(
-        &plan.sym_at@[pc as int], s, l, inp, place, members[t], ect, pre.threads[t], ivt, st.addr_rd,
+        &plan.sym_at@[pc as int],
+        s,
+        l,
+        inp,
+        place,
+        members[t],
+        ect,
+        pre.threads[t],
+        ivt,
+        st.addr_rd,
         ga,
     );
     let exp_f = plan.sym_at@[pc as int].f@[st.val_f.id as int];
     let (f_bits, f_cut) = eval_sym_f32(ect, exp_f)->Some_0;
-    assert(eval_sym_f32(ect, exp_f) == Some((f_bits, f_cut))
-        && sym_f32_needs_override(ect, exp_f));
+    assert(eval_sym_f32(ect, exp_f) == Some((f_bits, f_cut)) && sym_f32_needs_override(ect, exp_f));
     lemma_agrees_f(
-        &plan.sym_at@[pc as int], s, l, inp, place, members[t], ect, pre.threads[t], ivt, st.val_f,
-        f_bits, f_cut,
+        &plan.sym_at@[pc as int],
+        s,
+        l,
+        inp,
+        place,
+        members[t],
+        ect,
+        pre.threads[t],
+        ivt,
+        st.val_f,
+        f_bits,
+        f_cut,
     );
     lemma_store_value_ok(s, l, inp, members[0], plan, g, t, st.acc_idx, num_iters, f_bits, f_cut);
     let (post, ev, stored_bits) = lemma_store_step_exec(
-        s, l, inp, place, lines, members, pre, t, plan.cs.out_dtype, st.addr_rd, st.val_f, ga,
-        f_bits, f_cut,
+        s,
+        l,
+        inp,
+        place,
+        lines,
+        members,
+        pre,
+        t,
+        plan.cs.out_dtype,
+        st.addr_rd,
+        st.val_f,
+        ga,
+        f_bits,
+        f_cut,
     );
     let g2 = PipeGhost {
         store_done: g.store_done.update(t, g.store_done[t].insert(ai)),
@@ -1970,14 +2217,41 @@ pub proof fn lemma_pipe_step_store(
         ..g
     };
     lemma_store_ghost_phase1_post(
-        s, l, inp, place, lines, members, mem, plan, num_iters, pre, post, g, g2, t, si,
+        s,
+        l,
+        inp,
+        place,
+        lines,
+        members,
+        mem,
+        plan,
+        num_iters,
+        pre,
+        post,
+        g,
+        g2,
+        t,
+        si,
     );
     lemma_store_stores_ok_post(
-        s, l, inp, base, members[0], mem, plan, pre, post, g, g2, t, si, ev, stored_bits, f_cut,
+        s,
+        l,
+        inp,
+        base,
+        members[0],
+        mem,
+        plan,
+        pre,
+        post,
+        g,
+        g2,
+        t,
+        si,
+        ev,
+        stored_bits,
+        f_cut,
     );
-    lemma_store_events_post(
-        s, l, inp, base, members[0], plan, pre, post, g, g2, t, si, ev, f_cut,
-    );
+    lemma_store_events_post(s, l, inp, base, members[0], plan, pre, post, g, g2, t, si, ev, f_cut);
     (post, g2)
 }
 

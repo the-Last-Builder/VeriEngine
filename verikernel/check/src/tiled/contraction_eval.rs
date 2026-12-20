@@ -529,7 +529,10 @@ pub proof fn lemma_horner_prefix_eval(
                         dim_id,
                         dims[(len - 1) as int],
                     );
-                    assert(sh.drop_last() =~= Seq::new((len - 1) as nat, |j: int| dims[j].eval(inp)));
+                    assert(sh.drop_last() =~= Seq::new(
+                        (len - 1) as nat,
+                        |j: int| dims[j].eval(inp),
+                    ));
                     assert(cs.drop_last() =~= Seq::new(
                         (len - 1) as nat,
                         |j: int| coords[axes[j] as int],
@@ -706,8 +709,10 @@ proof fn lemma_fold_step_once(
         buffer_shape(s, inp, rhs_buf as int) == eval_dims(rhs_dims, inp).push(k_dim.eval(inp)),
         buffer_input_ok(s, inp, lhs_buf as int) && buffer_input_ok(s, inp, rhs_buf as int),
         k_dim.valid_in(s.domain.dims@),
-        forall|j: int| 0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
-        forall|j: int| 0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
         forall|j: int|
             0 <= j < lhs_dims.len() ==> 0 <= coords[(#[trigger] lhs_axes[j]) as int]
                 < lhs_dims[j].eval(inp),
@@ -756,12 +761,21 @@ proof fn lemma_fold_step_once(
             let col = coords[coords.len() - 1];
             let acc = Value::Real(
                 Number {
-                    x: contraction_exact_real(inp, lhs_buf as int, rhs_buf as int, batch, row, col, i as nat),
+                    x: contraction_exact_real(
+                        inp,
+                        lhs_buf as int,
+                        rhs_buf as int,
+                        batch,
+                        row,
+                        col,
+                        i as nat,
+                    ),
                     mag: acc_mag,
                     valid: true,
                 },
             );
-            eval_node(s, s.math.nodes@, inp, coords, seq![Value::Int(i), acc], &step) == Value::Real(
+            eval_node(s, s.math.nodes@, inp, coords, seq![Value::Int(i), acc], &step)
+                == Value::Real(
                 Number {
                     x: contraction_exact_real(
                         inp,
@@ -816,28 +830,46 @@ proof fn lemma_fold_step_once(
         k_dim,
         b_read,
     );
-    assert(Seq::new(lhs_dims.len(), |j: int| coords[lhs_axes[j] as int]).push(i)
-        =~= batch.push(row).push(i));
-    assert(Seq::new(rhs_dims.len(), |j: int| coords[rhs_axes[j] as int]).push(i)
-        =~= batch.push(col).push(i));
+    assert(Seq::new(lhs_dims.len(), |j: int| coords[lhs_axes[j] as int]).push(i) =~= batch.push(
+        row,
+    ).push(i));
+    assert(Seq::new(rhs_dims.len(), |j: int| coords[rhs_axes[j] as int]).push(i) =~= batch.push(
+        col,
+    ).push(i));
     let a_val = Storage::Bf16.decode(old_bits(inp, lhs_buf as int, batch.push(row).push(i)));
     let b_val = Storage::Bf16.decode(old_bits(inp, rhs_buf as int, batch.push(col).push(i)));
     let prod = exact(a_val).times(exact(b_val));
     assert(abs(a_val * b_val) == abs(a_val) * abs(b_val)) by {
-        let aa = if a_val >= 0real { a_val } else { -a_val };
-        let bb = if b_val >= 0real { b_val } else { -b_val };
+        let aa = if a_val >= 0real {
+            a_val
+        } else {
+            -a_val
+        };
+        let bb = if b_val >= 0real {
+            b_val
+        } else {
+            -b_val
+        };
         if a_val >= 0real && b_val >= 0real {
             assert(a_val * b_val >= 0real && a_val * b_val == aa * bb) by (nonlinear_arith)
-                requires a_val >= 0real && b_val >= 0real && aa == a_val && bb == b_val;
+                requires
+                    a_val >= 0real && b_val >= 0real && aa == a_val && bb == b_val,
+            ;
         } else if a_val >= 0real && b_val < 0real {
             assert(a_val * b_val <= 0real && -(a_val * b_val) == aa * bb) by (nonlinear_arith)
-                requires a_val >= 0real && b_val < 0real && aa == a_val && bb == -b_val;
+                requires
+                    a_val >= 0real && b_val < 0real && aa == a_val && bb == -b_val,
+            ;
         } else if a_val < 0real && b_val >= 0real {
             assert(a_val * b_val <= 0real && -(a_val * b_val) == aa * bb) by (nonlinear_arith)
-                requires a_val < 0real && b_val >= 0real && aa == -a_val && bb == b_val;
+                requires
+                    a_val < 0real && b_val >= 0real && aa == -a_val && bb == b_val,
+            ;
         } else {
             assert(a_val * b_val >= 0real && a_val * b_val == aa * bb) by (nonlinear_arith)
-                requires a_val < 0real && b_val < 0real && aa == -a_val && bb == -b_val;
+                requires
+                    a_val < 0real && b_val < 0real && aa == -a_val && bb == -b_val,
+            ;
         }
     }
     let next_num = acc_num.plus(prod);
@@ -890,8 +922,10 @@ pub proof fn lemma_contraction_fold_eval(
         buffer_shape(s, inp, rhs_buf as int) == eval_dims(rhs_dims, inp).push(k_dim.eval(inp)),
         buffer_input_ok(s, inp, lhs_buf as int) && buffer_input_ok(s, inp, rhs_buf as int),
         k_dim.valid_in(s.domain.dims@),
-        forall|j: int| 0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
-        forall|j: int| 0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
         forall|j: int|
             0 <= j < lhs_dims.len() ==> 0 <= coords[(#[trigger] lhs_axes[j]) as int]
                 < lhs_dims[j].eval(inp),
@@ -953,9 +987,8 @@ pub proof fn lemma_contraction_fold_eval(
                     },
                 ),
             );
-            ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real
-                && abs(ev->Real_0.x) <= ev->Real_0.mag
-                && ev->Real_0.x == contraction_exact_real(
+            ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real && abs(ev->Real_0.x)
+                <= ev->Real_0.mag && ev->Real_0.x == contraction_exact_real(
                 inp,
                 lhs_buf as int,
                 rhs_buf as int,
@@ -1017,18 +1050,7 @@ pub proof fn lemma_contraction_fold_eval(
         assert(eval_node(s, s.math.nodes@, inp, coords, frame, &step) == term);
         assert(value_valid(term));
         assert(eval_steps(s, s.math.nodes@, inp, coords, Seq::empty(), None, step, i, k, acc)
-            == eval_steps(
-            s,
-            s.math.nodes@,
-            inp,
-            coords,
-            Seq::empty(),
-            None,
-            step,
-            i + 1,
-            k,
-            term,
-        ));
+            == eval_steps(s, s.math.nodes@, inp, coords, Seq::empty(), None, step, i + 1, k, term));
         lemma_contraction_fold_eval(
             s,
             inp,
@@ -1086,8 +1108,10 @@ pub proof fn lemma_contraction_reduce_eval(
         buffer_shape(s, inp, rhs_buf as int) == eval_dims(rhs_dims, inp).push(k_dim.eval(inp)),
         buffer_input_ok(s, inp, lhs_buf as int) && buffer_input_ok(s, inp, rhs_buf as int),
         k_dim.valid_in(s.domain.dims@),
-        forall|j: int| 0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
-        forall|j: int| 0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
         forall|j: int|
             0 <= j < lhs_dims.len() ==> 0 <= coords[(#[trigger] lhs_axes[j]) as int]
                 < lhs_dims[j].eval(inp),
@@ -1143,9 +1167,8 @@ pub proof fn lemma_contraction_reduce_eval(
                     },
                 ),
             );
-            ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real
-                && abs(ev->Real_0.x) <= ev->Real_0.mag
-                && ev->Real_0.x == contraction_exact_real(
+            ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real && abs(ev->Real_0.x)
+                <= ev->Real_0.mag && ev->Real_0.x == contraction_exact_real(
                 inp,
                 lhs_buf as int,
                 rhs_buf as int,
@@ -1197,28 +1220,46 @@ pub proof fn lemma_contraction_reduce_eval(
             k_dim,
             b_read,
         );
-        assert(Seq::new(lhs_dims.len(), |j: int| coords[lhs_axes[j] as int]).push(i)
-            =~= batch.push(row).push(i));
-        assert(Seq::new(rhs_dims.len(), |j: int| coords[rhs_axes[j] as int]).push(i)
-            =~= batch.push(col).push(i));
+        assert(Seq::new(lhs_dims.len(), |j: int| coords[lhs_axes[j] as int]).push(i) =~= batch.push(
+            row,
+        ).push(i));
+        assert(Seq::new(rhs_dims.len(), |j: int| coords[rhs_axes[j] as int]).push(i) =~= batch.push(
+            col,
+        ).push(i));
         let a_val = Storage::Bf16.decode(old_bits(inp, lhs_buf as int, batch.push(row).push(i)));
         let b_val = Storage::Bf16.decode(old_bits(inp, rhs_buf as int, batch.push(col).push(i)));
         let prod = exact(a_val).times(exact(b_val));
         assert(abs(a_val * b_val) == abs(a_val) * abs(b_val)) by {
-            let aa = if a_val >= 0real { a_val } else { -a_val };
-            let bb = if b_val >= 0real { b_val } else { -b_val };
+            let aa = if a_val >= 0real {
+                a_val
+            } else {
+                -a_val
+            };
+            let bb = if b_val >= 0real {
+                b_val
+            } else {
+                -b_val
+            };
             if a_val >= 0real && b_val >= 0real {
                 assert(a_val * b_val >= 0real && a_val * b_val == aa * bb) by (nonlinear_arith)
-                    requires a_val >= 0real && b_val >= 0real && aa == a_val && bb == b_val;
+                    requires
+                        a_val >= 0real && b_val >= 0real && aa == a_val && bb == b_val,
+                ;
             } else if a_val >= 0real && b_val < 0real {
                 assert(a_val * b_val <= 0real && -(a_val * b_val) == aa * bb) by (nonlinear_arith)
-                    requires a_val >= 0real && b_val < 0real && aa == a_val && bb == -b_val;
+                    requires
+                        a_val >= 0real && b_val < 0real && aa == a_val && bb == -b_val,
+                ;
             } else if a_val < 0real && b_val >= 0real {
                 assert(a_val * b_val <= 0real && -(a_val * b_val) == aa * bb) by (nonlinear_arith)
-                    requires a_val < 0real && b_val >= 0real && aa == -a_val && bb == b_val;
+                    requires
+                        a_val < 0real && b_val >= 0real && aa == -a_val && bb == b_val,
+                ;
             } else {
                 assert(a_val * b_val >= 0real && a_val * b_val == aa * bb) by (nonlinear_arith)
-                    requires a_val < 0real && b_val < 0real && aa == -a_val && bb == -b_val;
+                    requires
+                        a_val < 0real && b_val < 0real && aa == -a_val && bb == -b_val,
+                ;
             }
         }
         let next_num = acc_num.plus(prod);

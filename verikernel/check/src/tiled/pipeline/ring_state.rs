@@ -18,7 +18,12 @@ verus! {
 
 /// (1) Ring barrier domain, per-thread visibility, and `barrier_phase_vclock` vector lengths.
 #[verifier::opaque]
-pub open spec fn ring_bar_vis(l: &CoreLaunch, place: Placement, rl: RingLayout, st: CtaState) -> bool {
+pub open spec fn ring_bar_vis(
+    l: &CoreLaunch,
+    place: Placement,
+    rl: RingLayout,
+    st: CtaState,
+) -> bool {
     let stgs = rl.stages as nat;
     let n = rl.num_threads as nat;
     &&& (forall|k: (int, nat)| #[trigger]
@@ -83,8 +88,8 @@ pub open spec fn ring_full_bars(
                     };
                     &&& b.generation == done
                     &&& if !ta.expect_done {
-                        b.observed && b.pending == 1 && b.debt == -(((rl.a_bytes as int)
-                            - (rem_a as int)) + ((rl.b_bytes as int) - (rem_b as int)))
+                        b.observed && b.pending == 1 && b.debt == -(((rl.a_bytes as int) - (
+                        rem_a as int)) + ((rl.b_bytes as int) - (rem_b as int)))
                     } else {
                         b.pending == 0 && b.debt == (rem_a as int) + (rem_b as int) && b.debt > 0
                     }
@@ -170,8 +175,7 @@ pub open spec fn ring_active_tiles(
         &&& (ta.waited_empty ==> {
             &&& (forall|a: int|
                 slot_a_addr(l, place, rl, s_cur) <= a < slot_a_addr(l, place, rl, s_cur) + (
-                    rl.a_bytes as int
-                ) && ta.a_state == 0 ==> #[trigger] smem_byte_writable(
+                rl.a_bytes as int) && ta.a_state == 0 ==> #[trigger] smem_byte_writable(
                     st.vclock[0],
                     st.tma_acquired[0],
                     st,
@@ -180,8 +184,7 @@ pub open spec fn ring_active_tiles(
                 ))
             &&& (forall|a: int|
                 slot_b_addr(l, place, rl, s_cur) <= a < slot_b_addr(l, place, rl, s_cur) + (
-                    rl.b_bytes as int
-                ) && ta.b_state == 0 ==> #[trigger] smem_byte_writable(
+                rl.b_bytes as int) && ta.b_state == 0 ==> #[trigger] smem_byte_writable(
                     st.vclock[0],
                     st.tma_acquired[0],
                     st,
@@ -192,7 +195,11 @@ pub open spec fn ring_active_tiles(
     })
     &&& (k_col == num_iters ==> !ta.waited_empty && ta.a_state == 0 && ta.b_state == 0
         && !ta.expect_done)
-    &&& (st.pending_loads.len() == (if ta.a_state == 1 { 1nat } else { 0nat }) + (if ta.b_state == 1 {
+    &&& (st.pending_loads.len() == (if ta.a_state == 1 {
+        1nat
+    } else {
+        0nat
+    }) + (if ta.b_state == 1 {
         1nat
     } else {
         0nat
@@ -260,17 +267,13 @@ pub open spec fn ring_slot_tracking(
         #![trigger st.smem_tma_sync.dom().contains(a), slot_a_addr(l, place, rl, si)]
         #![trigger st.smem_last_reads.dom().contains(a), slot_a_addr(l, place, rl, si)]
         si < stgs && (slot_a_addr(l, place, rl, si) <= a < slot_a_addr(l, place, rl, si) + (
-            rl.a_bytes as int
-        ) || slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si) + (
-            rl.b_bytes as int
-        )) ==> {
+        rl.a_bytes as int) || slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si) + (
+        rl.b_bytes as int)) ==> {
             let done = slot_laps_done(k_col, stgs, si);
             let in_a = slot_a_addr(l, place, rl, si) <= a < slot_a_addr(l, place, rl, si) + (
-                rl.a_bytes as int
-            );
+            rl.a_bytes as int);
             let in_b = slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si) + (
-                rl.b_bytes as int
-            );
+            rl.b_bytes as int);
             let cur_loaded = k_col < num_iters && si == s_cur && ((in_a && ta.a_state == 2) || (in_b
                 && ta.b_state == 2));
             &&& (st.smem_tma_sync.dom().contains(a) ==> {
@@ -281,9 +284,8 @@ pub open spec fn ring_slot_tracking(
                 && !st.smem_last_reads.dom().contains(a))
             &&& (cur_loaded ==> !st.smem_last_reads.dom().contains(a))
             &&& (st.smem_last_reads.dom().contains(a) ==> forall|r: nat| #[trigger]
-                st.smem_last_reads[a].dom().contains(r) ==> (r as int) < n && if k_col > 0 && si == (
-                    (k_col - 1) as nat
-                ) % stgs && rem_arrive > 0 {
+                st.smem_last_reads[a].dom().contains(r) ==> (r as int) < n && if k_col > 0 && si
+                    == ((k_col - 1) as nat) % stgs && rem_arrive > 0 {
                     st.smem_last_reads[a][r] <= col_end_vc[r as int]
                 } else {
                     done > 0 && st.smem_last_reads[a][r] <= st.barrier_phase_vclock[(
@@ -342,8 +344,8 @@ pub proof fn lemma_ring_bar_vis_preserve(
         post.barrier_released == pre.barrier_released,
         post.barrier_release_clock == pre.barrier_release_clock,
         forall|u: int, r: int|
-            0 <= u < rl.num_threads as int && 0 <= r < rl.num_threads as int
-                ==> post.vclock[u][r] >= pre.vclock[u][r],
+            0 <= u < rl.num_threads as int && 0 <= r < rl.num_threads as int ==> post.vclock[u][r]
+                >= pre.vclock[u][r],
         forall|k: (int, nat)| #[trigger]
             post.barrier_phase_vclock.dom().contains(k) ==> post.barrier_phase_vclock[k].len()
                 == rl.num_threads as nat,
@@ -353,9 +355,10 @@ pub proof fn lemma_ring_bar_vis_preserve(
     reveal(ring_bar_vis);
     let n = rl.num_threads as nat;
     let stgs = rl.stages as nat;
-    assert forall|t: int, si: nat|
-        0 <= t < n && si < stgs implies barrier_visible_to(
-        post, t, full_bar_addr(l, place, rl, si),
+    assert forall|t: int, si: nat| 0 <= t < n && si < stgs implies barrier_visible_to(
+        post,
+        t,
+        full_bar_addr(l, place, rl, si),
     ) && barrier_visible_to(post, t, empty_bar_addr(l, place, rl, si)) by {
         assert(barrier_visible_to(pre, t, full_bar_addr(l, place, rl, si)));
         assert(barrier_visible_to(pre, t, empty_bar_addr(l, place, rl, si)));
@@ -415,8 +418,12 @@ pub proof fn lemma_ring_empty_bars_frame(
     assert forall|si: nat, g: nat|
         #![trigger post.barrier_phase_vclock.dom().contains((empty_bar_addr(l, place, rl, si), g))]
         #![trigger post.barrier_phase_tma.dom().contains((empty_bar_addr(l, place, rl, si), g))]
-        si < rl.stages as nat && g < post.barriers[empty_bar_addr(l, place, rl, si)].generation
-        implies {
+        si < rl.stages as nat && g < post.barriers[empty_bar_addr(
+            l,
+            place,
+            rl,
+            si,
+        )].generation implies {
         let mb = empty_bar_addr(l, place, rl, si);
         let key = (mb, g);
         &&& post.barrier_phase_vclock.dom().contains(key)
@@ -458,8 +465,8 @@ pub proof fn lemma_ring_active_tiles_mono(
         post.pending_loads == pre.pending_loads,
         post.smem == pre.smem && post.smem_ideal == pre.smem_ideal,
         post.smem_last_write == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads,
-        post.smem_tma_sync == pre.smem_tma_sync
-            && post.smem_unpublished_generic == pre.smem_unpublished_generic,
+        post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+            == pre.smem_unpublished_generic,
         post.barriers.dom() =~= pre.barriers.dom(),
         forall|u: int| 0 <= u < rl.num_threads as int ==> post.vclock[0][u] >= pre.vclock[0][u],
         forall|mb: int, ep: nat|
@@ -478,17 +485,23 @@ pub proof fn lemma_ring_active_tiles_mono(
         if ta.waited_empty {
             assert forall|a: int|
                 slot_a_addr(l, place, rl, s_cur) <= a < slot_a_addr(l, place, rl, s_cur) + (
-                    rl.a_bytes as int
-                ) && ta.a_state == 0 implies smem_byte_writable(
-                post.vclock[0], post.tma_acquired[0], post, a, true,
+                rl.a_bytes as int) && ta.a_state == 0 implies smem_byte_writable(
+                post.vclock[0],
+                post.tma_acquired[0],
+                post,
+                a,
+                true,
             ) by {
                 assert(smem_byte_writable(pre.vclock[0], pre.tma_acquired[0], pre, a, true));
             }
             assert forall|a: int|
                 slot_b_addr(l, place, rl, s_cur) <= a < slot_b_addr(l, place, rl, s_cur) + (
-                    rl.b_bytes as int
-                ) && ta.b_state == 0 implies smem_byte_writable(
-                post.vclock[0], post.tma_acquired[0], post, a, true,
+                rl.b_bytes as int) && ta.b_state == 0 implies smem_byte_writable(
+                post.vclock[0],
+                post.tma_acquired[0],
+                post,
+                a,
+                true,
             ) by {
                 assert(smem_byte_writable(pre.vclock[0], pre.tma_acquired[0], pre, a, true));
             }
@@ -558,15 +571,27 @@ pub proof fn lemma_ring_inv_frame(
     requires
         rl.num_threads > 0 && rl.stages >= 2,
         ring_post_barsync_inv(
-            s, l, inp, place, ctx0, mem, rl, num_iters, k_col, ta, rem_arrive, col_end_vc, pre,
+            s,
+            l,
+            inp,
+            place,
+            ctx0,
+            mem,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            rem_arrive,
+            col_end_vc,
+            pre,
         ),
         cta_state_shapes(post, rl.num_threads as nat),
         post.pending_loads == pre.pending_loads,
         post.pending_stores == pre.pending_stores,
         post.smem == pre.smem && post.smem_ideal == pre.smem_ideal,
         post.smem_last_write == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads,
-        post.smem_tma_sync == pre.smem_tma_sync
-            && post.smem_unpublished_generic == pre.smem_unpublished_generic,
+        post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+            == pre.smem_unpublished_generic,
         post.barriers == pre.barriers,
         post.barrier_init_owner == pre.barrier_init_owner,
         post.barrier_released == pre.barrier_released,
@@ -576,7 +601,19 @@ pub proof fn lemma_ring_inv_frame(
         post.vclock == pre.vclock && post.tma_acquired == pre.tma_acquired,
     ensures
         ring_post_barsync_inv(
-            s, l, inp, place, ctx0, mem, rl, num_iters, k_col, ta, rem_arrive, col_end_vc, post,
+            s,
+            l,
+            inp,
+            place,
+            ctx0,
+            mem,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            rem_arrive,
+            col_end_vc,
+            post,
         ),
 {
     assert(forall|k: (int, nat)| #[trigger]
@@ -588,7 +625,18 @@ pub proof fn lemma_ring_inv_frame(
     lemma_ring_full_bars_frame(l, place, rl, num_iters, k_col, ta, pre, post);
     lemma_ring_empty_bars_frame(l, place, rl, num_iters, k_col, ta, rem_arrive, pre, post);
     lemma_ring_active_tiles_mono(s, l, inp, place, ctx0, mem, rl, num_iters, k_col, ta, pre, post);
-    lemma_ring_slot_tracking_frame(l, place, rl, num_iters, k_col, ta, rem_arrive, col_end_vc, pre, post);
+    lemma_ring_slot_tracking_frame(
+        l,
+        place,
+        rl,
+        num_iters,
+        k_col,
+        ta,
+        rem_arrive,
+        col_end_vc,
+        pre,
+        post,
+    );
 }
 
 /// One `MbarrierInit` step by thread 0 on either `full[si]` or `empty[si]`.
@@ -711,16 +759,27 @@ pub proof fn lemma_barsync_establishes_ring_inv(
                 &&& pre.barrier_init_owner.dom().contains(me) && pre.barrier_init_owner[me] == 0
                 &&& pre.barrier_released.dom().contains(mf) && pre.barrier_released[mf]
                 &&& pre.barrier_released.dom().contains(me) && pre.barrier_released[me]
-                &&& pre.barrier_release_clock.dom().contains(mf)
-                    && pre.barrier_release_clock[mf] <= pre.vclock[0][0]
-                &&& pre.barrier_release_clock.dom().contains(me)
-                    && pre.barrier_release_clock[me] <= pre.vclock[0][0]
+                &&& pre.barrier_release_clock.dom().contains(mf) && pre.barrier_release_clock[mf]
+                    <= pre.vclock[0][0]
+                &&& pre.barrier_release_clock.dom().contains(me) && pre.barrier_release_clock[me]
+                    <= pre.vclock[0][0]
             },
     ensures
         cta_step(s, l, inp, svc, c, place, lines, contexts, pre, post),
         ring_post_barsync_inv(
-            s, l, inp, place, contexts[0], mem, rl, num_iters, 0, tma_active_idle(), 0,
-            post.vclock[0], post,
+            s,
+            l,
+            inp,
+            place,
+            contexts[0],
+            mem,
+            rl,
+            num_iters,
+            0,
+            tma_active_idle(),
+            0,
+            post.vclock[0],
+            post,
         ),
         forall|t: int|
             0 <= t < contexts.len() ==> post.threads[t] == spec_with_pc(pre.threads[t], pc + 1),
@@ -744,7 +803,9 @@ pub proof fn lemma_barsync_establishes_ring_inv(
         reveal(ring_bar_vis);
         assert forall|t: int, si: nat|
             0 <= t < n && si < rl.stages as nat implies barrier_visible_to(
-            post, t, full_bar_addr(l, place, rl, si),
+            post,
+            t,
+            full_bar_addr(l, place, rl, si),
         ) && barrier_visible_to(post, t, empty_bar_addr(l, place, rl, si)) by {
             assert(post.vclock[t][0] >= merged_vc[0] && merged_vc[0] >= pre.vclock[0][0]);
             let mf = full_bar_addr(l, place, rl, si);
@@ -766,12 +827,30 @@ pub proof fn lemma_barsync_establishes_ring_inv(
         }
     }
     assert(ring_active_tiles(
-        s, l, inp, place, contexts[0], mem, rl, num_iters, 0, tma_active_idle(), post,
+        s,
+        l,
+        inp,
+        place,
+        contexts[0],
+        mem,
+        rl,
+        num_iters,
+        0,
+        tma_active_idle(),
+        post,
     )) by {
         reveal(ring_active_tiles);
     }
     assert(ring_slot_tracking(
-        l, place, rl, num_iters, 0, tma_active_idle(), 0, post.vclock[0], post,
+        l,
+        place,
+        rl,
+        num_iters,
+        0,
+        tma_active_idle(),
+        0,
+        post.vclock[0],
+        post,
     )) by {
         reveal(ring_slot_tracking);
     }

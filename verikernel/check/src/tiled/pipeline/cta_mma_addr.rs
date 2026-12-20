@@ -24,8 +24,8 @@ proof fn lemma_tma_swizzle_intra16(kind: SwizzleKind, lin_row: int, off: int)
     lemma_fundamental_div_mod_converse(lin_row + off, 16, lin_row / 16, off);
     lemma_div_denominator(lin_row, 16, 8);
     lemma_div_denominator(lin_row + off, 16, 8);
-    assert((lin_row + off) / 16 == lin_row / 16 && (lin_row + off) % 16 == off
-        && (lin_row + off) / 128 == lin_row / 128);
+    assert((lin_row + off) / 16 == lin_row / 16 && (lin_row + off) % 16 == off && (lin_row + off)
+        / 128 == lin_row / 128);
     let phys = tma_swizzle_addr(lin_row, kind);
     match kind {
         SwizzleKind::Linear => {},
@@ -63,9 +63,21 @@ pub open spec fn mma_row_addr_expr(
     ld: MmaLoadSite,
     p: int,
 ) -> int {
-    let rk = if !ld.is_a && n_panels == 1 { LocalMatRow::Lane8 } else { LocalMatRow::Lane16 };
-    let local_row = if rk is Lane8 { p % 8 } else { p % 16 };
-    let local_col = if p >= 16 { 16int } else { 0int };
+    let rk = if !ld.is_a && n_panels == 1 {
+        LocalMatRow::Lane8
+    } else {
+        LocalMatRow::Lane16
+    };
+    let local_row = if rk is Lane8 {
+        p % 8
+    } else {
+        p % 16
+    };
+    let local_col = if p >= 16 {
+        16int
+    } else {
+        0int
+    };
     let off = local_row * (2 * tile_k) + local_col + 32 * (ld.ks as int);
     let panel_off = (ld.panel as int) * 32 * tile_k;
     base_slot + panel_off + tma_swizzle_addr(off, sw)
@@ -83,9 +95,21 @@ pub open spec fn mma_row_col_ok(
     r_p: int,
     col: int,
 ) -> bool {
-    let rk = if !ld.is_a && n_panels == 1 { LocalMatRow::Lane8 } else { LocalMatRow::Lane16 };
-    let row_in_tile = if rk is Lane8 { p % 8 } else { 16 * (ld.panel as int) + (p % 16) };
-    let col_k = 16 * (ld.ks as int) + (if p >= 16 { 8int } else { 0int });
+    let rk = if !ld.is_a && n_panels == 1 {
+        LocalMatRow::Lane8
+    } else {
+        LocalMatRow::Lane16
+    };
+    let row_in_tile = if rk is Lane8 {
+        p % 8
+    } else {
+        16 * (ld.panel as int) + (p % 16)
+    };
+    let col_k = 16 * (ld.ks as int) + (if p >= 16 {
+        8int
+    } else {
+        0int
+    });
     &&& 0 <= row_in_tile < tile_rows
     &&& 0 <= col_k + col < tile_k
     &&& r_p + 2 * col == tma_swizzle_addr(
@@ -128,16 +152,35 @@ pub proof fn lemma_mma_load_row_addr(
     ensures
         ({
             let row_addr = mma_row_addr_expr(sw, base_slot, tile_k, n_panels, ld, p);
-            let rk = if !ld.is_a && n_panels == 1 { LocalMatRow::Lane8 } else { LocalMatRow::Lane16 };
-            let row_in_tile = if rk is Lane8 { p % 8 } else { 16 * (ld.panel as int) + (p % 16) };
-            let col_k = 16 * (ld.ks as int) + (if p >= 16 { 8int } else { 0int });
+            let rk = if !ld.is_a && n_panels == 1 {
+                LocalMatRow::Lane8
+            } else {
+                LocalMatRow::Lane16
+            };
+            let row_in_tile = if rk is Lane8 {
+                p % 8
+            } else {
+                16 * (ld.panel as int) + (p % 16)
+            };
+            let col_k = 16 * (ld.ks as int) + (if p >= 16 {
+                8int
+            } else {
+                0int
+            });
             &&& row_addr == tma_swizzle_addr(base_slot + (row_in_tile * tile_k + col_k) * 2, sw)
             &&& row_addr % 16 == 0
             &&& base_slot <= row_addr && row_addr + 16 <= base_slot + tile_bytes
             &&& (forall|col: int|
                 0 <= col < 8 ==> #[trigger] mma_row_col_ok(
-                    sw, base_slot, tile_rows, tile_k, n_panels, ld, p,
-                    mma_row_addr_expr(sw, base_slot, tile_k, n_panels, ld, p), col,
+                    sw,
+                    base_slot,
+                    tile_rows,
+                    tile_k,
+                    n_panels,
+                    ld,
+                    p,
+                    mma_row_addr_expr(sw, base_slot, tile_k, n_panels, ld, p),
+                    col,
                 ))
         }),
 {
@@ -145,23 +188,54 @@ pub proof fn lemma_mma_load_row_addr(
     hide(crate::swizzle::swizzle_byte_offset);
     hide(tma_swizzle_align);
     let row_bytes = 2 * tile_k;
-    let rk = if !ld.is_a && n_panels == 1 { LocalMatRow::Lane8 } else { LocalMatRow::Lane16 };
-    let local_row = if rk is Lane8 { p % 8 } else { p % 16 };
-    let local_col = if p >= 16 { 16int } else { 0int };
+    let rk = if !ld.is_a && n_panels == 1 {
+        LocalMatRow::Lane8
+    } else {
+        LocalMatRow::Lane16
+    };
+    let local_row = if rk is Lane8 {
+        p % 8
+    } else {
+        p % 16
+    };
+    let local_col = if p >= 16 {
+        16int
+    } else {
+        0int
+    };
     let col_bytes = local_col + 32 * (ld.ks as int);
     let off = local_row * row_bytes + col_bytes;
-    let panel_rows = if rk is Lane8 { 8int } else { 16int };
+    let panel_rows = if rk is Lane8 {
+        8int
+    } else {
+        16int
+    };
     let panel_off = (ld.panel as int) * 32 * tile_k;
     let panel_base = base_slot + panel_off;
-    let row_in_tile = if rk is Lane8 { p % 8 } else { 16 * (ld.panel as int) + (p % 16) };
-    let col_k = 16 * (ld.ks as int) + (if p >= 16 { 8int } else { 0int });
+    let row_in_tile = if rk is Lane8 {
+        p % 8
+    } else {
+        16 * (ld.panel as int) + (p % 16)
+    };
+    let col_k = 16 * (ld.ks as int) + (if p >= 16 {
+        8int
+    } else {
+        0int
+    });
 
     assert(0 <= local_row < panel_rows && 0 <= col_bytes < row_bytes && col_bytes % 16 == 0
         && col_bytes + 16 <= row_bytes) by {
-        lemma_mod_multiples_basic((if p >= 16 { 1int } else { 0int }) + 2 * (ld.ks as int), 16);
+        lemma_mod_multiples_basic(
+            (if p >= 16 {
+                1int
+            } else {
+                0int
+            }) + 2 * (ld.ks as int),
+            16,
+        );
     }
-    assert(panel_off == (ld.panel as int) * 16 * row_bytes && panel_off >= 0
-        && panel_base + panel_rows * row_bytes <= base_slot + tile_bytes) by (nonlinear_arith)
+    assert(panel_off == (ld.panel as int) * 16 * row_bytes && panel_off >= 0 && panel_base
+        + panel_rows * row_bytes <= base_slot + tile_bytes) by (nonlinear_arith)
         requires
             row_bytes == 2 * tile_k && tile_bytes == 2 * tile_rows * tile_k,
             panel_off == (ld.panel as int) * 32 * tile_k && panel_base == base_slot + panel_off,
@@ -174,8 +248,8 @@ pub proof fn lemma_mma_load_row_addr(
             },
     ;
     let align = tma_base_align(sw);
-    assert(panel_base % align == 0 && panel_base % 16 == 0 && base_slot % 16 == 0
-        && row_bytes % 16 == 0) by {
+    assert(panel_base % align == 0 && panel_base % 16 == 0 && base_slot % 16 == 0 && row_bytes % 16
+        == 0) by {
         match sw {
             SwizzleKind::Linear => {
                 assert(align == 128 && row_bytes >= 32);
@@ -229,8 +303,16 @@ pub proof fn lemma_mma_load_row_addr(
         requires
             lin_row == base_slot + (ld.panel as int) * 32 * tile_k + local_row * (2 * tile_k)
                 + local_col + 32 * (ld.ks as int),
-            col_k == 16 * (ld.ks as int) + (if p >= 16 { 8int } else { 0int }),
-            local_col == (if p >= 16 { 16int } else { 0int }),
+            col_k == 16 * (ld.ks as int) + (if p >= 16 {
+                8int
+            } else {
+                0int
+            }),
+            local_col == (if p >= 16 {
+                16int
+            } else {
+                0int
+            }),
             if rk is Lane8 {
                 ld.panel == 0 && row_in_tile == local_row
             } else {
@@ -274,8 +356,15 @@ pub proof fn lemma_mma_load_row_addr(
         lemma_fundamental_div_mod(base_slot + tile_bytes, 16);
     }
     assert forall|col: int| 0 <= col < 8 implies #[trigger] mma_row_col_ok(
-        sw, base_slot, tile_rows, tile_k, n_panels, ld, p,
-        mma_row_addr_expr(sw, base_slot, tile_k, n_panels, ld, p), col,
+        sw,
+        base_slot,
+        tile_rows,
+        tile_k,
+        n_panels,
+        ld,
+        p,
+        mma_row_addr_expr(sw, base_slot, tile_k, n_panels, ld, p),
+        col,
     ) by {
         lemma_tma_swizzle_intra16(sw, lin_row, 2 * col);
         assert(lin_row + 2 * col == base_slot + (row_in_tile * tile_k + (col_k + col)) * 2)

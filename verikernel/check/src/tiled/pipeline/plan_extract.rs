@@ -98,7 +98,11 @@ fn prescan_skeleton(
                         reg_base.set(dst_r.id as usize, None);
                         reg_stride.set(
                             dst_r.id as usize,
-                            if *val >= 128 { Some(*val) } else { None },
+                            if *val >= 128 {
+                                Some(*val)
+                            } else {
+                                None
+                            },
                         );
                     }
                 },
@@ -156,9 +160,8 @@ fn prescan_skeleton(
                 KernelInst::MbarrierInit { target, expected_arrivals } => {
                     let rid_opt = match target {
                         MbarTarget::StaticRegion { region_id } => Some(*region_id),
-                        MbarTarget::AddrReg { addr } if (addr.id as usize) < nr => match reg_base[
-                            addr.id as usize
-                        ] {
+                        MbarTarget::AddrReg { addr } if (addr.id as usize)
+                            < nr => match reg_base[addr.id as usize] {
                             Some((rid, _, _)) => Some(rid),
                             None => None,
                         },
@@ -197,10 +200,11 @@ fn prescan_skeleton(
                         }
                     }
                 },
-                KernelInst::MulRnF32 { rhs_f32: F32Operand::Bits { bits }, .. } => {
-                    if scale_bits_cand.is_none() {
-                        scale_bits_cand = Some(*bits);
-                    }
+                KernelInst::MulRnF32 {
+                    rhs_f32: F32Operand::Bits { bits },
+                    ..
+                } if scale_bits_cand.is_none() => {
+                    scale_bits_cand = Some(*bits);
                 },
                 _ => {},
             },
@@ -216,12 +220,13 @@ fn prescan_skeleton(
     let barsync_pc = barsync_pc?;
     let loop_back_pc = loop_back_pc?;
     let loop_hdr_pc = find_label_exec(lines, loop_hdr_label?)?;
-    if !(0 < init_fence_pc && init_fence_pc < barsync_pc && barsync_pc < loop_hdr_pc
-        && loop_hdr_pc < lines.len() && loop_back_pc < lines.len()
-        && loop_hdr_pc + 4 < loop_back_pc && loop_back_pc + 1 < lines.len()) {
+    if !(0 < init_fence_pc && init_fence_pc < barsync_pc && barsync_pc < loop_hdr_pc && loop_hdr_pc
+        < lines.len() && loop_back_pc < lines.len() && loop_hdr_pc + 4 < loop_back_pc
+        && loop_back_pc + 1 < lines.len()) {
         return None;
     }
     // Locate init_br_pc (last BranchIf before init_fence_pc).
+
     let mut init_br_opt: Option<(usize, usize)> = None;
     let mut q: usize = 0;
     while q < init_fence_pc
@@ -248,19 +253,19 @@ fn prescan_skeleton(
         decreases loop_back_pc - q,
     {
         match &lines[q] {
-            FlatPtxLine::Inst { inst: KernelInst::MbarrierWaitParity { parity, .. } } => {
-                if let ParityOperand::Reg { reg } = parity {
-                    if wait_empty_opt.is_none() {
-                        wait_empty_opt = Some((q, Some(reg.id)));
-                    } else if wait_full_opt.is_none() {
-                        wait_full_opt = Some((q, reg.id));
-                    }
+            FlatPtxLine::Inst {
+                inst: KernelInst::MbarrierWaitParity { parity: ParityOperand::Reg { reg }, .. },
+            } => {
+                if wait_empty_opt.is_none() {
+                    wait_empty_opt = Some((q, Some(reg.id)));
+                } else if wait_full_opt.is_none() {
+                    wait_full_opt = Some((q, reg.id));
                 }
             },
-            FlatPtxLine::Inst { inst: KernelInst::MbarrierArrive { .. } } => {
-                if arrive_empty_opt.is_none() {
-                    arrive_empty_opt = Some(q);
-                }
+            FlatPtxLine::Inst {
+                inst: KernelInst::MbarrierArrive { .. },
+            } if arrive_empty_opt.is_none() => {
+                arrive_empty_opt = Some(q);
             },
             _ => {},
         }
@@ -269,12 +274,13 @@ fn prescan_skeleton(
     let (wait_empty_pc, empty_par_cand) = wait_empty_opt?;
     let (wait_full_pc, full_par_r) = wait_full_opt?;
     let arrive_empty_pc = arrive_empty_opt?;
-    if wait_empty_pc < loop_hdr_pc + 3 || arrive_empty_pc < loop_hdr_pc + 3
-        || wait_empty_pc >= lines.len() || arrive_empty_pc >= lines.len()
-        || wait_full_pc >= lines.len() || wait_full_pc + 2 > arrive_empty_pc {
+    if wait_empty_pc < loop_hdr_pc + 3 || arrive_empty_pc < loop_hdr_pc + 3 || wait_empty_pc
+        >= lines.len() || arrive_empty_pc >= lines.len() || wait_full_pc >= lines.len()
+        || wait_full_pc + 2 > arrive_empty_pc {
         return None;
     }
     // Locate prod_br_pc (last BranchIf before wait_empty_pc in loop body).
+
     let mut prod_br_opt: Option<(usize, usize)> = None;
     let mut q = loop_hdr_pc + 3;
     while q < wait_empty_pc
@@ -306,17 +312,13 @@ fn prescan_skeleton(
         match &lines[q] {
             FlatPtxLine::Inst {
                 inst: KernelInst::ShlB32 { src_r, shift: 3, .. },
-            } => {
-                if slot_r_opt.is_none() {
-                    slot_r_opt = Some(src_r.id);
-                }
+            } if slot_r_opt.is_none() => {
+                slot_r_opt = Some(src_r.id);
             },
             FlatPtxLine::Inst {
                 inst: KernelInst::MulLoU32 { lhs_r, rhs_u32: U32Operand::Imm { val }, .. },
-            } if *val == slot_stride => {
-                if slot_r_opt.is_none() {
-                    slot_r_opt = Some(lhs_r.id);
-                }
+            } if *val == slot_stride && slot_r_opt.is_none() => {
+                slot_r_opt = Some(lhs_r.id);
             },
             _ => {},
         }
@@ -374,37 +376,40 @@ fn prescan_skeleton(
         }
         q += 1;
     }
-    Some(RawSkeleton {
-        stages: full_cnt,
-        full_region,
-        empty_region,
-        arena_region,
-        slot_stride,
-        a_off,
-        b_off,
-        scale_bits_cand,
-        init_br_pc,
-        init_fence_pc,
-        init_join_pc,
-        barsync_pc,
-        loop_hdr_pc,
-        prod_br_pc,
-        wait_empty_pc,
-        prod_join_pc,
-        wait_full_pc,
-        arrive_empty_pc,
-        loop_back_pc,
-        iv_r,
-        slot_r,
-        full_par_r,
-        empty_par_r,
-        acc_regs,
-    })
+    Some(
+        RawSkeleton {
+            stages: full_cnt,
+            full_region,
+            empty_region,
+            arena_region,
+            slot_stride,
+            a_off,
+            b_off,
+            scale_bits_cand,
+            init_br_pc,
+            init_fence_pc,
+            init_join_pc,
+            barsync_pc,
+            loop_hdr_pc,
+            prod_br_pc,
+            wait_empty_pc,
+            prod_join_pc,
+            wait_full_pc,
+            arrive_empty_pc,
+            loop_back_pc,
+            iv_r,
+            slot_r,
+            full_par_r,
+            empty_par_r,
+            acc_regs,
+        },
+    )
 }
 
 fn check_acc_regs_distinct(acc_regs: &Vec<RegF32>, f_count: u32) -> (ok: bool)
     ensures
-        ok ==> (forall|i: int| 0 <= i < acc_regs@.len() ==> (acc_regs@[i].id as int) < f_count as int)
+        ok ==> (forall|i: int|
+            0 <= i < acc_regs@.len() ==> (acc_regs@[i].id as int) < f_count as int)
             && acc_regs_distinct(acc_regs@),
 {
     let mut i: usize = 0;
@@ -470,24 +475,29 @@ fn walk_wait_spin(
                         inst: KernelInst::MbarrierWaitParity { target, parity, pred },
                     },
                     FlatPtxLine::BranchIf { pred: pred2, negated: true, target_label: l_w2 },
-                ) => l_w == l_w2 && pred == pred2
-                    && spec_find_label(lines@, l_w) == Some((wpc - 1) as nat)
-                    && (pred.id as int) < p.reg_p_count as int
-                    && mbar_target_matches(sa[wpc as int], target, region, 8, 0)
-                    && parity_matches(sa[wpc as int], parity, want_par)
-                    && sym_subsumes(sa[(wpc - 1) as int], sa[wpc as int])
-                    && sym_subsumes(sa[(wpc + 1) as int], sa[(wpc - 1) as int])
-                    && sym_subsumes(sa[(wpc + 1) as int], cur_out)
-                    && sa[(wpc + 1) as int].r@ == sa[wpc as int].r@
-                    && sa[(wpc + 1) as int].rd@ == sa[wpc as int].rd@
-                    && sa[(wpc + 1) as int].f@ == sa[wpc as int].f@
-                    && (forall|k: int|
-                        0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
-                            sa[wpc as int],
-                            sa[(wpc + 1) as int],
-                            pred.id,
-                            k,
-                        )),
+                ) => l_w == l_w2 && pred == pred2 && spec_find_label(lines@, l_w) == Some(
+                    (wpc - 1) as nat,
+                ) && (pred.id as int) < p.reg_p_count as int && mbar_target_matches(
+                    sa[wpc as int],
+                    target,
+                    region,
+                    8,
+                    0,
+                ) && parity_matches(sa[wpc as int], parity, want_par) && sym_subsumes(
+                    sa[(wpc - 1) as int],
+                    sa[wpc as int],
+                ) && sym_subsumes(sa[(wpc + 1) as int], sa[(wpc - 1) as int]) && sym_subsumes(
+                    sa[(wpc + 1) as int],
+                    cur_out,
+                ) && sa[(wpc + 1) as int].r@ == sa[wpc as int].r@ && sa[(wpc + 1) as int].rd@
+                    == sa[wpc as int].rd@ && sa[(wpc + 1) as int].f@ == sa[wpc as int].f@ && (
+                forall|k: int|
+                    0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
+                        sa[wpc as int],
+                        sa[(wpc + 1) as int],
+                        pred.id,
+                        k,
+                    )),
                 _ => false,
             }
         },
@@ -506,8 +516,8 @@ fn walk_wait_spin(
         _ => return None,
     };
     match lines[wpc + 1] {
-        FlatPtxLine::BranchIf { pred: pred2, negated: true, target_label: l_w2 }
-            if pred2.id == pred.id && l_w2 == l_w => {},
+        FlatPtxLine::BranchIf { pred: pred2, negated: true, target_label: l_w2 } if pred2.id
+            == pred.id && l_w2 == l_w => {},
         _ => return None,
     }
     if (pred.id as usize) >= cur_in.p.len() {
@@ -554,8 +564,8 @@ fn build_loop_hdr_sym(
             &&& hdr.f@.len() == pre.f@.len()
             &&& sym_entry_compat(*pre, hdr)
             &&& (forall|i: int|
-                0 <= i < acc_regs@.len() ==> (acc_regs@[i].id as int) < hdr.f@.len()
-                    && hdr.f@[(#[trigger] acc_regs@[i]).id as int] == SymF32::Acc(i as u32))
+                0 <= i < acc_regs@.len() ==> (acc_regs@[i].id as int) < hdr.f@.len() && hdr.f@[(
+                #[trigger] acc_regs@[i]).id as int] == SymF32::Acc(i as u32))
         },
 {
     let mut hdr = pre.clone_file();
@@ -591,13 +601,14 @@ fn build_loop_hdr_sym(
         return None;
     }
     // Re-check exact Acc(i) mapping (guarantees distinct acc_regs didn't overwrite each other).
+
     let mut i: usize = 0;
     while i < acc_regs.len()
         invariant
             0 <= i <= acc_regs@.len(),
             forall|k: int|
-                0 <= k < i ==> (acc_regs@[k].id as int) < hdr.f@.len()
-                    && hdr.f@[(#[trigger] acc_regs@[k]).id as int] == SymF32::Acc(k as u32),
+                0 <= k < i ==> (acc_regs@[k].id as int) < hdr.f@.len() && hdr.f@[(
+                #[trigger] acc_regs@[k]).id as int] == SymF32::Acc(k as u32),
         decreases acc_regs@.len() - i,
     {
         let fid = acc_regs[i].id as usize;
@@ -709,13 +720,18 @@ spec fn prefix_ok(
     &&& (forall|i: int| 0 <= i < p.reg_p_count as int ==> sym_at[0].p@[i] == SymPred::Unknown)
     &&& (forall|i: int| 0 <= i < p.reg_f_count as int ==> sym_at[0].f@[i] == SymF32::Unknown)
     &&& match (lines[init_br_pc as int], lines[init_join_pc as int]) {
-        (FlatPtxLine::BranchIf { pred, negated: true, target_label }, FlatPtxLine::Label { id }) =>
-            target_label == id && spec_find_label(lines, target_label) == Some(init_join_pc as nat)
-                && (pred.id as int) < p.reg_p_count as int
-                && sym_at[init_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero
-                && sym_subsumes(sym_at[init_br_pc as int], sym_at[(init_br_pc + 1) as int])
-                && sym_subsumes(sym_at[init_br_pc as int], sym_at[init_join_pc as int])
-                && sym_subsumes(sym_at[init_join_pc as int], sym_at[(init_join_pc + 1) as int]),
+        (
+            FlatPtxLine::BranchIf { pred, negated: true, target_label },
+            FlatPtxLine::Label { id },
+        ) => target_label == id && spec_find_label(lines, target_label) == Some(init_join_pc as nat)
+            && (pred.id as int) < p.reg_p_count as int
+            && sym_at[init_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero && sym_subsumes(
+            sym_at[init_br_pc as int],
+            sym_at[(init_br_pc + 1) as int],
+        ) && sym_subsumes(sym_at[init_br_pc as int], sym_at[init_join_pc as int]) && sym_subsumes(
+            sym_at[init_join_pc as int],
+            sym_at[(init_join_pc + 1) as int],
+        ),
         _ => false,
     }
     &&& init_sites.len() == 2 * (rl.stages as nat)
@@ -723,14 +739,28 @@ spec fn prefix_ok(
     &&& (forall|i: int|
         0 <= i < init_sites.len() ==> {
             let st = #[trigger] init_sites[i];
-            let expected = if st.is_full { 1u32 } else { rl.num_threads };
-            let reg = if st.is_full { rl.full_region } else { rl.empty_region };
+            let expected = if st.is_full {
+                1u32
+            } else {
+                rl.num_threads
+            };
+            let reg = if st.is_full {
+                rl.full_region
+            } else {
+                rl.empty_region
+            };
             &&& init_br_pc < st.pc < init_fence_pc
             &&& (st.slot as nat) < rl.stages as nat
             &&& lines[st.pc as int] == (FlatPtxLine::Inst {
                 inst: KernelInst::MbarrierInit { target: st.target, expected_arrivals: expected },
             })
-            &&& mbar_target_matches(sym_at[st.pc as int], st.target, reg, 0, ((st.slot as int) * 8) as u32)
+            &&& mbar_target_matches(
+                sym_at[st.pc as int],
+                st.target,
+                reg,
+                0,
+                ((st.slot as int) * 8) as u32,
+            )
             &&& sym_subsumes(sym_at[st.pc as int], sym_at[(st.pc + 1) as int])
         })
     &&& (forall|si: u32, is_full: bool|
@@ -742,34 +772,42 @@ spec fn prefix_ok(
     &&& lines[barsync_pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
     &&& sym_subsumes(
         sym_at[barsync_pc as int],
-        if barsync_pc + 1 == loop_hdr_pc { pre_loop_sym } else { sym_at[(barsync_pc + 1) as int] },
+        if barsync_pc + 1 == loop_hdr_pc {
+            pre_loop_sym
+        } else {
+            sym_at[(barsync_pc + 1) as int]
+        },
     )
     &&& sym_entry_compat(pre_loop_sym, sym_at[loop_hdr_pc as int])
     &&& (forall|i: int|
-        0 <= i < acc_regs.len() ==> sym_at[loop_hdr_pc as int].f@[(#[trigger] acc_regs[i]).id as int]
-            == SymF32::Acc(i as u32))
+        0 <= i < acc_regs.len() ==> sym_at[loop_hdr_pc as int].f@[(
+        #[trigger] acc_regs[i]).id as int] == SymF32::Acc(i as u32))
     &&& lines[loop_hdr_pc as int] == (FlatPtxLine::Label { id: l_hdr })
     &&& spec_find_label(lines, l_hdr) == Some(loop_hdr_pc as nat)
     &&& lines[loop_exit_pc as int] == (FlatPtxLine::Label { id: l_exit })
     &&& spec_find_label(lines, l_exit) == Some(loop_exit_pc as nat)
     &&& match lines[loop_br_pc as int] {
-        FlatPtxLine::BranchIf { pred, negated: true, target_label } => target_label == l_exit
-            && (pred.id as int) < p.reg_p_count as int
-            && sym_at[loop_br_pc as int].p@[pred.id as int] == SymPred::LoopCond,
+        FlatPtxLine::BranchIf { pred, negated: true, target_label } => target_label == l_exit && (
+        pred.id as int) < p.reg_p_count as int && sym_at[loop_br_pc as int].p@[pred.id as int]
+            == SymPred::LoopCond,
         _ => false,
     }
     &&& sym_subsumes(sym_at[loop_hdr_pc as int], sym_at[(loop_hdr_pc + 1) as int])
     &&& sym_subsumes(sym_at[loop_br_pc as int], cur_body)
     &&& sym_subsumes(sym_at[loop_br_pc as int], loop_br_sym)
     &&& (forall|q: int|
-        0 <= q < loop_br_pc && q != init_br_pc && q != init_fence_pc && q != init_join_pc
-            && q != barsync_pc && q != loop_hdr_pc && !(exists|i: int|
+        0 <= q < loop_br_pc && q != init_br_pc && q != init_fence_pc && q != init_join_pc && q
+            != barsync_pc && q != loop_hdr_pc && !(exists|i: int|
             0 <= i < init_sites.len() && (#[trigger] init_sites[i]).pc == q) ==> pure_line_at(
             l,
             env,
             #[trigger] lines[q],
             sym_at[q],
-            if q + 1 == loop_hdr_pc { pre_loop_sym } else { sym_at[q + 1] },
+            if q + 1 == loop_hdr_pc {
+                pre_loop_sym
+            } else {
+                sym_at[q + 1]
+            },
             false,
         ))
 }
@@ -797,13 +835,18 @@ spec fn init_phase_ok(
     &&& (forall|i: int| 0 <= i < p.reg_p_count as int ==> sym_at[0].p@[i] == SymPred::Unknown)
     &&& (forall|i: int| 0 <= i < p.reg_f_count as int ==> sym_at[0].f@[i] == SymF32::Unknown)
     &&& match (lines[init_br_pc as int], lines[init_join_pc as int]) {
-        (FlatPtxLine::BranchIf { pred, negated: true, target_label }, FlatPtxLine::Label { id }) =>
-            target_label == id && spec_find_label(lines, target_label) == Some(init_join_pc as nat)
-                && (pred.id as int) < p.reg_p_count as int
-                && sym_at[init_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero
-                && sym_subsumes(sym_at[init_br_pc as int], sym_at[(init_br_pc + 1) as int])
-                && sym_subsumes(sym_at[init_br_pc as int], sym_at[init_join_pc as int])
-                && sym_subsumes(sym_at[init_join_pc as int], sym_at[(init_join_pc + 1) as int]),
+        (
+            FlatPtxLine::BranchIf { pred, negated: true, target_label },
+            FlatPtxLine::Label { id },
+        ) => target_label == id && spec_find_label(lines, target_label) == Some(init_join_pc as nat)
+            && (pred.id as int) < p.reg_p_count as int
+            && sym_at[init_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero && sym_subsumes(
+            sym_at[init_br_pc as int],
+            sym_at[(init_br_pc + 1) as int],
+        ) && sym_subsumes(sym_at[init_br_pc as int], sym_at[init_join_pc as int]) && sym_subsumes(
+            sym_at[init_join_pc as int],
+            sym_at[(init_join_pc + 1) as int],
+        ),
         _ => false,
     }
     &&& init_sites.len() == 2 * (rl.stages as nat)
@@ -811,14 +854,28 @@ spec fn init_phase_ok(
     &&& (forall|i: int|
         0 <= i < init_sites.len() ==> {
             let st = #[trigger] init_sites[i];
-            let expected = if st.is_full { 1u32 } else { rl.num_threads };
-            let reg = if st.is_full { rl.full_region } else { rl.empty_region };
+            let expected = if st.is_full {
+                1u32
+            } else {
+                rl.num_threads
+            };
+            let reg = if st.is_full {
+                rl.full_region
+            } else {
+                rl.empty_region
+            };
             &&& init_br_pc < st.pc < init_fence_pc
             &&& (st.slot as nat) < rl.stages as nat
             &&& lines[st.pc as int] == (FlatPtxLine::Inst {
                 inst: KernelInst::MbarrierInit { target: st.target, expected_arrivals: expected },
             })
-            &&& mbar_target_matches(sym_at[st.pc as int], st.target, reg, 0, ((st.slot as int) * 8) as u32)
+            &&& mbar_target_matches(
+                sym_at[st.pc as int],
+                st.target,
+                reg,
+                0,
+                ((st.slot as int) * 8) as u32,
+            )
             &&& sym_subsumes(sym_at[st.pc as int], sym_at[(st.pc + 1) as int])
         })
     &&& (forall|si: u32, is_full: bool|
@@ -859,11 +916,15 @@ spec fn init_bars_ok(
     &&& (forall|i: int| 0 <= i < p.reg_p_count as int ==> sym_at[0].p@[i] == SymPred::Unknown)
     &&& (forall|i: int| 0 <= i < p.reg_f_count as int ==> sym_at[0].f@[i] == SymF32::Unknown)
     &&& match (lines[init_br_pc as int], lines[init_join_pc as int]) {
-        (FlatPtxLine::BranchIf { pred, negated: true, target_label }, FlatPtxLine::Label { id }) =>
-            target_label == id && spec_find_label(lines, target_label) == Some(init_join_pc as nat)
-                && (pred.id as int) < p.reg_p_count as int
-                && sym_at[init_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero
-                && sym_subsumes(sym_at[init_br_pc as int], sym_at[(init_br_pc + 1) as int]),
+        (
+            FlatPtxLine::BranchIf { pred, negated: true, target_label },
+            FlatPtxLine::Label { id },
+        ) => target_label == id && spec_find_label(lines, target_label) == Some(init_join_pc as nat)
+            && (pred.id as int) < p.reg_p_count as int
+            && sym_at[init_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero && sym_subsumes(
+            sym_at[init_br_pc as int],
+            sym_at[(init_br_pc + 1) as int],
+        ),
         _ => false,
     }
     &&& init_sites.len() == 2 * (rl.stages as nat)
@@ -871,14 +932,28 @@ spec fn init_bars_ok(
     &&& (forall|i: int|
         0 <= i < init_sites.len() ==> {
             let st = #[trigger] init_sites[i];
-            let expected = if st.is_full { 1u32 } else { rl.num_threads };
-            let reg = if st.is_full { rl.full_region } else { rl.empty_region };
+            let expected = if st.is_full {
+                1u32
+            } else {
+                rl.num_threads
+            };
+            let reg = if st.is_full {
+                rl.full_region
+            } else {
+                rl.empty_region
+            };
             &&& init_br_pc < st.pc < init_fence_pc
             &&& (st.slot as nat) < rl.stages as nat
             &&& lines[st.pc as int] == (FlatPtxLine::Inst {
                 inst: KernelInst::MbarrierInit { target: st.target, expected_arrivals: expected },
             })
-            &&& mbar_target_matches(sym_at[st.pc as int], st.target, reg, 0, ((st.slot as int) * 8) as u32)
+            &&& mbar_target_matches(
+                sym_at[st.pc as int],
+                st.target,
+                reg,
+                0,
+                ((st.slot as int) * 8) as u32,
+            )
             &&& sym_subsumes(sym_at[st.pc as int], sym_at[(st.pc + 1) as int])
         })
     &&& (forall|si: u32, is_full: bool|
@@ -890,7 +965,12 @@ spec fn init_bars_ok(
     &&& (forall|q: int|
         0 <= q < init_fence_pc && q != init_br_pc && !(exists|i: int|
             0 <= i < init_sites.len() && (#[trigger] init_sites[i]).pc == q) ==> pure_line_at(
-            l, env, #[trigger] lines[q], sym_at[q], sym_at[q + 1], false,
+            l,
+            env,
+            #[trigger] lines[q],
+            sym_at[q],
+            sym_at[q + 1],
+            false,
         ))
 }
 
@@ -913,8 +993,18 @@ fn extract_init_bars(
             &&& sa@.len() == sk.init_fence_pc + 1
             &&& sym_dims_ok(init_br_sym, p) && sym_dims_ok(cur_after_fence, p)
             &&& init_bars_ok(
-                p, l, *env, *rl, lines@, sa@, init_sites@, init_br_sym, cur_after_fence,
-                sk.init_br_pc, sk.init_fence_pc, sk.init_join_pc,
+                p,
+                l,
+                *env,
+                *rl,
+                lines@,
+                sa@,
+                init_sites@,
+                init_br_sym,
+                cur_after_fence,
+                sk.init_br_pc,
+                sk.init_fence_pc,
+                sk.init_join_pc,
             )
         },
 {
@@ -943,14 +1033,24 @@ fn extract_init_bars(
     sym_at.push(cur);
     let ghost sa1 = sym_at@;
     let (cur, init_sites) = walk_init_sites(
-        p, l, env, rl, lines, &mut sym_at, cur_init, sk.init_br_pc + 1, sk.init_fence_pc,
+        p,
+        l,
+        env,
+        rl,
+        lines,
+        &mut sym_at,
+        cur_init,
+        sk.init_br_pc + 1,
+        sk.init_fence_pc,
     )?;
     let ghost sa2 = sym_at@;
     if !is_fence_init_line(&lines[sk.init_fence_pc]) {
         return None;
     }
     let cur_after_fence = cur.clone_file();
-    proof { lemma_sym_subsumes_eq(cur, cur_after_fence); }
+    proof {
+        lemma_sym_subsumes_eq(cur, cur_after_fence);
+    }
     sym_at.push(cur);
     proof {
         assert(sym_at@[0] == sa0[0] && sym_at@[sk.init_br_pc as int] == sa1[sk.init_br_pc as int]);
@@ -959,7 +1059,8 @@ fn extract_init_bars(
         assert forall|i: int| 0 <= i < init_sites@.len() implies {
             let st = #[trigger] init_sites@[i];
             sym_at@[st.pc as int] == sa2[st.pc as int] && sym_subsumes(
-                sym_at@[st.pc as int], sym_at@[(st.pc + 1) as int],
+                sym_at@[st.pc as int],
+                sym_at@[(st.pc + 1) as int],
             )
         } by {
             let st = init_sites@[i];
@@ -968,7 +1069,10 @@ fn extract_init_bars(
                 assert(sym_at@[(st.pc + 1) as int] == sa2[(st.pc + 1) as int]);
             }
         }
-        assert forall|k: int| 0 <= k < sym_at@.len() implies sym_dims_ok(#[trigger] sym_at@[k], p) by {
+        assert forall|k: int| 0 <= k < sym_at@.len() implies sym_dims_ok(
+            #[trigger] sym_at@[k],
+            p,
+        ) by {
             if k < sk.init_br_pc as int {
                 assert(sym_at@[k] == sa0[k]);
             } else if k < sk.init_fence_pc as int {
@@ -977,8 +1081,15 @@ fn extract_init_bars(
         }
         assert forall|q: int|
             0 <= q < sk.init_fence_pc && q != sk.init_br_pc && !(exists|i: int|
-                0 <= i < init_sites@.len() && (#[trigger] init_sites@[i]).pc == q) implies
-            pure_line_at(l, *env, #[trigger] lines@[q], sym_at@[q], sym_at@[q + 1], false) by {
+                0 <= i < init_sites@.len() && (#[trigger] init_sites@[i]).pc
+                    == q) implies pure_line_at(
+            l,
+            *env,
+            #[trigger] lines@[q],
+            sym_at@[q],
+            sym_at@[q + 1],
+            false,
+        ) by {
             if q < sk.init_br_pc as int {
                 assert(sym_at@[q] == sa0[q]);
                 if q + 1 < sk.init_br_pc as int {
@@ -1017,16 +1128,39 @@ fn extract_init_phase(
             &&& sa@.len() == sk.barsync_pc + 1
             &&& sym_dims_ok(cur_after_bar, p)
             &&& init_phase_ok(
-                p, l, *env, *rl, lines@, sa@, init_sites@, cur_after_bar, sk.init_br_pc,
-                sk.init_fence_pc, sk.init_join_pc, sk.barsync_pc,
+                p,
+                l,
+                *env,
+                *rl,
+                lines@,
+                sa@,
+                init_sites@,
+                cur_after_bar,
+                sk.init_br_pc,
+                sk.init_fence_pc,
+                sk.init_join_pc,
+                sk.barsync_pc,
             )
         },
 {
-    let (mut sym_at, init_sites, init_br_sym, cur_after_fence) =
-        extract_init_bars(p, l, env, rl, sk, lines)?;
+    let (mut sym_at, init_sites, init_br_sym, cur_after_fence) = extract_init_bars(
+        p,
+        l,
+        env,
+        rl,
+        sk,
+        lines,
+    )?;
     let ghost sa_fence = sym_at@;
     let cur = step_pure_range(
-        p, l, env, lines, &mut sym_at, cur_after_fence, sk.init_fence_pc + 1, sk.init_join_pc,
+        p,
+        l,
+        env,
+        lines,
+        &mut sym_at,
+        cur_after_fence,
+        sk.init_fence_pc + 1,
+        sk.init_join_pc,
         false,
     )?;
     let ghost sa_fj = sym_at@;
@@ -1044,28 +1178,46 @@ fn extract_init_phase(
             lemma_sym_subsumes_trans(sym_at@[sk.init_fence_pc as int], cur, cur_join);
         } else {
             lemma_pure_line_at_weaken(
-                l, *env, lines@[(sk.init_join_pc - 1) as int],
-                sym_at@[(sk.init_join_pc - 1) as int], cur, cur_join, false,
+                l,
+                *env,
+                lines@[(sk.init_join_pc - 1) as int],
+                sym_at@[(sk.init_join_pc - 1) as int],
+                cur,
+                cur_join,
+                false,
             );
         }
     }
     sym_at.push(cur_join);
     let ghost sa_join = sym_at@;
     let cur = step_pure_range(
-        p, l, env, lines, &mut sym_at, cur_next, sk.init_join_pc + 1, sk.barsync_pc, false,
+        p,
+        l,
+        env,
+        lines,
+        &mut sym_at,
+        cur_next,
+        sk.init_join_pc + 1,
+        sk.barsync_pc,
+        false,
     )?;
     if !is_barsync_line(&lines[sk.barsync_pc]) {
         return None;
     }
     let cur_after_bar = cur.clone_file();
-    proof { lemma_sym_subsumes_eq(cur, cur_after_bar); }
+    proof {
+        lemma_sym_subsumes_eq(cur, cur_after_bar);
+    }
     sym_at.push(cur);
     proof {
         reveal(init_bars_ok);
         assert forall|k: int| 0 <= k <= sk.init_fence_pc implies sym_at@[k] == sa_fence[k] by {
             assert(sa_fj[k] == sa_fence[k] && sa_join[k] == sa_fj[k]);
         }
-        assert forall|k: int| 0 <= k < sym_at@.len() implies sym_dims_ok(#[trigger] sym_at@[k], p) by {
+        assert forall|k: int| 0 <= k < sym_at@.len() implies sym_dims_ok(
+            #[trigger] sym_at@[k],
+            p,
+        ) by {
             if k <= sk.init_fence_pc as int {
                 assert(sym_at@[k] == sa_fence[k]);
             } else if k < sk.init_join_pc as int {
@@ -1073,10 +1225,17 @@ fn extract_init_phase(
             }
         }
         assert forall|q: int|
-            0 <= q < sk.barsync_pc && q != sk.init_br_pc && q != sk.init_fence_pc
-                && q != sk.init_join_pc && !(exists|i: int|
-                0 <= i < init_sites@.len() && (#[trigger] init_sites@[i]).pc == q) implies
-            pure_line_at(l, *env, #[trigger] lines@[q], sym_at@[q], sym_at@[q + 1], false) by {
+            0 <= q < sk.barsync_pc && q != sk.init_br_pc && q != sk.init_fence_pc && q
+                != sk.init_join_pc && !(exists|i: int|
+                0 <= i < init_sites@.len() && (#[trigger] init_sites@[i]).pc
+                    == q) implies pure_line_at(
+            l,
+            *env,
+            #[trigger] lines@[q],
+            sym_at@[q],
+            sym_at@[q + 1],
+            false,
+        ) by {
             if q < sk.init_fence_pc as int {
                 assert(sym_at@[q] == sa_fence[q] && sym_at@[q + 1] == sa_fence[q + 1]);
             } else if q < sk.init_join_pc as int {
@@ -1093,6 +1252,16 @@ fn extract_init_phase(
     Some((sym_at, init_sites, cur_after_bar))
 }
 
+type PipelinePrefixOut = (
+    Vec<SymRegFile>,
+    Vec<InitBarSite>,
+    SymRegFile,
+    SymRegFile,
+    SymRegFile,
+    u32,
+    u32,
+);
+
 fn extract_pipeline_prefix(
     p: &KernelProgram,
     l: &CoreLaunch,
@@ -1102,31 +1271,58 @@ fn extract_pipeline_prefix(
     lines: &Vec<FlatPtxLine>,
     loop_br_pc: usize,
     loop_exit_pc: usize,
-) -> (out: Option<(Vec<SymRegFile>, Vec<InitBarSite>, SymRegFile, SymRegFile, SymRegFile, u32, u32)>)
+) -> (out: Option<PipelinePrefixOut>)
     requires
         16 <= lines@.len() <= 1_000_000,
         2 <= rl.stages <= 16 && 32 <= rl.num_threads <= 128 && rl.full_region != rl.empty_region,
         loop_br_pc == sk.loop_hdr_pc + 2,
         0 < sk.init_br_pc < sk.init_fence_pc && sk.init_fence_pc < sk.init_join_pc
-            && sk.init_join_pc < sk.barsync_pc && sk.barsync_pc < sk.loop_hdr_pc
-            && loop_br_pc < loop_exit_pc < lines@.len(),
+            && sk.init_join_pc < sk.barsync_pc && sk.barsync_pc < sk.loop_hdr_pc && loop_br_pc
+            < loop_exit_pc < lines@.len(),
     ensures
         out is Some ==> {
             let (sa, init_sites, pre_loop_sym, loop_br_sym, cur_body, l_hdr, l_exit) = out->Some_0;
             &&& sa@.len() == loop_br_pc + 1
-            &&& sym_dims_ok(pre_loop_sym, p) && sym_dims_ok(loop_br_sym, p)
-                && sym_dims_ok(cur_body, p)
+            &&& sym_dims_ok(pre_loop_sym, p) && sym_dims_ok(loop_br_sym, p) && sym_dims_ok(
+                cur_body,
+                p,
+            )
             &&& prefix_ok(
-                p, l, *env, *rl, sk.acc_regs@, lines@, sa@, init_sites@, pre_loop_sym, loop_br_sym,
-                cur_body, sk.init_br_pc, sk.init_fence_pc, sk.init_join_pc, sk.barsync_pc,
-                sk.loop_hdr_pc, loop_br_pc, loop_exit_pc, l_hdr, l_exit,
+                p,
+                l,
+                *env,
+                *rl,
+                sk.acc_regs@,
+                lines@,
+                sa@,
+                init_sites@,
+                pre_loop_sym,
+                loop_br_sym,
+                cur_body,
+                sk.init_br_pc,
+                sk.init_fence_pc,
+                sk.init_join_pc,
+                sk.barsync_pc,
+                sk.loop_hdr_pc,
+                loop_br_pc,
+                loop_exit_pc,
+                l_hdr,
+                l_exit,
             )
         },
 {
     let (mut sym_at, init_sites, cur_after_bar) = extract_init_phase(p, l, env, rl, sk, lines)?;
     let ghost sa_bar = sym_at@;
     let pre_loop_sym = step_pure_range(
-        p, l, env, lines, &mut sym_at, cur_after_bar, sk.barsync_pc + 1, sk.loop_hdr_pc, false,
+        p,
+        l,
+        env,
+        lines,
+        &mut sym_at,
+        cur_after_bar,
+        sk.barsync_pc + 1,
+        sk.loop_hdr_pc,
+        false,
     )?;
     let ghost sa_pre = sym_at@;
     let l_hdr = match_label_line(&lines[sk.loop_hdr_pc])?;
@@ -1134,13 +1330,28 @@ fn extract_pipeline_prefix(
         return None;
     }
     let hdr_sym = build_loop_hdr_sym(
-        &pre_loop_sym, &sk.acc_regs, sk.iv_r, sk.slot_r, sk.full_par_r, sk.empty_par_r,
+        &pre_loop_sym,
+        &sk.acc_regs,
+        sk.iv_r,
+        sk.slot_r,
+        sk.full_par_r,
+        sk.empty_par_r,
     )?;
     let cur_cmp = hdr_sym.clone_file();
-    proof { lemma_sym_subsumes_eq(hdr_sym, cur_cmp); }
+    proof {
+        lemma_sym_subsumes_eq(hdr_sym, cur_cmp);
+    }
     sym_at.push(hdr_sym);
     let cur = step_pure_range(
-        p, l, env, lines, &mut sym_at, cur_cmp, sk.loop_hdr_pc + 1, loop_br_pc, false,
+        p,
+        l,
+        env,
+        lines,
+        &mut sym_at,
+        cur_cmp,
+        sk.loop_hdr_pc + 1,
+        loop_br_pc,
+        false,
     )?;
     let (loop_pred, l_exit) = match_neg_branch_if(&lines[loop_br_pc])?;
     if (loop_pred.id as usize) >= cur.p.len() || !eq_sym_pred(
@@ -1162,19 +1373,21 @@ fn extract_pipeline_prefix(
             assert(sa_pre[k] == sa_bar[k]);
         }
         assert forall|q: int|
-            0 <= q < loop_br_pc && q != sk.init_br_pc && q != sk.init_fence_pc
-                && q != sk.init_join_pc && q != sk.barsync_pc && q != sk.loop_hdr_pc && !(exists|
-                i: int,
-            |
-                0 <= i < init_sites@.len() && (#[trigger] init_sites@[i]).pc == q) implies
-            pure_line_at(
-                l,
-                *env,
-                #[trigger] lines@[q],
-                sym_at@[q],
-                if q + 1 == sk.loop_hdr_pc { pre_loop_sym } else { sym_at@[q + 1] },
-                false,
-            ) by {
+            0 <= q < loop_br_pc && q != sk.init_br_pc && q != sk.init_fence_pc && q
+                != sk.init_join_pc && q != sk.barsync_pc && q != sk.loop_hdr_pc && !(exists|i: int|
+                0 <= i < init_sites@.len() && (#[trigger] init_sites@[i]).pc
+                    == q) implies pure_line_at(
+            l,
+            *env,
+            #[trigger] lines@[q],
+            sym_at@[q],
+            if q + 1 == sk.loop_hdr_pc {
+                pre_loop_sym
+            } else {
+                sym_at@[q + 1]
+            },
+            false,
+        ) by {
             if q < sk.barsync_pc as int {
                 assert(sym_at@[q] == sa_bar[q] && sym_at@[q + 1] == sa_bar[q + 1]);
             } else if q < sk.loop_hdr_pc as int {
@@ -1209,13 +1422,18 @@ spec fn prod_and_wait_ok(
     &&& sym_dims_ok(cur_comp, p)
     &&& (forall|k: int| loop_br_pc < k < sym_at.len() ==> sym_dims_ok(#[trigger] sym_at[k], p))
     &&& match (lines[prod_br_pc as int], lines[prod_join_pc as int]) {
-        (FlatPtxLine::BranchIf { pred, negated: true, target_label }, FlatPtxLine::Label { id }) =>
-            target_label == id && spec_find_label(lines, target_label) == Some(prod_join_pc as nat)
-                && (pred.id as int) < p.reg_p_count as int
-                && sym_at[prod_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero
-                && sym_subsumes(sym_at[prod_br_pc as int], sym_at[(prod_br_pc + 1) as int])
-                && sym_subsumes(sym_at[prod_br_pc as int], sym_at[prod_join_pc as int])
-                && sym_subsumes(sym_at[prod_join_pc as int], sym_at[(prod_join_pc + 1) as int]),
+        (
+            FlatPtxLine::BranchIf { pred, negated: true, target_label },
+            FlatPtxLine::Label { id },
+        ) => target_label == id && spec_find_label(lines, target_label) == Some(prod_join_pc as nat)
+            && (pred.id as int) < p.reg_p_count as int
+            && sym_at[prod_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero && sym_subsumes(
+            sym_at[prod_br_pc as int],
+            sym_at[(prod_br_pc + 1) as int],
+        ) && sym_subsumes(sym_at[prod_br_pc as int], sym_at[prod_join_pc as int]) && sym_subsumes(
+            sym_at[prod_join_pc as int],
+            sym_at[(prod_join_pc + 1) as int],
+        ),
         _ => false,
     }
     &&& match (
@@ -1227,24 +1445,27 @@ spec fn prod_and_wait_ok(
             FlatPtxLine::Label { id: l_we },
             FlatPtxLine::Inst { inst: KernelInst::MbarrierWaitParity { target, parity, pred } },
             FlatPtxLine::BranchIf { pred: pred2, negated: true, target_label: l_we2 },
-        ) => l_we == l_we2 && pred == pred2
-            && spec_find_label(lines, l_we) == Some((wait_empty_pc - 1) as nat)
-            && (pred.id as int) < p.reg_p_count as int
-            && mbar_target_matches(sym_at[wait_empty_pc as int], target, rl.empty_region, 8, 0)
-            && parity_matches(sym_at[wait_empty_pc as int], parity, SymU32::RingParityFlip)
+        ) => l_we == l_we2 && pred == pred2 && spec_find_label(lines, l_we) == Some(
+            (wait_empty_pc - 1) as nat,
+        ) && (pred.id as int) < p.reg_p_count as int && mbar_target_matches(
+            sym_at[wait_empty_pc as int],
+            target,
+            rl.empty_region,
+            8,
+            0,
+        ) && parity_matches(sym_at[wait_empty_pc as int], parity, SymU32::RingParityFlip)
             && sym_subsumes(sym_at[(wait_empty_pc - 1) as int], sym_at[wait_empty_pc as int])
             && sym_subsumes(sym_at[(wait_empty_pc + 1) as int], sym_at[(wait_empty_pc - 1) as int])
             && sym_subsumes(sym_at[(wait_empty_pc + 1) as int], sym_at[(wait_empty_pc + 2) as int])
-            && sym_at[(wait_empty_pc + 1) as int].r@ == sym_at[wait_empty_pc as int].r@
-            && sym_at[(wait_empty_pc + 1) as int].rd@ == sym_at[wait_empty_pc as int].rd@
-            && sym_at[(wait_empty_pc + 1) as int].f@ == sym_at[wait_empty_pc as int].f@
-            && (forall|k: int|
-                0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
-                    sym_at[wait_empty_pc as int],
-                    sym_at[(wait_empty_pc + 1) as int],
-                    pred.id,
-                    k,
-                )),
+            && sym_at[(wait_empty_pc + 1) as int].r@ == sym_at[wait_empty_pc as int].r@ && sym_at[(
+        wait_empty_pc + 1) as int].rd@ == sym_at[wait_empty_pc as int].rd@ && sym_at[(wait_empty_pc
+            + 1) as int].f@ == sym_at[wait_empty_pc as int].f@ && (forall|k: int|
+            0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
+                sym_at[wait_empty_pc as int],
+                sym_at[(wait_empty_pc + 1) as int],
+                pred.id,
+                k,
+            )),
         _ => false,
     }
     &&& wait_empty_pc + 1 < prod_sites[0].pc && prod_sites[0].pc < prod_sites[1].pc
@@ -1264,26 +1485,28 @@ spec fn prod_and_wait_ok(
                     },
                 ) => map_id == rl.a_map_id && (desc_rd.id as int) < sym.rd@.len()
                     && sym.rd@[desc_rd.id as int] == (SymU64::TmaDesc {
-                        param_id: rl.a_param_id, map_id: rl.a_map_id,
-                    }) && (dst_smem.id as int) < sym.r@.len()
-                    && sym.r@[dst_smem.id as int] == (SymU32::SmemAddr {
-                        region: rl.arena_region, slot_stride: rl.slot_stride, const_off: rl.a_off,
-                    }) && mbar_target_matches(sym, mbar, rl.full_region, 8, 0)
-                    && match rl.batch_dim {
-                        None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len()
-                            && (coords@[1].id as int) < sym.r@.len()
-                            && sym.r@[coords@[0].id as int] == SymU32::LoopK
-                            && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                                axis: rl.m_axis, tile: rl.tile_m,
-                            }),
-                        Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len()
-                            && (coords@[1].id as int) < sym.r@.len()
-                            && (coords@[2].id as int) < sym.r@.len()
-                            && sym.r@[coords@[0].id as int] == SymU32::LoopK
-                            && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                                axis: rl.m_axis, tile: rl.tile_m,
-                            }) && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
-                    },
+                    param_id: rl.a_param_id,
+                    map_id: rl.a_map_id,
+                }) && (dst_smem.id as int) < sym.r@.len() && sym.r@[dst_smem.id as int] == (
+                SymU32::SmemAddr {
+                    region: rl.arena_region,
+                    slot_stride: rl.slot_stride,
+                    const_off: rl.a_off,
+                }) && mbar_target_matches(sym, mbar, rl.full_region, 8, 0) && match rl.batch_dim {
+                    None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len() && (
+                    coords@[1].id as int) < sym.r@.len() && sym.r@[coords@[0].id as int]
+                        == SymU32::LoopK && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
+                        axis: rl.m_axis,
+                        tile: rl.tile_m,
+                    }),
+                    Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len()
+                        && (coords@[1].id as int) < sym.r@.len() && (coords@[2].id as int)
+                        < sym.r@.len() && sym.r@[coords@[0].id as int] == SymU32::LoopK
+                        && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
+                        axis: rl.m_axis,
+                        tile: rl.tile_m,
+                    }) && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
+                },
                 (
                     ProducerOp::TmaB,
                     FlatPtxLine::Inst {
@@ -1291,31 +1514,40 @@ spec fn prod_and_wait_ok(
                     },
                 ) => map_id == rl.b_map_id && (desc_rd.id as int) < sym.rd@.len()
                     && sym.rd@[desc_rd.id as int] == (SymU64::TmaDesc {
-                        param_id: rl.b_param_id, map_id: rl.b_map_id,
-                    }) && (dst_smem.id as int) < sym.r@.len()
-                    && sym.r@[dst_smem.id as int] == (SymU32::SmemAddr {
-                        region: rl.arena_region, slot_stride: rl.slot_stride, const_off: rl.b_off,
-                    }) && mbar_target_matches(sym, mbar, rl.full_region, 8, 0)
-                    && match rl.batch_dim {
-                        None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len()
-                            && (coords@[1].id as int) < sym.r@.len()
-                            && sym.r@[coords@[0].id as int] == SymU32::LoopK
-                            && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                                axis: rl.n_axis, tile: rl.tile_n,
-                            }),
-                        Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len()
-                            && (coords@[1].id as int) < sym.r@.len()
-                            && (coords@[2].id as int) < sym.r@.len()
-                            && sym.r@[coords@[0].id as int] == SymU32::LoopK
-                            && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                                axis: rl.n_axis, tile: rl.tile_n,
-                            }) && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
-                    },
+                    param_id: rl.b_param_id,
+                    map_id: rl.b_map_id,
+                }) && (dst_smem.id as int) < sym.r@.len() && sym.r@[dst_smem.id as int] == (
+                SymU32::SmemAddr {
+                    region: rl.arena_region,
+                    slot_stride: rl.slot_stride,
+                    const_off: rl.b_off,
+                }) && mbar_target_matches(sym, mbar, rl.full_region, 8, 0) && match rl.batch_dim {
+                    None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len() && (
+                    coords@[1].id as int) < sym.r@.len() && sym.r@[coords@[0].id as int]
+                        == SymU32::LoopK && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
+                        axis: rl.n_axis,
+                        tile: rl.tile_n,
+                    }),
+                    Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len()
+                        && (coords@[1].id as int) < sym.r@.len() && (coords@[2].id as int)
+                        < sym.r@.len() && sym.r@[coords@[0].id as int] == SymU32::LoopK
+                        && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
+                        axis: rl.n_axis,
+                        tile: rl.tile_n,
+                    }) && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
+                },
                 (
                     ProducerOp::ExpectTx,
-                    FlatPtxLine::Inst { inst: KernelInst::MbarrierArriveExpectTx { target, tx_bytes } },
-                ) => tx_bytes == rl.a_bytes + rl.b_bytes
-                    && mbar_target_matches(sym, target, rl.full_region, 8, 0),
+                    FlatPtxLine::Inst {
+                        inst: KernelInst::MbarrierArriveExpectTx { target, tx_bytes },
+                    },
+                ) => tx_bytes == rl.a_bytes + rl.b_bytes && mbar_target_matches(
+                    sym,
+                    target,
+                    rl.full_region,
+                    8,
+                    0,
+                ),
                 _ => false,
             }
         })
@@ -1328,31 +1560,39 @@ spec fn prod_and_wait_ok(
             FlatPtxLine::Label { id: l_wf },
             FlatPtxLine::Inst { inst: KernelInst::MbarrierWaitParity { target, parity, pred } },
             FlatPtxLine::BranchIf { pred: pred2, negated: true, target_label: l_wf2 },
-        ) => l_wf == l_wf2 && pred == pred2
-            && spec_find_label(lines, l_wf) == Some((wait_full_pc - 1) as nat)
-            && (pred.id as int) < p.reg_p_count as int
-            && mbar_target_matches(sym_at[wait_full_pc as int], target, rl.full_region, 8, 0)
-            && parity_matches(sym_at[wait_full_pc as int], parity, SymU32::RingParity)
+        ) => l_wf == l_wf2 && pred == pred2 && spec_find_label(lines, l_wf) == Some(
+            (wait_full_pc - 1) as nat,
+        ) && (pred.id as int) < p.reg_p_count as int && mbar_target_matches(
+            sym_at[wait_full_pc as int],
+            target,
+            rl.full_region,
+            8,
+            0,
+        ) && parity_matches(sym_at[wait_full_pc as int], parity, SymU32::RingParity)
             && sym_subsumes(sym_at[(wait_full_pc - 1) as int], sym_at[wait_full_pc as int])
             && sym_subsumes(sym_at[(wait_full_pc + 1) as int], sym_at[(wait_full_pc - 1) as int])
-            && sym_subsumes(sym_at[(wait_full_pc + 1) as int], cur_comp)
-            && sym_at[(wait_full_pc + 1) as int].r@ == sym_at[wait_full_pc as int].r@
-            && sym_at[(wait_full_pc + 1) as int].rd@ == sym_at[wait_full_pc as int].rd@
-            && sym_at[(wait_full_pc + 1) as int].f@ == sym_at[wait_full_pc as int].f@
-            && (forall|k: int|
-                0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
-                    sym_at[wait_full_pc as int],
-                    sym_at[(wait_full_pc + 1) as int],
-                    pred.id,
-                    k,
-                )),
+            && sym_subsumes(sym_at[(wait_full_pc + 1) as int], cur_comp) && sym_at[(wait_full_pc
+            + 1) as int].r@ == sym_at[wait_full_pc as int].r@ && sym_at[(wait_full_pc
+            + 1) as int].rd@ == sym_at[wait_full_pc as int].rd@ && sym_at[(wait_full_pc
+            + 1) as int].f@ == sym_at[wait_full_pc as int].f@ && (forall|k: int|
+            0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
+                sym_at[wait_full_pc as int],
+                sym_at[(wait_full_pc + 1) as int],
+                pred.id,
+                k,
+            )),
         _ => false,
     }
     &&& (forall|q: int|
-        loop_br_pc < q < wait_full_pc - 1 && q != prod_br_pc && q != wait_empty_pc - 1
-            && q != wait_empty_pc && q != wait_empty_pc + 1 && q != prod_sites[0].pc
-            && q != prod_sites[1].pc && q != prod_sites[2].pc && q != prod_join_pc ==> pure_line_at(
-            l, env, #[trigger] lines[q], sym_at[q], sym_at[q + 1], false,
+        loop_br_pc < q < wait_full_pc - 1 && q != prod_br_pc && q != wait_empty_pc - 1 && q
+            != wait_empty_pc && q != wait_empty_pc + 1 && q != prod_sites[0].pc && q
+            != prod_sites[1].pc && q != prod_sites[2].pc && q != prod_join_pc ==> pure_line_at(
+            l,
+            env,
+            #[trigger] lines[q],
+            sym_at[q],
+            sym_at[q + 1],
+            false,
         ))
 }
 
@@ -1376,11 +1616,15 @@ spec fn prod_we_ok(
     &&& sym_subsumes(sym_at[prod_br_pc as int], prod_br_sym)
     &&& (forall|k: int| loop_br_pc < k < sym_at.len() ==> sym_dims_ok(#[trigger] sym_at[k], p))
     &&& match (lines[prod_br_pc as int], lines[prod_join_pc as int]) {
-        (FlatPtxLine::BranchIf { pred, negated: true, target_label }, FlatPtxLine::Label { id }) =>
-            target_label == id && spec_find_label(lines, target_label) == Some(prod_join_pc as nat)
-                && (pred.id as int) < p.reg_p_count as int
-                && sym_at[prod_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero
-                && sym_subsumes(sym_at[prod_br_pc as int], sym_at[(prod_br_pc + 1) as int]),
+        (
+            FlatPtxLine::BranchIf { pred, negated: true, target_label },
+            FlatPtxLine::Label { id },
+        ) => target_label == id && spec_find_label(lines, target_label) == Some(prod_join_pc as nat)
+            && (pred.id as int) < p.reg_p_count as int
+            && sym_at[prod_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero && sym_subsumes(
+            sym_at[prod_br_pc as int],
+            sym_at[(prod_br_pc + 1) as int],
+        ),
         _ => false,
     }
     &&& match (
@@ -1392,29 +1636,37 @@ spec fn prod_we_ok(
             FlatPtxLine::Label { id: l_we },
             FlatPtxLine::Inst { inst: KernelInst::MbarrierWaitParity { target, parity, pred } },
             FlatPtxLine::BranchIf { pred: pred2, negated: true, target_label: l_we2 },
-        ) => l_we == l_we2 && pred == pred2
-            && spec_find_label(lines, l_we) == Some((wait_empty_pc - 1) as nat)
-            && (pred.id as int) < p.reg_p_count as int
-            && mbar_target_matches(sym_at[wait_empty_pc as int], target, rl.empty_region, 8, 0)
-            && parity_matches(sym_at[wait_empty_pc as int], parity, SymU32::RingParityFlip)
+        ) => l_we == l_we2 && pred == pred2 && spec_find_label(lines, l_we) == Some(
+            (wait_empty_pc - 1) as nat,
+        ) && (pred.id as int) < p.reg_p_count as int && mbar_target_matches(
+            sym_at[wait_empty_pc as int],
+            target,
+            rl.empty_region,
+            8,
+            0,
+        ) && parity_matches(sym_at[wait_empty_pc as int], parity, SymU32::RingParityFlip)
             && sym_subsumes(sym_at[(wait_empty_pc - 1) as int], sym_at[wait_empty_pc as int])
             && sym_subsumes(sym_at[(wait_empty_pc + 1) as int], sym_at[(wait_empty_pc - 1) as int])
-            && sym_subsumes(sym_at[(wait_empty_pc + 1) as int], cur_after_we)
-            && sym_at[(wait_empty_pc + 1) as int].r@ == sym_at[wait_empty_pc as int].r@
-            && sym_at[(wait_empty_pc + 1) as int].rd@ == sym_at[wait_empty_pc as int].rd@
-            && sym_at[(wait_empty_pc + 1) as int].f@ == sym_at[wait_empty_pc as int].f@
-            && (forall|k: int|
-                0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
-                    sym_at[wait_empty_pc as int],
-                    sym_at[(wait_empty_pc + 1) as int],
-                    pred.id,
-                    k,
-                )),
+            && sym_subsumes(sym_at[(wait_empty_pc + 1) as int], cur_after_we) && sym_at[(
+        wait_empty_pc + 1) as int].r@ == sym_at[wait_empty_pc as int].r@ && sym_at[(wait_empty_pc
+            + 1) as int].rd@ == sym_at[wait_empty_pc as int].rd@ && sym_at[(wait_empty_pc
+            + 1) as int].f@ == sym_at[wait_empty_pc as int].f@ && (forall|k: int|
+            0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
+                sym_at[wait_empty_pc as int],
+                sym_at[(wait_empty_pc + 1) as int],
+                pred.id,
+                k,
+            )),
         _ => false,
     }
     &&& (forall|q: int|
         loop_br_pc < q < wait_empty_pc - 1 && q != prod_br_pc ==> pure_line_at(
-            l, env, #[trigger] lines[q], sym_at[q], sym_at[q + 1], false,
+            l,
+            env,
+            #[trigger] lines[q],
+            sym_at[q],
+            sym_at[q + 1],
+            false,
         ))
 }
 
@@ -1433,8 +1685,8 @@ fn extract_prod_wait_empty(
         16 <= lines@.len() <= 1_000_000,
         old(sym_at)@.len() == loop_br_pc + 1,
         sym_dims_ok(cur_body, p),
-        loop_br_pc < sk.prod_br_pc && sk.prod_br_pc + 1 < sk.wait_empty_pc
-            && sk.wait_empty_pc + 2 < sk.prod_join_pc && sk.prod_join_pc < lines@.len(),
+        loop_br_pc < sk.prod_br_pc && sk.prod_br_pc + 1 < sk.wait_empty_pc && sk.wait_empty_pc + 2
+            < sk.prod_join_pc && sk.prod_join_pc < lines@.len(),
     ensures
         out is Some ==> {
             let (prod_br_sym, cur_after_we) = out->Some_0;
@@ -1444,13 +1696,31 @@ fn extract_prod_wait_empty(
             &&& sa[(loop_br_pc + 1) as int] == cur_body
             &&& (forall|k: int| 0 <= k <= loop_br_pc ==> sa[k] == old(sym_at)@[k])
             &&& prod_we_ok(
-                p, l, *env, *rl, lines@, sa, prod_br_sym, cur_after_we, loop_br_pc, sk.prod_br_pc,
-                sk.wait_empty_pc, sk.prod_join_pc,
+                p,
+                l,
+                *env,
+                *rl,
+                lines@,
+                sa,
+                prod_br_sym,
+                cur_after_we,
+                loop_br_pc,
+                sk.prod_br_pc,
+                sk.wait_empty_pc,
+                sk.prod_join_pc,
             )
         },
 {
     let cur = step_pure_range(
-        p, l, env, lines, sym_at, cur_body, loop_br_pc + 1, sk.prod_br_pc, false,
+        p,
+        l,
+        env,
+        lines,
+        sym_at,
+        cur_body,
+        loop_br_pc + 1,
+        sk.prod_br_pc,
+        false,
     )?;
     let ghost sa0 = sym_at@;
     let (prod_pred, l_prod_join) = match_neg_branch_if(&lines[sk.prod_br_pc])?;
@@ -1469,11 +1739,25 @@ fn extract_prod_wait_empty(
     sym_at.push(cur);
     let ghost sa_pb = sym_at@;
     let cur = step_pure_range(
-        p, l, env, lines, sym_at, cur_prod, sk.prod_br_pc + 1, sk.wait_empty_pc - 1, false,
+        p,
+        l,
+        env,
+        lines,
+        sym_at,
+        cur_prod,
+        sk.prod_br_pc + 1,
+        sk.wait_empty_pc - 1,
+        false,
     )?;
     let ghost sa_pre_we = sym_at@;
     let cur = walk_wait_spin(
-        p, lines, sym_at, cur, sk.wait_empty_pc, rl.empty_region, SymU32::RingParityFlip,
+        p,
+        lines,
+        sym_at,
+        cur,
+        sk.wait_empty_pc,
+        rl.empty_region,
+        SymU32::RingParityFlip,
     )?;
     proof {
         assert forall|k: int| 0 <= k <= sk.prod_br_pc implies sym_at@[k] == sa_pb[k] by {
@@ -1489,7 +1773,8 @@ fn extract_prod_wait_empty(
             }
         }
         assert forall|k: int| loop_br_pc < k < sym_at@.len() implies sym_dims_ok(
-            #[trigger] sym_at@[k], p,
+            #[trigger] sym_at@[k],
+            p,
         ) by {
             if k < sk.prod_br_pc as int {
                 assert(sym_at@[k] == sa_pb[k] && sa_pb[k] == sa0[k]);
@@ -1500,14 +1785,21 @@ fn extract_prod_wait_empty(
             }
         }
         assert(sym_at@[sk.prod_br_pc as int] == sa_pb[sk.prod_br_pc as int]);
-        assert(sym_subsumes(sym_at@[sk.prod_br_pc as int], sym_at@[(sk.prod_br_pc + 1) as int])) by {
+        assert(sym_subsumes(sym_at@[sk.prod_br_pc as int], sym_at@[(sk.prod_br_pc + 1) as int]))
+            by {
             if sk.prod_br_pc + 1 < sk.wait_empty_pc - 1 {
-                assert(sym_at@[(sk.prod_br_pc + 1) as int] == sa_pre_we[(sk.prod_br_pc + 1) as int]);
+                assert(sym_at@[(sk.prod_br_pc + 1) as int] == sa_pre_we[(sk.prod_br_pc
+                    + 1) as int]);
             }
         }
         assert forall|q: int|
             loop_br_pc < q < sk.wait_empty_pc - 1 && q != sk.prod_br_pc implies pure_line_at(
-            l, *env, #[trigger] lines@[q], sym_at@[q], sym_at@[q + 1], false,
+            l,
+            *env,
+            #[trigger] lines@[q],
+            sym_at@[q],
+            sym_at@[q + 1],
+            false,
         ) by {
             if q < sk.prod_br_pc as int {
                 assert(sym_at@[q] == sa0[q]);
@@ -1543,9 +1835,9 @@ fn extract_pipeline_prod(
         16 <= lines@.len() <= 1_000_000,
         old(sym_at)@.len() == loop_br_pc + 1,
         sym_dims_ok(cur_body, p),
-        loop_br_pc < sk.prod_br_pc && sk.prod_br_pc + 1 < sk.wait_empty_pc
-            && sk.wait_empty_pc + 1 < sk.prod_join_pc && sk.prod_join_pc + 1 < sk.wait_full_pc
-            && sk.wait_full_pc + 2 < lines@.len(),
+        loop_br_pc < sk.prod_br_pc && sk.prod_br_pc + 1 < sk.wait_empty_pc && sk.wait_empty_pc + 1
+            < sk.prod_join_pc && sk.prod_join_pc + 1 < sk.wait_full_pc && sk.wait_full_pc + 2
+            < lines@.len(),
         (rl.a_bytes as int) + (rl.b_bytes as int) <= 1_048_575,
     ensures
         out is Some ==> {
@@ -1556,8 +1848,19 @@ fn extract_pipeline_prod(
             &&& sa[(loop_br_pc + 1) as int] == cur_body
             &&& (forall|k: int| 0 <= k <= loop_br_pc ==> sa[k] == old(sym_at)@[k])
             &&& prod_and_wait_ok(
-                p, l, *env, *rl, lines@, sa, cur_comp, prod_sites, loop_br_pc, sk.prod_br_pc,
-                sk.wait_empty_pc, sk.prod_join_pc, sk.wait_full_pc,
+                p,
+                l,
+                *env,
+                *rl,
+                lines@,
+                sa,
+                cur_comp,
+                prod_sites,
+                loop_br_pc,
+                sk.prod_br_pc,
+                sk.wait_empty_pc,
+                sk.prod_join_pc,
+                sk.wait_full_pc,
             )
         },
 {
@@ -1565,11 +1868,27 @@ fn extract_pipeline_prod(
         return None;
     }
     let (prod_br_sym, cur) = extract_prod_wait_empty(
-        p, l, env, rl, sk, lines, sym_at, cur_body, loop_br_pc,
+        p,
+        l,
+        env,
+        rl,
+        sk,
+        lines,
+        sym_at,
+        cur_body,
+        loop_br_pc,
     )?;
     let ghost sa_we = sym_at@;
     let (cur, prod_sites) = walk_prod_sites(
-        p, l, env, rl, lines, sym_at, cur, sk.wait_empty_pc + 2, sk.prod_join_pc,
+        p,
+        l,
+        env,
+        rl,
+        lines,
+        sym_at,
+        cur,
+        sk.wait_empty_pc + 2,
+        sk.prod_join_pc,
     )?;
     let ghost sa_ps = sym_at@;
     let cur_pjoin = sym_intersect(&prod_br_sym, &cur);
@@ -1586,19 +1905,38 @@ fn extract_pipeline_prod(
             lemma_sym_subsumes_trans(sym_at@[prod_sites[2].pc as int], cur, cur_pjoin);
         } else {
             lemma_pure_line_at_weaken(
-                l, *env, lines@[(sk.prod_join_pc - 1) as int],
-                sym_at@[(sk.prod_join_pc - 1) as int], cur, cur_pjoin, false,
+                l,
+                *env,
+                lines@[(sk.prod_join_pc - 1) as int],
+                sym_at@[(sk.prod_join_pc - 1) as int],
+                cur,
+                cur_pjoin,
+                false,
             );
         }
     }
     sym_at.push(cur_pjoin);
     let ghost sa_pj = sym_at@;
     let cur = step_pure_range(
-        p, l, env, lines, sym_at, cur_next, sk.prod_join_pc + 1, sk.wait_full_pc - 1, false,
+        p,
+        l,
+        env,
+        lines,
+        sym_at,
+        cur_next,
+        sk.prod_join_pc + 1,
+        sk.wait_full_pc - 1,
+        false,
     )?;
     let ghost sa_pre_wf = sym_at@;
     let cur = walk_wait_spin(
-        p, lines, sym_at, cur, sk.wait_full_pc, rl.full_region, SymU32::RingParity,
+        p,
+        lines,
+        sym_at,
+        cur,
+        sk.wait_full_pc,
+        rl.full_region,
+        SymU32::RingParity,
     )?;
     proof {
         reveal(prod_we_ok);
@@ -1612,14 +1950,14 @@ fn extract_pipeline_prod(
             assert(sa_ps[k] == sa_we[k]);
         }
         assert(sym_at@[(loop_br_pc + 1) as int] == cur_body);
-        assert(sym_at@[sk.prod_br_pc as int] == sa_we[sk.prod_br_pc as int]
-            && sym_at@[(sk.prod_br_pc + 1) as int] == sa_we[(sk.prod_br_pc + 1) as int]
-            && sym_at@[(sk.wait_empty_pc - 1) as int] == sa_we[(sk.wait_empty_pc - 1) as int]
-            && sym_at@[sk.wait_empty_pc as int] == sa_we[sk.wait_empty_pc as int]
-            && sym_at@[(sk.wait_empty_pc + 1) as int] == sa_we[(sk.wait_empty_pc + 1) as int]
-            && sym_at@[sk.prod_join_pc as int] == cur_pjoin);
+        assert(sym_at@[sk.prod_br_pc as int] == sa_we[sk.prod_br_pc as int] && sym_at@[(
+        sk.prod_br_pc + 1) as int] == sa_we[(sk.prod_br_pc + 1) as int] && sym_at@[(sk.wait_empty_pc
+            - 1) as int] == sa_we[(sk.wait_empty_pc - 1) as int] && sym_at@[sk.wait_empty_pc as int]
+            == sa_we[sk.wait_empty_pc as int] && sym_at@[(sk.wait_empty_pc + 1) as int] == sa_we[(
+        sk.wait_empty_pc + 1) as int] && sym_at@[sk.prod_join_pc as int] == cur_pjoin);
         assert forall|k: int| loop_br_pc < k < sym_at@.len() implies sym_dims_ok(
-            #[trigger] sym_at@[k], p,
+            #[trigger] sym_at@[k],
+            p,
         ) by {
             if k <= sk.wait_empty_pc as int + 1 {
                 assert(sym_at@[k] == sa_we[k]);
@@ -1634,12 +1972,13 @@ fn extract_pipeline_prod(
         assert(sym_subsumes(sym_at@[sk.prod_join_pc as int], sym_at@[(sk.prod_join_pc + 1) as int]))
             by {
             if sk.prod_join_pc + 1 < sk.wait_full_pc - 1 {
-                assert(sym_at@[(sk.prod_join_pc + 1) as int]
-                    == sa_pre_wf[(sk.prod_join_pc + 1) as int]);
+                assert(sym_at@[(sk.prod_join_pc + 1) as int] == sa_pre_wf[(sk.prod_join_pc
+                    + 1) as int]);
             }
         }
         assert(sym_subsumes(
-            sym_at@[(sk.wait_empty_pc + 1) as int], sym_at@[(sk.wait_empty_pc + 2) as int],
+            sym_at@[(sk.wait_empty_pc + 1) as int],
+            sym_at@[(sk.wait_empty_pc + 2) as int],
         )) by {
             assert(sym_at@[(sk.wait_empty_pc + 2) as int] == sa_ps[(sk.wait_empty_pc + 2) as int]);
         }
@@ -1658,9 +1997,16 @@ fn extract_pipeline_prod(
         }
         assert forall|q: int|
             loop_br_pc < q < sk.wait_full_pc - 1 && q != sk.prod_br_pc && q != sk.wait_empty_pc - 1
-                && q != sk.wait_empty_pc && q != sk.wait_empty_pc + 1 && q != prod_sites[0].pc
-                && q != prod_sites[1].pc && q != prod_sites[2].pc && q != sk.prod_join_pc implies
-            pure_line_at(l, *env, #[trigger] lines@[q], sym_at@[q], sym_at@[q + 1], false) by {
+                && q != sk.wait_empty_pc && q != sk.wait_empty_pc + 1 && q != prod_sites[0].pc && q
+                != prod_sites[1].pc && q != prod_sites[2].pc && q
+                != sk.prod_join_pc implies pure_line_at(
+            l,
+            *env,
+            #[trigger] lines@[q],
+            sym_at@[q],
+            sym_at@[q + 1],
+            false,
+        ) by {
             if q < sk.wait_empty_pc as int - 1 {
                 assert(sym_at@[q] == sa_we[q] && sym_at@[q + 1] == sa_we[q + 1]);
             } else if q < sk.prod_join_pc as int {
@@ -1706,8 +2052,20 @@ spec fn tail_ok(
     &&& sym_at.len() == lines.len()
     &&& (forall|k: int| loop_exit_pc <= k < sym_at.len() ==> sym_dims_ok(#[trigger] sym_at[k], p))
     &&& compute_back_ok(
-        p, l, env, rl, kind, acc_regs, lines, sym_at.subrange(0, loop_back_pc + 1), compute,
-        loop_hdr_pc, wait_full_pc, arrive_empty_pc, loop_back_pc, l_hdr,
+        p,
+        l,
+        env,
+        rl,
+        kind,
+        acc_regs,
+        lines,
+        sym_at.subrange(0, loop_back_pc + 1),
+        compute,
+        loop_hdr_pc,
+        wait_full_pc,
+        arrive_empty_pc,
+        loop_back_pc,
+        l_hdr,
     )
     &&& sym_subsumes(sym_at[loop_exit_pc as int], sym_at[(loop_exit_pc + 1) as int])
     &&& store_sites.len() == kind.num_acc()
@@ -1738,8 +2096,8 @@ spec fn tail_ok(
                 Storage::Bf16 => match lines[st.pc as int] {
                     FlatPtxLine::Inst {
                         inst: KernelInst::StGlobalF32AsBf16 { addr_rd, val_f, tmp_h },
-                    } => addr_rd == st.addr_rd && val_f == st.val_f
-                        && (tmp_h.id as int) < p.reg_h_count as int,
+                    } => addr_rd == st.addr_rd && val_f == st.val_f && (tmp_h.id as int)
+                        < p.reg_h_count as int,
                     _ => false,
                 },
                 _ => false,
@@ -1767,11 +2125,17 @@ spec fn tail_ok(
                 _ => false,
             }
         })
-    &&& (forall|ai: u32| (ai as nat) < kind.num_acc() ==> #[trigger] has_store_site(store_sites, ai))
+    &&& (forall|ai: u32|
+        (ai as nat) < kind.num_acc() ==> #[trigger] has_store_site(store_sites, ai))
     &&& (forall|q: int|
         loop_exit_pc < q < ret_pc && !(exists|i: int|
             0 <= i < store_sites.len() && (#[trigger] store_sites[i]).pc == q) ==> pure_line_at(
-            l, env, #[trigger] lines[q], sym_at[q], sym_at[q + 1], true,
+            l,
+            env,
+            #[trigger] lines[q],
+            sym_at[q],
+            sym_at[q + 1],
+            true,
         ))
 }
 
@@ -1793,7 +2157,8 @@ spec fn compute_back_ok(
     l_hdr: u32,
 ) -> bool {
     &&& sym_at.len() == loop_back_pc + 1
-    &&& (forall|k: int| wait_full_pc + 2 <= k < sym_at.len() ==> sym_dims_ok(#[trigger] sym_at[k], p))
+    &&& (forall|k: int|
+        wait_full_pc + 2 <= k < sym_at.len() ==> sym_dims_ok(#[trigger] sym_at[k], p))
     &&& match (kind, &compute) {
         (
             PipelineKind::WgmmaSs { n_dim, k_steps },
@@ -1835,22 +2200,21 @@ spec fn compute_back_ok(
                                 trans_a,
                                 trans_b,
                             },
-                        } => nd == n_dim && scale_d && !trans_a && !trans_b
-                            && d_regs@ == acc_regs && (desc_a.id as int) < sym.rd@.len()
-                            && (desc_b.id as int) < sym.rd@.len()
-                            && sym.rd@[desc_a.id as int] == (SymU64::GmmaDesc {
-                                region: rl.arena_region,
-                                slot_stride: rl.slot_stride,
-                                tile_off: rl.a_off,
-                                sub_off: (32 * ks) as u32,
-                                swizzle: rl.swizzle_a,
-                            }) && sym.rd@[desc_b.id as int] == (SymU64::GmmaDesc {
-                                region: rl.arena_region,
-                                slot_stride: rl.slot_stride,
-                                tile_off: rl.b_off,
-                                sub_off: (32 * ks) as u32,
-                                swizzle: rl.swizzle_b,
-                            }),
+                        } => nd == n_dim && scale_d && !trans_a && !trans_b && d_regs@ == acc_regs
+                            && (desc_a.id as int) < sym.rd@.len() && (desc_b.id as int)
+                            < sym.rd@.len() && sym.rd@[desc_a.id as int] == (SymU64::GmmaDesc {
+                            region: rl.arena_region,
+                            slot_stride: rl.slot_stride,
+                            tile_off: rl.a_off,
+                            sub_off: (32 * ks) as u32,
+                            swizzle: rl.swizzle_a,
+                        }) && sym.rd@[desc_b.id as int] == (SymU64::GmmaDesc {
+                            region: rl.arena_region,
+                            slot_stride: rl.slot_stride,
+                            tile_off: rl.b_off,
+                            sub_off: (32 * ks) as u32,
+                            swizzle: rl.swizzle_b,
+                        }),
                         _ => false,
                     }
                 })
@@ -1860,8 +2224,7 @@ spec fn compute_back_ok(
             ComputeSites::Mma { loads, steps },
         ) => {
             &&& loads@.len() > 0 && steps@.len() == (m_panels as nat) * (n_panels as nat) * (
-                k_steps as nat
-            )
+            k_steps as nat)
             &&& wait_full_pc + 1 < loads@[0].pc < arrive_empty_pc
             &&& wait_full_pc + 1 < steps@.last().pc < arrive_empty_pc
             &&& mma_compute_sites_ok(
@@ -1882,16 +2245,25 @@ spec fn compute_back_ok(
     }
     &&& match lines[arrive_empty_pc as int] {
         FlatPtxLine::Inst { inst: KernelInst::MbarrierArrive { target } } => mbar_target_matches(
-            sym_at[arrive_empty_pc as int], target, rl.empty_region, 8, 0,
+            sym_at[arrive_empty_pc as int],
+            target,
+            rl.empty_region,
+            8,
+            0,
         ) && sym_subsumes(sym_at[arrive_empty_pc as int], sym_at[(arrive_empty_pc + 1) as int]),
         _ => false,
     }
     &&& lines[loop_back_pc as int] == (FlatPtxLine::Branch { target_label: l_hdr })
     &&& sym_backedge_compat(sym_at[loop_back_pc as int], sym_at[loop_hdr_pc as int])
     &&& (forall|q: int|
-        wait_full_pc + 1 < q < loop_back_pc && !is_compute_pc(&compute, q as usize)
-            && q != arrive_empty_pc ==> pure_line_at(
-            l, env, #[trigger] lines[q], sym_at[q], sym_at[q + 1], false,
+        wait_full_pc + 1 < q < loop_back_pc && !is_compute_pc(&compute, q as usize) && q
+            != arrive_empty_pc ==> pure_line_at(
+            l,
+            env,
+            #[trigger] lines[q],
+            sym_at[q],
+            sym_at[q + 1],
+            false,
         ))
 }
 
@@ -1917,9 +2289,8 @@ fn extract_compute_back_wgmma(
         rl.a_off + rl.a_bytes <= rl.b_off && rl.b_off + rl.b_bytes <= rl.slot_stride
             && rl.slot_stride <= 1_048_576,
         rl.a_bytes == 2 * rl.tile_m * rl.tile_k && rl.b_bytes == 2 * rl.tile_n * rl.tile_k,
-        rl.tile_m == 64 && rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16 || n_dim == 32
-            || n_dim == 64) && (k_steps == 1 || k_steps == 2 || k_steps == 4) && rl.tile_k == 16
-            * k_steps,
+        rl.tile_m == 64 && rl.tile_n == n_dim && (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim
+            == 64) && (k_steps == 1 || k_steps == 2 || k_steps == 4) && rl.tile_k == 16 * k_steps,
         sk.acc_regs@.len() == (PipelineKind::WgmmaSs { n_dim, k_steps }).num_acc(),
     ensures
         out is Some ==> {
@@ -1929,14 +2300,35 @@ fn extract_compute_back_wgmma(
             &&& sa[(sk.wait_full_pc + 2) as int] == cur_comp
             &&& (forall|k: int| 0 <= k < sk.wait_full_pc + 2 ==> sa[k] == old(sym_at)@[k])
             &&& compute_back_ok(
-                p, l, *env, *rl, PipelineKind::WgmmaSs { n_dim, k_steps }, sk.acc_regs@, lines@,
-                sa, compute, sk.loop_hdr_pc, sk.wait_full_pc, sk.arrive_empty_pc, sk.loop_back_pc,
+                p,
+                l,
+                *env,
+                *rl,
+                PipelineKind::WgmmaSs { n_dim, k_steps },
+                sk.acc_regs@,
+                lines@,
+                sa,
+                compute,
+                sk.loop_hdr_pc,
+                sk.wait_full_pc,
+                sk.arrive_empty_pc,
+                sk.loop_back_pc,
                 l_hdr,
             )
         },
 {
     let (cur, compute) = walk_compute_wgmma(
-        p, l, env, rl, &sk.acc_regs, n_dim, k_steps, lines, sym_at, cur_comp, sk.wait_full_pc + 2,
+        p,
+        l,
+        env,
+        rl,
+        &sk.acc_regs,
+        n_dim,
+        k_steps,
+        lines,
+        sym_at,
+        cur_comp,
+        sk.wait_full_pc + 2,
         sk.arrive_empty_pc,
     )?;
     let ghost sa_comp = sym_at@;
@@ -1945,11 +2337,21 @@ fn extract_compute_back_wgmma(
         return None;
     }
     let cur_after_arr = cur.clone_file();
-    proof { lemma_sym_subsumes_eq(cur, cur_after_arr); }
+    proof {
+        lemma_sym_subsumes_eq(cur, cur_after_arr);
+    }
     sym_at.push(cur);
     let ghost sa_arr = sym_at@;
     let cur = step_pure_range(
-        p, l, env, lines, sym_at, cur_after_arr, sk.arrive_empty_pc + 1, sk.loop_back_pc, false,
+        p,
+        l,
+        env,
+        lines,
+        sym_at,
+        cur_after_arr,
+        sk.arrive_empty_pc + 1,
+        sk.loop_back_pc,
+        false,
     )?;
     let ghost sa_pre_back = sym_at@;
     if match_branch_line(&lines[sk.loop_back_pc]) != Some(l_hdr) {
@@ -1963,23 +2365,26 @@ fn extract_compute_back_wgmma(
         assert forall|k: int| 0 <= k < sk.arrive_empty_pc implies sym_at@[k] == sa_comp[k] by {
             assert(sa_pre_back[k] == sa_arr[k] && sa_arr[k] == sa_comp[k]);
         }
-        assert forall|k: int| 0 <= k < sk.wait_full_pc + 2 implies sym_at@[k] == old(sym_at)@[k]
-        by {
+        assert forall|k: int| 0 <= k < sk.wait_full_pc + 2 implies sym_at@[k] == old(
+            sym_at,
+        )@[k] by {
             assert(sym_at@[k] == sa_comp[k] && sa_comp[k] == old(sym_at)@[k]);
         }
         assert(sym_at@[(sk.wait_full_pc + 2) as int] == cur_comp
             && sym_at@[sk.arrive_empty_pc as int] == sa_arr[sk.arrive_empty_pc as int]
             && sym_at@[sk.loop_hdr_pc as int] == sa_pre_back[sk.loop_hdr_pc as int]);
         assert(sym_subsumes(
-            sym_at@[sk.arrive_empty_pc as int], sym_at@[(sk.arrive_empty_pc + 1) as int],
+            sym_at@[sk.arrive_empty_pc as int],
+            sym_at@[(sk.arrive_empty_pc + 1) as int],
         )) by {
             if sk.arrive_empty_pc + 1 < sk.loop_back_pc {
-                assert(sym_at@[(sk.arrive_empty_pc + 1) as int]
-                    == sa_pre_back[(sk.arrive_empty_pc + 1) as int]);
+                assert(sym_at@[(sk.arrive_empty_pc + 1) as int] == sa_pre_back[(sk.arrive_empty_pc
+                    + 1) as int]);
             }
         }
         assert forall|k: int| sk.wait_full_pc + 2 <= k < sym_at@.len() implies sym_dims_ok(
-            #[trigger] sym_at@[k], p,
+            #[trigger] sym_at@[k],
+            p,
         ) by {
             if k < sk.arrive_empty_pc as int {
                 assert(sym_at@[k] == sa_comp[k]);
@@ -1990,11 +2395,10 @@ fn extract_compute_back_wgmma(
         match &compute {
             ComputeSites::Wgmma { fence_pc, step_pcs, commit_pc, wait_pc } => {
                 reveal(wgmma_pcs_sorted);
-                assert(sym_at@[*fence_pc as int] == sa_comp[*fence_pc as int]
-                    && sym_at@[(*fence_pc + 1) as int] == sa_comp[(*fence_pc + 1) as int]
-                    && sym_at@[*commit_pc as int] == sa_comp[*commit_pc as int]
-                    && sym_at@[(*commit_pc + 1) as int] == sa_comp[(*commit_pc + 1) as int]
-                    && sym_at@[*wait_pc as int] == sa_comp[*wait_pc as int]);
+                assert(sym_at@[*fence_pc as int] == sa_comp[*fence_pc as int] && sym_at@[(*fence_pc
+                    + 1) as int] == sa_comp[(*fence_pc + 1) as int] && sym_at@[*commit_pc as int]
+                    == sa_comp[*commit_pc as int] && sym_at@[(*commit_pc + 1) as int] == sa_comp[(
+                *commit_pc + 1) as int] && sym_at@[*wait_pc as int] == sa_comp[*wait_pc as int]);
                 if *wait_pc + 1 < sk.arrive_empty_pc {
                     assert(sym_at@[(*wait_pc + 1) as int] == sa_comp[(*wait_pc + 1) as int]);
                 }
@@ -2011,9 +2415,14 @@ fn extract_compute_back_wgmma(
             ComputeSites::Mma { .. } => {},
         }
         assert forall|q: int|
-            sk.wait_full_pc + 1 < q < sk.loop_back_pc && !is_compute_pc(&compute, q as usize)
-                && q != sk.arrive_empty_pc implies pure_line_at(
-            l, *env, #[trigger] lines@[q], sym_at@[q], sym_at@[q + 1], false,
+            sk.wait_full_pc + 1 < q < sk.loop_back_pc && !is_compute_pc(&compute, q as usize) && q
+                != sk.arrive_empty_pc implies pure_line_at(
+            l,
+            *env,
+            #[trigger] lines@[q],
+            sym_at@[q],
+            sym_at@[q + 1],
+            false,
         ) by {
             if q < sk.arrive_empty_pc as int {
                 assert(sym_at@[q] == sa_comp[q]);
@@ -2055,9 +2464,8 @@ fn extract_compute_back_mma(
         rl.a_off + rl.a_bytes <= rl.b_off && rl.b_off + rl.b_bytes <= rl.slot_stride
             && rl.slot_stride <= 1_048_576,
         rl.a_bytes == 2 * rl.tile_m * rl.tile_k && rl.b_bytes == 2 * rl.tile_n * rl.tile_k,
-        1 <= m_panels <= 2 && (n_panels == 1 || n_panels == 2 || n_panels == 4) && 1 <= k_steps
-            <= 4 && rl.tile_m == 16 * m_panels && rl.tile_n == 8 * n_panels && rl.tile_k == 16
-            * k_steps,
+        1 <= m_panels <= 2 && (n_panels == 1 || n_panels == 2 || n_panels == 4) && 1 <= k_steps <= 4
+            && rl.tile_m == 16 * m_panels && rl.tile_n == 8 * n_panels && rl.tile_k == 16 * k_steps,
         sk.acc_regs@.len() == (PipelineKind::MmaSync { m_panels, n_panels, k_steps }).num_acc(),
     ensures
         out is Some ==> {
@@ -2067,15 +2475,37 @@ fn extract_compute_back_mma(
             &&& sa[(sk.wait_full_pc + 2) as int] == cur_comp
             &&& (forall|k: int| 0 <= k < sk.wait_full_pc + 2 ==> sa[k] == old(sym_at)@[k])
             &&& compute_back_ok(
-                p, l, *env, *rl, PipelineKind::MmaSync { m_panels, n_panels, k_steps },
-                sk.acc_regs@, lines@, sa, compute, sk.loop_hdr_pc, sk.wait_full_pc,
-                sk.arrive_empty_pc, sk.loop_back_pc, l_hdr,
+                p,
+                l,
+                *env,
+                *rl,
+                PipelineKind::MmaSync { m_panels, n_panels, k_steps },
+                sk.acc_regs@,
+                lines@,
+                sa,
+                compute,
+                sk.loop_hdr_pc,
+                sk.wait_full_pc,
+                sk.arrive_empty_pc,
+                sk.loop_back_pc,
+                l_hdr,
             )
         },
 {
     let (cur, compute) = walk_compute_mma(
-        p, l, env, rl, &sk.acc_regs, m_panels, n_panels, k_steps, lines, sym_at, cur_comp,
-        sk.wait_full_pc + 2, sk.arrive_empty_pc,
+        p,
+        l,
+        env,
+        rl,
+        &sk.acc_regs,
+        m_panels,
+        n_panels,
+        k_steps,
+        lines,
+        sym_at,
+        cur_comp,
+        sk.wait_full_pc + 2,
+        sk.arrive_empty_pc,
     )?;
     let ghost sa_comp = sym_at@;
     let arr_target = match_mbar_arrive_line(&lines[sk.arrive_empty_pc])?;
@@ -2083,11 +2513,21 @@ fn extract_compute_back_mma(
         return None;
     }
     let cur_after_arr = cur.clone_file();
-    proof { lemma_sym_subsumes_eq(cur, cur_after_arr); }
+    proof {
+        lemma_sym_subsumes_eq(cur, cur_after_arr);
+    }
     sym_at.push(cur);
     let ghost sa_arr = sym_at@;
     let cur = step_pure_range(
-        p, l, env, lines, sym_at, cur_after_arr, sk.arrive_empty_pc + 1, sk.loop_back_pc, false,
+        p,
+        l,
+        env,
+        lines,
+        sym_at,
+        cur_after_arr,
+        sk.arrive_empty_pc + 1,
+        sk.loop_back_pc,
+        false,
     )?;
     let ghost sa_pre_back = sym_at@;
     if match_branch_line(&lines[sk.loop_back_pc]) != Some(l_hdr) {
@@ -2101,23 +2541,26 @@ fn extract_compute_back_mma(
         assert forall|k: int| 0 <= k < sk.arrive_empty_pc implies sym_at@[k] == sa_comp[k] by {
             assert(sa_pre_back[k] == sa_arr[k] && sa_arr[k] == sa_comp[k]);
         }
-        assert forall|k: int| 0 <= k < sk.wait_full_pc + 2 implies sym_at@[k] == old(sym_at)@[k]
-        by {
+        assert forall|k: int| 0 <= k < sk.wait_full_pc + 2 implies sym_at@[k] == old(
+            sym_at,
+        )@[k] by {
             assert(sym_at@[k] == sa_comp[k] && sa_comp[k] == old(sym_at)@[k]);
         }
         assert(sym_at@[(sk.wait_full_pc + 2) as int] == cur_comp
             && sym_at@[sk.arrive_empty_pc as int] == sa_arr[sk.arrive_empty_pc as int]
             && sym_at@[sk.loop_hdr_pc as int] == sa_pre_back[sk.loop_hdr_pc as int]);
         assert(sym_subsumes(
-            sym_at@[sk.arrive_empty_pc as int], sym_at@[(sk.arrive_empty_pc + 1) as int],
+            sym_at@[sk.arrive_empty_pc as int],
+            sym_at@[(sk.arrive_empty_pc + 1) as int],
         )) by {
             if sk.arrive_empty_pc + 1 < sk.loop_back_pc {
-                assert(sym_at@[(sk.arrive_empty_pc + 1) as int]
-                    == sa_pre_back[(sk.arrive_empty_pc + 1) as int]);
+                assert(sym_at@[(sk.arrive_empty_pc + 1) as int] == sa_pre_back[(sk.arrive_empty_pc
+                    + 1) as int]);
             }
         }
         assert forall|k: int| sk.wait_full_pc + 2 <= k < sym_at@.len() implies sym_dims_ok(
-            #[trigger] sym_at@[k], p,
+            #[trigger] sym_at@[k],
+            p,
         ) by {
             if k < sk.arrive_empty_pc as int {
                 assert(sym_at@[k] == sa_comp[k]);
@@ -2128,8 +2571,7 @@ fn extract_compute_back_mma(
         match &compute {
             ComputeSites::Mma { loads, steps } => {
                 assert(forall|k: int|
-                    sk.wait_full_pc + 2 <= k <= sk.arrive_empty_pc ==> sym_at@[k] == sa_arr[k])
-                    by {
+                    sk.wait_full_pc + 2 <= k <= sk.arrive_empty_pc ==> sym_at@[k] == sa_arr[k]) by {
                     assert forall|k: int|
                         sk.wait_full_pc + 2 <= k <= sk.arrive_empty_pc implies sym_at@[k]
                         == sa_arr[k] by {
@@ -2156,9 +2598,14 @@ fn extract_compute_back_mma(
             ComputeSites::Wgmma { .. } => {},
         }
         assert forall|q: int|
-            sk.wait_full_pc + 1 < q < sk.loop_back_pc && !is_compute_pc(&compute, q as usize)
-                && q != sk.arrive_empty_pc implies pure_line_at(
-            l, *env, #[trigger] lines@[q], sym_at@[q], sym_at@[q + 1], false,
+            sk.wait_full_pc + 1 < q < sk.loop_back_pc && !is_compute_pc(&compute, q as usize) && q
+                != sk.arrive_empty_pc implies pure_line_at(
+            l,
+            *env,
+            #[trigger] lines@[q],
+            sym_at@[q],
+            sym_at@[q + 1],
+            false,
         ) by {
             if q < sk.arrive_empty_pc as int {
                 assert(sym_at@[q] == sa_comp[q]);
@@ -2200,13 +2647,12 @@ fn extract_compute_and_back(
         rl.a_bytes == 2 * rl.tile_m * rl.tile_k && rl.b_bytes == 2 * rl.tile_n * rl.tile_k,
         sk.acc_regs@.len() == kind.num_acc(),
         match kind {
-            PipelineKind::WgmmaSs { n_dim, k_steps } => rl.tile_m == 64 && rl.tile_n == n_dim
-                && (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64)
-                && (k_steps == 1 || k_steps == 2 || k_steps == 4) && rl.tile_k == 16 * k_steps,
-            PipelineKind::MmaSync { m_panels, n_panels, k_steps } => 1 <= m_panels <= 2
-                && (n_panels == 1 || n_panels == 2 || n_panels == 4) && 1 <= k_steps <= 4
-                && rl.tile_m == 16 * m_panels && rl.tile_n == 8 * n_panels
-                && rl.tile_k == 16 * k_steps,
+            PipelineKind::WgmmaSs { n_dim, k_steps } => rl.tile_m == 64 && rl.tile_n == n_dim && (
+            n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64) && (k_steps == 1 || k_steps
+                == 2 || k_steps == 4) && rl.tile_k == 16 * k_steps,
+            PipelineKind::MmaSync { m_panels, n_panels, k_steps } => 1 <= m_panels <= 2 && (n_panels
+                == 1 || n_panels == 2 || n_panels == 4) && 1 <= k_steps <= 4 && rl.tile_m == 16
+                * m_panels && rl.tile_n == 8 * n_panels && rl.tile_k == 16 * k_steps,
         },
     ensures
         out is Some ==> {
@@ -2216,17 +2662,50 @@ fn extract_compute_and_back(
             &&& sa[(sk.wait_full_pc + 2) as int] == cur_comp
             &&& (forall|k: int| 0 <= k < sk.wait_full_pc + 2 ==> sa[k] == old(sym_at)@[k])
             &&& compute_back_ok(
-                p, l, *env, *rl, kind, sk.acc_regs@, lines@, sa, compute, sk.loop_hdr_pc,
-                sk.wait_full_pc, sk.arrive_empty_pc, sk.loop_back_pc, l_hdr,
+                p,
+                l,
+                *env,
+                *rl,
+                kind,
+                sk.acc_regs@,
+                lines@,
+                sa,
+                compute,
+                sk.loop_hdr_pc,
+                sk.wait_full_pc,
+                sk.arrive_empty_pc,
+                sk.loop_back_pc,
+                l_hdr,
             )
         },
 {
     match kind {
         PipelineKind::WgmmaSs { n_dim, k_steps } => extract_compute_back_wgmma(
-            p, l, env, rl, n_dim, k_steps, sk, lines, sym_at, cur_comp, l_hdr,
+            p,
+            l,
+            env,
+            rl,
+            n_dim,
+            k_steps,
+            sk,
+            lines,
+            sym_at,
+            cur_comp,
+            l_hdr,
         ),
         PipelineKind::MmaSync { m_panels, n_panels, k_steps } => extract_compute_back_mma(
-            p, l, env, rl, m_panels, n_panels, k_steps, sk, lines, sym_at, cur_comp, l_hdr,
+            p,
+            l,
+            env,
+            rl,
+            m_panels,
+            n_panels,
+            k_steps,
+            sk,
+            lines,
+            sym_at,
+            cur_comp,
+            l_hdr,
         ),
     }
 }
@@ -2263,13 +2742,12 @@ fn extract_pipeline_tail(
         env.out_buf == rl.out_buf && env.tile_m == rl.tile_m && env.tile_n == rl.tile_n
             && env.m_axis == rl.m_axis && env.n_axis == rl.n_axis && env.batch_dim == rl.batch_dim,
         match kind {
-            PipelineKind::WgmmaSs { n_dim, k_steps } => rl.tile_m == 64 && rl.tile_n == n_dim
-                && (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64)
-                && (k_steps == 1 || k_steps == 2 || k_steps == 4) && rl.tile_k == 16 * k_steps,
-            PipelineKind::MmaSync { m_panels, n_panels, k_steps } => 1 <= m_panels <= 2
-                && (n_panels == 1 || n_panels == 2 || n_panels == 4) && 1 <= k_steps <= 4
-                && rl.tile_m == 16 * m_panels && rl.tile_n == 8 * n_panels
-                && rl.tile_k == 16 * k_steps,
+            PipelineKind::WgmmaSs { n_dim, k_steps } => rl.tile_m == 64 && rl.tile_n == n_dim && (
+            n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64) && (k_steps == 1 || k_steps
+                == 2 || k_steps == 4) && rl.tile_k == 16 * k_steps,
+            PipelineKind::MmaSync { m_panels, n_panels, k_steps } => 1 <= m_panels <= 2 && (n_panels
+                == 1 || n_panels == 2 || n_panels == 4) && 1 <= k_steps <= 4 && rl.tile_m == 16
+                * m_panels && rl.tile_n == 8 * n_panels && rl.tile_k == 16 * k_steps,
         },
     ensures
         out is Some ==> {
@@ -2280,21 +2758,56 @@ fn extract_pipeline_tail(
             &&& sa[loop_exit_pc as int] == loop_br_sym
             &&& (forall|k: int| 0 <= k < sk.wait_full_pc + 2 ==> sa[k] == old(sym_at)@[k])
             &&& tail_ok(
-                p, l, *env, *cs, *rl, kind, sk.acc_regs@, lines@, sa, compute, store_sites@,
-                sk.loop_hdr_pc, sk.wait_full_pc, sk.arrive_empty_pc, sk.loop_back_pc,
-                loop_exit_pc, ret_pc, l_hdr,
+                p,
+                l,
+                *env,
+                *cs,
+                *rl,
+                kind,
+                sk.acc_regs@,
+                lines@,
+                sa,
+                compute,
+                store_sites@,
+                sk.loop_hdr_pc,
+                sk.wait_full_pc,
+                sk.arrive_empty_pc,
+                sk.loop_back_pc,
+                loop_exit_pc,
+                ret_pc,
+                l_hdr,
             )
         },
 {
     let compute = extract_compute_and_back(
-        p, l, env, rl, kind, sk, lines, sym_at, cur_comp, l_hdr,
+        p,
+        l,
+        env,
+        rl,
+        kind,
+        sk,
+        lines,
+        sym_at,
+        cur_comp,
+        l_hdr,
     )?;
     let ghost sa_back = sym_at@;
     let cur_exit = loop_br_sym.clone_file();
-    proof { lemma_sym_subsumes_eq(loop_br_sym, cur_exit); }
+    proof {
+        lemma_sym_subsumes_eq(loop_br_sym, cur_exit);
+    }
     sym_at.push(loop_br_sym);
     let (cur_ret, store_sites) = walk_epilogue_stores(
-        p, l, env, cs, kind, lines, sym_at, cur_exit, loop_exit_pc + 1, ret_pc,
+        p,
+        l,
+        env,
+        cs,
+        kind,
+        lines,
+        sym_at,
+        cur_exit,
+        loop_exit_pc + 1,
+        ret_pc,
     )?;
     let ghost sa_st = sym_at@;
     sym_at.push(cur_ret);
@@ -2307,7 +2820,8 @@ fn extract_pipeline_tail(
         assert forall|i: int| 0 <= i < store_sites@.len() implies {
             let st = #[trigger] store_sites@[i];
             sym_at@[st.pc as int] == sa_st[st.pc as int] && sym_subsumes(
-                sym_at@[st.pc as int], sym_at@[(st.pc + 1) as int],
+                sym_at@[st.pc as int],
+                sym_at@[(st.pc + 1) as int],
             )
         } by {
             let st = store_sites@[i];
@@ -2318,8 +2832,15 @@ fn extract_pipeline_tail(
         }
         assert forall|q: int|
             loop_exit_pc < q < ret_pc && !(exists|i: int|
-                0 <= i < store_sites@.len() && (#[trigger] store_sites@[i]).pc == q) implies
-            pure_line_at(l, *env, #[trigger] lines@[q], sym_at@[q], sym_at@[q + 1], true) by {
+                0 <= i < store_sites@.len() && (#[trigger] store_sites@[i]).pc
+                    == q) implies pure_line_at(
+            l,
+            *env,
+            #[trigger] lines@[q],
+            sym_at@[q],
+            sym_at@[q + 1],
+            true,
+        ) by {
             assert(sym_at@[q] == sa_st[q]);
             if q + 1 < ret_pc as int {
                 assert(sym_at@[q + 1] == sa_st[q + 1]);
@@ -2341,28 +2862,41 @@ proof fn lemma_finalize_compute(
         match plan.kind {
             PipelineKind::WgmmaSs { n_dim, k_steps } => l.target_arch.spec_supports_wgmma()
                 && plan.rl.num_threads == 128 && plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim
-                && (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64)
-                && (k_steps == 1 || k_steps == 2 || k_steps == 4) && plan.rl.tile_k == 16 * k_steps
-                && (plan.rl.swizzle_a is Xor32B || plan.rl.swizzle_a is Xor64B
-                    || plan.rl.swizzle_a is Xor128B)
-                && (plan.rl.swizzle_b is Xor32B || plan.rl.swizzle_b is Xor64B
-                    || plan.rl.swizzle_b is Xor128B)
+                && (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64) && (k_steps == 1
+                || k_steps == 2 || k_steps == 4) && plan.rl.tile_k == 16 * k_steps && (
+            plan.rl.swizzle_a is Xor32B || plan.rl.swizzle_a is Xor64B
+                || plan.rl.swizzle_a is Xor128B) && (plan.rl.swizzle_b is Xor32B
+                || plan.rl.swizzle_b is Xor64B || plan.rl.swizzle_b is Xor128B)
                 && swizzle_period_bytes(plan.rl.swizzle_a) == 2 * (plan.rl.tile_k as int)
                 && swizzle_period_bytes(plan.rl.swizzle_b) == 2 * (plan.rl.tile_k as int),
-            PipelineKind::MmaSync { m_panels, n_panels, k_steps } => (
-                l.target_arch.spec_is_hopper() || l.target_arch.spec_is_blackwell()
-            ) && plan.rl.num_threads == 32 && (m_panels == 1 || m_panels == 2) && (n_panels == 1
-                || n_panels == 2 || n_panels == 4) && (k_steps == 1 || k_steps == 2 || k_steps == 4)
-                && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels
-                && plan.rl.tile_k == 16 * k_steps,
+            PipelineKind::MmaSync { m_panels, n_panels, k_steps } => (l.target_arch.spec_is_hopper()
+                || l.target_arch.spec_is_blackwell()) && plan.rl.num_threads == 32 && (m_panels == 1
+                || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4) && (k_steps
+                == 1 || k_steps == 2 || k_steps == 4) && plan.rl.tile_m == 16 * m_panels
+                && plan.rl.tile_n == 8 * n_panels && plan.rl.tile_k == 16 * k_steps,
         },
         plan.wait_full_pc + 2 < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
             && plan.loop_back_pc < lines.len(),
         plan.sym_at@.len() == lines.len(),
         tail_ok(
-            p, l, plan.env, plan.cs, plan.rl, plan.kind, plan.acc_regs@, lines, plan.sym_at@,
-            plan.compute, plan.store_sites@, plan.loop_hdr_pc, plan.wait_full_pc,
-            plan.arrive_empty_pc, plan.loop_back_pc, plan.loop_exit_pc, plan.ret_pc, l_hdr,
+            p,
+            l,
+            plan.env,
+            plan.cs,
+            plan.rl,
+            plan.kind,
+            plan.acc_regs@,
+            lines,
+            plan.sym_at@,
+            plan.compute,
+            plan.store_sites@,
+            plan.loop_hdr_pc,
+            plan.wait_full_pc,
+            plan.arrive_empty_pc,
+            plan.loop_back_pc,
+            plan.loop_exit_pc,
+            plan.ret_pc,
+            l_hdr,
         ),
     ensures
         plan.compute_valid(l, lines),
@@ -2374,16 +2908,16 @@ proof fn lemma_finalize_compute(
     match &plan.compute {
         ComputeSites::Wgmma { fence_pc, step_pcs, commit_pc, wait_pc } => {
             reveal(wgmma_pcs_sorted);
-            assert(sa_cb[*fence_pc as int] == plan.sym_at@[*fence_pc as int]
-                && sa_cb[(*fence_pc + 1) as int] == plan.sym_at@[(*fence_pc + 1) as int]
-                && sa_cb[*commit_pc as int] == plan.sym_at@[*commit_pc as int]
-                && sa_cb[(*commit_pc + 1) as int] == plan.sym_at@[(*commit_pc + 1) as int]
-                && sa_cb[*wait_pc as int] == plan.sym_at@[*wait_pc as int]
-                && sa_cb[(*wait_pc + 1) as int] == plan.sym_at@[(*wait_pc + 1) as int]);
+            assert(sa_cb[*fence_pc as int] == plan.sym_at@[*fence_pc as int] && sa_cb[(*fence_pc
+                + 1) as int] == plan.sym_at@[(*fence_pc + 1) as int] && sa_cb[*commit_pc as int]
+                == plan.sym_at@[*commit_pc as int] && sa_cb[(*commit_pc + 1) as int]
+                == plan.sym_at@[(*commit_pc + 1) as int] && sa_cb[*wait_pc as int]
+                == plan.sym_at@[*wait_pc as int] && sa_cb[(*wait_pc + 1) as int] == plan.sym_at@[(
+            *wait_pc + 1) as int]);
             assert forall|ks: int| 0 <= ks < step_pcs@.len() implies {
                 let pc = #[trigger] step_pcs@[ks];
-                sa_cb[pc as int] == plan.sym_at@[pc as int]
-                    && sa_cb[(pc + 1) as int] == plan.sym_at@[(pc + 1) as int]
+                sa_cb[pc as int] == plan.sym_at@[pc as int] && sa_cb[(pc + 1) as int]
+                    == plan.sym_at@[(pc + 1) as int]
             } by {}
         },
         ComputeSites::Mma { loads, steps } => {
@@ -2427,31 +2961,71 @@ proof fn lemma_finalize_pure(
         16 <= lines.len() <= 1_000_000,
         0 < plan.init_br_pc < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc
             && plan.init_join_pc < plan.barsync_pc && plan.barsync_pc < plan.loop_hdr_pc
-            && plan.loop_br_pc == plan.loop_hdr_pc + 2
-            && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 2 < plan.arrive_empty_pc
-            && plan.arrive_empty_pc < plan.loop_back_pc
+            && plan.loop_br_pc == plan.loop_hdr_pc + 2 && plan.loop_br_pc < plan.prod_br_pc
+            && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
+            < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc
+            + 2 < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
             && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc
             && plan.ret_pc == lines.len() - 1,
         plan.sym_at@.len() == lines.len(),
         forall|k: int| 0 <= k <= plan.loop_br_pc ==> plan.sym_at@[k] == pref_sa[k],
         forall|k: int| 0 <= k < plan.wait_full_pc + 2 ==> plan.sym_at@[k] == mid_sa[k],
         prefix_ok(
-            p, l, plan.env, plan.rl, plan.acc_regs@, lines, pref_sa, plan.init_sites@,
-            plan.pre_loop_sym, loop_br_sym, cur_body, plan.init_br_pc, plan.init_fence_pc,
-            plan.init_join_pc, plan.barsync_pc, plan.loop_hdr_pc, plan.loop_br_pc,
-            plan.loop_exit_pc, l_hdr, l_exit,
+            p,
+            l,
+            plan.env,
+            plan.rl,
+            plan.acc_regs@,
+            lines,
+            pref_sa,
+            plan.init_sites@,
+            plan.pre_loop_sym,
+            loop_br_sym,
+            cur_body,
+            plan.init_br_pc,
+            plan.init_fence_pc,
+            plan.init_join_pc,
+            plan.barsync_pc,
+            plan.loop_hdr_pc,
+            plan.loop_br_pc,
+            plan.loop_exit_pc,
+            l_hdr,
+            l_exit,
         ),
         prod_and_wait_ok(
-            p, l, plan.env, plan.rl, lines, mid_sa, cur_comp, plan.prod_sites, plan.loop_br_pc,
-            plan.prod_br_pc, plan.wait_empty_pc, plan.prod_join_pc, plan.wait_full_pc,
+            p,
+            l,
+            plan.env,
+            plan.rl,
+            lines,
+            mid_sa,
+            cur_comp,
+            plan.prod_sites,
+            plan.loop_br_pc,
+            plan.prod_br_pc,
+            plan.wait_empty_pc,
+            plan.prod_join_pc,
+            plan.wait_full_pc,
         ),
         tail_ok(
-            p, l, plan.env, plan.cs, plan.rl, plan.kind, plan.acc_regs@, lines, plan.sym_at@,
-            plan.compute, plan.store_sites@, plan.loop_hdr_pc, plan.wait_full_pc,
-            plan.arrive_empty_pc, plan.loop_back_pc, plan.loop_exit_pc, plan.ret_pc, l_hdr,
+            p,
+            l,
+            plan.env,
+            plan.cs,
+            plan.rl,
+            plan.kind,
+            plan.acc_regs@,
+            lines,
+            plan.sym_at@,
+            plan.compute,
+            plan.store_sites@,
+            plan.loop_hdr_pc,
+            plan.wait_full_pc,
+            plan.arrive_empty_pc,
+            plan.loop_back_pc,
+            plan.loop_exit_pc,
+            plan.ret_pc,
+            l_hdr,
         ),
     ensures
         plan.pure_lines_valid(l, lines),
@@ -2504,16 +3078,14 @@ proof fn lemma_finalize_sites(
         16 <= lines.len() <= 1_000_000,
         plan.acc_regs@.len() == plan.kind.num_acc(),
         acc_regs_distinct(plan.acc_regs@),
-        forall|i: int| 0 <= i < plan.acc_regs@.len() ==> (plan.acc_regs@[i].id as int)
-            < p.reg_f_count as int,
+        forall|i: int|
+            0 <= i < plan.acc_regs@.len() ==> (plan.acc_regs@[i].id as int) < p.reg_f_count as int,
         0 < plan.init_br_pc < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc
             && plan.init_join_pc < plan.barsync_pc && plan.barsync_pc < plan.loop_hdr_pc
-            && plan.loop_br_pc == plan.loop_hdr_pc + 2
-            && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 2 < plan.arrive_empty_pc
-            && plan.arrive_empty_pc < plan.loop_back_pc
+            && plan.loop_br_pc == plan.loop_hdr_pc + 2 && plan.loop_br_pc < plan.prod_br_pc
+            && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
+            < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc
+            + 2 < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
             && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc
             && plan.ret_pc == lines.len() - 1,
         lines[plan.ret_pc as int] == FlatPtxLine::Ret,
@@ -2524,28 +3096,71 @@ proof fn lemma_finalize_sites(
         forall|k: int| 0 <= k <= plan.loop_br_pc ==> plan.sym_at@[k] == pref_sa[k],
         forall|k: int| 0 <= k < plan.wait_full_pc + 2 ==> plan.sym_at@[k] == mid_sa[k],
         prefix_ok(
-            p, l, plan.env, plan.rl, plan.acc_regs@, lines, pref_sa, plan.init_sites@,
-            plan.pre_loop_sym, loop_br_sym, cur_body, plan.init_br_pc, plan.init_fence_pc,
-            plan.init_join_pc, plan.barsync_pc, plan.loop_hdr_pc, plan.loop_br_pc,
-            plan.loop_exit_pc, l_hdr, l_exit,
+            p,
+            l,
+            plan.env,
+            plan.rl,
+            plan.acc_regs@,
+            lines,
+            pref_sa,
+            plan.init_sites@,
+            plan.pre_loop_sym,
+            loop_br_sym,
+            cur_body,
+            plan.init_br_pc,
+            plan.init_fence_pc,
+            plan.init_join_pc,
+            plan.barsync_pc,
+            plan.loop_hdr_pc,
+            plan.loop_br_pc,
+            plan.loop_exit_pc,
+            l_hdr,
+            l_exit,
         ),
         prod_and_wait_ok(
-            p, l, plan.env, plan.rl, lines, mid_sa, cur_comp, plan.prod_sites, plan.loop_br_pc,
-            plan.prod_br_pc, plan.wait_empty_pc, plan.prod_join_pc, plan.wait_full_pc,
+            p,
+            l,
+            plan.env,
+            plan.rl,
+            lines,
+            mid_sa,
+            cur_comp,
+            plan.prod_sites,
+            plan.loop_br_pc,
+            plan.prod_br_pc,
+            plan.wait_empty_pc,
+            plan.prod_join_pc,
+            plan.wait_full_pc,
         ),
         tail_ok(
-            p, l, plan.env, plan.cs, plan.rl, plan.kind, plan.acc_regs@, lines, plan.sym_at@,
-            plan.compute, plan.store_sites@, plan.loop_hdr_pc, plan.wait_full_pc,
-            plan.arrive_empty_pc, plan.loop_back_pc, plan.loop_exit_pc, plan.ret_pc, l_hdr,
+            p,
+            l,
+            plan.env,
+            plan.cs,
+            plan.rl,
+            plan.kind,
+            plan.acc_regs@,
+            lines,
+            plan.sym_at@,
+            plan.compute,
+            plan.store_sites@,
+            plan.loop_hdr_pc,
+            plan.wait_full_pc,
+            plan.arrive_empty_pc,
+            plan.loop_back_pc,
+            plan.loop_exit_pc,
+            plan.ret_pc,
+            l_hdr,
         ),
         plan.compute_valid(l, lines),
     ensures
         plan.sites_valid(p, l, lines),
 {
-    assert(forall|k: int| 0 <= k < plan.sym_at@.len() ==> sym_dims_ok(#[trigger] plan.sym_at@[k], p))
-        by {
+    assert(forall|k: int|
+        0 <= k < plan.sym_at@.len() ==> sym_dims_ok(#[trigger] plan.sym_at@[k], p)) by {
         assert forall|k: int| 0 <= k < plan.sym_at@.len() implies sym_dims_ok(
-            #[trigger] plan.sym_at@[k], p,
+            #[trigger] plan.sym_at@[k],
+            p,
         ) by {
             if k <= plan.loop_br_pc as int {
                 reveal(prefix_ok);
@@ -2564,7 +3179,11 @@ proof fn lemma_finalize_sites(
     }
     assert(match lines[plan.arrive_empty_pc as int] {
         FlatPtxLine::Inst { inst: KernelInst::MbarrierArrive { target } } => mbar_target_matches(
-            plan.sym_at@[plan.arrive_empty_pc as int], target, plan.rl.empty_region, 8, 0,
+            plan.sym_at@[plan.arrive_empty_pc as int],
+            target,
+            plan.rl.empty_region,
+            8,
+            0,
         ) && sym_subsumes(
             plan.sym_at@[plan.arrive_empty_pc as int],
             plan.sym_at@[(plan.arrive_empty_pc + 1) as int],
@@ -2572,16 +3191,17 @@ proof fn lemma_finalize_sites(
         _ => false,
     } && lines[plan.loop_back_pc as int] == (FlatPtxLine::Branch { target_label: l_hdr })
         && sym_backedge_compat(
-            plan.sym_at@[plan.loop_back_pc as int], plan.sym_at@[plan.loop_hdr_pc as int],
-        )) by {
+        plan.sym_at@[plan.loop_back_pc as int],
+        plan.sym_at@[plan.loop_hdr_pc as int],
+    )) by {
         reveal(tail_ok);
         reveal(compute_back_ok);
         let sa_cb = plan.sym_at@.subrange(0, plan.loop_back_pc + 1);
         assert(sa_cb[plan.arrive_empty_pc as int] == plan.sym_at@[plan.arrive_empty_pc as int]
-            && sa_cb[(plan.arrive_empty_pc + 1) as int]
-                == plan.sym_at@[(plan.arrive_empty_pc + 1) as int]
-            && sa_cb[plan.loop_back_pc as int] == plan.sym_at@[plan.loop_back_pc as int]
-            && sa_cb[plan.loop_hdr_pc as int] == plan.sym_at@[plan.loop_hdr_pc as int]);
+            && sa_cb[(plan.arrive_empty_pc + 1) as int] == plan.sym_at@[(plan.arrive_empty_pc
+            + 1) as int] && sa_cb[plan.loop_back_pc as int]
+            == plan.sym_at@[plan.loop_back_pc as int] && sa_cb[plan.loop_hdr_pc as int]
+            == plan.sym_at@[plan.loop_hdr_pc as int]);
     }
     assert(plan.sym_at@.subrange(0, plan.loop_br_pc + 1) =~= pref_sa) by {
         reveal(prefix_ok);
@@ -2599,42 +3219,37 @@ proof fn lemma_finalize_sites(
     assert(sa_pref[plan.init_br_pc as int] == plan.sym_at@[plan.init_br_pc as int]);
     assert(sa_pref[(plan.init_br_pc + 1) as int] == plan.sym_at@[(plan.init_br_pc + 1) as int]);
     assert(sa_pref[plan.init_fence_pc as int] == plan.sym_at@[plan.init_fence_pc as int]);
-    assert(sa_pref[(plan.init_fence_pc + 1) as int]
-        == plan.sym_at@[(plan.init_fence_pc + 1) as int]);
+    assert(sa_pref[(plan.init_fence_pc + 1) as int] == plan.sym_at@[(plan.init_fence_pc
+        + 1) as int]);
     assert(sa_pref[plan.init_join_pc as int] == plan.sym_at@[plan.init_join_pc as int]);
-    assert(sa_pref[(plan.init_join_pc + 1) as int]
-        == plan.sym_at@[(plan.init_join_pc + 1) as int]);
+    assert(sa_pref[(plan.init_join_pc + 1) as int] == plan.sym_at@[(plan.init_join_pc + 1) as int]);
     assert(sa_pref[plan.barsync_pc as int] == plan.sym_at@[plan.barsync_pc as int]);
     assert(sa_pref[plan.loop_hdr_pc as int] == plan.sym_at@[plan.loop_hdr_pc as int]);
-    assert(sa_pref[(plan.loop_hdr_pc + 1) as int]
-        == plan.sym_at@[(plan.loop_hdr_pc + 1) as int]);
+    assert(sa_pref[(plan.loop_hdr_pc + 1) as int] == plan.sym_at@[(plan.loop_hdr_pc + 1) as int]);
     assert(sa_pref[plan.loop_br_pc as int] == plan.sym_at@[plan.loop_br_pc as int]);
     assert(sa_mid[plan.prod_br_pc as int] == plan.sym_at@[plan.prod_br_pc as int]);
     assert(sa_mid[(plan.prod_br_pc + 1) as int] == plan.sym_at@[(plan.prod_br_pc + 1) as int]);
     assert(sa_mid[plan.prod_join_pc as int] == plan.sym_at@[plan.prod_join_pc as int]);
-    assert(sa_mid[(plan.prod_join_pc + 1) as int]
-        == plan.sym_at@[(plan.prod_join_pc + 1) as int]);
-    assert(sa_mid[(plan.wait_empty_pc - 1) as int]
-        == plan.sym_at@[(plan.wait_empty_pc - 1) as int]);
+    assert(sa_mid[(plan.prod_join_pc + 1) as int] == plan.sym_at@[(plan.prod_join_pc + 1) as int]);
+    assert(sa_mid[(plan.wait_empty_pc - 1) as int] == plan.sym_at@[(plan.wait_empty_pc
+        - 1) as int]);
     assert(sa_mid[plan.wait_empty_pc as int] == plan.sym_at@[plan.wait_empty_pc as int]);
-    assert(sa_mid[(plan.wait_empty_pc + 1) as int]
-        == plan.sym_at@[(plan.wait_empty_pc + 1) as int]);
-    assert(sa_mid[(plan.wait_empty_pc + 2) as int]
-        == plan.sym_at@[(plan.wait_empty_pc + 2) as int]);
-    assert(sa_mid[(plan.wait_full_pc - 1) as int]
-        == plan.sym_at@[(plan.wait_full_pc - 1) as int]);
+    assert(sa_mid[(plan.wait_empty_pc + 1) as int] == plan.sym_at@[(plan.wait_empty_pc
+        + 1) as int]);
+    assert(sa_mid[(plan.wait_empty_pc + 2) as int] == plan.sym_at@[(plan.wait_empty_pc
+        + 2) as int]);
+    assert(sa_mid[(plan.wait_full_pc - 1) as int] == plan.sym_at@[(plan.wait_full_pc - 1) as int]);
     assert(sa_mid[plan.wait_full_pc as int] == plan.sym_at@[plan.wait_full_pc as int]);
-    assert(sa_mid[(plan.wait_full_pc + 1) as int]
-        == plan.sym_at@[(plan.wait_full_pc + 1) as int]);
+    assert(sa_mid[(plan.wait_full_pc + 1) as int] == plan.sym_at@[(plan.wait_full_pc + 1) as int]);
     assert forall|i: int| 0 <= i < plan.init_sites@.len() implies {
         let pc = (#[trigger] plan.init_sites@[i]).pc;
-        sa_pref[pc as int] == plan.sym_at@[pc as int]
-            && sa_pref[(pc + 1) as int] == plan.sym_at@[(pc + 1) as int]
+        sa_pref[pc as int] == plan.sym_at@[pc as int] && sa_pref[(pc + 1) as int] == plan.sym_at@[(
+        pc + 1) as int]
     } by {}
     assert forall|i: int| 0 <= i < 3 implies {
         let pc = (#[trigger] plan.prod_sites@[i]).pc;
-        sa_mid[pc as int] == plan.sym_at@[pc as int]
-            && sa_mid[(pc + 1) as int] == plan.sym_at@[(pc + 1) as int]
+        sa_mid[pc as int] == plan.sym_at@[pc as int] && sa_mid[(pc + 1) as int] == plan.sym_at@[(pc
+            + 1) as int]
     } by {}
 }
 
@@ -2662,7 +3277,11 @@ proof fn lemma_finalize_pipeline_plan(
             let scale_abs = match plan.cs.epilogue {
                 EpilogueOp::Identity => CoreDy { m: 1, e: 0 },
                 EpilogueOp::Scale { factor } => CoreDy {
-                    m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+                    m: if factor.m < 0 {
+                        (-factor.m) as i128
+                    } else {
+                        factor.m
+                    },
                     e: factor.e,
                 },
             };
@@ -2681,33 +3300,29 @@ proof fn lemma_finalize_pipeline_plan(
         match plan.kind {
             PipelineKind::WgmmaSs { n_dim, k_steps } => l.target_arch.spec_supports_wgmma()
                 && plan.rl.num_threads == 128 && plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim
-                && (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64)
-                && (k_steps == 1 || k_steps == 2 || k_steps == 4) && plan.rl.tile_k == 16 * k_steps
-                && (plan.rl.swizzle_a is Xor32B || plan.rl.swizzle_a is Xor64B
-                    || plan.rl.swizzle_a is Xor128B)
-                && (plan.rl.swizzle_b is Xor32B || plan.rl.swizzle_b is Xor64B
-                    || plan.rl.swizzle_b is Xor128B)
+                && (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64) && (k_steps == 1
+                || k_steps == 2 || k_steps == 4) && plan.rl.tile_k == 16 * k_steps && (
+            plan.rl.swizzle_a is Xor32B || plan.rl.swizzle_a is Xor64B
+                || plan.rl.swizzle_a is Xor128B) && (plan.rl.swizzle_b is Xor32B
+                || plan.rl.swizzle_b is Xor64B || plan.rl.swizzle_b is Xor128B)
                 && swizzle_period_bytes(plan.rl.swizzle_a) == 2 * (plan.rl.tile_k as int)
                 && swizzle_period_bytes(plan.rl.swizzle_b) == 2 * (plan.rl.tile_k as int),
-            PipelineKind::MmaSync { m_panels, n_panels, k_steps } => (
-                l.target_arch.spec_is_hopper() || l.target_arch.spec_is_blackwell()
-            ) && plan.rl.num_threads == 32 && (m_panels == 1 || m_panels == 2) && (n_panels == 1
-                || n_panels == 2 || n_panels == 4) && (k_steps == 1 || k_steps == 2 || k_steps == 4)
-                && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels
-                && plan.rl.tile_k == 16 * k_steps,
+            PipelineKind::MmaSync { m_panels, n_panels, k_steps } => (l.target_arch.spec_is_hopper()
+                || l.target_arch.spec_is_blackwell()) && plan.rl.num_threads == 32 && (m_panels == 1
+                || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4) && (k_steps
+                == 1 || k_steps == 2 || k_steps == 4) && plan.rl.tile_m == 16 * m_panels
+                && plan.rl.tile_n == 8 * n_panels && plan.rl.tile_k == 16 * k_steps,
         },
         plan.acc_regs@.len() == plan.kind.num_acc(),
         acc_regs_distinct(plan.acc_regs@),
-        forall|i: int| 0 <= i < plan.acc_regs@.len() ==> (plan.acc_regs@[i].id as int)
-            < p.reg_f_count as int,
+        forall|i: int|
+            0 <= i < plan.acc_regs@.len() ==> (plan.acc_regs@[i].id as int) < p.reg_f_count as int,
         0 < plan.init_br_pc < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc
             && plan.init_join_pc < plan.barsync_pc && plan.barsync_pc < plan.loop_hdr_pc
-            && plan.loop_br_pc == plan.loop_hdr_pc + 2
-            && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 2 < plan.arrive_empty_pc
-            && plan.arrive_empty_pc < plan.loop_back_pc
+            && plan.loop_br_pc == plan.loop_hdr_pc + 2 && plan.loop_br_pc < plan.prod_br_pc
+            && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
+            < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc
+            + 2 < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
             && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc
             && plan.ret_pc == lines.len() - 1,
         lines[plan.ret_pc as int] == FlatPtxLine::Ret,
@@ -2718,19 +3333,61 @@ proof fn lemma_finalize_pipeline_plan(
         forall|k: int| 0 <= k <= plan.loop_br_pc ==> plan.sym_at@[k] == pref_sa[k],
         forall|k: int| 0 <= k < plan.wait_full_pc + 2 ==> plan.sym_at@[k] == mid_sa[k],
         prefix_ok(
-            p, l, plan.env, plan.rl, plan.acc_regs@, lines, pref_sa, plan.init_sites@,
-            plan.pre_loop_sym, loop_br_sym, cur_body, plan.init_br_pc, plan.init_fence_pc,
-            plan.init_join_pc, plan.barsync_pc, plan.loop_hdr_pc, plan.loop_br_pc,
-            plan.loop_exit_pc, l_hdr, l_exit,
+            p,
+            l,
+            plan.env,
+            plan.rl,
+            plan.acc_regs@,
+            lines,
+            pref_sa,
+            plan.init_sites@,
+            plan.pre_loop_sym,
+            loop_br_sym,
+            cur_body,
+            plan.init_br_pc,
+            plan.init_fence_pc,
+            plan.init_join_pc,
+            plan.barsync_pc,
+            plan.loop_hdr_pc,
+            plan.loop_br_pc,
+            plan.loop_exit_pc,
+            l_hdr,
+            l_exit,
         ),
         prod_and_wait_ok(
-            p, l, plan.env, plan.rl, lines, mid_sa, cur_comp, plan.prod_sites, plan.loop_br_pc,
-            plan.prod_br_pc, plan.wait_empty_pc, plan.prod_join_pc, plan.wait_full_pc,
+            p,
+            l,
+            plan.env,
+            plan.rl,
+            lines,
+            mid_sa,
+            cur_comp,
+            plan.prod_sites,
+            plan.loop_br_pc,
+            plan.prod_br_pc,
+            plan.wait_empty_pc,
+            plan.prod_join_pc,
+            plan.wait_full_pc,
         ),
         tail_ok(
-            p, l, plan.env, plan.cs, plan.rl, plan.kind, plan.acc_regs@, lines, plan.sym_at@,
-            plan.compute, plan.store_sites@, plan.loop_hdr_pc, plan.wait_full_pc,
-            plan.arrive_empty_pc, plan.loop_back_pc, plan.loop_exit_pc, plan.ret_pc, l_hdr,
+            p,
+            l,
+            plan.env,
+            plan.cs,
+            plan.rl,
+            plan.kind,
+            plan.acc_regs@,
+            lines,
+            plan.sym_at@,
+            plan.compute,
+            plan.store_sites@,
+            plan.loop_hdr_pc,
+            plan.wait_full_pc,
+            plan.arrive_empty_pc,
+            plan.loop_back_pc,
+            plan.loop_exit_pc,
+            plan.ret_pc,
+            l_hdr,
         ),
     ensures
         plan.valid(s, p, l, lines),
@@ -2740,15 +3397,35 @@ proof fn lemma_finalize_pipeline_plan(
     }
     lemma_finalize_compute(p, l, lines, plan, l_hdr);
     lemma_finalize_pure(
-        p, l, lines, plan, pref_sa, mid_sa, cur_body, cur_comp, loop_br_sym, l_hdr, l_exit,
+        p,
+        l,
+        lines,
+        plan,
+        pref_sa,
+        mid_sa,
+        cur_body,
+        cur_comp,
+        loop_br_sym,
+        l_hdr,
+        l_exit,
     );
     lemma_finalize_sites(
-        p, l, lines, plan, pref_sa, mid_sa, cur_body, cur_comp, loop_br_sym, l_hdr, l_exit,
+        p,
+        l,
+        lines,
+        plan,
+        pref_sa,
+        mid_sa,
+        cur_body,
+        cur_comp,
+        loop_br_sym,
+        l_hdr,
+        l_exit,
     );
 }
 
 /// Extract and fully verify a `PipelinePlan` from `(s, p, l, lines, cs)`.
-pub fn extract_pipeline_plan(
+pub(super) fn extract_pipeline_plan(
     s: &OpSpec,
     p: &KernelProgram,
     l: &CoreLaunch,
@@ -2797,11 +3474,10 @@ pub fn extract_pipeline_plan(
     let loop_br_pc = sk.loop_hdr_pc + 2;
     let loop_exit_pc = sk.loop_back_pc + 1;
     if !(0 < sk.init_br_pc && sk.init_br_pc < sk.init_fence_pc && sk.init_fence_pc < sk.init_join_pc
-        && sk.init_join_pc < sk.barsync_pc && sk.barsync_pc < sk.loop_hdr_pc
-        && loop_br_pc < sk.prod_br_pc && sk.prod_br_pc + 1 < sk.wait_empty_pc
-        && sk.wait_empty_pc + 1 < sk.prod_join_pc && sk.prod_join_pc + 1 < sk.wait_full_pc
-        && sk.wait_full_pc + 2 < sk.arrive_empty_pc && sk.arrive_empty_pc < sk.loop_back_pc
-        && loop_exit_pc < ret_pc) {
+        && sk.init_join_pc < sk.barsync_pc && sk.barsync_pc < sk.loop_hdr_pc && loop_br_pc
+        < sk.prod_br_pc && sk.prod_br_pc + 1 < sk.wait_empty_pc && sk.wait_empty_pc + 1
+        < sk.prod_join_pc && sk.prod_join_pc + 1 < sk.wait_full_pc && sk.wait_full_pc + 2
+        < sk.arrive_empty_pc && sk.arrive_empty_pc < sk.loop_back_pc && loop_exit_pc < ret_pc) {
         return None;
     }
     let (mut sym_at, init_sites, pre_loop_sym, loop_br_sym, cur_body, l_hdr, l_exit) =
@@ -2810,7 +3486,15 @@ pub fn extract_pipeline_plan(
     let ghost cur_body_g = cur_body;
     let ghost loop_br_sym_g = loop_br_sym;
     let (cur_comp, prod_sites) = extract_pipeline_prod(
-        p, l, &env, &rl, &sk, lines, &mut sym_at, cur_body, loop_br_pc,
+        p,
+        l,
+        &env,
+        &rl,
+        &sk,
+        lines,
+        &mut sym_at,
+        cur_body,
+        loop_br_pc,
     )?;
     let ghost mid_sa = sym_at@;
     let ghost cur_comp_g = cur_comp;
@@ -2819,9 +3503,9 @@ pub fn extract_pipeline_plan(
             let i = choose|i: int|
                 verikernel_model::launch::placement::names(l.shared_regions@, rl.arena_region, i)
                     && verikernel_model::launch::placement::region_bytes(l, l.shared_regions@[i])
-                        >= (rl.stages as nat) * (rl.slot_stride as nat)
+                    >= (rl.stages as nat) * (rl.slot_stride as nat)
                     && verikernel_model::launch::placement::region_bytes(l, l.shared_regions@[i])
-                        <= 1_048_576;
+                    <= 1_048_576;
             assert((rl.stages as int) * (rl.slot_stride as int) <= 1_048_576);
             assert(rl.slot_stride <= 1_048_576) by (nonlinear_arith)
                 requires
@@ -2831,8 +3515,20 @@ pub fn extract_pipeline_plan(
         }
     }
     let (compute, store_sites) = extract_pipeline_tail(
-        p, l, &env, &cs, &rl, kind, &sk, lines, &mut sym_at, cur_comp, loop_br_sym, loop_exit_pc,
-        ret_pc, l_hdr,
+        p,
+        l,
+        &env,
+        &cs,
+        &rl,
+        kind,
+        &sk,
+        lines,
+        &mut sym_at,
+        cur_comp,
+        loop_br_sym,
+        loop_exit_pc,
+        ret_pc,
+        l_hdr,
     )?;
     let plan = PipelinePlan {
         cs,
@@ -2864,7 +3560,17 @@ pub fn extract_pipeline_plan(
     };
     proof {
         lemma_finalize_pipeline_plan(
-            s, p, l, lines@, &plan, pref_sa, mid_sa, cur_body_g, cur_comp_g, loop_br_sym_g, l_hdr,
+            s,
+            p,
+            l,
+            lines@,
+            &plan,
+            pref_sa,
+            mid_sa,
+            cur_body_g,
+            cur_comp_g,
+            loop_br_sym_g,
+            l_hdr,
             l_exit,
         );
     }

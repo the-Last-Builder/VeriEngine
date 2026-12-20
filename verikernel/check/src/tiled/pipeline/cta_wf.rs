@@ -64,8 +64,8 @@ proof fn lemma_wgmma_retire_threads_wf(
     if pending.len() > 0 {
         let prev = pending.drop_last();
         assert(pending_wgmmas_words_bounded(prev)) by {
-            assert forall|pi: int| 0 <= pi < prev.len() implies (#[trigger] prev[pi]).result_words.len()
-                == 128 by {
+            assert forall|pi: int| 0 <= pi < prev.len() implies (
+            #[trigger] prev[pi]).result_words.len() == 128 by {
                 assert(prev[pi] == pending[pi]);
             }
             assert forall|pi: int, lt: int, id: u32|
@@ -89,8 +89,8 @@ proof fn lemma_wgmma_retire_threads_wf(
                     let lt = t - 128 * g;
                     let th = cur[t];
                     let rw = p.result_words[lt];
-                    assert forall|id: int| 0 <= id < res[t].f.len() implies match #[trigger]
-                        res[t].f[id] {
+                    assert forall|id: int|
+                        0 <= id < res[t].f.len() implies match #[trigger] res[t].f[id] {
                         Some(v) => 0 <= v < 4294967296,
                         None => true,
                     } by {
@@ -149,7 +149,8 @@ proof fn lemma_cta_step_single_thread_wf(
                             hi_b,
                             lo_b,
                         );
-                        if let Ok(word) = verikernel_model::operational::scalar::spec_resolve_scalar(
+                        if let Ok(word) =
+                            verikernel_model::operational::scalar::spec_resolve_scalar(
                             profile,
                             (ctx.scalar_choices)(th.scalar_ordinal),
                         ) {
@@ -247,10 +248,7 @@ proof fn lemma_cta_step_warp_wf(
     }
 }
 
-proof fn lemma_filter_words_bounded(
-    pending: Seq<PendingWgmma>,
-    pred: spec_fn(PendingWgmma) -> bool,
-)
+proof fn lemma_filter_words_bounded(pending: Seq<PendingWgmma>, pred: spec_fn(PendingWgmma) -> bool)
     requires
         pending_wgmmas_words_bounded(pending),
     ensures
@@ -261,8 +259,8 @@ proof fn lemma_filter_words_bounded(
     if pending.len() > 0 {
         let prev = pending.drop_last();
         assert(pending_wgmmas_words_bounded(prev)) by {
-            assert forall|pi: int| 0 <= pi < prev.len() implies (#[trigger] prev[pi]).result_words.len()
-                == 128 by {
+            assert forall|pi: int| 0 <= pi < prev.len() implies (
+            #[trigger] prev[pi]).result_words.len() == 128 by {
                 assert(prev[pi] == pending[pi]);
             }
             assert forall|pi: int, lt: int, id: u32|
@@ -346,10 +344,8 @@ proof fn lemma_cta_step_warpgroup_issue_wf(
 {
     let pw = post.pending_wgmmas.last();
     let d_id_set = regf32_seq_set(d_regs);
-    assert forall|pi: int|
-        0 <= pi < post.pending_wgmmas.len() implies (
-        #[trigger] post.pending_wgmmas[pi]
-    ).result_words.len() == 128 by {
+    assert forall|pi: int| 0 <= pi < post.pending_wgmmas.len() implies (
+    #[trigger] post.pending_wgmmas[pi]).result_words.len() == 128 by {
         if pi < pre.pending_wgmmas.len() {
             assert(post.pending_wgmmas[pi] == pre.pending_wgmmas[pi]);
         } else {
@@ -417,17 +413,18 @@ proof fn lemma_cta_step_warpgroup_wf(
                 assert(spec_state_well_formed(pre.threads[t]));
             }
             assert(pending_wgmmas_words_bounded(post.pending_wgmmas)) by {
-                assert forall|pi: int|
-                    0 <= pi < post.pending_wgmmas.len() implies (
-                    #[trigger] post.pending_wgmmas[pi]
-                ).result_words.len() == 128 by {
-                    assert(post.pending_wgmmas[pi].result_words == pre.pending_wgmmas[pi].result_words);
+                assert forall|pi: int| 0 <= pi < post.pending_wgmmas.len() implies (
+                #[trigger] post.pending_wgmmas[pi]).result_words.len() == 128 by {
+                    assert(post.pending_wgmmas[pi].result_words
+                        == pre.pending_wgmmas[pi].result_words);
                 }
                 assert forall|pi: int, lt: int, id: u32|
                     0 <= pi < post.pending_wgmmas.len() && 0 <= lt < 128
-                        && #[trigger] post.pending_wgmmas[pi].result_words[lt].dom().contains(id)
-                    implies 0 <= post.pending_wgmmas[pi].result_words[lt][id] < 4294967296 by {
-                    assert(post.pending_wgmmas[pi].result_words == pre.pending_wgmmas[pi].result_words);
+                        && #[trigger] post.pending_wgmmas[pi].result_words[lt].dom().contains(
+                        id,
+                    ) implies 0 <= post.pending_wgmmas[pi].result_words[lt][id] < 4294967296 by {
+                    assert(post.pending_wgmmas[pi].result_words
+                        == pre.pending_wgmmas[pi].result_words);
                 }
             }
         },
@@ -436,8 +433,8 @@ proof fn lemma_cta_step_warpgroup_wf(
             let d_regs = wgmma_d_regs(inst);
             let n_dim = wgmma_n_dim(inst);
             let d_id_set = regf32_seq_set(d_regs);
-            assert forall|lt: int|
-                0 <= lt < 128 implies (#[trigger] pw.result_words[lt]).dom() == d_id_set by {
+            assert forall|lt: int| 0 <= lt < 128 implies (#[trigger] pw.result_words[lt]).dom()
+                == d_id_set by {
                 let _ = pw.result_ideals[lt];
             }
             assert forall|t: int| 0 <= t < n implies #[trigger] spec_state_well_formed(
@@ -496,11 +493,27 @@ pub proof fn lemma_cta_step_preserves_well_formed(
     let n = contexts.len();
     if exists|t: int|
         0 <= t < n && #[trigger] cta_step_single_thread(
-            s, l, inp, place, lines, contexts, pre, post, t,
+            s,
+            l,
+            inp,
+            place,
+            lines,
+            contexts,
+            pre,
+            post,
+            t,
         ) {
         let t = choose|t: int|
             0 <= t < n && #[trigger] cta_step_single_thread(
-                s, l, inp, place, lines, contexts, pre, post, t,
+                s,
+                l,
+                inp,
+                place,
+                lines,
+                contexts,
+                pre,
+                post,
+                t,
             );
         lemma_cta_step_single_thread_wf(s, l, inp, place, lines, contexts, pre, post, t);
     } else if exists|g: int, pc: nat| #[trigger]
@@ -519,10 +532,13 @@ pub proof fn lemma_cta_step_preserves_well_formed(
             cta_step_tma_service(s, l, inp, contexts, pre, post, idx, chunk, reads);
         reveal(cta_step_tma_service);
         assert(post.pending_wgmmas == pre.pending_wgmmas && post.threads == pre.threads);
-    } else if exists|idx: int, snap_b: Seq<Seq<int>>, snap_i: Seq<verimath_model::analysis::Cut>| #[trigger]
+    } else if exists|idx: int, snap_b: Seq<Seq<int>>, snap_i: Seq<verimath_model::analysis::Cut>|
+     #[trigger]
         cta_step_tma_store_read(s, l, pre, post, idx, snap_b, snap_i) {
         let (idx, snap_b, snap_i) = choose|
-            idx: int, snap_b: Seq<Seq<int>>, snap_i: Seq<verimath_model::analysis::Cut>,
+            idx: int,
+            snap_b: Seq<Seq<int>>,
+            snap_i: Seq<verimath_model::analysis::Cut>,
         | #[trigger]
             cta_step_tma_store_read(s, l, pre, post, idx, snap_b, snap_i);
         reveal(cta_step_tma_store_read);
@@ -641,13 +657,7 @@ pub proof fn lemma_tma_service_step_frame(
 }
 
 /// Raw map-domain/value monotonicity of `tma_acq_join_range` (covers `epoch == 0`).
-pub proof fn lemma_tma_acq_join_dom_ge(
-    acq: Seq<Map<int, nat>>,
-    lo: int,
-    hi: int,
-    t: int,
-    mb: int,
-)
+pub proof fn lemma_tma_acq_join_dom_ge(acq: Seq<Map<int, nat>>, lo: int, hi: int, t: int, mb: int)
     requires
         0 <= lo <= t < hi <= acq.len(),
         acq[t].dom().contains(mb),
@@ -664,14 +674,7 @@ pub proof fn lemma_tma_acq_join_dom_ge(
 }
 
 /// Elementwise monotonicity and length of `vclock_join_range` (pure model helper).
-pub proof fn lemma_vclock_join_ge_wf(
-    vc: Seq<Seq<nat>>,
-    lo: int,
-    hi: int,
-    n: nat,
-    t: int,
-    r: int,
-)
+pub proof fn lemma_vclock_join_ge_wf(vc: Seq<Seq<nat>>, lo: int, hi: int, n: nat, t: int, r: int)
     requires
         0 <= lo <= t < hi <= vc.len(),
         forall|k: int| lo <= k < hi ==> (#[trigger] vc[k]).len() == n,

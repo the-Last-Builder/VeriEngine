@@ -37,13 +37,10 @@ pub open spec fn mma_warp0_ws(st: CtaState) -> rounds::WarpState {
 
 /// Intra-tile `(line, kk)` coordinate loaded by `LdMatrixX4B16` for data lane `lane`,
 /// register index `i in 0..4`, and half `h in 0..2`.
-pub open spec fn mma_load_elem(
-    n_panels: u32,
-    ld: MmaLoadSite,
-    lane: int,
-    i: int,
-    h: int,
-) -> (int, int) {
+pub open spec fn mma_load_elem(n_panels: u32, ld: MmaLoadSite, lane: int, i: int, h: int) -> (
+    int,
+    int,
+) {
     let g = lane / 4;
     let t = 2 * (lane % 4) + h;
     let line = if !ld.is_a && n_panels == 1 {
@@ -87,8 +84,8 @@ pub open spec fn panel_steps_before(
         0nat
     } else {
         let st = steps[k - 1];
-        panel_steps_before(steps, k - 1, pc, mp, np) + if st.mp == mp && st.np == np
-            && (st.pc as nat) < pc {
+        panel_steps_before(steps, k - 1, pc, mp, np) + if st.mp == mp && st.np == np && (
+        st.pc as nat) < pc {
             1nat
         } else {
             0nat
@@ -177,7 +174,11 @@ pub open spec fn mma_loaded_reg_ok(
     let rid = ld.dst_r4[j].id;
     let (l0, k0) = mma_load_elem(n_panels, ld, lane, j, 0);
     let (l1, k1) = mma_load_elem(n_panels, ld, lane, j, 1);
-    let buf = if ld.is_a { rl.lhs_buf } else { rl.rhs_buf };
+    let buf = if ld.is_a {
+        rl.lhs_buf
+    } else {
+        rl.rhs_buf
+    };
     let pos0 = if ld.is_a {
         lhs_global_pos(ctx0, rl, k_prev, l0, k0)
     } else {
@@ -214,8 +215,8 @@ pub open spec fn mma_reg_slot_ok(
             let pc = st.threads[lane].pc;
             let ld = loads@[li];
             (g.t_iter[lane] == (g.k_col - 1) as nat && (loads@[0].pc as nat) < pc <= (
-                steps@.last().pc as nat
-            ) && mma_load_reg_live(lines, ld.pc, pc, ld.dst_r4[j].id)) ==> mma_loaded_reg_ok(
+            steps@.last().pc as nat) && mma_load_reg_live(lines, ld.pc, pc, ld.dst_r4[j].id))
+                ==> mma_loaded_reg_ok(
                 inp,
                 ctx0,
                 plan.rl,
@@ -246,8 +247,13 @@ pub open spec fn mma_acc_step_slot_ok(
             let pc = st.threads[lane].pc;
             let ai = 4 * (mp * (n_panels as int) + np) + j;
             pc < plan.loop_exit_pc as nat ==> g.acc_steps[lane][ai] == g.t_iter[lane] * (
-                k_steps as nat
-            ) + panel_steps_before(steps@, steps@.len() as int, pc, mp as u32, np as u32)
+            k_steps as nat) + panel_steps_before(
+                steps@,
+                steps@.len() as int,
+                pc,
+                mp as u32,
+                np as u32,
+            )
         },
         _ => false,
     }
@@ -293,7 +299,15 @@ pub open spec fn mma_regs_ok(
         (PipelineKind::MmaSync { .. }, ComputeSites::Mma { loads, .. }) => g.phase == 1 && g.k_col
             > 0 ==> forall|lane: int, li: int, j: int|
             0 <= lane < 32 && 0 <= li < loads@.len() && 0 <= j < 4 ==> #[trigger] mma_reg_slot_ok(
-                inp, lines, ctx0, plan, st, g, lane, li, j,
+                inp,
+                lines,
+                ctx0,
+                plan,
+                st,
+                g,
+                lane,
+                li,
+                j,
             ),
         _ => false,
     }
@@ -331,7 +345,15 @@ pub open spec fn mma_extra_inv(
     &&& st.pending_wgmmas.len() == 0
     &&& mma_lockstep_ok(plan, st, g)
     &&& (g.phase == 1 && g.k_col > 0 && g.t_iter[0] < g.k_col ==> prev_tiles_data_ok(
-        s, l, inp, place, ctx0, mem, plan.rl, (g.k_col - 1) as nat, st,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        mem,
+        plan.rl,
+        (g.k_col - 1) as nat,
+        st,
     ))
     &&& mma_regs_ok(inp, lines, ctx0, plan, st, g)
     &&& mma_acc_steps_ok(plan, st, g)
@@ -347,8 +369,8 @@ pub open spec fn has_panel_step_before(
     ks: int,
 ) -> bool {
     exists|i: int|
-        0 <= i < k && (#[trigger] steps[i]).mp == mp && steps[i].np == np
-            && steps[i].ks == ks as u32 && (steps[i].pc as nat) < pc
+        0 <= i < k && (#[trigger] steps[i]).mp == mp && steps[i].np == np && steps[i].ks
+            == ks as u32 && (steps[i].pc as nat) < pc
 }
 
 pub proof fn lemma_int_seq_set_elem(xs: Seq<int>, x: int)
@@ -385,16 +407,27 @@ pub proof fn lemma_panel_steps_step_pc(
             Some(idx) => 0 <= idx < k && steps[idx].pc as nat == pc,
         },
     ensures
-        (forall|i: int| 0 <= i < k ==> (#[trigger] steps[i]).pc as nat >= pc) ==> panel_steps_before(
-            steps, k, pc, mp, np,
-        ) == 0,
+        (forall|i: int| 0 <= i < k ==> (#[trigger] steps[i]).pc as nat >= pc)
+            ==> panel_steps_before(steps, k, pc, mp, np) == 0,
         match hit {
             None => panel_steps_before(steps, k, pc + 1, mp, np) == panel_steps_before(
-                steps, k, pc, mp, np,
+                steps,
+                k,
+                pc,
+                mp,
+                np,
             ),
             Some(idx) => panel_steps_before(steps, k, pc + 1, mp, np) == panel_steps_before(
-                steps, k, pc, mp, np,
-            ) + (if steps[idx].mp == mp && steps[idx].np == np { 1nat } else { 0nat }),
+                steps,
+                k,
+                pc,
+                mp,
+                np,
+            ) + (if steps[idx].mp == mp && steps[idx].np == np {
+                1nat
+            } else {
+                0nat
+            }),
         },
     decreases k,
 {
@@ -440,8 +473,8 @@ pub proof fn lemma_panel_steps_count_exact(
         forall|ks: int|
             0 <= ks < ks_lim ==> #[trigger] has_panel_step_before(steps, k, pc, mp, np, ks),
         forall|i: int|
-            0 <= i < k && (#[trigger] steps[i]).mp == mp && steps[i].np == np
-                && (steps[i].pc as nat) < pc ==> (steps[i].ks as nat) < ks_lim,
+            0 <= i < k && (#[trigger] steps[i]).mp == mp && steps[i].np == np && (
+            steps[i].pc as nat) < pc ==> (steps[i].ks as nat) < ks_lim,
     ensures
         panel_steps_before(steps, k, pc, mp, np) == ks_lim,
     decreases k,
@@ -472,30 +505,38 @@ pub proof fn lemma_panel_steps_count_exact(
             }
             assert forall|ks: int|
                 0 <= ks < (ks_lim - 1) as nat implies #[trigger] has_panel_step_before(
-                steps, k - 1, pc, mp, np, ks,
+                steps,
+                k - 1,
+                pc,
+                mp,
+                np,
+                ks,
             ) by {
                 assert(has_panel_step_before(steps, k, pc, mp, np, ks));
                 let i = choose|i: int|
-                    0 <= i < k && (#[trigger] steps[i]).mp == mp && steps[i].np == np
-                        && steps[i].ks == ks as u32 && (steps[i].pc as nat) < pc;
+                    0 <= i < k && (#[trigger] steps[i]).mp == mp && steps[i].np == np && steps[i].ks
+                        == ks as u32 && (steps[i].pc as nat) < pc;
                 assert(i < k - 1);
             }
             assert forall|i: int|
-                0 <= i < k - 1 && (#[trigger] steps[i]).mp == mp && steps[i].np == np
-                    && (steps[i].pc as nat) < pc implies (steps[i].ks as nat) < (ks_lim - 1) as nat
-            by {
+                0 <= i < k - 1 && (#[trigger] steps[i]).mp == mp && steps[i].np == np && (
+                steps[i].pc as nat) < pc implies (steps[i].ks as nat) < (ks_lim - 1) as nat by {
                 assert(steps[i].ks < steps[k - 1].ks);
             }
             lemma_panel_steps_count_exact(steps, k_steps, mp, np, (ks_lim - 1) as nat, pc, k - 1);
         } else {
-            assert forall|ks: int|
-                0 <= ks < ks_lim implies #[trigger] has_panel_step_before(
-                steps, k - 1, pc, mp, np, ks,
+            assert forall|ks: int| 0 <= ks < ks_lim implies #[trigger] has_panel_step_before(
+                steps,
+                k - 1,
+                pc,
+                mp,
+                np,
+                ks,
             ) by {
                 assert(has_panel_step_before(steps, k, pc, mp, np, ks));
                 let i = choose|i: int|
-                    0 <= i < k && (#[trigger] steps[i]).mp == mp && steps[i].np == np
-                        && steps[i].ks == ks as u32 && (steps[i].pc as nat) < pc;
+                    0 <= i < k && (#[trigger] steps[i]).mp == mp && steps[i].np == np && steps[i].ks
+                        == ks as u32 && (steps[i].pc as nat) < pc;
                 assert(i < k - 1);
             }
             lemma_panel_steps_count_exact(steps, k_steps, mp, np, ks_lim, pc, k - 1);
@@ -524,8 +565,7 @@ pub proof fn lemma_mma_extra_init(
         g.t_iter.len() == 32 && g.acc_steps.len() == 32,
         forall|t: int|
             0 <= t < 32 ==> g.t_iter[t] == 0 && g.acc_steps[t].len() == plan.kind.num_acc() && (
-                forall|ai: int| 0 <= ai < plan.kind.num_acc() ==> g.acc_steps[t][ai] == 0
-            ),
+            forall|ai: int| 0 <= ai < plan.kind.num_acc() ==> g.acc_steps[t][ai] == 0),
     ensures
         mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, st, g),
 {
@@ -538,8 +578,8 @@ pub proof fn lemma_mma_extra_init(
     let (m_panels, n_panels) = (plan.kind->MmaSync_m_panels, plan.kind->MmaSync_n_panels);
     let steps = plan.compute->Mma_steps@;
     assert forall|lane: int, mp: int, np: int, j: int|
-        0 <= lane < 32 && 0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j < 4
-        implies #[trigger] mma_acc_step_slot_ok(plan, st, g, lane, mp, np, j) by {
+        0 <= lane < 32 && 0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j
+            < 4 implies #[trigger] mma_acc_step_slot_ok(plan, st, g, lane, mp, np, j) by {
         let ai = 4 * (mp * (n_panels as int) + np) + j;
         assert(0 <= ai < plan.kind.num_acc()) by (nonlinear_arith)
             requires
@@ -579,7 +619,8 @@ pub proof fn lemma_mma_extra_barsync(
             0 <= t < 32 ==> (#[trigger] post.threads[t]).pc == plan.barsync_pc as nat + 1
                 && g2.t_iter[t] == 0 && g2.acc_steps[t].len() == plan.kind.num_acc() && (forall|
                 ai: int,
-            | 0 <= ai < plan.kind.num_acc() ==> g2.acc_steps[t][ai] == 0),
+            |
+                0 <= ai < plan.kind.num_acc() ==> g2.acc_steps[t][ai] == 0),
     ensures
         mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, post, g2),
 {
@@ -592,8 +633,8 @@ pub proof fn lemma_mma_extra_barsync(
     let (m_panels, n_panels) = (plan.kind->MmaSync_m_panels, plan.kind->MmaSync_n_panels);
     let steps = plan.compute->Mma_steps@;
     assert forall|lane: int, mp: int, np: int, j: int|
-        0 <= lane < 32 && 0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j < 4
-        implies #[trigger] mma_acc_step_slot_ok(plan, post, g2, lane, mp, np, j) by {
+        0 <= lane < 32 && 0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j
+            < 4 implies #[trigger] mma_acc_step_slot_ok(plan, post, g2, lane, mp, np, j) by {
         let ai = 4 * (mp * (n_panels as int) + np) + j;
         assert(0 <= ai < plan.kind.num_acc()) by (nonlinear_arith)
             requires
@@ -604,7 +645,12 @@ pub proof fn lemma_mma_extra_barsync(
                 plan.kind.num_acc() == 4 * (m_panels as nat) * (n_panels as nat),
         ;
         lemma_panel_steps_step_pc(
-            steps, steps.len() as int, plan.barsync_pc as nat + 1, mp as u32, np as u32, None,
+            steps,
+            steps.len() as int,
+            plan.barsync_pc as nat + 1,
+            mp as u32,
+            np as u32,
+            None,
         );
     }
 }
@@ -639,11 +685,14 @@ pub proof fn lemma_mma_lockstep_converge(
         c_pc > plan.compute->Mma_loads@[0].pc,
     ensures
         g.k_col > 0,
-        forall|u: int| #![trigger st.threads[u]]
+        forall|u: int|
+            #![trigger st.threads[u]]
             0 <= u < 32 ==> g.t_iter[u] == (g.k_col - 1) as nat && (
-                plan.compute->Mma_loads@[0].pc as nat
-            ) < st.threads[u].pc && st.threads[u].pc <= c_pc as nat && (st.threads[u].pc
-                < c_pc as nat ==> !is_compute_pc(&plan.compute, st.threads[u].pc as usize)),
+            plan.compute->Mma_loads@[0].pc as nat) < st.threads[u].pc && st.threads[u].pc
+                <= c_pc as nat && (st.threads[u].pc < c_pc as nat ==> !is_compute_pc(
+                &plan.compute,
+                st.threads[u].pc as usize,
+            )),
 {
     let lines = kernel_lines(p);
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
@@ -665,34 +714,52 @@ pub proof fn lemma_mma_lockstep_converge(
     let _ = st.threads[t];
     assert(g.k_col > 0 && g.t_iter[t] == (g.k_col - 1) as nat);
     assert(lane_site_count(plan, st, g, t, c_pc) == (g.k_col - 1) as nat);
-    assert forall|u: int| #![trigger st.threads[u]] 0 <= u < 32 implies g.t_iter[u] == (
-        g.k_col - 1
-    ) as nat && (plan.compute->Mma_loads@[0].pc as nat) < st.threads[u].pc && st.threads[u].pc
-        <= c_pc as nat && (st.threads[u].pc < c_pc as nat ==> !is_compute_pc(
-        &plan.compute, st.threads[u].pc as usize,
+    assert forall|u: int| #![trigger st.threads[u]] 0 <= u < 32 implies g.t_iter[u] == (g.k_col
+        - 1) as nat && (plan.compute->Mma_loads@[0].pc as nat) < st.threads[u].pc
+        && st.threads[u].pc <= c_pc as nat && (st.threads[u].pc < c_pc as nat ==> !is_compute_pc(
+        &plan.compute,
+        st.threads[u].pc as usize,
     )) by {
         let _ = st.threads[u];
         if exists|li: int| 0 <= li < loads.len() && loads[li].pc == c_pc {
             let li = choose|li: int| 0 <= li < loads.len() && loads[li].pc == c_pc;
             assert(lane_site_count(plan, st, g, u, loads[li].pc) == lane_site_count(
-                plan, st, g, 0, loads[li].pc,
+                plan,
+                st,
+                g,
+                0,
+                loads[li].pc,
             ));
             assert(lane_site_count(plan, st, g, t, loads[li].pc) == lane_site_count(
-                plan, st, g, 0, loads[li].pc,
+                plan,
+                st,
+                g,
+                0,
+                loads[li].pc,
             ));
         } else {
             let si = choose|si: int| 0 <= si < steps.len() && steps[si].pc == c_pc;
             assert(lane_site_count(plan, st, g, u, steps[si].pc) == lane_site_count(
-                plan, st, g, 0, steps[si].pc,
+                plan,
+                st,
+                g,
+                0,
+                steps[si].pc,
             ));
             assert(lane_site_count(plan, st, g, t, steps[si].pc) == lane_site_count(
-                plan, st, g, 0, steps[si].pc,
+                plan,
+                st,
+                g,
+                0,
+                steps[si].pc,
             ));
         }
         assert(g.t_iter[u] == (g.k_col - 1) as nat && (loads[0].pc as nat) < st.threads[u].pc
             <= c_pc as nat);
-        if st.threads[u].pc < c_pc as nat && is_compute_pc(&plan.compute, st.threads[u].pc as usize)
-        {
+        if st.threads[u].pc < c_pc as nat && is_compute_pc(
+            &plan.compute,
+            st.threads[u].pc as usize,
+        ) {
             let c2 = st.threads[u].pc as usize;
             assert((c2 as nat) == st.threads[u].pc);
             assert(lane_site_count(plan, st, g, t, c2) == g.k_col);
@@ -700,18 +767,34 @@ pub proof fn lemma_mma_lockstep_converge(
             if exists|li: int| 0 <= li < loads.len() && loads[li].pc == c2 {
                 let li = choose|li: int| 0 <= li < loads.len() && loads[li].pc == c2;
                 assert(lane_site_count(plan, st, g, u, loads[li].pc) == lane_site_count(
-                    plan, st, g, 0, loads[li].pc,
+                    plan,
+                    st,
+                    g,
+                    0,
+                    loads[li].pc,
                 ));
                 assert(lane_site_count(plan, st, g, t, loads[li].pc) == lane_site_count(
-                    plan, st, g, 0, loads[li].pc,
+                    plan,
+                    st,
+                    g,
+                    0,
+                    loads[li].pc,
                 ));
             } else {
                 let si = choose|si: int| 0 <= si < steps.len() && steps[si].pc == c2;
                 assert(lane_site_count(plan, st, g, u, steps[si].pc) == lane_site_count(
-                    plan, st, g, 0, steps[si].pc,
+                    plan,
+                    st,
+                    g,
+                    0,
+                    steps[si].pc,
                 ));
                 assert(lane_site_count(plan, st, g, t, steps[si].pc) == lane_site_count(
-                    plan, st, g, 0, steps[si].pc,
+                    plan,
+                    st,
+                    g,
+                    0,
+                    steps[si].pc,
                 ));
             }
             assert(false);

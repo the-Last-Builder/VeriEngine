@@ -14,10 +14,10 @@ use verikernel_model::machine::*;
 use verikernel_model::operational::scalar::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_model::analysis::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
-use verimath_check::model_proofs::rounding::*;
 use verimath_model::rounding::*;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
@@ -78,7 +78,8 @@ impl SymEnv {
         &&& (ec.k_limit as int) + (self.tile_k as int) < 4294967296
         &&& (self.out_elem_bytes == 2 || self.out_elem_bytes == 4)
         &&& (self.m_dim is Sym || self.n_dim is Sym || self.k_dim is Sym
-            || matches!(self.batch_dim, Some((_, DimSource::Sym { .. }))) ==> s.domain.dims@.len() > 0)
+            || matches!(self.batch_dim, Some((_, DimSource::Sym { .. }))) ==> s.domain.dims@.len()
+            > 0)
         &&& 1 <= b && 1 <= m && 1 <= n && 1 <= k < 2147483648
         &&& b * m * n * (self.out_elem_bytes as int) < 4294967296
         &&& 0 <= self.m_axis.eval(ctx) && (self.m_axis.eval(ctx) + 1) * (self.tile_m as int) <= m
@@ -93,8 +94,8 @@ impl SymEnv {
         &&& (forall|i: int|
             0 <= i < l.params@.len() ==> match #[trigger] l.params@[i].kind {
                 CoreParamKind::Ptr { buf_id } => ctx.params_u64.dom().contains(buf_id),
-                CoreParamKind::ScalarDim { dim_id } => ctx.params_u32.dom().contains(i as u32)
-                    && (ctx.params_u32[i as u32] as int) == scalar_dim_param_value(s, inp, dim_id),
+                CoreParamKind::ScalarDim { dim_id } => ctx.params_u32.dom().contains(i as u32) && (
+                ctx.params_u32[i as u32] as int) == scalar_dim_param_value(s, inp, dim_id),
                 CoreParamKind::TensorMap { .. } => ctx.params_u64.dom().contains(i as u32),
             })
         &&& (forall|rid: u32|
@@ -111,29 +112,26 @@ impl SymEnv {
             None => false,
         }
         &&& match placement::general_binding(l, place, self.arena_region) {
-            Some(r) => (r.base as int) % 128 == 0 && (self.slot_stride as int) % 128 == 0
-                && (self.ring_stages as int) * (self.slot_stride as int) <= (r.bytes as int)
-                && (r.bytes as int) <= 1048576,
+            Some(r) => (r.base as int) % 128 == 0 && (self.slot_stride as int) % 128 == 0 && (
+            self.ring_stages as int) * (self.slot_stride as int) <= (r.bytes as int) && (
+            r.bytes as int) <= 1048576,
             None => false,
         }
         &&& match self.scale_bits {
             None => true,
             Some(sb) => ec.scale_bits == sb as int && Storage::F32.finite(sb as int)
-                && ec.scaled_words.len() == ec.acc_words.len()
-                && ec.scaled_ideals.len() == ec.acc_ideals.len()
-                && (forall|i: int|
-                    0 <= i < ec.acc_words.len() ==> {
-                        let w = #[trigger] ec.acc_words[i];
-                        let y = ec.scaled_words[i];
-                        &&& 0 <= w < 4294967296 && Storage::F32.finite(w)
-                        &&& 0 <= y < 4294967296 && Storage::F32.finite(y)
-                        &&& mul_rn_f32(ctx.target_arch, w, sb as int) == ScalarResult::Finite(
-                            set![y],
-                        )
-                        &&& ec.scaled_ideals[i] == ec.acc_ideals[i].mul(
-                            Cut::point(Storage::F32.decode(sb as int)),
-                        )
-                    }),
+                && ec.scaled_words.len() == ec.acc_words.len() && ec.scaled_ideals.len()
+                == ec.acc_ideals.len() && (forall|i: int|
+                0 <= i < ec.acc_words.len() ==> {
+                    let w = #[trigger] ec.acc_words[i];
+                    let y = ec.scaled_words[i];
+                    &&& 0 <= w < 4294967296 && Storage::F32.finite(w)
+                    &&& 0 <= y < 4294967296 && Storage::F32.finite(y)
+                    &&& mul_rn_f32(ctx.target_arch, w, sb as int) == ScalarResult::Finite(set![y])
+                    &&& ec.scaled_ideals[i] == ec.acc_ideals[i].mul(
+                        Cut::point(Storage::F32.decode(sb as int)),
+                    )
+                }),
         }
     }
 }
@@ -142,14 +140,21 @@ pub open spec fn row_in_tile_spec(env: SymEnv, r: ThreadRowSpec) -> bool {
     let max_warp = (env.num_threads / 32) - 1;
     &&& r.axis == env.m_axis
     &&& r.tile == env.tile_m
-    &&& (max_warp as int) * (r.warp_mul as int) + (if r.use_quad { 7int } else { 0int })
-        + (r.extra_row as int) < (env.tile_m as int)
+    &&& (max_warp as int) * (r.warp_mul as int) + (if r.use_quad {
+        7int
+    } else {
+        0int
+    }) + (r.extra_row as int) < (env.tile_m as int)
 }
 
 pub open spec fn col_in_tile_spec(env: SymEnv, c: ThreadColSpec) -> bool {
     &&& c.axis == env.n_axis
     &&& c.tile == env.tile_n
-    &&& (if c.use_pair { 6int } else { 0int }) + (c.extra_col as int) < (env.tile_n as int)
+    &&& (if c.use_pair {
+        6int
+    } else {
+        0int
+    }) + (c.extra_col as int) < (env.tile_n as int)
 }
 
 pub open spec fn flat_out_in_bounds_spec(env: SymEnv, fo: FlatOutSpec) -> bool {
@@ -168,10 +173,10 @@ pub fn eq_axis(a: GridAxis, b: GridAxis) -> (ok: bool)
     ensures
         ok == (a == b),
 {
-    match (a, b) {
-        (GridAxis::X, GridAxis::X) | (GridAxis::Y, GridAxis::Y) | (GridAxis::Z, GridAxis::Z) => true,
-        _ => false,
-    }
+    matches!(
+        (a, b),
+        (GridAxis::X, GridAxis::X) | (GridAxis::Y, GridAxis::Y) | (GridAxis::Z, GridAxis::Z)
+    )
 }
 
 pub fn eq_dim_source(a: DimSource, b: DimSource) -> (ok: bool)
@@ -192,12 +197,10 @@ pub fn eq_local_mat_row(a: LocalMatRow, b: LocalMatRow) -> (ok: bool)
     ensures
         ok == (a == b),
 {
-    match (a, b) {
-        (LocalMatRow::Lane16, LocalMatRow::Lane16) | (LocalMatRow::Lane8, LocalMatRow::Lane8) => {
-            true
-        },
-        _ => false,
-    }
+    matches!(
+        (a, b),
+        (LocalMatRow::Lane16, LocalMatRow::Lane16) | (LocalMatRow::Lane8, LocalMatRow::Lane8)
+    )
 }
 
 pub fn check_row_in_tile(env: &SymEnv, r: ThreadRowSpec) -> (ok: bool)
@@ -209,7 +212,11 @@ pub fn check_row_in_tile(env: &SymEnv, r: ThreadRowSpec) -> (ok: bool)
         return false;
     }
     let max_warp: u64 = ((env.num_threads / 32) - 1) as u64;
-    let quad_max: u64 = if r.use_quad { 7 } else { 0 };
+    let quad_max: u64 = if r.use_quad {
+        7
+    } else {
+        0
+    };
     assert(max_warp <= 32 && (r.warp_mul as u64) <= 64);
     assert((max_warp as int) * (r.warp_mul as int) <= 2048) by (nonlinear_arith)
         requires
@@ -225,9 +232,13 @@ pub fn check_col_in_tile(env: &SymEnv, c: ThreadColSpec) -> (ok: bool)
     ensures
         ok == col_in_tile_spec(*env, c),
 {
-    let pair_max: u64 = if c.use_pair { 6 } else { 0 };
-    eq_axis(c.axis, env.n_axis) && c.tile == env.tile_n && pair_max + (c.extra_col as u64)
-        < (env.tile_n as u64)
+    let pair_max: u64 = if c.use_pair {
+        6
+    } else {
+        0
+    };
+    eq_axis(c.axis, env.n_axis) && c.tile == env.tile_n && pair_max + (c.extra_col as u64) < (
+    env.tile_n as u64)
 }
 
 pub fn check_flat_out_in_bounds(env: &SymEnv, fo: FlatOutSpec) -> (ok: bool)
@@ -308,13 +319,13 @@ pub open spec fn pure_step_valid(
         || inst is MbarrierArriveExpectTx || inst is MbarrierWaitParity
         || inst is FenceMbarrierInitReleaseCluster || inst is FenceProxyAsyncSharedCta
         || inst is CvtRnBf16x2F32)
-    &&& (forall|id: u32| #[trigger] inst_touches_f(inst, id) ==> (inst is MovF32 || inst is MulRnF32))
+    &&& (forall|id: u32| #[trigger]
+        inst_touches_f(inst, id) ==> (inst is MovF32 || inst is MulRnF32))
     &&& match inst {
         KernelInst::MulRnF32 { lhs_f, .. } => (lhs_f.id as int) < pre_sym.f@.len()
             && match pre_sym.f@[lhs_f.id as int] {
             SymF32::Acc(idx) => (idx as int) * (env.num_threads as int) < (env.tile_m as int) * (
-                env.tile_n as int
-            ),
+            env.tile_n as int),
             _ => false,
         },
         _ => true,
@@ -381,8 +392,8 @@ pub open spec fn pure_step_valid(
             ),
             _ => match spec_exec_inst(inst, ctx, th) {
                 Ok(next_th) => match ideal_transfer(inst, th, iv) {
-                    Some(next_iv) => next_th.mem == th.mem && next_th.pc == th.pc
-                        && next_iv.words == iv.words && post_sym.agrees(
+                    Some(next_iv) => next_th.mem == th.mem && next_th.pc == th.pc && next_iv.words
+                        == iv.words && post_sym.agrees(
                         &s,
                         l,
                         &inp,
@@ -424,8 +435,8 @@ pub proof fn lemma_row_eval_bounded(
             0 <= warp <= max_warp,
             r.warp_mul >= 0,
     ;
-    assert((r.axis.eval(ctx) + 1) * (r.tile as int) == r.axis.eval(ctx) * (r.tile as int)
-        + (r.tile as int)) by (nonlinear_arith);
+    assert((r.axis.eval(ctx) + 1) * (r.tile as int) == r.axis.eval(ctx) * (r.tile as int) + (
+    r.tile as int)) by (nonlinear_arith);
     assert(r.axis.eval(ctx) * (r.tile as int) + (env.tile_m as int) <= env.m_dim.eval(inp));
 }
 
@@ -445,8 +456,8 @@ pub proof fn lemma_col_eval_bounded(
     ensures
         0 <= c.eval(ctx) < env.n_dim.eval(inp),
 {
-    assert((c.axis.eval(ctx) + 1) * (c.tile as int) == c.axis.eval(ctx) * (c.tile as int)
-        + (c.tile as int)) by (nonlinear_arith);
+    assert((c.axis.eval(ctx) + 1) * (c.tile as int) == c.axis.eval(ctx) * (c.tile as int) + (
+    c.tile as int)) by (nonlinear_arith);
     assert(c.axis.eval(ctx) * (c.tile as int) + (env.tile_n as int) <= env.n_dim.eval(inp));
 }
 
@@ -494,12 +505,8 @@ pub proof fn lemma_flat_out_eval_bounded(
 }
 
 /// Step 64-bit parameter loads, descriptor conversion, and OR-encoding.
-pub fn step_u64_load_desc(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u64_load_desc(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -641,12 +648,8 @@ pub fn step_u64_load_desc(
     }
 }
 
-pub fn step_u64_cvt_or(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u64_cvt_or(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -656,16 +659,12 @@ pub fn step_u64_cvt_or(
                 return None;
             }
             let (region, slot_stride, tile_off) = match st.r[src_r.id as usize] {
-                SymU32::GmmaLo14 { region, slot_stride, const_off } if region == env.arena_region => {
-                    (region, slot_stride, const_off)
-                },
+                SymU32::GmmaLo14 { region, slot_stride, const_off } if region
+                    == env.arena_region => { (region, slot_stride, const_off) },
                 _ => return None,
             };
             let mut next = st.clone_file();
-            next.rd.set(
-                dst_rd.id as usize,
-                SymU64::GmmaWideLo14 { region, slot_stride, tile_off },
-            );
+            next.rd.set(dst_rd.id as usize, SymU64::GmmaWideLo14 { region, slot_stride, tile_off });
             proof {
                 assert forall|
                     s: OpSpec,
@@ -801,8 +800,8 @@ proof fn lemma_step_u64_or_one(
     lemma_mod_bound(ec.iter as int, ec.stages as int);
     let base = region_base_addr(l, place, region)->Some_0;
     let addr = base + slot * (slot_stride as int) + (tile_off as int);
-    assert(slot * (slot_stride as int) + (tile_off as int) < (env.ring_stages as int)
-        * (slot_stride as int)) by (nonlinear_arith)
+    assert(slot * (slot_stride as int) + (tile_off as int) < (env.ring_stages as int) * (
+    slot_stride as int)) by (nonlinear_arith)
         requires
             0 <= slot < env.ring_stages as int,
             0 <= tile_off < slot_stride,
@@ -820,15 +819,25 @@ proof fn lemma_step_u64_or_one(
     lemma_exec_or_b64_imm(ctx, th, dst_rd, src_rd, sv as u64, imm64);
     lemma_gmma_desc_or(addr, sw);
     let out_v = eval_sym_u64(l, inp, place, ctx, ec, next.rd@[dst_rd.id as int])->Some_0;
-    lemma_agrees_update_rd(st, next, s, l, inp, place, ctx, ec, th, iv, dst_rd.id, out_v, th.pc + 1);
+    lemma_agrees_update_rd(
+        st,
+        next,
+        s,
+        l,
+        inp,
+        place,
+        ctx,
+        ec,
+        th,
+        iv,
+        dst_rd.id,
+        out_v,
+        th.pc + 1,
+    );
 }
 
-pub fn step_u64_or(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u64_or(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -839,8 +848,8 @@ pub fn step_u64_or(
             }
             let (region, slot_stride, tile_off) = match st.rd[src_rd.id as usize] {
                 SymU64::GmmaWideLo14 { region, slot_stride, tile_off } if region == env.arena_region
-                    && slot_stride == env.slot_stride && tile_off % 128 == 0
-                    && tile_off < env.slot_stride => (region, slot_stride, tile_off),
+                    && slot_stride == env.slot_stride && tile_off % 128 == 0 && tile_off
+                    < env.slot_stride => (region, slot_stride, tile_off),
                 _ => return None,
             };
             let sw = if imm64 == ((1u64 << 16) | (16u64 << 32) | (3u64 << 62)) {
@@ -922,12 +931,8 @@ pub fn step_u64_or(
 }
 
 /// Step 64-bit descriptor offset, wide byte-stride, and global address addition.
-pub fn step_u64_addr(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u64_addr(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -942,10 +947,9 @@ pub fn step_u64_addr(
                     && matches!(
                         swizzle,
                         SwizzleKind::Xor32B | SwizzleKind::Xor64B | SwizzleKind::Xor128B
-                    ) && sub_off % 16 == 0 && imm64 <= 8
-                    && (sub_off as u64) + 16 * imm64 < 128
-                    && (tile_off as u64) + (sub_off as u64) + 16 * imm64
-                        < (env.slot_stride as u64) => {
+                    )
+                    && sub_off % 16 == 0 && imm64 <= 8 && (sub_off as u64) + 16 * imm64 < 128 && (
+                tile_off as u64) + (sub_off as u64) + 16 * imm64 < (env.slot_stride as u64) => {
                     let mut next = st.clone_file();
                     next.rd.set(
                         dst_rd.id as usize,
@@ -999,14 +1003,13 @@ pub fn step_u64_addr(
                             lemma_mod_bound(ec.iter as int, ec.stages as int);
                             let base = region_base_addr(l, place, region)->Some_0;
                             let tile_addr = base + slot * (slot_stride as int) + (tile_off as int);
-                            assert(slot * (slot_stride as int) + (tile_off as int)
-                                + (sub_off as int) + 16 * (imm64 as int)
-                                < (env.ring_stages as int) * (slot_stride as int))
-                                by (nonlinear_arith)
+                            assert(slot * (slot_stride as int) + (tile_off as int) + (
+                            sub_off as int) + 16 * (imm64 as int) < (env.ring_stages as int) * (
+                            slot_stride as int)) by (nonlinear_arith)
                                 requires
                                     0 <= slot < env.ring_stages as int,
-                                    0 <= (tile_off as int) + (sub_off as int)
-                                        + 16 * (imm64 as int) < slot_stride as int,
+                                    0 <= (tile_off as int) + (sub_off as int) + 16 * (imm64 as int)
+                                        < slot_stride as int,
                             ;
                             assert(tile_addr % 128 == 0) by {
                                 let qs = (slot_stride as int) / 128;
@@ -1063,12 +1066,8 @@ pub fn step_u64_addr(
     }
 }
 
-pub fn step_u64_mul_wide(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u64_mul_wide(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -1124,7 +1123,15 @@ pub fn step_u64_mul_wide(
                     Err(_) => false,
                 } by {
                     lemma_agrees_shapes(st, &s, l, &inp, place, ctx, ec, th, iv);
-                    let lval = eval_sym_u32(&s, l, &inp, place, ctx, ec, st.r@[lhs_r.id as int])->Some_0;
+                    let lval = eval_sym_u32(
+                        &s,
+                        l,
+                        &inp,
+                        place,
+                        ctx,
+                        ec,
+                        st.r@[lhs_r.id as int],
+                    )->Some_0;
                     lemma_agrees_r(st, &s, l, &inp, place, ctx, ec, th, iv, lhs_r, lval);
                     match rhs_u32 {
                         U32Operand::Imm { .. } => {},
@@ -1140,9 +1147,12 @@ pub fn step_u64_mul_wide(
                     let out_v = fo.eval(&inp, ctx) * (eb as int);
                     assert(0 <= out_v < 4294967296) by (nonlinear_arith)
                         requires
-                            0 <= fo.eval(&inp, ctx) < b * env.m_dim.eval(&inp) * env.n_dim.eval(&inp),
+                            0 <= fo.eval(&inp, ctx) < b * env.m_dim.eval(&inp) * env.n_dim.eval(
+                                &inp,
+                            ),
                             out_v == fo.eval(&inp, ctx) * (eb as int),
-                            b * env.m_dim.eval(&inp) * env.n_dim.eval(&inp) * (eb as int) < 4294967296,
+                            b * env.m_dim.eval(&inp) * env.n_dim.eval(&inp) * (eb as int)
+                                < 4294967296,
                     ;
                     lemma_small_mod(out_v as nat, 18446744073709551616nat);
                     lemma_agrees_update_rd(
@@ -1168,19 +1178,15 @@ pub fn step_u64_mul_wide(
     }
 }
 
-pub fn step_u64_add(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u64_add(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
     match *inst {
         KernelInst::AddU64 { dst_rd, lhs_rd, rhs_rd } => {
-            if (dst_rd.id as usize) >= st.rd.len() || (lhs_rd.id as usize) >= st.rd.len()
-                || (rhs_rd.id as usize) >= st.rd.len() {
+            if (dst_rd.id as usize) >= st.rd.len() || (lhs_rd.id as usize) >= st.rd.len() || (
+            rhs_rd.id as usize) >= st.rd.len() {
                 return None;
             }
             let pair = match (st.rd[lhs_rd.id as usize], st.rd[rhs_rd.id as usize]) {
@@ -1240,8 +1246,22 @@ pub fn step_u64_add(
                     Err(_) => false,
                 } by {
                     lemma_agrees_shapes(st, &s, l, &inp, place, ctx, ec, th, iv);
-                    let lval = eval_sym_u64(l, &inp, place, ctx, ec, st.rd@[lhs_rd.id as int])->Some_0;
-                    let rval = eval_sym_u64(l, &inp, place, ctx, ec, st.rd@[rhs_rd.id as int])->Some_0;
+                    let lval = eval_sym_u64(
+                        l,
+                        &inp,
+                        place,
+                        ctx,
+                        ec,
+                        st.rd@[lhs_rd.id as int],
+                    )->Some_0;
+                    let rval = eval_sym_u64(
+                        l,
+                        &inp,
+                        place,
+                        ctx,
+                        ec,
+                        st.rd@[rhs_rd.id as int],
+                    )->Some_0;
                     lemma_agrees_rd(st, &s, l, &inp, place, ctx, ec, th, iv, lhs_rd, lval);
                     lemma_agrees_rd(st, &s, l, &inp, place, ctx, ec, th, iv, rhs_rd, rval);
                     lemma_flat_out_eval_bounded(&s, l, &inp, place, ctx, ec, *env, elem);
@@ -1257,8 +1277,8 @@ pub fn step_u64_add(
                             ),
                             elem_bytes >= 2,
                     ;
-                    let out_v = (ctx.params_u64[bid] as int) + elem.eval(&inp, ctx)
-                        * (elem_bytes as int);
+                    let out_v = (ctx.params_u64[bid] as int) + elem.eval(&inp, ctx) * (
+                    elem_bytes as int);
                     lemma_small_mod(out_v as nat, 18446744073709551616nat);
                     lemma_agrees_update_rd(
                         st,
@@ -1284,12 +1304,8 @@ pub fn step_u64_add(
 }
 
 /// Step a 64-bit register instruction with inline soundness proof.
-pub fn step_sym_u64_alu(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_sym_u64_alu(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -1312,12 +1328,8 @@ pub fn step_sym_u64_alu(
 }
 
 /// Step a predicate comparison instruction with inline soundness proof.
-pub fn step_sym_pred(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_sym_pred(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -1413,12 +1425,8 @@ pub fn step_sym_pred(
 }
 
 /// Step a scalar F32 zero-init with inline soundness proof.
-pub fn step_f32_mov(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_f32_mov(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -1428,7 +1436,7 @@ pub fn step_f32_mov(
                 return None;
             }
             match src_f32 {
-                F32Operand::Bits { bits } if bits == 0 => {
+                F32Operand::Bits { bits: 0 } => {
                     let mut next = st.clone_file();
                     next.f.set(dst_f.id as usize, SymF32::Zero);
                     proof {
@@ -1502,19 +1510,15 @@ pub fn step_f32_mov(
 }
 
 /// Step a scalar F32 constant-scale instruction with inline soundness proof.
-pub fn step_f32_mul(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_f32_mul(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
     match *inst {
         KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => {
-            if (dst_f.id as usize) >= st.f.len() || (lhs_f.id as usize) >= st.f.len()
-                || st.f.len() > 4096 {
+            if (dst_f.id as usize) >= st.f.len() || (lhs_f.id as usize) >= st.f.len() || st.f.len()
+                > 4096 {
                 return None;
             }
             let (idx, sb) = match (st.f[lhs_f.id as usize], rhs_f32, env.scale_bits) {
@@ -1590,7 +1594,9 @@ pub fn step_f32_mul(
                     let rhs_c = Cut::point(Storage::F32.decode(sb as int));
                     let next_iv = write_ideal_reg(iv, dst_f, Some(acc_c.mul(rhs_c)));
                     assert(ideal_transfer(*inst, th, iv) == Some(next_iv));
-                    assert(ideal_reg(next_th, next_iv, dst_f) == Some(ec.scaled_ideals[idx as int]));
+                    assert(ideal_reg(next_th, next_iv, dst_f) == Some(
+                        ec.scaled_ideals[idx as int],
+                    ));
                     lemma_agrees_update_f(
                         st,
                         &next,
@@ -1617,12 +1623,8 @@ pub fn step_f32_mul(
 }
 
 /// Step a scalar F32 zero-init or constant-scale instruction with inline soundness proof.
-pub fn step_sym_f32(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_sym_f32(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -1633,12 +1635,8 @@ pub fn step_sym_f32(
 }
 
 /// Unified executable pure single-thread symbolic step.
-pub fn step_sym_inst(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_sym_inst(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -1726,8 +1724,7 @@ pub proof fn lemma_pure_step_cta(
         pure_step_valid(l, env, pre_sym, inst, post_sym),
         wgmma_reg_hazard_free(pre.pending_wgmmas, t, inst),
         (ec.acc_words.len() as int) * (env.num_threads as int) == (env.tile_m as int) * (
-            env.tile_n as int
-        ),
+        env.tile_n as int),
         ec.acc_ideals.len() == ec.acc_words.len(),
     ensures
         cta_step_single_thread(s, l, inp, place, lines, contexts, pre, post, t),
@@ -1847,8 +1844,7 @@ pub proof fn lemma_pure_step_cta(
                                     (idx as int) * (env.num_threads as int) < (env.tile_m as int)
                                         * (env.tile_n as int),
                                     (ec.acc_words.len() as int) * (env.num_threads as int) == (
-                                        env.tile_m as int
-                                    ) * (env.tile_n as int),
+                                    env.tile_m as int) * (env.tile_n as int),
                                     env.num_threads >= 32,
                             ;
                         },

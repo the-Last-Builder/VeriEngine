@@ -134,8 +134,16 @@ proof fn lemma_abs_mul_le(x: real, y: real, bx: real, by: real)
     ensures
         abs(x * y) <= bx * by,
 {
-    let ax = if x >= 0real { x } else { -x };
-    let ay = if y >= 0real { y } else { -y };
+    let ax = if x >= 0real {
+        x
+    } else {
+        -x
+    };
+    let ay = if y >= 0real {
+        y
+    } else {
+        -y
+    };
     assert(ax == abs(x) && ay == abs(y));
     assert(ax * ay <= bx * by) by (nonlinear_arith)
         requires
@@ -144,16 +152,24 @@ proof fn lemma_abs_mul_le(x: real, y: real, bx: real, by: real)
     ;
     if x >= 0real && y >= 0real {
         assert(x * y >= 0real && x * y == ax * ay) by (nonlinear_arith)
-            requires x >= 0real && y >= 0real && ax == x && ay == y;
+            requires
+                x >= 0real && y >= 0real && ax == x && ay == y,
+        ;
     } else if x >= 0real && y < 0real {
         assert(x * y <= 0real && -(x * y) == ax * ay) by (nonlinear_arith)
-            requires x >= 0real && y < 0real && ax == x && ay == -y;
+            requires
+                x >= 0real && y < 0real && ax == x && ay == -y,
+        ;
     } else if x < 0real && y >= 0real {
         assert(x * y <= 0real && -(x * y) == ax * ay) by (nonlinear_arith)
-            requires x < 0real && y >= 0real && ax == -x && ay == y;
+            requires
+                x < 0real && y >= 0real && ax == -x && ay == y,
+        ;
     } else {
         assert(x * y >= 0real && x * y == ax * ay) by (nonlinear_arith)
-            requires x < 0real && y < 0real && ax == -x && ay == -y;
+            requires
+                x < 0real && y < 0real && ax == -x && ay == -y,
+        ;
     }
 }
 
@@ -177,8 +193,9 @@ proof fn lemma_two_120_castable()
     lemma_pow2_adds(103, 17);
     reveal(vstd::arithmetic::power::pow);
     assert(pow2(0) == 1 && pow2(1) == 2 && pow2(8) == 256 && pow2(17) == 131072) by (compute);
-    assert(two(0) == 1real && two(120) == two(119) * 2real && two(128) == two(120) * 256real
-        && two(120) == two(103) * 131072real) by (nonlinear_arith)
+    assert(two(0) == 1real && two(120) == two(119) * 2real && two(128) == two(120) * 256real && two(
+        120,
+    ) == two(103) * 131072real) by (nonlinear_arith)
         requires
             two(0) == pow2(0) as real,
             two(119) == pow2(119) as real,
@@ -190,8 +207,7 @@ proof fn lemma_two_120_castable()
             pow2(128) == pow2(120) * 256,
             pow2(120) == pow2(103) * 131072,
     ;
-    assert(two(120) < two(128) - two(119) && two(120) < two(128) - two(103))
-        by (nonlinear_arith)
+    assert(two(120) < two(128) - two(119) && two(120) < two(128) - two(103)) by (nonlinear_arith)
         requires
             two(119) > 0real && two(103) > 0real && two(120) > 0real,
             two(120) == two(119) * 2real,
@@ -509,13 +525,14 @@ pub proof fn lemma_dot_loop_step(
     );
     assert(0real <= rat_real(r) && rat_real(r) <= es) by (nonlinear_arith)
         requires
-            rat_real(r) == real_dy(p.mma_bf16_step_rel) * rat_real(m) + real_dy(
-                p.mma_bf16_step_abs,
-            ) + rat_real(anchor),
+            rat_real(r) == real_dy(p.mma_bf16_step_rel) * rat_real(m) + real_dy(p.mma_bf16_step_abs)
+                + rat_real(anchor),
             0real <= rat_real(m) <= mc,
             real_dy(p.mma_bf16_step_rel) >= 0real && real_dy(p.mma_bf16_step_abs) >= 0real,
-            0real <= rat_real(anchor) <= real_dy(p.mma_bf16_step_rel) * two(-126) * dot_hi_ab(ba, bb)
-                + two(-24) * ba * bb,
+            0real <= rat_real(anchor) <= real_dy(p.mma_bf16_step_rel) * two(-126) * dot_hi_ab(
+                ba,
+                bb,
+            ) + two(-24) * ba * bb,
             real_dy(p.mma_bf16_step_rel) * mc + real_dy(p.mma_bf16_step_abs) + real_dy(
                 p.mma_bf16_step_rel,
             ) * two(-126) * dot_hi_ab(ba, bb) + two(-24) * ba * bb <= es,
@@ -609,7 +626,10 @@ pub proof fn lemma_dot_scale_step(
     ;
     assert(Storage::F32.castable(v * alpha));
     let y = lemma_mul_singleton(arch, f32_bits, scale_bits);
-    let prod_r = rat_mul(binary_value(Storage::F32, f32_bits), binary_value(Storage::F32, scale_bits));
+    let prod_r = rat_mul(
+        binary_value(Storage::F32, f32_bits),
+        binary_value(Storage::F32, scale_bits),
+    );
     let y_r = binary_value(Storage::F32, y);
     lemma_binary_value(Storage::F32, y);
     lemma_dy_to_rat_def(p.f32_mul_rel);
@@ -618,7 +638,10 @@ pub proof fn lemma_dot_scale_step(
     lemma_rat_abs(rat_sub(y_r, prod_r));
     lemma_rat_abs(prod_r);
     lemma_rat_mul(dy_to_rat(p.f32_mul_rel), rat_abs(prod_r));
-    lemma_rat_add(rat_mul(dy_to_rat(p.f32_mul_rel), rat_abs(prod_r)), dy_to_rat(p.f32_subnormal_abs));
+    lemma_rat_add(
+        rat_mul(dy_to_rat(p.f32_mul_rel), rat_abs(prod_r)),
+        dy_to_rat(p.f32_subnormal_abs),
+    );
     lemma_rat_compare(
         rat_abs(rat_sub(y_r, prod_r)),
         rat_add(rat_mul(dy_to_rat(p.f32_mul_rel), rat_abs(prod_r)), dy_to_rat(p.f32_subnormal_abs)),
@@ -735,8 +758,9 @@ pub proof fn lemma_dot_output_ok(
             vstd::set_lib::lemma_int_range(0, 0x100000000);
             assert(cvt_rn_bf16x2_f32(arch, f32_bits, f32_bits).allows(w0));
         }
-        assert forall|b16: int| #[trigger] cvt_rn_bf16_f32(arch, f32_bits).allows(b16) implies
-            Storage::Bf16.finite(b16) && value_within(&policy, Storage::Bf16.decode(b16), ref_v) by {
+        assert forall|b16: int| #[trigger]
+            cvt_rn_bf16_f32(arch, f32_bits).allows(b16) implies Storage::Bf16.finite(b16)
+            && value_within(&policy, Storage::Bf16.decode(b16), ref_v) by {
             lemma_binary_value(Storage::Bf16, b16);
             lemma_dy_to_rat_def(p.bf16_cast_rel);
             lemma_dy_to_rat_def(p.bf16_cast_abs);
@@ -825,7 +849,7 @@ proof fn lemma_dy_add_ge_real(a: CoreDy, b: CoreDy, r: CoreDy)
 }
 
 /// Executable O(1) tensor-core loop numerical budget verifier. Rejects any breached tolerance.
-pub fn check_dot_error_plan(
+pub(crate) fn check_dot_error_plan(
     arch: TargetArch,
     bound_a: CoreDy,
     bound_b: CoreDy,
@@ -902,28 +926,26 @@ pub fn check_dot_error_plan(
     if !dy_le(cap_plus_eps, prof.f32_max_finite) {
         return None;
     }
-
     let zero_dy = CoreDy { m: 0, e: 0 };
     let (has_scale, scale_abs, sa_mc, mr_dy, mul_err_dy, out_mag_cap, se0_dy, scaled_err_dy) =
         match scale_abs_opt {
-            Some(sa) => {
-                let sm = dy_mul_up(sa, mag_cap)?;
-                if !dy_le(sm, cast_lim) {
-                    return None;
-                }
-                let mr = dy_mul_up(prof.f32_mul_rel, sm)?;
-                let me = dy_add_up(mr, prof.f32_subnormal_abs)?;
-                let omc = dy_add_up(sm, me)?;
-                let se0 = dy_mul_up(sa, f32_err)?;
-                let se = dy_add_up(se0, me)?;
-                (true, sa, sm, mr, me, omc, se0, se)
-            },
-            None => (false, one_dy, mag_cap, zero_dy, zero_dy, mag_cap, f32_err, f32_err),
-        };
+        Some(sa) => {
+            let sm = dy_mul_up(sa, mag_cap)?;
+            if !dy_le(sm, cast_lim) {
+                return None;
+            }
+            let mr = dy_mul_up(prof.f32_mul_rel, sm)?;
+            let me = dy_add_up(mr, prof.f32_subnormal_abs)?;
+            let omc = dy_add_up(sm, me)?;
+            let se0 = dy_mul_up(sa, f32_err)?;
+            let se = dy_add_up(se0, me)?;
+            (true, sa, sm, mr, me, omc, se0, se)
+        },
+        None => (false, one_dy, mag_cap, zero_dy, zero_dy, mag_cap, f32_err, f32_err),
+    };
     if !dy_le(out_mag_cap, cast_lim) {
         return None;
     }
-
     let (cast_rel_mc_dy, cast_tot_dy, total_err) = match out_dtype {
         Storage::Bf16 => {
             let cast_rel_mc = dy_mul_up(prof.bf16_cast_rel, out_mag_cap)?;
@@ -936,15 +958,7 @@ pub fn check_dot_error_plan(
     if !dy_le(total_err, abs_tol) {
         return None;
     }
-
-    let plan = DotLoopErrorPlan {
-        steps_max,
-        block_mag,
-        mag_cap,
-        out_mag_cap,
-        eps_step,
-        total_err,
-    };
+    let plan = DotLoopErrorPlan { steps_max, block_mag, mag_cap, out_mag_cap, eps_step, total_err };
     proof {
         let p = spec_hw_profile(arch);
         lemma_dy_scale(sixteen);
@@ -955,9 +969,10 @@ pub fn check_dot_error_plan(
         lemma_dy_scale(cast_lim);
         lemma_dy_scale(two_dy);
         lemma_two_120_castable();
-        assert(real_dy(sixteen) == 16real && real_dy(st_dy) == (steps_max as real)
-            && real_dy(two_dy) == 2real && real_dy(one_dy) == 1real && real_dy(norm_dy) == two(-126)
-            && real_dy(ulp24) == two(-24) && real_dy(cast_lim) == two(120)) by (nonlinear_arith)
+        assert(real_dy(sixteen) == 16real && real_dy(st_dy) == (steps_max as real) && real_dy(
+            two_dy,
+        ) == 2real && real_dy(one_dy) == 1real && real_dy(norm_dy) == two(-126) && real_dy(ulp24)
+            == two(-24) && real_dy(cast_lim) == two(120)) by (nonlinear_arith)
             requires
                 two(0) == 1real,
                 real_dy(sixteen) == 16real * two(0),
@@ -985,9 +1000,9 @@ pub fn check_dot_error_plan(
         lemma_dy_add_ge_real(exact_max, block_mag, m1);
         lemma_dy_mul_ge_real(two_dy, m1, m2);
         lemma_dy_add_ge_real(m2, one_dy, mag_cap);
-        assert(real_dy(block_mag) >= 16real * real_dy(bound_a) * real_dy(bound_b)
-            && real_dy(block_mag) >= 0real && real_dy(m1) >= 0real && real_dy(mag_cap) >= 1real)
-            by (nonlinear_arith)
+        assert(real_dy(block_mag) >= 16real * real_dy(bound_a) * real_dy(bound_b) && real_dy(
+            block_mag,
+        ) >= 0real && real_dy(m1) >= 0real && real_dy(mag_cap) >= 1real) by (nonlinear_arith)
             requires
                 real_dy(bound_a) >= 0real && real_dy(bound_b) >= 0real,
                 real_dy(bound_a) * real_dy(bound_b) <= real_dy(ba_bb),
@@ -1024,10 +1039,12 @@ pub fn check_dot_error_plan(
         lemma_dy_to_rat_def(norm_dy);
         lemma_rat_compare(dy_to_rat(bound_a), dy_to_rat(bound_b));
         lemma_rat_compare(dy_to_rat(ab_max), dy_to_rat(norm_dy));
-        assert(real_dy(bound_a) <= real_dy(hi_ab) && real_dy(bound_b) <= real_dy(hi_ab)
-            && two(-126) <= real_dy(hi_ab));
-        assert(real_dy(p.mma_bf16_step_rel) * two(-126) * dot_hi_ab(real_dy(bound_a), real_dy(bound_b))
-            <= real_dy(t_anchor_nom)) by (nonlinear_arith)
+        assert(real_dy(bound_a) <= real_dy(hi_ab) && real_dy(bound_b) <= real_dy(hi_ab) && two(-126)
+            <= real_dy(hi_ab));
+        assert(real_dy(p.mma_bf16_step_rel) * two(-126) * dot_hi_ab(
+            real_dy(bound_a),
+            real_dy(bound_b),
+        ) <= real_dy(t_anchor_nom)) by (nonlinear_arith)
             requires
                 real_dy(p.mma_bf16_step_rel) >= 0real,
                 two(-126) > 0real,
@@ -1077,8 +1094,9 @@ pub fn check_dot_error_plan(
                     real_dy(p.f32_mul_rel) >= 0real,
                     real_dy(sa) * real_dy(mag_cap) <= real_dy(sa_mc),
             ;
-            assert(real_dy(sa) * ((steps_max as real) * real_dy(eps_step)) <= real_dy(sa)
-                * real_dy(f32_err)) by (nonlinear_arith)
+            assert(real_dy(sa) * ((steps_max as real) * real_dy(eps_step)) <= real_dy(sa) * real_dy(
+                f32_err,
+            )) by (nonlinear_arith)
                 requires
                     real_dy(sa) >= 0real,
                     (steps_max as real) * real_dy(eps_step) <= real_dy(f32_err),
@@ -1098,16 +1116,7 @@ pub fn check_dot_error_plan(
             requires
                 !has_scale ==> real_dy(scale_abs) == 1real,
         ;
-        assert(plan.sound(
-            arch,
-            bound_a,
-            bound_b,
-            out_dtype,
-            k_max,
-            abs_tol,
-            has_scale,
-            scale_abs,
-        ));
+        assert(plan.sound(arch, bound_a, bound_b, out_dtype, k_max, abs_tol, has_scale, scale_abs));
     }
     Some(plan)
 }

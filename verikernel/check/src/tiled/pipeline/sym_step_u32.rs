@@ -19,12 +19,8 @@ use vstd::prelude::*;
 verus! {
 
 /// Helper: step loads, specials, moves, and `SmemBase`.
-pub fn step_u32_load_mov(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_load_mov(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -364,12 +360,8 @@ pub fn step_u32_load_mov(
 }
 
 /// Helper: step bitwise shifts, masks, and XORs.
-pub fn step_u32_bit(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_bit(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -382,12 +374,9 @@ pub fn step_u32_bit(
             let res = match (lv, shift) {
                 (SymU32::TidX, 5) => SymU32::WarpId,
                 (SymU32::LaneId, 2) => SymU32::QuadId,
-                (SymU32::SmemAddr { region, slot_stride, const_off }, 4) if region == env.arena_region
-                    || region == env.full_region || region == env.empty_region => SymU32::GmmaShr4 {
-                    region,
-                    slot_stride,
-                    const_off,
-                },
+                (SymU32::SmemAddr { region, slot_stride, const_off }, 4) if region
+                    == env.arena_region || region == env.full_region || region
+                    == env.empty_region => SymU32::GmmaShr4 { region, slot_stride, const_off },
                 (SymU32::SmemLinOff { row_kind, row_bytes, col_off }, 7) => SymU32::SmemSwzShr7 {
                     row_kind,
                     row_bytes,
@@ -481,12 +470,8 @@ pub fn step_u32_bit(
 }
 
 /// Helper: step `AndB32` for lane/tid masks.
-pub fn step_u32_and(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_and(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -572,12 +557,8 @@ pub fn step_u32_and(
 }
 
 /// Helper: step `AndB32` for WGMMA low-14 and swizzle masks.
-pub fn step_u32_and_mask(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_and_mask(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -678,12 +659,8 @@ pub fn step_u32_and_mask(
 }
 
 /// Helper: step `ShlB32` and `XorB32`.
-pub fn step_u32_shl_xor(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_shl_xor(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -777,7 +754,7 @@ pub fn step_u32_shl_xor(
                         (SymU32::SmemSwzMask { row_kind, row_bytes, col_off, mask }, 4) => {
                             let off = row_kind.eval_row(ctx) * (row_bytes as int)
                                 + row_kind.eval_col_base(ctx) + (col_off as int);
-                            let q = #[verifier::truncate] ((off / 128) as u32);
+                            let q: u32 = (off / 128) as u32;
                             assert((q & mask) <= 7u32) by (bit_vector)
                                 requires
                                     mask == 1u32 || mask == 3u32 || mask == 7u32,
@@ -812,12 +789,8 @@ pub fn step_u32_shl_xor(
 }
 
 /// Helper: step `XorB32`.
-pub fn step_u32_xor(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_xor(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -836,18 +809,14 @@ pub fn step_u32_xor(
                 (SymU32::RingParityFlip, SymU32::Const(1)) => SymU32::RingParity,
                 (
                     SymU32::SmemLinOff { row_kind, row_bytes, col_off },
-                    SymU32::SmemSwzShift {
-                        row_kind: rk2,
-                        row_bytes: rb2,
-                        col_off: co2,
-                        swizzle,
-                    },
-                ) if eq_local_mat_row(row_kind, rk2) && row_bytes == rb2 && row_bytes > 0
-                    && col_off == co2
+                    SymU32::SmemSwzShift { row_kind: rk2, row_bytes: rb2, col_off: co2, swizzle },
+                ) if eq_local_mat_row(row_kind, rk2) && row_bytes == rb2 && row_bytes > 0 && col_off
+                    == co2
                     && matches!(
                         swizzle,
                         SwizzleKind::Xor32B | SwizzleKind::Xor64B | SwizzleKind::Xor128B
-                    ) && (row_bytes as u64) * 16 + (col_off as u64) + 16 < 1048576 => {
+                    )
+                    && (row_bytes as u64) * 16 + (col_off as u64) + 16 < 1048576 => {
                     SymU32::SmemSwzOff { row_kind, row_bytes, col_off, swizzle }
                 },
                 _ => return None,
@@ -962,12 +931,8 @@ pub fn step_u32_xor(
 }
 
 /// Helper: step `MulLoU32` and `MadLoU32` with inline `pure_step_valid` proof.
-pub fn step_u32_mul_mad(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_mul_mad(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -982,8 +947,8 @@ pub fn step_u32_mul_mad(
                 None => return None,
             };
             let res = match (lv, rv) {
-                (SymU32::Cta(ax), SymU32::Const(tile)) if (eq_axis(ax, env.m_axis)
-                    && tile == env.tile_m) || (eq_axis(ax, env.n_axis) && tile == env.tile_n) => {
+                (SymU32::Cta(ax), SymU32::Const(tile)) if (eq_axis(ax, env.m_axis) && tile
+                    == env.tile_m) || (eq_axis(ax, env.n_axis) && tile == env.tile_n) => {
                     SymU32::TileBase { axis: ax, tile }
                 },
                 (SymU32::WarpId, SymU32::Const(16)) => SymU32::LocalRow {
@@ -1079,8 +1044,8 @@ pub fn step_u32_mul_mad(
                     match lv {
                         SymU32::Cta(ax) => {
                             let tile = res->TileBase_tile;
-                            assert((ax.eval(ctx) + 1) * (tile as int) == ax.eval(ctx) * (tile as int)
-                                + (tile as int)) by (nonlinear_arith);
+                            assert((ax.eval(ctx) + 1) * (tile as int) == ax.eval(ctx) * (
+                            tile as int) + (tile as int)) by (nonlinear_arith);
                             assert(out_v <= m || out_v <= n);
                             assert(m <= b * m * n && n <= b * m * n) by (nonlinear_arith)
                                 requires
@@ -1095,8 +1060,8 @@ pub fn step_u32_mul_mad(
                         SymU32::RingSlot => {
                             let slot = (ec.iter % ec.stages) as int;
                             lemma_mod_bound(ec.iter as int, ec.stages as int);
-                            assert(slot * (env.slot_stride as int) <= (env.ring_stages as int)
-                                * (env.slot_stride as int)) by (nonlinear_arith)
+                            assert(slot * (env.slot_stride as int) <= (env.ring_stages as int) * (
+                            env.slot_stride as int)) by (nonlinear_arith)
                                 requires
                                     0 <= slot < env.ring_stages as int,
                                     env.slot_stride >= 0,
@@ -1145,19 +1110,15 @@ pub fn step_u32_mul_mad(
 }
 
 /// Helper: step `MadLoU32` with inline `pure_step_valid` proof.
-pub fn step_u32_mad(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_mad(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
     match *inst {
         KernelInst::MadLoU32 { dst_r, a_r, b_u32, c_r } => {
-            if (dst_r.id as usize) >= st.r.len() || (a_r.id as usize) >= st.r.len()
-                || (c_r.id as usize) >= st.r.len() {
+            if (dst_r.id as usize) >= st.r.len() || (a_r.id as usize) >= st.r.len() || (
+            c_r.id as usize) >= st.r.len() {
                 return None;
             }
             let av = st.r[a_r.id as usize];
@@ -1176,22 +1137,22 @@ pub fn step_u32_mad(
                     SymU32::RingSlot,
                     SymU32::Const(stride),
                     SymU32::SmemAddr { region, slot_stride: 0, const_off },
-                ) if region == env.arena_region && stride == env.slot_stride
-                    && const_off < env.slot_stride => SymU32::SmemAddr {
+                ) if region == env.arena_region && stride == env.slot_stride && const_off
+                    < env.slot_stride => SymU32::SmemAddr {
                     region,
                     slot_stride: stride,
                     const_off,
                 },
-                (SymU32::LaneMod16, SymU32::Const(rb), SymU32::LaneBit4Plus(co)) if rb > 0
-                    && rb <= 256 && co <= 256 && (16 * (rb as u64) + (co as u64) + 16)
-                    <= (env.slot_stride as u64) => SymU32::SmemLinOff {
+                (SymU32::LaneMod16, SymU32::Const(rb), SymU32::LaneBit4Plus(co)) if rb > 0 && rb
+                    <= 256 && co <= 256 && (16 * (rb as u64) + (co as u64) + 16) <= (
+                env.slot_stride as u64) => SymU32::SmemLinOff {
                     row_kind: LocalMatRow::Lane16,
                     row_bytes: rb,
                     col_off: co,
                 },
-                (SymU32::LaneMod8, SymU32::Const(rb), SymU32::LaneBit4Plus(co)) if rb > 0
-                    && rb <= 256 && co <= 256 && (8 * (rb as u64) + (co as u64) + 16)
-                    <= (env.slot_stride as u64) => SymU32::SmemLinOff {
+                (SymU32::LaneMod8, SymU32::Const(rb), SymU32::LaneBit4Plus(co)) if rb > 0 && rb
+                    <= 256 && co <= 256 && (8 * (rb as u64) + (co as u64) + 16) <= (
+                env.slot_stride as u64) => SymU32::SmemLinOff {
                     row_kind: LocalMatRow::Lane8,
                     row_bytes: rb,
                     col_off: co,
@@ -1203,8 +1164,10 @@ pub fn step_u32_mad(
                     SymU32::BatchRow { batch: ba, m_dim: env.m_dim, row: r }
                 },
                 (SymU32::GlobalRow(r), n_rhs, SymU32::GlobalCol(c)) if env.batch_dim.is_none()
-                    && check_row_in_tile(env, r) && check_col_in_tile(env, c)
-                    && sym_matches_dim(n_rhs, env.n_dim) => SymU32::FlatOut(
+                    && check_row_in_tile(env, r) && check_col_in_tile(env, c) && sym_matches_dim(
+                    n_rhs,
+                    env.n_dim,
+                ) => SymU32::FlatOut(
                     FlatOutSpec {
                         batch_axis: None,
                         m_dim: env.m_dim,
@@ -1213,19 +1176,18 @@ pub fn step_u32_mad(
                         col: c,
                     },
                 ),
-                (SymU32::BatchRow { batch, m_dim, row }, n_rhs, SymU32::GlobalCol(c)) if
-                    eq_dim_source(m_dim, env.m_dim) && match env.batch_dim {
+                (
+                    SymU32::BatchRow { batch, m_dim, row },
+                    n_rhs,
+                    SymU32::GlobalCol(c),
+                ) if eq_dim_source(m_dim, env.m_dim) && match env.batch_dim {
                     Some((eba, _)) => eq_axis(batch, eba),
                     None => false,
-                } && check_row_in_tile(env, row) && check_col_in_tile(env, c)
-                    && sym_matches_dim(n_rhs, env.n_dim) => SymU32::FlatOut(
-                    FlatOutSpec {
-                        batch_axis: Some(batch),
-                        m_dim,
-                        n_dim: env.n_dim,
-                        row,
-                        col: c,
-                    },
+                } && check_row_in_tile(env, row) && check_col_in_tile(env, c) && sym_matches_dim(
+                    n_rhs,
+                    env.n_dim,
+                ) => SymU32::FlatOut(
+                    FlatOutSpec { batch_axis: Some(batch), m_dim, n_dim: env.n_dim, row, col: c },
                 ),
                 _ => return None,
             };
@@ -1296,9 +1258,8 @@ pub fn step_u32_mad(
                         SymU32::SmemAddr { region, slot_stride, const_off } => {
                             let slot = (ec.iter % ec.stages) as int;
                             lemma_mod_bound(ec.iter as int, ec.stages as int);
-                            assert(slot * (slot_stride as int) + (const_off as int)
-                                < (env.ring_stages as int) * (slot_stride as int))
-                                by (nonlinear_arith)
+                            assert(slot * (slot_stride as int) + (const_off as int) < (
+                            env.ring_stages as int) * (slot_stride as int)) by (nonlinear_arith)
                                 requires
                                     0 <= slot < env.ring_stages as int,
                                     0 <= const_off < slot_stride,
@@ -1359,12 +1320,8 @@ pub fn step_u32_mad(
 }
 
 /// Helper: step coordinate/loop/ring `AddU32` with inline `pure_step_valid` proof.
-pub fn step_u32_add_coord(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_add_coord(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -1379,8 +1336,10 @@ pub fn step_u32_add_coord(
                 None => return None,
             };
             let res = match (lv, rv) {
-                (SymU32::LocalRow { warp_mul, use_quad: false, extra: 0 }, SymU32::QuadId) if
-                    warp_mul <= 64 => SymU32::LocalRow { warp_mul, use_quad: true, extra: 0 },
+                (
+                    SymU32::LocalRow { warp_mul, use_quad: false, extra: 0 },
+                    SymU32::QuadId,
+                ) if warp_mul <= 64 => SymU32::LocalRow { warp_mul, use_quad: true, extra: 0 },
                 (
                     SymU32::TileBase { axis, tile },
                     SymU32::LocalRow { warp_mul, use_quad, extra },
@@ -1399,24 +1358,23 @@ pub fn step_u32_add_coord(
                 (SymU32::TileBase { axis, tile }, SymU32::PairCol) if check_col_in_tile(
                     env,
                     ThreadColSpec { axis, tile, use_pair: true, extra_col: 0 },
-                ) => SymU32::GlobalCol(
-                    ThreadColSpec { axis, tile, use_pair: true, extra_col: 0 },
-                ),
-                (SymU32::GlobalRow(r), SymU32::Const(d)) if (r.extra_row as u64) + (d as u64)
-                    < (env.tile_m as u64) && check_row_in_tile(
+                ) => SymU32::GlobalCol(ThreadColSpec { axis, tile, use_pair: true, extra_col: 0 }),
+                (SymU32::GlobalRow(r), SymU32::Const(d)) if (r.extra_row as u64) + (d as u64) < (
+                env.tile_m as u64) && check_row_in_tile(
                     env,
                     ThreadRowSpec { extra_row: r.extra_row + d, ..r },
                 ) => SymU32::GlobalRow(ThreadRowSpec { extra_row: r.extra_row + d, ..r }),
-                (SymU32::GlobalCol(c), SymU32::Const(d)) if (c.extra_col as u64) + (d as u64)
-                    < (env.tile_n as u64) && check_col_in_tile(
+                (SymU32::GlobalCol(c), SymU32::Const(d)) if (c.extra_col as u64) + (d as u64) < (
+                env.tile_n as u64) && check_col_in_tile(
                     env,
                     ThreadColSpec { extra_col: c.extra_col + d, ..c },
                 ) => SymU32::GlobalCol(ThreadColSpec { extra_col: c.extra_col + d, ..c }),
-                (SymU32::LaneBit4Plus(off), SymU32::Const(d)) if (off as u64) + (d as u64) <= 256 => {
-                    SymU32::LaneBit4Plus(off + d)
-                },
-                (SymU32::RowStride { batch_axis, m_dim, n_dim, row }, SymU32::GlobalCol(c)) if
-                    check_flat_out_in_bounds(
+                (SymU32::LaneBit4Plus(off), SymU32::Const(d)) if (off as u64) + (d as u64)
+                    <= 256 => { SymU32::LaneBit4Plus(off + d) },
+                (
+                    SymU32::RowStride { batch_axis, m_dim, n_dim, row },
+                    SymU32::GlobalCol(c),
+                ) if check_flat_out_in_bounds(
                     env,
                     FlatOutSpec { batch_axis, m_dim, n_dim, row, col: c },
                 ) => SymU32::FlatOut(FlatOutSpec { batch_axis, m_dim, n_dim, row, col: c }),
@@ -1516,8 +1474,8 @@ pub fn step_u32_add_coord(
                             lemma_flat_out_eval_bounded(&s, l, &inp, place, ctx, ec, *env, fo);
                         },
                         SymU32::LoopKNext => {
-                            assert(((ec.iter + 1) * ec.tile_k) as int == (ec.iter * ec.tile_k) as int
-                                + (ec.tile_k as int)) by (nonlinear_arith);
+                            assert(((ec.iter + 1) * ec.tile_k) as int == (ec.iter
+                                * ec.tile_k) as int + (ec.tile_k as int)) by (nonlinear_arith);
                         },
                         SymU32::RingSlotPlus1 => {
                             let rf = placement::general_binding(l, place, env.full_region)->Some_0;
@@ -1552,12 +1510,8 @@ pub fn step_u32_add_coord(
 }
 
 /// Helper: step arena linear shared-memory `AddU32`.
-pub fn step_u32_add_smem(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_add_smem(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -1572,12 +1526,9 @@ pub fn step_u32_add_smem(
                 None => return None,
             };
             let res = match (lv, rv) {
-                (
-                    SymU32::SmemAddr { region, slot_stride, const_off },
-                    SymU32::Const(d),
-                ) if region == env.arena_region && (slot_stride == 0 || slot_stride
-                    == env.slot_stride) && (const_off as u64) + (d as u64)
-                    < (env.slot_stride as u64) => SymU32::SmemAddr {
+                (SymU32::SmemAddr { region, slot_stride, const_off }, SymU32::Const(d)) if region
+                    == env.arena_region && (slot_stride == 0 || slot_stride == env.slot_stride) && (
+                const_off as u64) + (d as u64) < (env.slot_stride as u64) => SymU32::SmemAddr {
                     region,
                     slot_stride,
                     const_off: const_off + d,
@@ -1585,8 +1536,8 @@ pub fn step_u32_add_smem(
                 (
                     SymU32::SmemAddr { region, slot_stride: 0, const_off },
                     SymU32::RingSlotScaled { stride },
-                ) if region == env.arena_region && stride == env.slot_stride
-                    && const_off < env.slot_stride => SymU32::SmemAddr {
+                ) if region == env.arena_region && stride == env.slot_stride && const_off
+                    < env.slot_stride => SymU32::SmemAddr {
                     region,
                     slot_stride: stride,
                     const_off,
@@ -1647,8 +1598,8 @@ pub fn step_u32_add_smem(
                     lemma_mod_bound(ec.iter as int, ec.stages as int);
                     let ss = res->SmemAddr_slot_stride;
                     let co = res->SmemAddr_const_off;
-                    assert(slot * (ss as int) + (co as int) < (env.ring_stages as int)
-                        * (env.slot_stride as int)) by (nonlinear_arith)
+                    assert(slot * (ss as int) + (co as int) < (env.ring_stages as int) * (
+                    env.slot_stride as int)) by (nonlinear_arith)
                         requires
                             0 <= slot < env.ring_stages as int,
                             ss == 0 || ss == env.slot_stride,
@@ -1680,12 +1631,8 @@ pub fn step_u32_add_smem(
 }
 
 /// Helper: step barrier-ring shared-memory `AddU32`.
-pub fn step_u32_add_bar(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_add_bar(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -1700,11 +1647,9 @@ pub fn step_u32_add_bar(
                 None => return None,
             };
             let res = match (lv, rv) {
-                (
-                    SymU32::SmemAddr { region, slot_stride: 0, const_off: 0 },
-                    SymU32::Const(d),
-                ) if (region == env.full_region || region == env.empty_region)
-                    && (d as u64) < (env.ring_stages as u64) * 8 => SymU32::SmemAddr {
+                (SymU32::SmemAddr { region, slot_stride: 0, const_off: 0 }, SymU32::Const(d)) if (
+                region == env.full_region || region == env.empty_region) && (d as u64) < (
+                env.ring_stages as u64) * 8 => SymU32::SmemAddr {
                     region,
                     slot_stride: 0,
                     const_off: d,
@@ -1825,8 +1770,9 @@ pub fn step_u32_add_smem_swz(
                     && matches!(
                         swizzle,
                         SwizzleKind::Xor32B | SwizzleKind::Xor64B | SwizzleKind::Xor128B
-                    ) && const_off % 128 == 0 && (const_off as u64) + 16 * (row_bytes as u64)
-                    + (col_off as u64) + 16 + 128 <= (env.slot_stride as u64) => {
+                    )
+                    && const_off % 128 == 0 && (const_off as u64) + 16 * (row_bytes as u64) + (
+                col_off as u64) + 16 + 128 <= (env.slot_stride as u64) => {
                     SymU32::SmemSwzAddr {
                         region,
                         slot_stride,
@@ -1841,8 +1787,8 @@ pub fn step_u32_add_smem_swz(
                     SymU32::SmemAddr { region, slot_stride, const_off },
                     SymU32::SmemLinOff { row_kind, row_bytes, col_off },
                 ) if region == env.arena_region && slot_stride == env.slot_stride && row_bytes > 0
-                    && (const_off as u64) + 16 * (row_bytes as u64) + (col_off as u64) + 16
-                    <= (env.slot_stride as u64) => SymU32::SmemSwzAddr {
+                    && (const_off as u64) + 16 * (row_bytes as u64) + (col_off as u64) + 16 <= (
+                env.slot_stride as u64) => SymU32::SmemSwzAddr {
                     region,
                     slot_stride,
                     tile_off: const_off,
@@ -1906,7 +1852,14 @@ pub fn step_u32_add_smem_swz(
                     let slot = (ec.iter % ec.stages) as int;
                     lemma_mod_bound(ec.iter as int, ec.stages as int);
                     match res {
-                        SymU32::SmemSwzAddr { tile_off, row_kind, row_bytes, col_off, swizzle, .. } => {
+                        SymU32::SmemSwzAddr {
+                            tile_off,
+                            row_kind,
+                            row_bytes,
+                            col_off,
+                            swizzle,
+                            ..
+                        } => {
                             let off = row_kind.eval_row(ctx) * (row_bytes as int)
                                 + row_kind.eval_col_base(ctx) + (col_off as int);
                             assert(0 <= off < 16 * (row_bytes as int) + 16 + (col_off as int))
@@ -1924,8 +1877,8 @@ pub fn step_u32_add_smem_swz(
                                 assert(tma_swizzle_addr(off, swizzle) == off);
                             }
                             assert(slot * (env.slot_stride as int) + (tile_off as int)
-                                + tma_swizzle_addr(off, swizzle) < (env.ring_stages as int)
-                                * (env.slot_stride as int)) by (nonlinear_arith)
+                                + tma_swizzle_addr(off, swizzle) < (env.ring_stages as int) * (
+                            env.slot_stride as int)) by (nonlinear_arith)
                                 requires
                                     0 <= slot < env.ring_stages as int,
                                     0 <= (tile_off as int) + tma_swizzle_addr(off, swizzle)
@@ -1960,12 +1913,8 @@ pub fn step_u32_add_smem_swz(
 }
 
 /// Helper: step `SelpU32` with inline `pure_step_valid` proof.
-pub fn step_u32_selp(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_u32_selp(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
@@ -2086,12 +2035,8 @@ pub fn step_u32_selp(
 }
 
 /// Dispatch all 32-bit integer/bit-manipulation symbolic instructions.
-pub fn step_sym_u32_alu(
-    st: &SymRegFile,
-    inst: &KernelInst,
-    l: &CoreLaunch,
-    env: &SymEnv,
-) -> (out: Option<SymRegFile>)
+pub fn step_sym_u32_alu(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
+    Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {

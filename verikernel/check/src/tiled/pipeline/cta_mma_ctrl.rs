@@ -22,12 +22,10 @@ verus! {
 /// True iff `pc` is one of the 12 control-flow (`Label`/`Branch`/`BranchIf`) landmarks.
 pub open spec fn is_ctrl_pc(plan: &PipelinePlan, pc: nat) -> bool {
     pc == plan.init_br_pc as nat || pc == plan.init_join_pc as nat || pc == plan.loop_hdr_pc as nat
-        || pc == plan.loop_br_pc as nat || pc == plan.prod_br_pc as nat || pc == (
-        plan.wait_empty_pc - 1
-    ) as nat || pc == (plan.wait_empty_pc + 1) as nat || pc == plan.prod_join_pc as nat || pc == (
-        plan.wait_full_pc - 1
-    ) as nat || pc == (plan.wait_full_pc + 1) as nat || pc == plan.loop_back_pc as nat || pc
-        == plan.loop_exit_pc as nat
+        || pc == plan.loop_br_pc as nat || pc == plan.prod_br_pc as nat || pc == (plan.wait_empty_pc
+        - 1) as nat || pc == (plan.wait_empty_pc + 1) as nat || pc == plan.prod_join_pc as nat || pc
+        == (plan.wait_full_pc - 1) as nat || pc == (plan.wait_full_pc + 1) as nat || pc
+        == plan.loop_back_pc as nat || pc == plan.loop_exit_pc as nat
 }
 
 /// True iff `pc` is one of the single-thread barrier/TMA sync landmarks.
@@ -59,12 +57,13 @@ pub proof fn lemma_mma_classify_pc(
             &&& pc <= plan.ret_pc as nat && (pcu as nat) == pc
             &&& (plan.is_pure_pc(pcu) ==> lines[pc as int] is Inst)
             &&& ((is_ctrl_pc(plan, pc) || is_sync_pc(plan, pc)) ==> !is_compute_pc(
-                &plan.compute, pcu,
+                &plan.compute,
+                pcu,
             ))
             &&& ((pc == plan.init_fence_pc as nat || pc == plan.wait_empty_pc as nat || pc
                 == plan.wait_full_pc as nat || pc == plan.arrive_empty_pc as nat || (exists|i: int|
-                    0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).pc as nat
-                        == pc)) ==> match lines[pc as int] {
+                0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).pc as nat
+                    == pc)) ==> match lines[pc as int] {
                 FlatPtxLine::Inst {
                     inst: KernelInst::MbarrierInit { .. }
                     | KernelInst::MbarrierWaitParity { .. }
@@ -96,13 +95,14 @@ pub proof fn lemma_mma_classify_pc(
             &&& (plan.is_pure_pc(pcu) || is_ctrl_pc(plan, pc) || pc == plan.init_fence_pc as nat
                 || pc == plan.barsync_pc as nat || pc == plan.wait_empty_pc as nat || pc
                 == plan.prod_sites[0].pc as nat || pc == plan.prod_sites[1].pc as nat || pc
-                == plan.prod_sites[2].pc as nat || pc == plan.wait_full_pc as nat
-                || is_compute_pc(&plan.compute, pcu) || pc == plan.arrive_empty_pc as nat || pc
-                == plan.ret_pc as nat || (exists|i: int|
-                    0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).pc as nat
-                        == pc) || (exists|si: int|
-                    0 <= si < plan.kind.num_acc() && (#[trigger] plan.store_sites@[si]).pc as nat
-                        == pc))
+                == plan.prod_sites[2].pc as nat || pc == plan.wait_full_pc as nat || is_compute_pc(
+                &plan.compute,
+                pcu,
+            ) || pc == plan.arrive_empty_pc as nat || pc == plan.ret_pc as nat || (exists|i: int|
+                0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).pc as nat == pc)
+                || (exists|si: int|
+                0 <= si < plan.kind.num_acc() && (#[trigger] plan.store_sites@[si]).pc as nat
+                    == pc))
         }),
 {
     reveal(PipelinePlan::sites_valid);
@@ -122,8 +122,8 @@ pub proof fn lemma_mma_classify_pc(
         );
         let _ = mid;
         assert(lines[pc as int] is Inst);
-    } else if exists|i: int| 0 <= i < plan.init_sites@.len() && plan.init_sites@[i].pc as nat == pc
-    {
+    } else if exists|i: int|
+        0 <= i < plan.init_sites@.len() && plan.init_sites@[i].pc as nat == pc {
         let i = choose|i: int|
             0 <= i < plan.init_sites@.len() && plan.init_sites@[i].pc as nat == pc;
         let _ = plan.init_sites@[i];
@@ -166,9 +166,10 @@ pub proof fn lemma_mma_single_thread_forbidden(
         0 <= t < members.len(),
         cta_state_shapes(pre, members.len()),
         pre.threads[t].pc < lines.len(),
-        lines[pre.threads[t].pc as int] is Ret
-            || line_in_scope(lines[pre.threads[t].pc as int], CollectiveScope::Block)
-            || line_in_scope(lines[pre.threads[t].pc as int], CollectiveScope::Warp),
+        lines[pre.threads[t].pc as int] is Ret || line_in_scope(
+            lines[pre.threads[t].pc as int],
+            CollectiveScope::Block,
+        ) || line_in_scope(lines[pre.threads[t].pc as int], CollectiveScope::Warp),
         cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t),
     ensures
         false,
@@ -231,11 +232,11 @@ pub proof fn lemma_ctrl_step_frame(
                 })
             })
             &&& ((pc == plan.init_join_pc as nat || pc == plan.loop_hdr_pc as nat || pc == (
-                plan.wait_empty_pc - 1
-            ) as nat || pc == plan.prod_join_pc as nat || pc == (plan.wait_full_pc - 1) as nat
-                || pc == plan.loop_exit_pc as nat) ==> pc2 == pc + 1)
+            plan.wait_empty_pc - 1) as nat || pc == plan.prod_join_pc as nat || pc == (
+            plan.wait_full_pc - 1) as nat || pc == plan.loop_exit_pc as nat) ==> pc2 == pc + 1)
             &&& (pc != plan.loop_back_pc as nat ==> sym_subsumes(
-                plan.sym_at@[pc as int], plan.sym_at@[pc2 as int],
+                plan.sym_at@[pc as int],
+                plan.sym_at@[pc2 as int],
             ))
         }),
 {
@@ -275,8 +276,8 @@ pub proof fn lemma_mma_extra_preserve_single(
         g2.phase == g.phase && g2.k_col == g.k_col && g2.acc_steps == g.acc_steps,
         post.smem == pre.smem && post.smem_ideal == pre.smem_ideal,
         forall|u: int|
-            0 <= u < 32 && u != t ==> post.threads[u] == pre.threads[u]
-                && post.packed_regs[u] == pre.packed_regs[u] && g2.t_iter[u] == g.t_iter[u],
+            0 <= u < 32 && u != t ==> post.threads[u] == pre.threads[u] && post.packed_regs[u]
+                == pre.packed_regs[u] && g2.t_iter[u] == g.t_iter[u],
         ({
             let pc = pre.threads[t].pc;
             let pc2 = post.threads[t].pc;
@@ -284,17 +285,16 @@ pub proof fn lemma_mma_extra_preserve_single(
             (pc == plan.loop_back_pc as nat && pc2 == plan.loop_hdr_pc as nat && g2.t_iter[t]
                 == g.t_iter[t] + 1) || (pc != plan.loop_back_pc as nat && g2.t_iter[t]
                 == g.t_iter[t] && pc < lines.len() && !is_compute_pc(&plan.compute, pc as usize)
-                && ((pc2 == pc + 1 && (pc2 <= (plan.compute->Mma_steps@.last().pc as nat) && pc2
-                    > (plan.compute->Mma_loads@[0].pc as nat) ==> (post.threads[t].r.len()
-                    == pre.threads[t].r.len() && (forall|rid: u32|
-                        (rid as int) < pre.threads[t].r.len() && !line_writes_r(
-                            lines[pc as int], rid,
-                        ) ==> post.threads[t].r[rid as int] == pre.threads[t].r[rid as int] && (
-                            forall|h: int| #[trigger] post.packed_regs[t].get((rid, h))
-                                == pre.packed_regs[t].get((rid, h))
-                        ))))) || (pc <= plan.wait_full_pc as nat + 1 && pc2
-                    <= plan.wait_full_pc as nat + 1) || (pc == plan.loop_br_pc as nat && pc2
-                    == plan.loop_exit_pc as nat)))
+                && ((pc2 == pc + 1 && (pc2 <= (plan.compute->Mma_steps@.last().pc as nat) && pc2 > (
+            plan.compute->Mma_loads@[0].pc as nat) ==> (post.threads[t].r.len()
+                == pre.threads[t].r.len() && (forall|rid: u32|
+                (rid as int) < pre.threads[t].r.len() && !line_writes_r(lines[pc as int], rid)
+                    ==> post.threads[t].r[rid as int] == pre.threads[t].r[rid as int] && (forall|
+                    h: int,
+                | #[trigger]
+                    post.packed_regs[t].get((rid, h)) == pre.packed_regs[t].get((rid, h))))))) || (
+            pc <= plan.wait_full_pc as nat + 1 && pc2 <= plan.wait_full_pc as nat + 1) || (pc
+                == plan.loop_br_pc as nat && pc2 == plan.loop_exit_pc as nat)))
         }),
     ensures
         mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, post, g2),
@@ -316,49 +316,81 @@ pub proof fn lemma_mma_extra_preserve_single(
         && plan.wait_full_pc + 1 < loads[0].pc && plan.wait_full_pc + 1 < steps.last().pc
         && steps.last().pc < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
         && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc
-        && plan.ret_pc + 1 == lines.len() && mma_loads_sorted(loads)
-        && mma_steps_sorted(steps) && mma_steps_ks_ordered(steps) && (forall|i: int|
-            0 <= i < loads.len() ==> plan.wait_full_pc + 1 < (#[trigger] loads[i]).pc
-                < plan.arrive_empty_pc) && (forall|i: int|
-            0 <= i < steps.len() ==> plan.wait_full_pc + 1 < (#[trigger] steps[i]).pc
-                < plan.arrive_empty_pc && (steps[i].ks as nat) < k_steps as nat) && (forall|
-            mp: int,
-            np: int,
-            ks: int,
-        |
-            0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= ks < k_steps as int
-                ==> #[trigger] has_mma_step(steps, mp as u32, np as u32, ks as u32))) by {
+        && plan.ret_pc + 1 == lines.len() && mma_loads_sorted(loads) && mma_steps_sorted(steps)
+        && mma_steps_ks_ordered(steps) && (forall|i: int|
+        0 <= i < loads.len() ==> plan.wait_full_pc + 1 < (#[trigger] loads[i]).pc
+            < plan.arrive_empty_pc) && (forall|i: int|
+        0 <= i < steps.len() ==> plan.wait_full_pc + 1 < (#[trigger] steps[i]).pc
+            < plan.arrive_empty_pc && (steps[i].ks as nat) < k_steps as nat) && (forall|
+        mp: int,
+        np: int,
+        ks: int,
+    |
+        0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= ks < k_steps as int
+            ==> #[trigger] has_mma_step(steps, mp as u32, np as u32, ks as u32))) by {
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
         reveal(mma_compute_sites_ok);
     }
     assert(mma_lockstep_ok(plan, post, g2)) by {
         reveal(mma_lockstep_ok);
-        assert forall|li: int, lane: int| 0 <= li < loads.len() && 0 <= lane < 32 implies
-            #[trigger] lane_site_count(plan, post, g2, lane, loads[li].pc) == lane_site_count(
-                plan, post, g2, 0, loads[li].pc,
-            ) by {
+        assert forall|li: int, lane: int|
+            0 <= li < loads.len() && 0 <= lane < 32 implies #[trigger] lane_site_count(
+            plan,
+            post,
+            g2,
+            lane,
+            loads[li].pc,
+        ) == lane_site_count(plan, post, g2, 0, loads[li].pc) by {
             assert(lane_site_count(plan, post, g2, lane, loads[li].pc) == lane_site_count(
-                plan, pre, g, lane, loads[li].pc,
+                plan,
+                pre,
+                g,
+                lane,
+                loads[li].pc,
             ));
             assert(lane_site_count(plan, post, g2, 0, loads[li].pc) == lane_site_count(
-                plan, pre, g, 0, loads[li].pc,
+                plan,
+                pre,
+                g,
+                0,
+                loads[li].pc,
             ));
         }
-        assert forall|si: int, lane: int| 0 <= si < steps.len() && 0 <= lane < 32 implies
-            #[trigger] lane_site_count(plan, post, g2, lane, steps[si].pc) == lane_site_count(
-                plan, post, g2, 0, steps[si].pc,
-            ) by {
+        assert forall|si: int, lane: int|
+            0 <= si < steps.len() && 0 <= lane < 32 implies #[trigger] lane_site_count(
+            plan,
+            post,
+            g2,
+            lane,
+            steps[si].pc,
+        ) == lane_site_count(plan, post, g2, 0, steps[si].pc) by {
             assert(lane_site_count(plan, post, g2, lane, steps[si].pc) == lane_site_count(
-                plan, pre, g, lane, steps[si].pc,
+                plan,
+                pre,
+                g,
+                lane,
+                steps[si].pc,
             ));
             assert(lane_site_count(plan, post, g2, 0, steps[si].pc) == lane_site_count(
-                plan, pre, g, 0, steps[si].pc,
+                plan,
+                pre,
+                g,
+                0,
+                steps[si].pc,
             ));
         }
     }
     assert(g2.phase == 1 && g2.k_col > 0 && g2.t_iter[0] < g2.k_col ==> prev_tiles_data_ok(
-        s, l, inp, place, ctx0, mem, plan.rl, (g2.k_col - 1) as nat, post,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        mem,
+        plan.rl,
+        (g2.k_col - 1) as nat,
+        post,
     )) by {
         reveal(prev_tiles_data_ok);
     }
@@ -366,12 +398,25 @@ pub proof fn lemma_mma_extra_preserve_single(
         reveal(mma_regs_ok);
         if g2.phase == 1 && g2.k_col > 0 {
             assert forall|lane: int, li: int, j: int|
-                0 <= lane < 32 && 0 <= li < loads.len() && 0 <= j < 4 implies #[trigger]
-                mma_reg_slot_ok(inp, lines, ctx0, plan, post, g2, lane, li, j) by {
+                0 <= lane < 32 && 0 <= li < loads.len() && 0 <= j
+                    < 4 implies #[trigger] mma_reg_slot_ok(
+                inp,
+                lines,
+                ctx0,
+                plan,
+                post,
+                g2,
+                lane,
+                li,
+                j,
+            ) by {
                 assert(mma_reg_slot_ok(inp, lines, ctx0, plan, pre, g, lane, li, j));
                 if lane == t && g2.t_iter[t] == (g2.k_col - 1) as nat && (loads[0].pc as nat) < pc2
                     <= (steps.last().pc as nat) && mma_load_reg_live(
-                    lines, loads[li].pc, pc2, loads[li].dst_r4[j].id,
+                    lines,
+                    loads[li].pc,
+                    pc2,
+                    loads[li].dst_r4[j].id,
                 ) {
                     assert(pc2 == pc + 1 && (loads[0].pc as nat) < pc);
                     assert((loads[li].pc as nat) != pc);
@@ -379,12 +424,12 @@ pub proof fn lemma_mma_extra_preserve_single(
                     let rid = loads[li].dst_r4[j].id;
                     assert(!line_writes_r(lines[pc as int], rid));
                     assert(mma_load_reg_live(lines, loads[li].pc, pc, rid));
-                    assert(post.packed_regs[t].get((rid, 0int)) == pre.packed_regs[t].get((
-                        rid, 0int,
-                    )));
-                    assert(post.packed_regs[t].get((rid, 1int)) == pre.packed_regs[t].get((
-                        rid, 1int,
-                    )));
+                    assert(post.packed_regs[t].get((rid, 0int)) == pre.packed_regs[t].get(
+                        (rid, 0int),
+                    ));
+                    assert(post.packed_regs[t].get((rid, 1int)) == pre.packed_regs[t].get(
+                        (rid, 1int),
+                    ));
                 }
             }
         }
@@ -392,14 +437,19 @@ pub proof fn lemma_mma_extra_preserve_single(
     assert(mma_acc_steps_ok(plan, post, g2)) by {
         reveal(mma_acc_steps_ok);
         assert forall|lane: int, mp: int, np: int, j: int|
-            0 <= lane < 32 && 0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j < 4
-            implies #[trigger] mma_acc_step_slot_ok(plan, post, g2, lane, mp, np, j) by {
+            0 <= lane < 32 && 0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j
+                < 4 implies #[trigger] mma_acc_step_slot_ok(plan, post, g2, lane, mp, np, j) by {
             assert(mma_acc_step_slot_ok(plan, pre, g, lane, mp, np, j));
             if lane == t && pc2 < plan.loop_exit_pc as nat {
                 if pc == plan.loop_back_pc as nat {
                     assert forall|ks: int|
                         0 <= ks < k_steps as int implies #[trigger] has_panel_step_before(
-                        steps, steps.len() as int, pc, mp as u32, np as u32, ks,
+                        steps,
+                        steps.len() as int,
+                        pc,
+                        mp as u32,
+                        np as u32,
+                        ks,
                     ) by {
                         assert(has_mma_step(steps, mp as u32, np as u32, ks as u32));
                         reveal(has_mma_step);
@@ -409,33 +459,57 @@ pub proof fn lemma_mma_extra_preserve_single(
                         assert(steps[k].pc < plan.arrive_empty_pc);
                     }
                     lemma_panel_steps_count_exact(
-                        steps, k_steps, mp as u32, np as u32, k_steps as nat, pc,
+                        steps,
+                        k_steps,
+                        mp as u32,
+                        np as u32,
+                        k_steps as nat,
+                        pc,
                         steps.len() as int,
                     );
                     lemma_panel_steps_step_pc(
-                        steps, steps.len() as int, pc2, mp as u32, np as u32, None,
+                        steps,
+                        steps.len() as int,
+                        pc2,
+                        mp as u32,
+                        np as u32,
+                        None,
                     );
                     assert(g.t_iter[t] * (k_steps as nat) + (k_steps as nat) == (g.t_iter[t] + 1)
                         * (k_steps as nat)) by (nonlinear_arith);
-                } else if pc <= plan.wait_full_pc as nat + 1 && pc2 <= plan.wait_full_pc as nat + 1
-                {
+                } else if pc <= plan.wait_full_pc as nat + 1 && pc2 <= plan.wait_full_pc as nat
+                    + 1 {
                     lemma_panel_steps_step_pc(
-                        steps, steps.len() as int, pc, mp as u32, np as u32, None,
+                        steps,
+                        steps.len() as int,
+                        pc,
+                        mp as u32,
+                        np as u32,
+                        None,
                     );
                     lemma_panel_steps_step_pc(
-                        steps, steps.len() as int, pc2, mp as u32, np as u32, None,
+                        steps,
+                        steps.len() as int,
+                        pc2,
+                        mp as u32,
+                        np as u32,
+                        None,
                     );
                 } else {
                     assert(pc2 == pc + 1);
                     assert forall|i: int| 0 <= i < steps.len() implies (
-                        #[trigger] steps[i]
-                    ).pc as nat != pc by {
+                    #[trigger] steps[i]).pc as nat != pc by {
                         if steps[i].pc as nat == pc {
                             assert(is_compute_pc(&plan.compute, pc as usize));
                         }
                     }
                     lemma_panel_steps_step_pc(
-                        steps, steps.len() as int, pc, mp as u32, np as u32, None,
+                        steps,
+                        steps.len() as int,
+                        pc,
+                        mp as u32,
+                        np as u32,
+                        None,
                     );
                 }
             }
@@ -467,8 +541,8 @@ pub proof fn lemma_mma_extra_preserve_tma(
         pre.pending_loads.len() > 0,
         pipe_phase1_ok(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, num_iters, pre, g),
         mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, pre, g),
-        post.threads == pre.threads && post.packed_regs == pre.packed_regs
-            && post.pending_wgmmas == pre.pending_wgmmas,
+        post.threads == pre.threads && post.packed_regs == pre.packed_regs && post.pending_wgmmas
+            == pre.pending_wgmmas,
     ensures
         mma_extra_inv(s, l, inp, place, kernel_lines(p), ctx0, mem, plan, post, g2),
 {
@@ -485,26 +559,50 @@ pub proof fn lemma_mma_extra_preserve_tma(
     let steps = plan.compute->Mma_steps@;
     assert(mma_lockstep_ok(plan, post, g2)) by {
         reveal(mma_lockstep_ok);
-        assert forall|li: int, lane: int| 0 <= li < loads.len() && 0 <= lane < 32 implies
-            #[trigger] lane_site_count(plan, post, g2, lane, loads[li].pc) == lane_site_count(
-                plan, post, g2, 0, loads[li].pc,
-            ) by {
+        assert forall|li: int, lane: int|
+            0 <= li < loads.len() && 0 <= lane < 32 implies #[trigger] lane_site_count(
+            plan,
+            post,
+            g2,
+            lane,
+            loads[li].pc,
+        ) == lane_site_count(plan, post, g2, 0, loads[li].pc) by {
             assert(lane_site_count(plan, post, g2, lane, loads[li].pc) == lane_site_count(
-                plan, pre, g, lane, loads[li].pc,
+                plan,
+                pre,
+                g,
+                lane,
+                loads[li].pc,
             ));
             assert(lane_site_count(plan, post, g2, 0, loads[li].pc) == lane_site_count(
-                plan, pre, g, 0, loads[li].pc,
+                plan,
+                pre,
+                g,
+                0,
+                loads[li].pc,
             ));
         }
-        assert forall|si: int, lane: int| 0 <= si < steps.len() && 0 <= lane < 32 implies
-            #[trigger] lane_site_count(plan, post, g2, lane, steps[si].pc) == lane_site_count(
-                plan, post, g2, 0, steps[si].pc,
-            ) by {
+        assert forall|si: int, lane: int|
+            0 <= si < steps.len() && 0 <= lane < 32 implies #[trigger] lane_site_count(
+            plan,
+            post,
+            g2,
+            lane,
+            steps[si].pc,
+        ) == lane_site_count(plan, post, g2, 0, steps[si].pc) by {
             assert(lane_site_count(plan, post, g2, lane, steps[si].pc) == lane_site_count(
-                plan, pre, g, lane, steps[si].pc,
+                plan,
+                pre,
+                g,
+                lane,
+                steps[si].pc,
             ));
             assert(lane_site_count(plan, post, g2, 0, steps[si].pc) == lane_site_count(
-                plan, pre, g, 0, steps[si].pc,
+                plan,
+                pre,
+                g,
+                0,
+                steps[si].pc,
             ));
         }
     }
@@ -512,8 +610,18 @@ pub proof fn lemma_mma_extra_preserve_tma(
         reveal(mma_regs_ok);
         if g2.phase == 1 && g2.k_col > 0 {
             assert forall|lane: int, li: int, j: int|
-                0 <= lane < 32 && 0 <= li < loads.len() && 0 <= j < 4 implies #[trigger]
-                mma_reg_slot_ok(inp, lines, ctx0, plan, post, g2, lane, li, j) by {
+                0 <= lane < 32 && 0 <= li < loads.len() && 0 <= j
+                    < 4 implies #[trigger] mma_reg_slot_ok(
+                inp,
+                lines,
+                ctx0,
+                plan,
+                post,
+                g2,
+                lane,
+                li,
+                j,
+            ) by {
                 assert(mma_reg_slot_ok(inp, lines, ctx0, plan, pre, g, lane, li, j));
             }
         }
@@ -521,8 +629,8 @@ pub proof fn lemma_mma_extra_preserve_tma(
     assert(mma_acc_steps_ok(plan, post, g2)) by {
         reveal(mma_acc_steps_ok);
         assert forall|lane: int, mp: int, np: int, j: int|
-            0 <= lane < 32 && 0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j < 4
-            implies #[trigger] mma_acc_step_slot_ok(plan, post, g2, lane, mp, np, j) by {
+            0 <= lane < 32 && 0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j
+                < 4 implies #[trigger] mma_acc_step_slot_ok(plan, post, g2, lane, mp, np, j) by {
             assert(mma_acc_step_slot_ok(plan, pre, g, lane, mp, np, j));
         }
     }
@@ -552,8 +660,34 @@ proof fn lemma_mma_keep_acc_ghost_ok(
         plan.kind is MmaSync,
         members.len() == 32,
         -1 <= changed_t < 32,
-        pipe_common_inv(s, l, inp, base, place, kernel_lines(p), members, mem, plan, num_iters, pre, g),
-        pipe_common_inv(s, l, inp, base, place, kernel_lines(p), members, mem, plan, num_iters, post, g2),
+        pipe_common_inv(
+            s,
+            l,
+            inp,
+            base,
+            place,
+            kernel_lines(p),
+            members,
+            mem,
+            plan,
+            num_iters,
+            pre,
+            g,
+        ),
+        pipe_common_inv(
+            s,
+            l,
+            inp,
+            base,
+            place,
+            kernel_lines(p),
+            members,
+            mem,
+            plan,
+            num_iters,
+            post,
+            g2,
+        ),
         g2.phase == g.phase,
         g_out == (PipeGhost {
             acc_words: g.acc_words,
@@ -570,39 +704,52 @@ proof fn lemma_mma_keep_acc_ghost_ok(
             } else {
                 g.t_iter[u]
             }),
-        forall|u: int|
-            0 <= u < 32 && u != changed_t ==> post.threads[u] == pre.threads[u],
+        forall|u: int| 0 <= u < 32 && u != changed_t ==> post.threads[u] == pre.threads[u],
         changed_t >= 0 ==> {
             let pc = pre.threads[changed_t].pc;
             let pc2 = post.threads[changed_t].pc;
             &&& post.threads[changed_t] == spec_with_pc(pre.threads[changed_t], pc2)
-            &&& ((pc == plan.loop_back_pc as nat && pc2 == plan.loop_hdr_pc as nat) || (
-                pc == plan.loop_br_pc as nat && (pc2 == pc + 1 || pc2 == plan.loop_exit_pc as nat)
-            ) || (pc != plan.loop_back_pc as nat && pc != plan.loop_br_pc as nat
-                && ((pc <= plan.wait_full_pc as nat + 1 && pc2 <= plan.wait_full_pc as nat + 2) || (
-                    pc == plan.loop_exit_pc as nat && pc2 == pc + 1
-                )) && sym_subsumes(plan.sym_at@[pc as int], plan.sym_at@[pc2 as int])))
+            &&& ((pc == plan.loop_back_pc as nat && pc2 == plan.loop_hdr_pc as nat) || (pc
+                == plan.loop_br_pc as nat && (pc2 == pc + 1 || pc2 == plan.loop_exit_pc as nat))
+                || (pc != plan.loop_back_pc as nat && pc != plan.loop_br_pc as nat && ((pc
+                <= plan.wait_full_pc as nat + 1 && pc2 <= plan.wait_full_pc as nat + 2) || (pc
+                == plan.loop_exit_pc as nat && pc2 == pc + 1)) && sym_subsumes(
+                plan.sym_at@[pc as int],
+                plan.sym_at@[pc2 as int],
+            )))
         },
     ensures
-        pipe_ghost_ok(s, l, inp, place, kernel_lines(p), members, mem, plan, num_iters, post, g_out),
+        pipe_ghost_ok(
+            s,
+            l,
+            inp,
+            place,
+            kernel_lines(p),
+            members,
+            mem,
+            plan,
+            num_iters,
+            post,
+            g_out,
+        ),
 {
     let lines = kernel_lines(p);
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
-    assert(plan.rl.stages >= 2 && plan.barsync_pc < plan.loop_hdr_pc
-        && plan.loop_hdr_pc < plan.loop_br_pc && plan.loop_br_pc < plan.wait_full_pc
-        && plan.compute is Mma && plan.compute->Mma_loads@.len() > 0
-        && plan.compute->Mma_steps@.len() > 0 && plan.wait_full_pc + 2 <= plan.compute->Mma_loads@[0].pc
-        && plan.compute->Mma_loads@[0].pc < plan.compute->Mma_steps@.last().pc
-        && plan.compute->Mma_steps@.last().pc < plan.arrive_empty_pc
-        && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc
-        && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
+    assert(plan.rl.stages >= 2 && plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc
+        < plan.loop_br_pc && plan.loop_br_pc < plan.wait_full_pc && plan.compute is Mma
+        && plan.compute->Mma_loads@.len() > 0 && plan.compute->Mma_steps@.len() > 0
+        && plan.wait_full_pc + 2 <= plan.compute->Mma_loads@[0].pc && plan.compute->Mma_loads@[0].pc
+        < plan.compute->Mma_steps@.last().pc && plan.compute->Mma_steps@.last().pc
+        < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc
+        < plan.loop_exit_pc && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
         && sym_backedge_compat(
-            plan.sym_at@[plan.loop_back_pc as int], plan.sym_at@[plan.loop_hdr_pc as int],
-        ) && sym_subsumes(
-            plan.sym_at@[plan.loop_br_pc as int], plan.sym_at@[(plan.loop_br_pc + 1) as int],
-        ) && sym_subsumes(
-            plan.sym_at@[plan.loop_br_pc as int], plan.sym_at@[plan.loop_exit_pc as int],
-        )) by {
+        plan.sym_at@[plan.loop_back_pc as int],
+        plan.sym_at@[plan.loop_hdr_pc as int],
+    ) && sym_subsumes(
+        plan.sym_at@[plan.loop_br_pc as int],
+        plan.sym_at@[(plan.loop_br_pc + 1) as int],
+    ) && sym_subsumes(plan.sym_at@[plan.loop_br_pc as int], plan.sym_at@[plan.loop_exit_pc as int]))
+        by {
         reveal(PipelinePlan::geo_valid);
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
@@ -619,18 +766,33 @@ proof fn lemma_mma_keep_acc_ghost_ok(
     let num_acc = plan.kind.num_acc();
     let k_steps = plan.kind.k_steps();
     assert forall|u: int| 0 <= u < 32 implies pipe_ghost_thread_ok(
-        s, l, inp, place, lines, members, mem, plan, num_iters, post, #[trigger] post.threads[u],
-        g_out, u,
+        s,
+        l,
+        inp,
+        place,
+        lines,
+        members,
+        mem,
+        plan,
+        num_iters,
+        post,
+        #[trigger] post.threads[u],
+        g_out,
+        u,
     ) by {
         let _ = pre.threads[u];
         let ec_pre = thread_eval_ctx(l, inp, plan, g, u);
         let ec_out = thread_eval_ctx(l, inp, plan, g_out, u);
         let iv = IdealValues { regs: post.ideal_regs[u], words: post.global_ideal };
-        assert(ec_out.scaled_words =~= ec_pre.scaled_words
-            && ec_out.scaled_ideals =~= ec_pre.scaled_ideals
-            && ec_out.acc_has_override =~= ec_pre.acc_has_override);
+        assert(ec_out.scaled_words =~= ec_pre.scaled_words && ec_out.scaled_ideals
+            =~= ec_pre.scaled_ideals && ec_out.acc_has_override =~= ec_pre.acc_has_override);
         assert forall|ai: int| 0 <= ai < num_acc implies #[trigger] acc_elem_ok(
-            plan, inp, members[0], g_out, u, ai,
+            plan,
+            inp,
+            members[0],
+            g_out,
+            u,
+            ai,
         ) by {
             assert(acc_elem_ok(plan, inp, members[0], g, u, ai));
         }
@@ -640,21 +802,44 @@ proof fn lemma_mma_keep_acc_ghost_ok(
             let pc = pre.threads[u].pc;
             let pc2 = post.threads[u].pc;
             lemma_sym_agrees_with_pc(
-                plan.sym_at@[pc as int], s, l, inp, place, members[u], ec_pre, pre.threads[u],
-                pc2, iv,
+                plan.sym_at@[pc as int],
+                s,
+                l,
+                inp,
+                place,
+                members[u],
+                ec_pre,
+                pre.threads[u],
+                pc2,
+                iv,
             );
             if pc == plan.loop_back_pc as nat {
                 assert(ec_out == SymEvalCtx { iter: ec_pre.iter + 1, ..ec_pre });
                 lemma_sym_backedge_agrees(
                     plan.sym_at@[plan.loop_back_pc as int],
                     plan.sym_at@[plan.loop_hdr_pc as int],
-                    s, l, inp, place, members[u], ec_pre, post.threads[u], iv,
+                    s,
+                    l,
+                    inp,
+                    place,
+                    members[u],
+                    ec_pre,
+                    post.threads[u],
+                    iv,
                 );
             } else {
                 assert(ec_out == ec_pre);
                 lemma_sym_subsumes_agrees(
-                    plan.sym_at@[pc as int], plan.sym_at@[pc2 as int], s, l, inp, place,
-                    members[u], ec_pre, post.threads[u], iv,
+                    plan.sym_at@[pc as int],
+                    plan.sym_at@[pc2 as int],
+                    s,
+                    l,
+                    inp,
+                    place,
+                    members[u],
+                    ec_pre,
+                    post.threads[u],
+                    iv,
                 );
             }
         }
@@ -675,8 +860,8 @@ proof fn lemma_mma_keep_acc_ghost_ok(
             if u == changed_t && pre.threads[u].pc == plan.loop_back_pc as nat {
                 assert(pre.threads[u].pc > compute_last_pc(plan));
             }
-            if u == changed_t && pre.threads[u].pc == plan.loop_br_pc as nat
-                && post.threads[u].pc == plan.loop_exit_pc as nat {
+            if u == changed_t && pre.threads[u].pc == plan.loop_br_pc as nat && post.threads[u].pc
+                == plan.loop_exit_pc as nat {
                 assert(g.phase == 1 && g_out.t_iter[u] == num_iters) by {
                     if g.phase == 0 {
                         reveal(pipe_phase0_threads_ok);
@@ -714,8 +899,34 @@ pub proof fn lemma_mma_keep_acc_ghost(
         plan.kind is MmaSync,
         members.len() == 32,
         -1 <= changed_t < 32,
-        pipe_common_inv(s, l, inp, base, place, kernel_lines(p), members, mem, plan, num_iters, pre, g),
-        pipe_common_inv(s, l, inp, base, place, kernel_lines(p), members, mem, plan, num_iters, post, g2),
+        pipe_common_inv(
+            s,
+            l,
+            inp,
+            base,
+            place,
+            kernel_lines(p),
+            members,
+            mem,
+            plan,
+            num_iters,
+            pre,
+            g,
+        ),
+        pipe_common_inv(
+            s,
+            l,
+            inp,
+            base,
+            place,
+            kernel_lines(p),
+            members,
+            mem,
+            plan,
+            num_iters,
+            post,
+            g2,
+        ),
         g2.phase == g.phase,
         post.ideal_regs == pre.ideal_regs && post.global_ideal == pre.global_ideal,
         forall|u: int|
@@ -726,29 +937,41 @@ pub proof fn lemma_mma_keep_acc_ghost(
             let pc2 = post.threads[changed_t].pc;
             &&& post.threads[changed_t] == spec_with_pc(pre.threads[changed_t], pc2)
             &&& ((pc == plan.loop_back_pc as nat && pc2 == plan.loop_hdr_pc as nat
-                && post.warp_branch_history[changed_t] == pre.warp_branch_history[changed_t]) || (
-                pc == plan.loop_br_pc as nat && (pc2 == pc + 1 || pc2 == plan.loop_exit_pc as nat)
-                    && post.warp_branch_history[changed_t].len()
-                    == pre.warp_branch_history[changed_t].len() + 1
-            ) || (pc != plan.loop_back_pc as nat && pc != plan.loop_br_pc as nat
-                && post.warp_branch_history[changed_t] == pre.warp_branch_history[changed_t]
-                && ((pc <= plan.wait_full_pc as nat + 1 && pc2 <= plan.wait_full_pc as nat + 2) || (
-                    pc == plan.loop_exit_pc as nat && pc2 == pc + 1
-                )) && ((plan.loop_br_pc as nat) < pc <= (plan.loop_back_pc as nat)) == (
-                    (plan.loop_br_pc as nat) < pc2 <= (plan.loop_back_pc as nat)
-                ) && (pc >= plan.loop_exit_pc as nat) == (pc2 >= plan.loop_exit_pc as nat)
-                && sym_subsumes(plan.sym_at@[pc as int], plan.sym_at@[pc2 as int])))
+                && post.warp_branch_history[changed_t] == pre.warp_branch_history[changed_t]) || (pc
+                == plan.loop_br_pc as nat && (pc2 == pc + 1 || pc2 == plan.loop_exit_pc as nat)
+                && post.warp_branch_history[changed_t].len()
+                == pre.warp_branch_history[changed_t].len() + 1) || (pc != plan.loop_back_pc as nat
+                && pc != plan.loop_br_pc as nat && post.warp_branch_history[changed_t]
+                == pre.warp_branch_history[changed_t] && ((pc <= plan.wait_full_pc as nat + 1 && pc2
+                <= plan.wait_full_pc as nat + 2) || (pc == plan.loop_exit_pc as nat && pc2 == pc
+                + 1)) && ((plan.loop_br_pc as nat) < pc <= (plan.loop_back_pc as nat)) == ((
+            plan.loop_br_pc as nat) < pc2 <= (plan.loop_back_pc as nat)) && (pc
+                >= plan.loop_exit_pc as nat) == (pc2 >= plan.loop_exit_pc as nat) && sym_subsumes(
+                plan.sym_at@[pc as int],
+                plan.sym_at@[pc2 as int],
+            )))
         },
     ensures
         pipe_common_inv(
-            s, l, inp, base, place, kernel_lines(p), members, mem, plan, num_iters, post, g_out,
+            s,
+            l,
+            inp,
+            base,
+            place,
+            kernel_lines(p),
+            members,
+            mem,
+            plan,
+            num_iters,
+            post,
+            g_out,
         ),
         g_out.t_iter.len() == 32,
         changed_t == -1 ==> g_out.t_iter == g.t_iter,
         g_out.phase == g.phase && g_out.k_col == g.k_col && g_out.acc_steps == g.acc_steps
-            && g_out.acc_words == g.acc_words && g_out.acc_ideals == g.acc_ideals
-            && g_out.ta == g2.ta && g_out.rem_arrive == g2.rem_arrive
-            && g_out.col_end_vc == g2.col_end_vc && g_out.t_arrived == g2.t_arrived,
+            && g_out.acc_words == g.acc_words && g_out.acc_ideals == g.acc_ideals && g_out.ta
+            == g2.ta && g_out.rem_arrive == g2.rem_arrive && g_out.col_end_vc == g2.col_end_vc
+            && g_out.t_arrived == g2.t_arrived,
         forall|u: int|
             0 <= u < 32 ==> g_out.t_iter[u] == (if u == changed_t && pre.threads[u].pc
                 == plan.loop_back_pc as nat {
@@ -764,20 +987,20 @@ pub proof fn lemma_mma_keep_acc_ghost(
     }
     let loads = plan.compute->Mma_loads@;
     let steps = plan.compute->Mma_steps@;
-    assert(plan.rl.stages >= 2 && plan.barsync_pc < plan.loop_hdr_pc
-        && plan.loop_hdr_pc < plan.loop_br_pc && plan.loop_br_pc < plan.wait_full_pc
-        && loads.len() > 0 && steps.len() > 0 && plan.wait_full_pc + 1 < loads[0].pc
-        && plan.wait_full_pc + 2 <= loads[0].pc && col_advance_pc(plan) == loads[0].pc
-        && loads[0].pc < steps.last().pc && steps.last().pc < plan.arrive_empty_pc
-        && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc
-        && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
+    assert(plan.rl.stages >= 2 && plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc
+        < plan.loop_br_pc && plan.loop_br_pc < plan.wait_full_pc && loads.len() > 0 && steps.len()
+        > 0 && plan.wait_full_pc + 1 < loads[0].pc && plan.wait_full_pc + 2 <= loads[0].pc
+        && col_advance_pc(plan) == loads[0].pc && loads[0].pc < steps.last().pc && steps.last().pc
+        < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc
+        < plan.loop_exit_pc && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
         && sym_backedge_compat(
-            plan.sym_at@[plan.loop_back_pc as int], plan.sym_at@[plan.loop_hdr_pc as int],
-        ) && sym_subsumes(
-            plan.sym_at@[plan.loop_br_pc as int], plan.sym_at@[(plan.loop_br_pc + 1) as int],
-        ) && sym_subsumes(
-            plan.sym_at@[plan.loop_br_pc as int], plan.sym_at@[plan.loop_exit_pc as int],
-        )) by {
+        plan.sym_at@[plan.loop_back_pc as int],
+        plan.sym_at@[plan.loop_hdr_pc as int],
+    ) && sym_subsumes(
+        plan.sym_at@[plan.loop_br_pc as int],
+        plan.sym_at@[(plan.loop_br_pc + 1) as int],
+    ) && sym_subsumes(plan.sym_at@[plan.loop_br_pc as int], plan.sym_at@[plan.loop_exit_pc as int]))
+        by {
         reveal(PipelinePlan::geo_valid);
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
@@ -825,20 +1048,30 @@ pub proof fn lemma_mma_keep_acc_ghost(
                 let _ = post.threads[u];
                 let pc_pre = pre.threads[u].pc;
                 let pc_post = post.threads[u].pc;
-                let ib_pre = (plan.loop_br_pc as nat) < pc_pre && pc_pre <= (plan.loop_back_pc as nat);
+                let ib_pre = (plan.loop_br_pc as nat) < pc_pre && pc_pre <= (
+                plan.loop_back_pc as nat);
                 let ex_pre = pc_pre >= (plan.loop_exit_pc as nat);
-                let ib_post = (plan.loop_br_pc as nat) < pc_post && pc_post <= (plan.loop_back_pc as nat);
+                let ib_post = (plan.loop_br_pc as nat) < pc_post && pc_post <= (
+                plan.loop_back_pc as nat);
                 let ex_post = pc_post >= (plan.loop_exit_pc as nat);
                 assert(pre.warp_branch_history[u].len() == g.t_iter[u] + (if ib_pre {
                     1nat
                 } else {
                     0nat
-                }) + (if ex_pre { 1nat } else { 0nat }));
+                }) + (if ex_pre {
+                    1nat
+                } else {
+                    0nat
+                }));
                 assert(post.warp_branch_history[u].len() == g_out.t_iter[u] + (if ib_post {
                     1nat
                 } else {
                     0nat
-                }) + (if ex_post { 1nat } else { 0nat }));
+                }) + (if ex_post {
+                    1nat
+                } else {
+                    0nat
+                }));
             }
             let _ = pre.threads[0];
             let _ = post.threads[0];
@@ -850,33 +1083,59 @@ pub proof fn lemma_mma_keep_acc_ghost(
         }
     }
     lemma_mma_keep_acc_ghost_ok(
-        s, p, l, inp, base, place, members, mem, plan, num_iters, pre, post, g, g2, g_out,
+        s,
+        p,
+        l,
+        inp,
+        base,
+        place,
+        members,
+        mem,
+        plan,
+        num_iters,
+        pre,
+        post,
+        g,
+        g2,
+        g_out,
         changed_t,
     );
     if g.phase == 0 {
         assert(pipe_phase0_threads_ok(plan, post, g_out)) by {
             reveal(pipe_phase0_threads_ok);
             assert forall|u: int| 0 <= u < 32 implies pipe_phase0_thread_ok(
-                plan, post, #[trigger] post.threads[u], g_out, u,
+                plan,
+                post,
+                #[trigger] post.threads[u],
+                g_out,
+                u,
             ) by {
                 let _ = pre.threads[u];
                 let _ = post.threads[u];
-                assert(g_out.acc_steps[u] == g.acc_steps[u] && g_out.acc_words[u]
-                    == g.acc_words[u] && g_out.acc_ideals[u] == g.acc_ideals[u]);
-                assert forall|ai: int| 0 <= ai < plan.kind.num_acc() implies
-                    (#[trigger] g_out.acc_steps[u][ai]) == 0 && g_out.acc_words[u][ai] == 0
-                        && g_out.acc_ideals[u][ai] == verimath_model::analysis::Cut::point(
-                        0real,
-                    ) by {
+                assert(g_out.acc_steps[u] == g.acc_steps[u] && g_out.acc_words[u] == g.acc_words[u]
+                    && g_out.acc_ideals[u] == g.acc_ideals[u]);
+                assert forall|ai: int| 0 <= ai < plan.kind.num_acc() implies (
+                #[trigger] g_out.acc_steps[u][ai]) == 0 && g_out.acc_words[u][ai] == 0
+                    && g_out.acc_ideals[u][ai] == verimath_model::analysis::Cut::point(0real) by {
                     let _ = g.acc_steps[u][ai];
                 }
             }
-            assert forall|si: nat| si < plan.rl.stages as nat implies #[trigger]
-                phase0_init_full_ok(plan, post.threads[0].pc, g_out, si) by {
+            assert forall|si: nat|
+                si < plan.rl.stages as nat implies #[trigger] phase0_init_full_ok(
+                plan,
+                post.threads[0].pc,
+                g_out,
+                si,
+            ) by {
                 assert(phase0_init_full_ok(plan, post.threads[0].pc, g2, si));
             }
-            assert forall|si: nat| si < plan.rl.stages as nat implies #[trigger]
-                phase0_init_empty_ok(plan, post.threads[0].pc, g_out, si) by {
+            assert forall|si: nat|
+                si < plan.rl.stages as nat implies #[trigger] phase0_init_empty_ok(
+                plan,
+                post.threads[0].pc,
+                g_out,
+                si,
+            ) by {
                 assert(phase0_init_empty_ok(plan, post.threads[0].pc, g2, si));
             }
         }
@@ -884,26 +1143,44 @@ pub proof fn lemma_mma_keep_acc_ghost(
             reveal(pipe_phase0_bars_ok);
             let stgs = plan.rl.stages as nat;
             assert(g_out.init_full == g2.init_full && g_out.init_empty == g2.init_empty
-                && g_out.init_fenced == g2.init_fenced && g_out.k_col == g2.k_col
-                && g_out.ta == g2.ta && g_out.rem_arrive == g2.rem_arrive);
+                && g_out.init_fenced == g2.init_fenced && g_out.k_col == g2.k_col && g_out.ta
+                == g2.ta && g_out.rem_arrive == g2.rem_arrive);
             assert forall|addr: int| #[trigger]
                 post.barriers.dom().contains(addr) <==> exists|si: nat|
                     si < stgs && ((g_out.init_full.contains(si) && addr == full_bar_addr(
-                        l, place, plan.rl, si,
+                        l,
+                        place,
+                        plan.rl,
+                        si,
                     )) || (g_out.init_empty.contains(si) && addr == empty_bar_addr(
-                        l, place, plan.rl, si,
+                        l,
+                        place,
+                        plan.rl,
+                        si,
                     ))) by {
                 if post.barriers.dom().contains(addr) {
                     let si = choose|si: nat|
                         si < stgs && ((g2.init_full.contains(si) && addr == full_bar_addr(
-                            l, place, plan.rl, si,
+                            l,
+                            place,
+                            plan.rl,
+                            si,
                         )) || (g2.init_empty.contains(si) && addr == empty_bar_addr(
-                            l, place, plan.rl, si,
+                            l,
+                            place,
+                            plan.rl,
+                            si,
                         )));
                     assert(si < stgs && ((g_out.init_full.contains(si) && addr == full_bar_addr(
-                        l, place, plan.rl, si,
+                        l,
+                        place,
+                        plan.rl,
+                        si,
                     )) || (g_out.init_empty.contains(si) && addr == empty_bar_addr(
-                        l, place, plan.rl, si,
+                        l,
+                        place,
+                        plan.rl,
+                        si,
                     ))));
                 }
             }
@@ -911,11 +1188,29 @@ pub proof fn lemma_mma_keep_acc_ghost(
         assert(pipe_phase0_ok(l, place, plan, post, g_out));
     } else {
         assert(pipe_phase1_ok(
-            s, l, inp, place, lines, members[0], mem, plan, num_iters, post, g_out,
+            s,
+            l,
+            inp,
+            place,
+            lines,
+            members[0],
+            mem,
+            plan,
+            num_iters,
+            post,
+            g_out,
         )) by {
             reveal(pipe_phase1_ok);
             assert forall|u: int| 0 <= u < 32 implies pipe_phase1_thread_ok(
-                l, place, lines, plan, num_iters, post, #[trigger] post.threads[u], g_out, u,
+                l,
+                place,
+                lines,
+                plan,
+                num_iters,
+                post,
+                #[trigger] post.threads[u],
+                g_out,
+                u,
             ) by {
                 let _ = post.threads[u];
             }

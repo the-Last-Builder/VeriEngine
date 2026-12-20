@@ -4,7 +4,6 @@
 //! All modules are operator-agnostic algebraic mechanisms (contraction reduction,
 //! `Bf16Dot` affine error envelopes, N-stage TMA + `MbarrierRing` + swizzle
 //! pipelines, and online rescaled-monoid reductions).
-
 pub mod contraction;
 pub mod contraction_eval;
 pub mod cta_family;

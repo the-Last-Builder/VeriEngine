@@ -45,10 +45,19 @@ pub proof fn lemma_dot_exact_and_cut(
     requires
         n <= 16,
         dot.a.len() == 16 && dot.b.len() == 16,
-        forall|k: int| #![trigger dot.a[k]]
+        forall|k: int|
+            #![trigger dot.a[k]]
             0 <= k < 16 ==> {
-                let a_bits = old_bits(inp, lhs_buf, batch.push(row).push((k_base + k as nat) as int));
-                let b_bits = old_bits(inp, rhs_buf, batch.push(col).push((k_base + k as nat) as int));
+                let a_bits = old_bits(
+                    inp,
+                    lhs_buf,
+                    batch.push(row).push((k_base + k as nat) as int),
+                );
+                let b_bits = old_bits(
+                    inp,
+                    rhs_buf,
+                    batch.push(col).push((k_base + k as nat) as int),
+                );
                 &&& dot.a[k] as int == a_bits
                 &&& dot.b[k] as int == b_bits
                 &&& prod_fn(k) == Cut::point(Storage::Bf16.decode(a_bits)).mul(
@@ -63,8 +72,8 @@ pub proof fn lemma_dot_exact_and_cut(
             &&& quantity::sum_cuts(n, prod_fn) == Cut::point(next_r - prev_r)
             &&& Cut::point(prev_r).add(quantity::sum_cuts(n, prod_fn)) == Cut::point(next_r)
             &&& (forall|f: spec_fn(int) -> Cut|
-                (forall|j: int| 0 <= j < n ==> #[trigger] f(j) == prod_fn(j)) ==> #[trigger]
-                quantity::sum_cuts(n, f) == Cut::point(next_r - prev_r))
+                (forall|j: int| 0 <= j < n ==> #[trigger] f(j) == prod_fn(j))
+                    ==> #[trigger] quantity::sum_cuts(n, f) == Cut::point(next_r - prev_r))
         }),
     decreases n,
 {
@@ -73,9 +82,7 @@ pub proof fn lemma_dot_exact_and_cut(
         addition::lemma_add_points(prev_r, 0real);
     } else {
         let prev = (n - 1) as nat;
-        lemma_dot_exact_and_cut(
-            inp, lhs_buf, rhs_buf, batch, row, col, k_base, dot, prev, prod_fn,
-        );
+        lemma_dot_exact_and_cut(inp, lhs_buf, rhs_buf, batch, row, col, k_base, dot, prev, prod_fn);
         let k = prev as int;
         let _ = dot.a[k];
         let a_bits = old_bits(inp, lhs_buf, batch.push(row).push((k_base + prev) as int));
@@ -88,8 +95,11 @@ pub proof fn lemma_dot_exact_and_cut(
         addition::lemma_add_points(mid_r - prev_r, a_val * b_val);
         addition::lemma_add_points(prev_r, next_r - prev_r);
         assert forall|f: spec_fn(int) -> Cut|
-            (forall|j: int| 0 <= j < n ==> #[trigger] f(j) == prod_fn(j)) implies #[trigger]
-            quantity::sum_cuts(n, f) == Cut::point(next_r - prev_r) by {
+            (forall|j: int|
+                0 <= j < n ==> #[trigger] f(j) == prod_fn(j)) implies #[trigger] quantity::sum_cuts(
+            n,
+            f,
+        ) == Cut::point(next_r - prev_r) by {
             assert(forall|j: int| 0 <= j < prev ==> #[trigger] f(j) == prod_fn(j));
             assert(quantity::sum_cuts(prev, f) == Cut::point(mid_r - prev_r));
             assert(f(k) == prod_fn(k));
@@ -150,7 +160,11 @@ proof fn lemma_mma_slot_elem_match(
         ({
             let (la, ia, ha) = fragments::a_slot(row, k);
             let (lb, ib, hb) = fragments::b_slot(k, col);
-            let b_idx = if st.b_half == 0 { 2 * ib } else { 2 * ib + 1 };
+            let b_idx = if st.b_half == 0 {
+                2 * ib
+            } else {
+                2 * ib + 1
+            };
             &&& 0 <= la < 32 && 0 <= ia < 4 && 0 <= ha < 2
             &&& 0 <= lb < 32 && 0 <= ib < 2 && 0 <= hb < 2
             &&& 0 <= b_idx < 4 && b_idx % 2 == st.b_half as int
@@ -210,7 +224,8 @@ proof fn lemma_mma_sync_cell_k(
             },
             _ => false,
         },
-        forall|lane: int, j: int| #![trigger w_pre[lane], a_ld.dst_r4[j]]
+        forall|lane: int, j: int|
+            #![trigger w_pre[lane], a_ld.dst_r4[j]]
             0 <= lane < 32 && 0 <= j < 4 ==> {
                 let rid = a_ld.dst_r4[j].id;
                 let (l0, k0) = mma_load_elem(n_panels, a_ld, lane, j, 0);
@@ -223,7 +238,8 @@ proof fn lemma_mma_sync_cell_k(
                 &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
                 &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
             },
-        forall|lane: int, idx: int| #![trigger w_pre[lane], b_ld.dst_r4[idx]]
+        forall|lane: int, idx: int|
+            #![trigger w_pre[lane], b_ld.dst_r4[idx]]
             0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == st.b_half as int ==> {
                 let rid = b_ld.dst_r4[idx].id;
                 let (l0, k0) = mma_load_elem(n_panels, b_ld, lane, idx, 0);
@@ -248,10 +264,14 @@ proof fn lemma_mma_sync_cell_k(
             let batch = cta_batch_prefix(rl, ctx0);
             let k_base = 16 * (k_prev * (k_steps as nat) + (st.ks as nat));
             let a_bits = old_bits(
-                inp, rl.lhs_buf as int, batch.push(g_row).push((k_base + k as nat) as int),
+                inp,
+                rl.lhs_buf as int,
+                batch.push(g_row).push((k_base + k as nat) as int),
             );
             let b_bits = old_bits(
-                inp, rl.rhs_buf as int, batch.push(g_col).push((k_base + k as nat) as int),
+                inp,
+                rl.rhs_buf as int,
+                batch.push(g_col).push((k_base + k as nat) as int),
             );
             &&& dot.a[k] as int == a_bits
             &&& dot.b[k] as int == b_bits
@@ -281,7 +301,11 @@ proof fn lemma_mma_sync_cell_k(
     lemma_mma_slot_elem_match(n_panels, k_steps, a_ld, b_ld, st, row, col, k);
     let (la, ia, ha) = fragments::a_slot(row, k);
     let (lb, ib, hb) = fragments::b_slot(k, col);
-    let b_idx = if st.b_half == 0 { 2 * ib } else { 2 * ib + 1 };
+    let b_idx = if st.b_half == 0 {
+        2 * ib
+    } else {
+        2 * ib + 1
+    };
     let _ = w_pre[la];
     let _ = a_ld.dst_r4[ia];
     let _ = w_pre[lb];
@@ -304,12 +328,16 @@ proof fn lemma_mma_sync_cell_k(
     assert(rhs_global_pos(ctx0, rl, k_prev, c_loc, 16 * (st.ks as int) + k) =~= batch.push(
         g_col,
     ).push((k_base + k as nat) as int));
-    assert(if ha == 0 { ba0 } else { ba1 } == old_bits(
-        inp, rl.lhs_buf as int, batch.push(g_row).push((k_base + k as nat) as int),
-    ));
-    assert(if hb == 0 { bb0 } else { bb1 } == old_bits(
-        inp, rl.rhs_buf as int, batch.push(g_col).push((k_base + k as nat) as int),
-    ));
+    assert(if ha == 0 {
+        ba0
+    } else {
+        ba1
+    } == old_bits(inp, rl.lhs_buf as int, batch.push(g_row).push((k_base + k as nat) as int)));
+    assert(if hb == 0 {
+        bb0
+    } else {
+        bb1
+    } == old_bits(inp, rl.rhs_buf as int, batch.push(g_col).push((k_base + k as nat) as int)));
     let r = warp::r_bank(w_pre);
     assert(r[la][a_ld.dst_r4[ia].id as int] == Some((ba0 + 65536 * ba1) as u32));
     assert(r[lb][b_ld.dst_r4[b_idx].id as int] == Some((bb0 + 65536 * bb1) as u32));
@@ -377,7 +405,12 @@ pub proof fn lemma_mma_sync_cell_ok(
                     let batch = cta_batch_prefix(rl, ctx0);
                     let step_idx = k_prev * (k_steps as nat) + (st.ks as nat);
                     let prev_exact = contraction_exact_real(
-                        inp, rl.lhs_buf as int, rl.rhs_buf as int, batch, g_row, g_col,
+                        inp,
+                        rl.lhs_buf as int,
+                        rl.rhs_buf as int,
+                        batch,
+                        g_row,
+                        g_col,
                         16 * step_idx,
                     );
                     &&& 0 <= prev_word < 4294967296 && Storage::F32.finite(prev_word)
@@ -391,7 +424,8 @@ pub proof fn lemma_mma_sync_cell_ok(
             },
             _ => false,
         },
-        forall|lane: int, j: int| #![trigger w_pre[lane], a_ld.dst_r4[j]]
+        forall|lane: int, j: int|
+            #![trigger w_pre[lane], a_ld.dst_r4[j]]
             0 <= lane < 32 && 0 <= j < 4 ==> {
                 let rid = a_ld.dst_r4[j].id;
                 let (l0, k0) = mma_load_elem(n_panels, a_ld, lane, j, 0);
@@ -404,7 +438,8 @@ pub proof fn lemma_mma_sync_cell_ok(
                 &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
                 &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
             },
-        forall|lane: int, idx: int| #![trigger w_pre[lane], b_ld.dst_r4[idx]]
+        forall|lane: int, idx: int|
+            #![trigger w_pre[lane], b_ld.dst_r4[idx]]
             0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == st.b_half as int ==> {
                 let rid = b_ld.dst_r4[idx].id;
                 let (l0, k0) = mma_load_elem(n_panels, b_ld, lane, idx, 0);
@@ -419,7 +454,17 @@ pub proof fn lemma_mma_sync_cell_ok(
             },
         forall|k: int|
             0 <= k < 16 ==> #[trigger] mma_k_slice_bounds_ok(
-                inp, rl, ctx0, st, k_prev, k_steps, row, col, bound_lhs, bound_rhs, k,
+                inp,
+                rl,
+                ctx0,
+                st,
+                k_prev,
+                k_steps,
+                row,
+                col,
+                bound_lhs,
+                bound_rhs,
+                k,
             ),
     ensures
         ({
@@ -433,7 +478,12 @@ pub proof fn lemma_mma_sync_cell_ok(
             let batch = cta_batch_prefix(rl, ctx0);
             let step_idx = k_prev * (k_steps as nat) + (st.ks as nat);
             let next_exact = contraction_exact_real(
-                inp, rl.lhs_buf as int, rl.rhs_buf as int, batch, g_row, g_col,
+                inp,
+                rl.lhs_buf as int,
+                rl.rhs_buf as int,
+                batch,
+                g_row,
+                g_col,
                 16 * (step_idx + 1),
             );
             let w_ws = rounds::WarpState {
@@ -465,8 +515,16 @@ pub proof fn lemma_mma_sync_cell_ok(
     frag_laws::lemma_fragment_coverage(row, col, 0);
     assert(dot.c as int == prev_word);
     assert forall|k: int| #![trigger dot.a[k]] #![trigger dot.b[k]] 0 <= k < 16 implies {
-        let a_bits = old_bits(inp, rl.lhs_buf as int, batch.push(g_row).push((k_base + k as nat) as int));
-        let b_bits = old_bits(inp, rl.rhs_buf as int, batch.push(g_col).push((k_base + k as nat) as int));
+        let a_bits = old_bits(
+            inp,
+            rl.lhs_buf as int,
+            batch.push(g_row).push((k_base + k as nat) as int),
+        );
+        let b_bits = old_bits(
+            inp,
+            rl.rhs_buf as int,
+            batch.push(g_col).push((k_base + k as nat) as int),
+        );
         &&& dot.a[k] as int == a_bits
         &&& dot.b[k] as int == b_bits
         &&& Storage::Bf16.finite(dot.a[k] as int)
@@ -478,30 +536,85 @@ pub proof fn lemma_mma_sync_cell_ok(
         ).mul(Cut::point(Storage::Bf16.decode(b_bits)))
     } by {
         assert(mma_k_slice_bounds_ok(
-            inp, rl, ctx0, st, k_prev, k_steps, row, col, bound_lhs, bound_rhs, k,
+            inp,
+            rl,
+            ctx0,
+            st,
+            k_prev,
+            k_steps,
+            row,
+            col,
+            bound_lhs,
+            bound_rhs,
+            k,
         ));
         lemma_mma_sync_cell_k(
-            inp, ctx0, rl, n_panels, k_steps, inst, a_ld, b_ld, st, w_pre, w_packed, k_prev, row,
-            col, k,
+            inp,
+            ctx0,
+            rl,
+            n_panels,
+            k_steps,
+            inst,
+            a_ld,
+            b_ld,
+            st,
+            w_pre,
+            w_packed,
+            k_prev,
+            row,
+            col,
+            k,
         );
     }
     let prod_fn = |k: int| warp_mma::ideal_product(inst, w_packed, row, col, k);
     lemma_dot_exact_and_cut(
-        inp, rl.lhs_buf as int, rl.rhs_buf as int, batch, g_row, g_col, k_base, dot, 16, prod_fn,
+        inp,
+        rl.lhs_buf as int,
+        rl.rhs_buf as int,
+        batch,
+        g_row,
+        g_col,
+        k_base,
+        dot,
+        16,
+        prod_fn,
     );
     let prev_exact = contraction_exact_real(
-        inp, rl.lhs_buf as int, rl.rhs_buf as int, batch, g_row, g_col, k_base,
+        inp,
+        rl.lhs_buf as int,
+        rl.rhs_buf as int,
+        batch,
+        g_row,
+        g_col,
+        k_base,
     );
     let next_exact = contraction_exact_real(
-        inp, rl.lhs_buf as int, rl.rhs_buf as int, batch, g_row, g_col, k_base + 16,
+        inp,
+        rl.lhs_buf as int,
+        rl.rhs_buf as int,
+        batch,
+        g_row,
+        g_col,
+        k_base + 16,
     );
     assert(quantity::sum_cuts(16, |k: int| warp_mma::ideal_product(inst, w_packed, row, col, k))
         == Cut::point(next_exact - prev_exact));
     addition::lemma_add_points(prev_exact, next_exact - prev_exact);
     assert(16 * (step_idx + 1) == k_base + 16);
     lemma_dot_loop_step(
-        err, arch, bound_lhs, bound_rhs, out_dtype, k_max, abs_tol, has_scale, scale_abs, dot,
-        step_idx, prev_exact, next_exact,
+        err,
+        arch,
+        bound_lhs,
+        bound_rhs,
+        out_dtype,
+        k_max,
+        abs_tol,
+        has_scale,
+        scale_abs,
+        dot,
+        step_idx,
+        prev_exact,
+        next_exact,
     );
     resolve_bf16_dot(dot, arch, req_word)->Some_0
 }

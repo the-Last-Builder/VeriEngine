@@ -44,7 +44,11 @@ pub open spec fn expected_branch_hist(
     if !controlled {
         Seq::empty()
     } else {
-        let taken_cnt: nat = k + if in_body { 1nat } else { 0nat };
+        let taken_cnt: nat = k + if in_body {
+            1nat
+        } else {
+            0nat
+        };
         let base = Seq::new(taken_cnt, |_i: int| (loop_br_pc as nat, false));
         if exited {
             base.push((loop_br_pc as nat, true))
@@ -89,7 +93,11 @@ pub open spec fn empty_cursor_expected(k: nat, passed_we: bool, stgs: nat, si: n
 
 /// Expected `consumer_cursor[t]` on `full[si]` at iteration `k` with `passed_wf`.
 pub open spec fn full_cursor_expected(k: nat, passed_wf: bool, stgs: nat, si: nat) -> nat {
-    slot_laps_done(k, stgs, si) + if si == k % stgs && passed_wf { 1nat } else { 0nat }
+    slot_laps_done(k, stgs, si) + if si == k % stgs && passed_wf {
+        1nat
+    } else {
+        0nat
+    }
 }
 
 /// First PC of the compute collective block (`fence_pc` for WGMMA, `loads[0].pc` for MMA).
@@ -142,12 +150,10 @@ pub open spec fn pipe_ghost_thread_ok(
     &&& g.acc_steps[t].len() == num_acc
     &&& th.pc < lines.len()
     &&& (forall|si: int|
-        0 <= si < plan.store_sites@.len() ==> match lines[
-            (#[trigger] plan.store_sites@[si]).pc as int
-        ] {
+        0 <= si < plan.store_sites@.len() ==> match lines[(
+        #[trigger] plan.store_sites@[si]).pc as int] {
             FlatPtxLine::Inst { inst: KernelInst::StGlobalF32AsBf16 { tmp_h, .. } } => (
-                tmp_h.id as int
-            ) < th.h.len(),
+            tmp_h.id as int) < th.h.len(),
             _ => true,
         })
     &&& (th.pc <= plan.loop_exit_pc ==> th.mem == mem)
@@ -206,8 +212,19 @@ pub open spec fn pipe_ghost_ok(
     &&& g.store_done.len() == n && g.store_ev_idx.len() == n
     &&& (forall|t: int|
         0 <= t < n ==> pipe_ghost_thread_ok(
-            s, l, inp, place, lines, members, mem, plan, num_iters, st, #[trigger] st.threads[t],
-            g, t,
+            s,
+            l,
+            inp,
+            place,
+            lines,
+            members,
+            mem,
+            plan,
+            num_iters,
+            st,
+            #[trigger] st.threads[t],
+            g,
+            t,
         ))
 }
 
@@ -254,11 +271,7 @@ pub open spec fn pipe_phase0_thread_ok(
 
 /// (2a) Pre-`BarSync` (`g.phase == 0`) per-thread & init-set progress invariant.
 #[verifier::opaque]
-pub open spec fn pipe_phase0_threads_ok(
-    plan: &PipelinePlan,
-    st: CtaState,
-    g: PipeGhost,
-) -> bool {
+pub open spec fn pipe_phase0_threads_ok(plan: &PipelinePlan, st: CtaState, g: PipeGhost) -> bool {
     let n = plan.rl.num_threads as nat;
     let stgs = plan.rl.stages as nat;
     &&& (forall|t: int|
@@ -371,11 +384,10 @@ pub open spec fn pipe_phase1_thread_ok(
     &&& (pc < plan.loop_hdr_pc ==> k == 0)
     &&& (in_body ==> k < num_iters)
     &&& (exited ==> k == num_iters && g.k_col == num_iters)
-    &&& (k == g.k_col && (pc <= adv_pc || exited) && (g.k_col > 0 ==> g.t_arrived[t]) || (
-        g.k_col > 0 && k == (g.k_col - 1) as nat && adv_pc < pc && pc <= plan.loop_back_pc
-            && (g.t_arrived[t] <==> pc > plan.arrive_empty_pc) && (!g.t_arrived[t] ==> (forall|r: int|
-            0 <= r < n ==> st.vclock[t][r] >= g.col_end_vc[r]))
-    ))
+    &&& (k == g.k_col && (pc <= adv_pc || exited) && (g.k_col > 0 ==> g.t_arrived[t]) || (g.k_col
+        > 0 && k == (g.k_col - 1) as nat && adv_pc < pc && pc <= plan.loop_back_pc && (
+    g.t_arrived[t] <==> pc > plan.arrive_empty_pc) && (!g.t_arrived[t] ==> (forall|r: int|
+        0 <= r < n ==> st.vclock[t][r] >= g.col_end_vc[r]))))
     &&& (passed_wf ==> tma_has_acquired(
         st.tma_acquired[t],
         full_bar_addr(l, place, plan.rl, k % stgs),
@@ -426,19 +438,34 @@ pub open spec fn pipe_phase1_ok(
     let s_cur = g.k_col % stgs;
     let we_pred = wait_pred_at(lines, plan.wait_empty_pc);
     &&& ring_post_barsync_inv(
-        s, l, inp, place, ctx0, mem, plan.rl, num_iters, g.k_col, g.ta, g.rem_arrive, g.col_end_vc,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        mem,
+        plan.rl,
+        num_iters,
+        g.k_col,
+        g.ta,
+        g.rem_arrive,
+        g.col_end_vc,
         st,
     )
-    &&& g.rem_arrive == (if g.k_col == 0 { 0nat } else { count_unarrived(g.t_arrived, n) })
+    &&& g.rem_arrive == (if g.k_col == 0 {
+        0nat
+    } else {
+        count_unarrived(g.t_arrived, n)
+    })
     // Active slot clean-reads & full-barrier observed status
     &&& (g.k_col < num_iters && g.ta.a_state == 2 ==> forall|a: int|
         slot_a_addr(l, place, plan.rl, s_cur) <= a < slot_a_addr(l, place, plan.rl, s_cur) + (
-            plan.rl.a_bytes as int
-        ) ==> !st.smem_last_reads.dom().contains(a))
+        plan.rl.a_bytes as int) ==> !st.smem_last_reads.dom().contains(a))
     &&& (g.k_col < num_iters && g.ta.b_state == 2 ==> forall|a: int|
         slot_b_addr(l, place, plan.rl, s_cur) <= a < slot_b_addr(l, place, plan.rl, s_cur) + (
-            plan.rl.b_bytes as int
-        ) ==> !st.smem_last_reads.dom().contains(a))
+        plan.rl.b_bytes as int) ==> !st.smem_last_reads.dom().contains(
+            a,
+        ))
     // Producer thread 0 PC-to-TmaActive synchronization
     &&& ({
         let pc0 = st.threads[0].pc;
@@ -463,7 +490,15 @@ pub open spec fn pipe_phase1_ok(
     // Per-thread phase-1 control, cursor, vector-clock, and TMA-acquire invariants
     &&& (forall|t: int|
         0 <= t < n ==> pipe_phase1_thread_ok(
-            l, place, lines, plan, num_iters, st, #[trigger] st.threads[t], g, t,
+            l,
+            place,
+            lines,
+            plan,
+            num_iters,
+            st,
+            #[trigger] st.threads[t],
+            g,
+            t,
         ))
 }
 
@@ -485,7 +520,17 @@ pub open spec fn pipe_common_inv(
     &&& pipe_ghost_ok(s, l, inp, place, lines, members, mem, plan, num_iters, st, g)
     &&& (g.phase == 0 ==> pipe_phase0_ok(l, place, plan, st, g))
     &&& (g.phase == 1 ==> pipe_phase1_ok(
-        s, l, inp, place, lines, members[0], mem, plan, num_iters, st, g,
+        s,
+        l,
+        inp,
+        place,
+        lines,
+        members[0],
+        mem,
+        plan,
+        num_iters,
+        st,
+        g,
     ))
     &&& pipe_events_ok(s, l, inp, base, members[0], plan, st, g)
 }
@@ -664,7 +709,11 @@ pub proof fn lemma_pipe_thread_env_valid(
                 EpilogueOp::Identity => CoreDy { m: 1, e: 0 },
             };
             let scale_abs = CoreDy {
-                m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+                m: if factor.m < 0 {
+                    (-factor.m) as i128
+                } else {
+                    factor.m
+                },
                 e: factor.e,
             };
             assert(abs(Storage::F32.decode(sb as int)) == real_dy(scale_abs)) by {
@@ -770,48 +819,56 @@ proof fn lemma_pipe_pure_phase1(
         cta_state_shapes(post, plan.rl.num_threads as nat),
         pre.threads[t].pc == pc as nat,
         plan.is_pure_pc(pc),
-        plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc
-            && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 1 < col_advance_pc(plan)
-            && col_advance_pc(plan) <= plan.arrive_empty_pc
+        plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc && plan.loop_br_pc
+            < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
+            < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc
+            + 1 < col_advance_pc(plan) && col_advance_pc(plan) <= plan.arrive_empty_pc
             && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc
             && pc != col_advance_pc(plan),
         pipe_phase1_ok(s, l, inp, place, lines, ctx0, mem, plan, num_iters, pre, g),
         post.threads[t].pc == pre.threads[t].pc + 1,
-        forall|u: int| 0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u]
-            == pre.threads[u],
-        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-            && post.smem_last_write == pre.smem_last_write
-            && post.smem_last_reads == pre.smem_last_reads
-            && post.smem_tma_sync == pre.smem_tma_sync
-            && post.smem_unpublished_generic == pre.smem_unpublished_generic
-            && post.barriers == pre.barriers
-            && post.barrier_init_owner == pre.barrier_init_owner
-            && post.barrier_released == pre.barrier_released
-            && post.barrier_release_clock == pre.barrier_release_clock
-            && post.barrier_phase_vclock == pre.barrier_phase_vclock
-            && post.barrier_phase_tma == pre.barrier_phase_tma
-            && post.consumer_cursor == pre.consumer_cursor && post.vclock == pre.vclock
-            && post.tma_acquired == pre.tma_acquired && post.pending_loads == pre.pending_loads
-            && post.pending_stores == pre.pending_stores
-            && post.bar_epoch == pre.bar_epoch
-            && post.block_branch_history == pre.block_branch_history
-            && post.warp_branch_history == pre.warp_branch_history
-            && post.wg_branch_history == pre.wg_branch_history,
+        forall|u: int|
+            0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u],
+        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.smem_last_write
+            == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
+            && post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+            == pre.smem_unpublished_generic && post.barriers == pre.barriers
+            && post.barrier_init_owner == pre.barrier_init_owner && post.barrier_released
+            == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock
+            && post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
+            == pre.barrier_phase_tma && post.consumer_cursor == pre.consumer_cursor && post.vclock
+            == pre.vclock && post.tma_acquired == pre.tma_acquired && post.pending_loads
+            == pre.pending_loads && post.pending_stores == pre.pending_stores && post.bar_epoch
+            == pre.bar_epoch && post.block_branch_history == pre.block_branch_history
+            && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+            == pre.wg_branch_history,
     ensures
         pipe_phase1_ok(s, l, inp, place, lines, ctx0, mem, plan, num_iters, post, g),
 {
     reveal(pipe_phase1_ok);
     lemma_ring_inv_frame(
-        s, l, inp, place, ctx0, mem, plan.rl, num_iters, g.k_col, g.ta, g.rem_arrive, g.col_end_vc,
-        pre, post,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        mem,
+        plan.rl,
+        num_iters,
+        g.k_col,
+        g.ta,
+        g.rem_arrive,
+        g.col_end_vc,
+        pre,
+        post,
     );
     let _ = pre.threads[t];
     let _ = pre.threads[0];
     assert forall|u: int| 0 <= u < plan.rl.num_threads as int implies thread_passed_wait_full(
-        lines, plan, post, u,
+        lines,
+        plan,
+        post,
+        u,
     ) == thread_passed_wait_full(lines, plan, pre, u) by {
         let _ = pre.threads[u];
     }
@@ -853,31 +910,33 @@ proof fn lemma_pipe_pure_post_inv(
         post.threads[t].f.len() == pre.threads[t].f.len(),
         post.threads[t].h.len() == pre.threads[t].h.len(),
         plan.sym_at@[(pc + 1) as int].agrees(
-            s, l, inp, place, members[t], thread_eval_ctx(l, inp, plan, g, t), post.threads[t],
+            s,
+            l,
+            inp,
+            place,
+            members[t],
+            thread_eval_ctx(l, inp, plan, g, t),
+            post.threads[t],
             IdealValues { regs: post.ideal_regs[t], words: post.global_ideal },
         ),
-        forall|u: int| 0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u]
-            == pre.threads[u] && post.ideal_regs[u] == pre.ideal_regs[u] && post.packed_regs[u]
-            == pre.packed_regs[u],
-        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-            && post.smem_last_write == pre.smem_last_write
-            && post.smem_last_reads == pre.smem_last_reads
-            && post.smem_tma_sync == pre.smem_tma_sync
-            && post.smem_unpublished_generic == pre.smem_unpublished_generic
-            && post.barriers == pre.barriers
-            && post.barrier_init_owner == pre.barrier_init_owner
-            && post.barrier_released == pre.barrier_released
-            && post.barrier_release_clock == pre.barrier_release_clock
-            && post.barrier_phase_vclock == pre.barrier_phase_vclock
-            && post.barrier_phase_tma == pre.barrier_phase_tma
-            && post.consumer_cursor == pre.consumer_cursor && post.vclock == pre.vclock
-            && post.tma_acquired == pre.tma_acquired && post.pending_loads == pre.pending_loads
-            && post.pending_stores == pre.pending_stores
-            && post.pending_wgmmas == pre.pending_wgmmas && post.bar_epoch == pre.bar_epoch
-            && post.block_branch_history == pre.block_branch_history
-            && post.warp_branch_history == pre.warp_branch_history
-            && post.wg_branch_history == pre.wg_branch_history
-            && post.events == pre.events && post.global_ideal == pre.global_ideal,
+        forall|u: int|
+            0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u]
+                && post.ideal_regs[u] == pre.ideal_regs[u] && post.packed_regs[u]
+                == pre.packed_regs[u],
+        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.smem_last_write
+            == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
+            && post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+            == pre.smem_unpublished_generic && post.barriers == pre.barriers
+            && post.barrier_init_owner == pre.barrier_init_owner && post.barrier_released
+            == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock
+            && post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
+            == pre.barrier_phase_tma && post.consumer_cursor == pre.consumer_cursor && post.vclock
+            == pre.vclock && post.tma_acquired == pre.tma_acquired && post.pending_loads
+            == pre.pending_loads && post.pending_stores == pre.pending_stores && post.pending_wgmmas
+            == pre.pending_wgmmas && post.bar_epoch == pre.bar_epoch && post.block_branch_history
+            == pre.block_branch_history && post.warp_branch_history == pre.warp_branch_history
+            && post.wg_branch_history == pre.wg_branch_history && post.events == pre.events
+            && post.global_ideal == pre.global_ideal,
     ensures
         pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g),
 {
@@ -899,8 +958,7 @@ proof fn lemma_pipe_pure_post_inv(
                                 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels
                                 == 4) && (k_steps == 1 || k_steps == 2 || k_steps == 4)
                                 && steps@.len() == (m_panels as nat) * (n_panels as nat) * (
-                                k_steps as nat
-                            ),
+                            k_steps as nat),
                             PipelineKind::WgmmaSs { .. } => false,
                         },
                 ;
@@ -921,17 +979,15 @@ proof fn lemma_pipe_pure_post_inv(
         assert(plan.init_sites@.len() >= 4 && plan.init_br_pc < plan.init_sites@[0].pc
             && plan.init_sites@[0].pc < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc
             && plan.init_join_pc < plan.barsync_pc && plan.rl.stages >= 2 && (forall|i: int|
-                0 <= i < plan.init_sites@.len() ==> (#[trigger] plan.init_sites@[i]).pc != pc))
-            by {
+            0 <= i < plan.init_sites@.len() ==> (#[trigger] plan.init_sites@[i]).pc != pc)) by {
             reveal(PipelinePlan::geo_valid);
             reveal(PipelinePlan::sites_valid);
             assert forall|i: int| 0 <= i < plan.init_sites@.len() implies (
-                #[trigger] plan.init_sites@[i]
-            ).pc != pc by {
+            #[trigger] plan.init_sites@[i]).pc != pc by {
                 if plan.init_sites@[i].pc == pc {
                     assert(exists|j: int|
-                        0 <= j < plan.init_sites@.len()
-                            && (#[trigger] plan.init_sites@[j]).pc == pc);
+                        0 <= j < plan.init_sites@.len() && (#[trigger] plan.init_sites@[j]).pc
+                            == pc);
                 }
             }
         }
@@ -942,12 +998,11 @@ proof fn lemma_pipe_pure_post_inv(
         }
         assert(plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc
             && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 1 < col_advance_pc(plan)
-            && col_advance_pc(plan) <= plan.arrive_empty_pc
-            && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc
-            && pc != col_advance_pc(plan)) by {
+            && plan.wait_empty_pc + 1 < plan.prod_join_pc && plan.prod_join_pc + 1
+            < plan.wait_full_pc && plan.wait_full_pc + 1 < col_advance_pc(plan) && col_advance_pc(
+            plan,
+        ) <= plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc
+            < plan.loop_exit_pc && pc != col_advance_pc(plan)) by {
             reveal(PipelinePlan::sites_valid);
             reveal(PipelinePlan::compute_valid);
             match &plan.compute {
@@ -960,7 +1015,20 @@ proof fn lemma_pipe_pure_post_inv(
             }
         }
         lemma_pipe_pure_phase1(
-            s, l, inp, place, lines, members[0], mem, plan, num_iters, pre, post, g, t, pc,
+            s,
+            l,
+            inp,
+            place,
+            lines,
+            members[0],
+            mem,
+            plan,
+            num_iters,
+            pre,
+            post,
+            g,
+            t,
+            pc,
         );
     }
     assert(plan.store_sites@.len() == plan.kind.num_acc()) by {
@@ -1035,34 +1103,43 @@ pub proof fn lemma_pipe_step_pure(
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, t) ==> p2 == post)
             &&& post.threads[t].pc == pre.threads[t].pc + 1
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g)
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g,
+            )
             &&& (forall|u: int|
                 0 <= u < members.len() && u != t ==> post.threads[u] == pre.threads[u]
                     && post.ideal_regs[u] == pre.ideal_regs[u] && post.packed_regs[u]
                     == pre.packed_regs[u])
-            &&& post.pending_wgmmas == pre.pending_wgmmas
-                && post.next_wgmma_group == pre.next_wgmma_group
-                && post.wgmma_seen_fence == pre.wgmma_seen_fence
+            &&& post.pending_wgmmas == pre.pending_wgmmas && post.next_wgmma_group
+                == pre.next_wgmma_group && post.wgmma_seen_fence == pre.wgmma_seen_fence
                 && post.wgmma_unfenced_f == mark_unfenced_f(
-                    pre.wgmma_unfenced_f,
-                    t,
+                pre.wgmma_unfenced_f,
+                t,
+                lines[pre.threads[t].pc as int]->Inst_inst,
+            ) && post.wgmma_unfenced_r == mark_unfenced_r(
+                pre.wgmma_unfenced_r,
+                t,
+                lines[pre.threads[t].pc as int]->Inst_inst,
+            ) && (forall|rid: u32|
+                (rid as int) < pre.threads[t].r.len() && inst_dst_r(
                     lines[pre.threads[t].pc as int]->Inst_inst,
-                )
-                && post.wgmma_unfenced_r == mark_unfenced_r(
-                    pre.wgmma_unfenced_r,
-                    t,
-                    lines[pre.threads[t].pc as int]->Inst_inst,
-                )
-                && (forall|rid: u32|
-                    (rid as int) < pre.threads[t].r.len() && inst_dst_r(
-                        lines[pre.threads[t].pc as int]->Inst_inst,
-                    ) != Some(rid) ==> post.threads[t].r[rid as int]
-                        == pre.threads[t].r[rid as int])
+                ) != Some(rid) ==> post.threads[t].r[rid as int] == pre.threads[t].r[rid as int])
                 && (forall|rid: u32, half: int|
-                    inst_dst_r(lines[pre.threads[t].pc as int]->Inst_inst) != Some(rid)
-                        ==> #[trigger] post.packed_regs[t].get((rid, half))
-                        == pre.packed_regs[t].get((rid, half)))
-                && post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
+                inst_dst_r(lines[pre.threads[t].pc as int]->Inst_inst) != Some(rid)
+                    ==> #[trigger] post.packed_regs[t].get((rid, half)) == pre.packed_regs[t].get(
+                    (rid, half),
+                )) && post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
                 && post.pending_loads == pre.pending_loads
         }),
 {
@@ -1072,8 +1149,8 @@ pub proof fn lemma_pipe_step_pure(
     let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_pipe_thread_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, t);
-    assert(pre.threads[t].pc < lines.len() && lines.len() == plan.sym_at@.len()
-        && pre.threads[t].pc < plan.ret_pc as nat && pre.threads[t].pc < usize::MAX as nat) by {
+    assert(pre.threads[t].pc < lines.len() && lines.len() == plan.sym_at@.len() && pre.threads[t].pc
+        < plan.ret_pc as nat && pre.threads[t].pc < usize::MAX as nat) by {
         reveal(PipelinePlan::sites_valid);
         reveal(pipe_ghost_ok);
         let _ = pre.threads[t];
@@ -1106,9 +1183,9 @@ pub proof fn lemma_pipe_step_pure(
             plan.env.num_threads == plan.rl.num_threads,
             plan.env.tile_m == plan.rl.tile_m && plan.env.tile_n == plan.rl.tile_n,
             match plan.kind {
-                PipelineKind::WgmmaSs { n_dim, .. } => plan.rl.num_threads == 128
-                    && plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim && n_dim % 2 == 0
-                    && plan.kind.num_acc() == (n_dim / 2) as nat,
+                PipelineKind::WgmmaSs { n_dim, .. } => plan.rl.num_threads == 128 && plan.rl.tile_m
+                    == 64 && plan.rl.tile_n == n_dim && n_dim % 2 == 0 && plan.kind.num_acc() == (
+                n_dim / 2) as nat,
                 PipelineKind::MmaSync { m_panels, n_panels, .. } => plan.rl.num_threads == 32
                     && plan.rl.tile_m == 16 * m_panels && plan.rl.tile_n == 8 * n_panels
                     && plan.kind.num_acc() == 4 * (m_panels as nat) * (n_panels as nat),
@@ -1162,7 +1239,22 @@ pub proof fn lemma_pipe_step_pure(
         );
     }
     lemma_pipe_pure_post_inv(
-        s, p, l, inp, base, place, lines, members, mem, plan, num_iters, pre, post, g, t, pc,
+        s,
+        p,
+        l,
+        inp,
+        base,
+        place,
+        lines,
+        members,
+        mem,
+        plan,
+        num_iters,
+        pre,
+        post,
+        g,
+        t,
+        pc,
     );
     post
 }
@@ -1190,43 +1282,40 @@ proof fn lemma_pipe_ctrl_phase1_same_iter(
         cta_state_shapes(post, plan.rl.num_threads as nat),
         g.t_iter.len() == plan.rl.num_threads as nat,
         pre.threads[t].pc == pc,
-        plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc
-            && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
-            && plan.prod_sites[0].pc < plan.prod_sites[1].pc
-            && plan.prod_sites[1].pc < plan.prod_sites[2].pc
-            && plan.prod_sites[2].pc < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 1 < col_advance_pc(plan)
-            && col_advance_pc(plan) <= plan.arrive_empty_pc
+        plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc && plan.loop_br_pc
+            < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
+            < plan.prod_sites[0].pc && plan.prod_sites[0].pc < plan.prod_sites[1].pc
+            && plan.prod_sites[1].pc < plan.prod_sites[2].pc && plan.prod_sites[2].pc
+            < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc
+            + 1 < col_advance_pc(plan) && col_advance_pc(plan) <= plan.arrive_empty_pc
             && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc,
-        pc == plan.loop_hdr_pc || pc == plan.loop_br_pc || pc == plan.prod_br_pc
-            || pc == plan.wait_empty_pc - 1 || pc == plan.wait_empty_pc + 1
-            || pc == plan.prod_join_pc || pc == plan.wait_full_pc - 1
-            || pc == plan.wait_full_pc + 1 || pc == plan.loop_exit_pc,
+        pc == plan.loop_hdr_pc || pc == plan.loop_br_pc || pc == plan.prod_br_pc || pc
+            == plan.wait_empty_pc - 1 || pc == plan.wait_empty_pc + 1 || pc == plan.prod_join_pc
+            || pc == plan.wait_full_pc - 1 || pc == plan.wait_full_pc + 1 || pc
+            == plan.loop_exit_pc,
         pipe_phase1_ok(s, l, inp, place, lines, ctx0, mem, plan, num_iters, pre, g),
         post.threads == pre.threads.update(t, spec_with_pc(pre.threads[t], post.threads[t].pc)),
-        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-            && post.smem_last_write == pre.smem_last_write
-            && post.smem_last_reads == pre.smem_last_reads
-            && post.smem_tma_sync == pre.smem_tma_sync
-            && post.smem_unpublished_generic == pre.smem_unpublished_generic
-            && post.barriers == pre.barriers
-            && post.barrier_init_owner == pre.barrier_init_owner
-            && post.barrier_released == pre.barrier_released
-            && post.barrier_release_clock == pre.barrier_release_clock
-            && post.barrier_phase_vclock == pre.barrier_phase_vclock
-            && post.barrier_phase_tma == pre.barrier_phase_tma
-            && post.consumer_cursor == pre.consumer_cursor && post.vclock == pre.vclock
-            && post.tma_acquired == pre.tma_acquired && post.pending_loads == pre.pending_loads
-            && post.pending_stores == pre.pending_stores && post.bar_epoch == pre.bar_epoch
-            && post.block_branch_history == pre.block_branch_history,
+        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.smem_last_write
+            == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
+            && post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+            == pre.smem_unpublished_generic && post.barriers == pre.barriers
+            && post.barrier_init_owner == pre.barrier_init_owner && post.barrier_released
+            == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock
+            && post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
+            == pre.barrier_phase_tma && post.consumer_cursor == pre.consumer_cursor && post.vclock
+            == pre.vclock && post.tma_acquired == pre.tma_acquired && post.pending_loads
+            == pre.pending_loads && post.pending_stores == pre.pending_stores && post.bar_epoch
+            == pre.bar_epoch && post.block_branch_history == pre.block_branch_history,
         pc == plan.loop_hdr_pc ==> post.threads[t].pc == pc + 1 && post.warp_branch_history
             == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history,
         pc == plan.loop_br_pc ==> {
             let cond = g.t_iter[t] * (plan.rl.tile_k as nat) < plan.cs.k_dim.eval(inp) as nat;
             let is_wgmma = plan.kind is WgmmaSs;
-            &&& post.threads[t].pc == (if cond { pc + 1 } else { plan.loop_exit_pc as nat })
+            &&& post.threads[t].pc == (if cond {
+                pc + 1
+            } else {
+                plan.loop_exit_pc as nat
+            })
             &&& post.warp_branch_history == (if !is_wgmma {
                 pre.warp_branch_history.update(t, pre.warp_branch_history[t].push((pc, !cond)))
             } else {
@@ -1249,8 +1338,11 @@ proof fn lemma_pipe_ctrl_phase1_same_iter(
         pc == plan.wait_empty_pc + 1 ==> {
             let wp = wait_pred_at(lines, plan.wait_empty_pc);
             let ok = pre.threads[t].p[wp.id as int] == Some(true);
-            post.threads[t].pc == (if ok { pc + 1 } else { (plan.wait_empty_pc - 1) as nat })
-                && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+            post.threads[t].pc == (if ok {
+                pc + 1
+            } else {
+                (plan.wait_empty_pc - 1) as nat
+            }) && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
                 == pre.wg_branch_history
         },
         pc == plan.prod_join_pc ==> post.threads[t].pc == pc + 1 && post.warp_branch_history
@@ -1260,8 +1352,11 @@ proof fn lemma_pipe_ctrl_phase1_same_iter(
         pc == plan.wait_full_pc + 1 ==> {
             let wp = wait_pred_at(lines, plan.wait_full_pc);
             let ok = pre.threads[t].p[wp.id as int] == Some(true);
-            post.threads[t].pc == (if ok { pc + 1 } else { (plan.wait_full_pc - 1) as nat })
-                && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+            post.threads[t].pc == (if ok {
+                pc + 1
+            } else {
+                (plan.wait_full_pc - 1) as nat
+            }) && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
                 == pre.wg_branch_history
         },
         pc == plan.loop_exit_pc ==> post.threads[t].pc == pc + 1 && post.warp_branch_history
@@ -1273,13 +1368,28 @@ proof fn lemma_pipe_ctrl_phase1_same_iter(
 {
     reveal(pipe_phase1_ok);
     lemma_ring_inv_frame(
-        s, l, inp, place, ctx0, mem, plan.rl, num_iters, g.k_col, g.ta, g.rem_arrive, g.col_end_vc,
-        pre, post,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        mem,
+        plan.rl,
+        num_iters,
+        g.k_col,
+        g.ta,
+        g.rem_arrive,
+        g.col_end_vc,
+        pre,
+        post,
     );
     let _ = pre.threads[t];
     let _ = pre.threads[0];
     assert forall|u: int| 0 <= u < plan.rl.num_threads as int implies thread_passed_wait_full(
-        lines, plan, post, u,
+        lines,
+        plan,
+        post,
+        u,
     ) == thread_passed_wait_full(lines, plan, pre, u) by {
         let _ = pre.threads[u];
     }
@@ -1293,11 +1403,19 @@ proof fn lemma_pipe_ctrl_phase1_same_iter(
         let old_h = expected_branch_hist(plan.loop_br_pc, k, false, false, true);
         if k < num_iters {
             assert(old_h.push((pc, false)) =~= expected_branch_hist(
-                plan.loop_br_pc, k, true, false, true,
+                plan.loop_br_pc,
+                k,
+                true,
+                false,
+                true,
             ));
         } else {
             assert(old_h.push((pc, true)) =~= expected_branch_hist(
-                plan.loop_br_pc, k, false, true, true,
+                plan.loop_br_pc,
+                k,
+                false,
+                true,
+                true,
             ));
         }
     }
@@ -1326,45 +1444,51 @@ proof fn lemma_pipe_ctrl_phase1_backedge(
         cta_state_shapes(post, plan.rl.num_threads as nat),
         g.t_iter.len() == plan.rl.num_threads as nat,
         pre.threads[t].pc == plan.loop_back_pc as nat,
-        plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc
-            && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
-            && plan.prod_sites[0].pc < plan.prod_sites[1].pc
-            && plan.prod_sites[1].pc < plan.prod_sites[2].pc
-            && plan.prod_sites[2].pc < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 1 < col_advance_pc(plan)
-            && col_advance_pc(plan) <= plan.arrive_empty_pc
+        plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc && plan.loop_br_pc
+            < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
+            < plan.prod_sites[0].pc && plan.prod_sites[0].pc < plan.prod_sites[1].pc
+            && plan.prod_sites[1].pc < plan.prod_sites[2].pc && plan.prod_sites[2].pc
+            < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc
+            + 1 < col_advance_pc(plan) && col_advance_pc(plan) <= plan.arrive_empty_pc
             && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc,
         pipe_phase1_ok(s, l, inp, place, lines, ctx0, mem, plan, num_iters, pre, g),
         g2 == (PipeGhost { t_iter: g.t_iter.update(t, g.t_iter[t] + 1), ..g }),
         post.threads == pre.threads.update(
-            t, spec_with_pc(pre.threads[t], plan.loop_hdr_pc as nat),
+            t,
+            spec_with_pc(pre.threads[t], plan.loop_hdr_pc as nat),
         ),
-        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-            && post.smem_last_write == pre.smem_last_write
-            && post.smem_last_reads == pre.smem_last_reads
-            && post.smem_tma_sync == pre.smem_tma_sync
-            && post.smem_unpublished_generic == pre.smem_unpublished_generic
-            && post.barriers == pre.barriers
-            && post.barrier_init_owner == pre.barrier_init_owner
-            && post.barrier_released == pre.barrier_released
-            && post.barrier_release_clock == pre.barrier_release_clock
-            && post.barrier_phase_vclock == pre.barrier_phase_vclock
-            && post.barrier_phase_tma == pre.barrier_phase_tma
-            && post.consumer_cursor == pre.consumer_cursor && post.vclock == pre.vclock
-            && post.tma_acquired == pre.tma_acquired && post.pending_loads == pre.pending_loads
-            && post.pending_stores == pre.pending_stores && post.bar_epoch == pre.bar_epoch
-            && post.block_branch_history == pre.block_branch_history
-            && post.warp_branch_history == pre.warp_branch_history
-            && post.wg_branch_history == pre.wg_branch_history,
+        post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.smem_last_write
+            == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
+            && post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+            == pre.smem_unpublished_generic && post.barriers == pre.barriers
+            && post.barrier_init_owner == pre.barrier_init_owner && post.barrier_released
+            == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock
+            && post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
+            == pre.barrier_phase_tma && post.consumer_cursor == pre.consumer_cursor && post.vclock
+            == pre.vclock && post.tma_acquired == pre.tma_acquired && post.pending_loads
+            == pre.pending_loads && post.pending_stores == pre.pending_stores && post.bar_epoch
+            == pre.bar_epoch && post.block_branch_history == pre.block_branch_history
+            && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+            == pre.wg_branch_history,
     ensures
         pipe_phase1_ok(s, l, inp, place, lines, ctx0, mem, plan, num_iters, post, g2),
 {
     reveal(pipe_phase1_ok);
     lemma_ring_inv_frame(
-        s, l, inp, place, ctx0, mem, plan.rl, num_iters, g.k_col, g.ta, g.rem_arrive, g.col_end_vc,
-        pre, post,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        mem,
+        plan.rl,
+        num_iters,
+        g.k_col,
+        g.ta,
+        g.rem_arrive,
+        g.col_end_vc,
+        pre,
+        post,
     );
     let _ = pre.threads[t];
     let _ = pre.threads[0];
@@ -1372,22 +1496,33 @@ proof fn lemma_pipe_ctrl_phase1_backedge(
     let stgs = plan.rl.stages as nat;
     assert(g.k_col > 0 && k == (g.k_col - 1) as nat && g2.t_iter[t] == g.k_col);
     assert(!thread_passed_wait_full(lines, plan, post, t));
-    assert forall|u: int| 0 <= u < plan.rl.num_threads as int && g2.t_iter[u] == g2.k_col
-        && thread_passed_wait_full(lines, plan, post, u) implies g.t_iter[u] == g.k_col
-        && thread_passed_wait_full(lines, plan, pre, u) by {
+    assert forall|u: int|
+        0 <= u < plan.rl.num_threads as int && g2.t_iter[u] == g2.k_col && thread_passed_wait_full(
+            lines,
+            plan,
+            post,
+            u,
+        ) implies g.t_iter[u] == g.k_col && thread_passed_wait_full(lines, plan, pre, u) by {
         assert(u != t);
         let _ = pre.threads[u];
     }
     assert forall|si: nat| si < stgs implies {
         &&& full_cursor_expected(k, true, stgs, si) == full_cursor_expected(k + 1, false, stgs, si)
         &&& (t == 0 ==> empty_cursor_expected(k, true, stgs, si) == empty_cursor_expected(
-            k + 1, false, stgs, si,
+            k + 1,
+            false,
+            stgs,
+            si,
         ))
     } by {
         lemma_slot_laps_step(k, stgs, si);
     }
     assert(expected_branch_hist(plan.loop_br_pc, k, true, false, true) =~= expected_branch_hist(
-        plan.loop_br_pc, k + 1, false, false, true,
+        plan.loop_br_pc,
+        k + 1,
+        false,
+        false,
+        true,
     ));
 }
 
@@ -1415,21 +1550,28 @@ proof fn lemma_pipe_ctrl_raw(
         g.t_iter.len() == plan.rl.num_threads as nat,
         ({
             let pc = pre.threads[t].pc;
-            pc == plan.init_br_pc || pc == plan.init_join_pc || pc == plan.loop_hdr_pc
-                || pc == plan.loop_br_pc || pc == plan.prod_br_pc || pc == plan.wait_empty_pc - 1
-                || pc == plan.wait_empty_pc + 1 || pc == plan.prod_join_pc
-                || pc == plan.wait_full_pc - 1 || pc == plan.wait_full_pc + 1
-                || pc == plan.loop_back_pc || pc == plan.loop_exit_pc
+            pc == plan.init_br_pc || pc == plan.init_join_pc || pc == plan.loop_hdr_pc || pc
+                == plan.loop_br_pc || pc == plan.prod_br_pc || pc == plan.wait_empty_pc - 1 || pc
+                == plan.wait_empty_pc + 1 || pc == plan.prod_join_pc || pc == plan.wait_full_pc - 1
+                || pc == plan.wait_full_pc + 1 || pc == plan.loop_back_pc || pc == plan.loop_exit_pc
         }),
         plan.sym_at@[pre.threads[t].pc as int].agrees(
-            s, l, inp, place, members[t], thread_eval_ctx(l, inp, plan, g, t), pre.threads[t],
+            s,
+            l,
+            inp,
+            place,
+            members[t],
+            thread_eval_ctx(l, inp, plan, g, t),
+            pre.threads[t],
             IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal },
         ),
         pre.threads[t].pc == plan.wait_empty_pc + 1 ==> pre.threads[t].p[wait_pred_at(
-            lines, plan.wait_empty_pc,
+            lines,
+            plan.wait_empty_pc,
         ).id as int] is Some,
         pre.threads[t].pc == plan.wait_full_pc + 1 ==> pre.threads[t].p[wait_pred_at(
-            lines, plan.wait_full_pc,
+            lines,
+            plan.wait_full_pc,
         ).id as int] is Some,
     ensures
         ({
@@ -1451,7 +1593,12 @@ proof fn lemma_pipe_ctrl_raw(
                 ..pre
             }
             &&& plan.sym_at@[post.threads[t].pc as int].agrees(
-                s, l, inp, place, members[t], thread_eval_ctx(l, inp, plan, g2, t),
+                s,
+                l,
+                inp,
+                place,
+                members[t],
+                thread_eval_ctx(l, inp, plan, g2, t),
                 post.threads[t],
                 IdealValues { regs: post.ideal_regs[t], words: post.global_ideal },
             )
@@ -1464,12 +1611,15 @@ proof fn lemma_pipe_ctrl_raw(
             &&& (pc == plan.init_join_pc ==> post.threads[t].pc == pc + 1
                 && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
                 == pre.wg_branch_history)
-            &&& (pc == plan.loop_hdr_pc ==> post.threads[t].pc == pc + 1
-                && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
-                == pre.wg_branch_history)
+            &&& (pc == plan.loop_hdr_pc ==> post.threads[t].pc == pc + 1 && post.warp_branch_history
+                == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history)
             &&& (pc == plan.loop_br_pc ==> {
                 let cond = g.t_iter[t] * (plan.rl.tile_k as nat) < plan.cs.k_dim.eval(inp) as nat;
-                &&& post.threads[t].pc == (if cond { pc + 1 } else { plan.loop_exit_pc as nat })
+                &&& post.threads[t].pc == (if cond {
+                    pc + 1
+                } else {
+                    plan.loop_exit_pc as nat
+                })
                 &&& post.warp_branch_history == (if !is_wgmma {
                     pre.warp_branch_history.update(t, pre.warp_branch_history[t].push((pc, !cond)))
                 } else {
@@ -1493,9 +1643,12 @@ proof fn lemma_pipe_ctrl_raw(
             &&& (pc == plan.wait_empty_pc + 1 ==> {
                 let wp = wait_pred_at(lines, plan.wait_empty_pc);
                 let ok = pre.threads[t].p[wp.id as int] == Some(true);
-                post.threads[t].pc == (if ok { pc + 1 } else { (plan.wait_empty_pc - 1) as nat })
-                    && post.warp_branch_history == pre.warp_branch_history
-                    && post.wg_branch_history == pre.wg_branch_history
+                post.threads[t].pc == (if ok {
+                    pc + 1
+                } else {
+                    (plan.wait_empty_pc - 1) as nat
+                }) && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+                    == pre.wg_branch_history
             })
             &&& (pc == plan.prod_join_pc ==> post.threads[t].pc == pc + 1
                 && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
@@ -1506,9 +1659,12 @@ proof fn lemma_pipe_ctrl_raw(
             &&& (pc == plan.wait_full_pc + 1 ==> {
                 let wp = wait_pred_at(lines, plan.wait_full_pc);
                 let ok = pre.threads[t].p[wp.id as int] == Some(true);
-                post.threads[t].pc == (if ok { pc + 1 } else { (plan.wait_full_pc - 1) as nat })
-                    && post.warp_branch_history == pre.warp_branch_history
-                    && post.wg_branch_history == pre.wg_branch_history
+                post.threads[t].pc == (if ok {
+                    pc + 1
+                } else {
+                    (plan.wait_full_pc - 1) as nat
+                }) && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+                    == pre.wg_branch_history
             })
             &&& (pc == plan.loop_back_pc ==> post.threads[t].pc == plan.loop_hdr_pc as nat
                 && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
@@ -1539,7 +1695,11 @@ proof fn lemma_pipe_ctrl_raw(
         ),
         FlatPtxLine::BranchIf { pred, negated, target_label } => {
             let b = spec_current_p(th, pred)->Ok_0;
-            let take = if negated { !b } else { b };
+            let take = if negated {
+                !b
+            } else {
+                b
+            };
             if take {
                 spec_with_pc(th, spec_find_label(lines, target_label)->Some_0)
             } else {
@@ -1554,7 +1714,11 @@ proof fn lemma_pipe_ctrl_raw(
             lemma_plan_branch_controls(plan, s, p, l, lines, pc as int, CollectiveScope::Warp);
             lemma_plan_branch_controls(plan, s, p, l, lines, pc as int, CollectiveScope::Warpgroup);
             let b = spec_current_p(th, pred)->Ok_0;
-            let take = if negated { !b } else { b };
+            let take = if negated {
+                !b
+            } else {
+                b
+            };
             (
                 pre.block_branch_history,
                 if branch_controls_scope(lines, pc as int, CollectiveScope::Warp) {
@@ -1591,10 +1755,10 @@ proof fn lemma_pipe_ctrl_raw(
             assert(th.p[pred.id as int] is Some);
         }
     }
-    assert(cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t)
-        && forall|p2: CtaState| #[trigger]
-            cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, t) ==> p2 == post)
-        by {
+    assert(cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t) && forall|
+        p2: CtaState,
+    | #[trigger]
+        cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, t) ==> p2 == post) by {
         reveal(cta_step_single_thread);
         assert(pre.events.update(t, pre.events[t]) =~= pre.events);
         assert(pre.ideal_regs.update(t, pre.ideal_regs[t]) =~= pre.ideal_regs);
@@ -1608,11 +1772,21 @@ proof fn lemma_pipe_ctrl_raw(
         reveal(SymRegFile::agrees);
     }
     lemma_sym_agrees_with_pc(
-        plan.sym_at@[pc as int], s, l, inp, place, ctx, ec, th, next_th.pc, iv,
+        plan.sym_at@[pc as int],
+        s,
+        l,
+        inp,
+        place,
+        ctx,
+        ec,
+        th,
+        next_th.pc,
+        iv,
     );
     if pc == plan.loop_back_pc as nat {
         assert(ec.stages >= 2 && sym_backedge_compat(
-            plan.sym_at@[plan.loop_back_pc as int], plan.sym_at@[plan.loop_hdr_pc as int],
+            plan.sym_at@[plan.loop_back_pc as int],
+            plan.sym_at@[plan.loop_hdr_pc as int],
         ) && next_th.pc == plan.loop_hdr_pc as nat) by {
             reveal(PipelinePlan::geo_valid);
             reveal(PipelinePlan::sites_valid);
@@ -1620,7 +1794,14 @@ proof fn lemma_pipe_ctrl_raw(
         lemma_sym_backedge_agrees(
             plan.sym_at@[plan.loop_back_pc as int],
             plan.sym_at@[plan.loop_hdr_pc as int],
-            s, l, inp, place, ctx, ec, next_th, iv,
+            s,
+            l,
+            inp,
+            place,
+            ctx,
+            ec,
+            next_th,
+            iv,
         );
         assert(thread_eval_ctx(l, inp, plan, g2, t) == SymEvalCtx { iter: ec.iter + 1, ..ec });
     } else {
@@ -1630,18 +1811,29 @@ proof fn lemma_pipe_ctrl_raw(
         lemma_sym_subsumes_agrees(
             plan.sym_at@[pc as int],
             plan.sym_at@[next_th.pc as int],
-            s, l, inp, place, ctx, ec, next_th, iv,
+            s,
+            l,
+            inp,
+            place,
+            ctx,
+            ec,
+            next_th,
+            iv,
         );
     }
     assert((pc == plan.init_br_pc ==> next_th.pc == (if t == 0 {
         pc + 1
     } else {
         plan.init_join_pc as nat
-    })) && (pc == plan.init_join_pc ==> next_th.pc == pc + 1)
-        && (pc == plan.loop_hdr_pc ==> next_th.pc == pc + 1) && (pc == plan.loop_br_pc ==> {
+    })) && (pc == plan.init_join_pc ==> next_th.pc == pc + 1) && (pc == plan.loop_hdr_pc
+        ==> next_th.pc == pc + 1) && (pc == plan.loop_br_pc ==> {
         let cond = g.t_iter[t] * (plan.rl.tile_k as nat) < plan.cs.k_dim.eval(inp) as nat;
         let is_wgmma = plan.kind is WgmmaSs;
-        &&& next_th.pc == (if cond { pc + 1 } else { plan.loop_exit_pc as nat })
+        &&& next_th.pc == (if cond {
+            pc + 1
+        } else {
+            plan.loop_exit_pc as nat
+        })
         &&& post.warp_branch_history == (if !is_wgmma {
             pre.warp_branch_history.update(t, pre.warp_branch_history[t].push((pc, !cond)))
         } else {
@@ -1660,12 +1852,20 @@ proof fn lemma_pipe_ctrl_raw(
         ==> {
         let wp = wait_pred_at(lines, plan.wait_empty_pc);
         let ok = th.p[wp.id as int] == Some(true);
-        next_th.pc == (if ok { pc + 1 } else { (plan.wait_empty_pc - 1) as nat })
+        next_th.pc == (if ok {
+            pc + 1
+        } else {
+            (plan.wait_empty_pc - 1) as nat
+        })
     }) && (pc == plan.prod_join_pc ==> next_th.pc == pc + 1) && (pc == plan.wait_full_pc - 1
         ==> next_th.pc == pc + 1) && (pc == plan.wait_full_pc + 1 ==> {
         let wp = wait_pred_at(lines, plan.wait_full_pc);
         let ok = th.p[wp.id as int] == Some(true);
-        next_th.pc == (if ok { pc + 1 } else { (plan.wait_full_pc - 1) as nat })
+        next_th.pc == (if ok {
+            pc + 1
+        } else {
+            (plan.wait_full_pc - 1) as nat
+        })
     }) && (pc == plan.loop_exit_pc ==> next_th.pc == pc + 1)) by {
         reveal(PipelinePlan::sites_valid);
     }
@@ -1702,19 +1902,15 @@ proof fn lemma_pipe_phase0_pc_frame(
             0 <= u < plan.rl.num_threads as int && u != t ==> post.threads[u] == pre.threads[u],
         post.pending_loads == pre.pending_loads && post.pending_wgmmas == pre.pending_wgmmas
             && post.smem == pre.smem && post.smem_last_write == pre.smem_last_write
-            && post.smem_last_reads == pre.smem_last_reads
-            && post.smem_tma_sync == pre.smem_tma_sync
-            && post.smem_unpublished_generic == pre.smem_unpublished_generic
-            && post.barrier_phase_vclock == pre.barrier_phase_vclock
-            && post.bar_epoch == pre.bar_epoch
-            && post.block_branch_history == pre.block_branch_history
-            && post.warp_branch_history == pre.warp_branch_history
-            && post.wg_branch_history == pre.wg_branch_history
-            && post.consumer_cursor == pre.consumer_cursor && post.barriers == pre.barriers
-            && post.barrier_init_owner == pre.barrier_init_owner
-            && post.barrier_released == pre.barrier_released
-            && post.barrier_release_clock == pre.barrier_release_clock
-            && post.vclock == pre.vclock,
+            && post.smem_last_reads == pre.smem_last_reads && post.smem_tma_sync
+            == pre.smem_tma_sync && post.smem_unpublished_generic == pre.smem_unpublished_generic
+            && post.barrier_phase_vclock == pre.barrier_phase_vclock && post.bar_epoch
+            == pre.bar_epoch && post.block_branch_history == pre.block_branch_history
+            && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+            == pre.wg_branch_history && post.consumer_cursor == pre.consumer_cursor && post.barriers
+            == pre.barriers && post.barrier_init_owner == pre.barrier_init_owner
+            && post.barrier_released == pre.barrier_released && post.barrier_release_clock
+            == pre.barrier_release_clock && post.vclock == pre.vclock,
     ensures
         pipe_phase0_ok(l, place, plan, post, g),
 {
@@ -1728,7 +1924,11 @@ proof fn lemma_pipe_phase0_pc_frame(
         let n = plan.rl.num_threads as nat;
         let stgs = plan.rl.stages as nat;
         assert forall|u: int| 0 <= u < n implies pipe_phase0_thread_ok(
-            plan, post, #[trigger] post.threads[u], g, u,
+            plan,
+            post,
+            #[trigger] post.threads[u],
+            g,
+            u,
         ) by {
             let _ = pre.threads[u];
         }
@@ -1743,18 +1943,18 @@ proof fn lemma_pipe_phase0_pc_frame(
             if g.init_full.contains(si) {
                 let i = choose|i: int|
                     0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).is_full
-                        && plan.init_sites@[i].slot == si as u32
-                        && (plan.init_sites@[i].pc as nat) < pre.threads[0].pc;
+                        && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                        < pre.threads[0].pc;
                 assert((plan.init_sites@[i].pc as nat) < post.threads[0].pc);
             }
             if exists|i: int|
                 0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).is_full
-                    && plan.init_sites@[i].slot == si as u32
-                    && (plan.init_sites@[i].pc as nat) < post.threads[0].pc {
+                    && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                    < post.threads[0].pc {
                 let i = choose|i: int|
                     0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).is_full
-                        && plan.init_sites@[i].slot == si as u32
-                        && (plan.init_sites@[i].pc as nat) < post.threads[0].pc;
+                        && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                        < post.threads[0].pc;
                 assert((plan.init_sites@[i].pc as nat) < pre.threads[0].pc);
             }
         }
@@ -1768,18 +1968,18 @@ proof fn lemma_pipe_phase0_pc_frame(
             if g.init_empty.contains(si) {
                 let i = choose|i: int|
                     0 <= i < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[i]).is_full
-                        && plan.init_sites@[i].slot == si as u32
-                        && (plan.init_sites@[i].pc as nat) < pre.threads[0].pc;
+                        && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                        < pre.threads[0].pc;
                 assert((plan.init_sites@[i].pc as nat) < post.threads[0].pc);
             }
             if exists|i: int|
                 0 <= i < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[i]).is_full
-                    && plan.init_sites@[i].slot == si as u32
-                    && (plan.init_sites@[i].pc as nat) < post.threads[0].pc {
+                    && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                    < post.threads[0].pc {
                 let i = choose|i: int|
                     0 <= i < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[i]).is_full
-                        && plan.init_sites@[i].slot == si as u32
-                        && (plan.init_sites@[i].pc as nat) < post.threads[0].pc;
+                        && plan.init_sites@[i].slot == si as u32 && (plan.init_sites@[i].pc as nat)
+                        < post.threads[0].pc;
                 assert((plan.init_sites@[i].pc as nat) < pre.threads[0].pc);
             }
         }
@@ -1826,11 +2026,10 @@ pub proof fn lemma_pipe_step_ctrl(
         ),
         ({
             let pc = pre.threads[t].pc;
-            pc == plan.init_br_pc || pc == plan.init_join_pc || pc == plan.loop_hdr_pc
-                || pc == plan.loop_br_pc || pc == plan.prod_br_pc || pc == plan.wait_empty_pc - 1
-                || pc == plan.wait_empty_pc + 1 || pc == plan.prod_join_pc
-                || pc == plan.wait_full_pc - 1 || pc == plan.wait_full_pc + 1
-                || pc == plan.loop_back_pc || pc == plan.loop_exit_pc
+            pc == plan.init_br_pc || pc == plan.init_join_pc || pc == plan.loop_hdr_pc || pc
+                == plan.loop_br_pc || pc == plan.prod_br_pc || pc == plan.wait_empty_pc - 1 || pc
+                == plan.wait_empty_pc + 1 || pc == plan.prod_join_pc || pc == plan.wait_full_pc - 1
+                || pc == plan.wait_full_pc + 1 || pc == plan.loop_back_pc || pc == plan.loop_exit_pc
         }),
     ensures
         ({
@@ -1843,13 +2042,29 @@ pub proof fn lemma_pipe_step_ctrl(
             &&& cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t)
             &&& (forall|p2: CtaState| #[trigger]
                 cta_step_single_thread(s, l, inp, place, lines, members, pre, p2, t) ==> p2 == post)
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2)
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g2,
+            )
             &&& g2 == (if pc == plan.loop_back_pc as nat {
                 PipeGhost { t_iter: g.t_iter.update(t, g.t_iter[t] + 1), ..g }
             } else {
                 g
             })
-            &&& post.threads == pre.threads.update(t, spec_with_pc(pre.threads[t], post.threads[t].pc))
+            &&& post.threads == pre.threads.update(
+                t,
+                spec_with_pc(pre.threads[t], post.threads[t].pc),
+            )
             &&& (pc == plan.init_br_pc ==> post.threads[t].pc == (if t == 0 {
                 pc + 1
             } else {
@@ -1871,25 +2086,31 @@ pub proof fn lemma_pipe_step_ctrl(
             &&& (pc == plan.wait_empty_pc + 1 ==> {
                 let wp = wait_pred_at(lines, plan.wait_empty_pc);
                 let ok = pre.threads[t].p[wp.id as int] == Some(true);
-                post.threads[t].pc == (if ok { pc + 1 } else { (plan.wait_empty_pc - 1) as nat })
+                post.threads[t].pc == (if ok {
+                    pc + 1
+                } else {
+                    (plan.wait_empty_pc - 1) as nat
+                })
             })
             &&& (pc == plan.prod_join_pc ==> post.threads[t].pc == pc + 1)
             &&& (pc == plan.wait_full_pc - 1 ==> post.threads[t].pc == pc + 1)
             &&& (pc == plan.wait_full_pc + 1 ==> {
                 let wp = wait_pred_at(lines, plan.wait_full_pc);
                 let ok = pre.threads[t].p[wp.id as int] == Some(true);
-                post.threads[t].pc == (if ok { pc + 1 } else { (plan.wait_full_pc - 1) as nat })
+                post.threads[t].pc == (if ok {
+                    pc + 1
+                } else {
+                    (plan.wait_full_pc - 1) as nat
+                })
             })
             &&& (pc == plan.loop_back_pc ==> post.threads[t].pc == plan.loop_hdr_pc as nat)
             &&& (pc == plan.loop_exit_pc ==> post.threads[t].pc == pc + 1)
-            &&& post.pending_wgmmas == pre.pending_wgmmas
-                && post.next_wgmma_group == pre.next_wgmma_group
-                && post.wgmma_seen_fence == pre.wgmma_seen_fence
-                && post.wgmma_unfenced_f == pre.wgmma_unfenced_f
-                && post.wgmma_unfenced_r == pre.wgmma_unfenced_r
-                && post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-                && post.pending_loads == pre.pending_loads
-                && post.packed_regs == pre.packed_regs
+            &&& post.pending_wgmmas == pre.pending_wgmmas && post.next_wgmma_group
+                == pre.next_wgmma_group && post.wgmma_seen_fence == pre.wgmma_seen_fence
+                && post.wgmma_unfenced_f == pre.wgmma_unfenced_f && post.wgmma_unfenced_r
+                == pre.wgmma_unfenced_r && post.smem == pre.smem && post.smem_ideal
+                == pre.smem_ideal && post.pending_loads == pre.pending_loads && post.packed_regs
+                == pre.packed_regs
         }),
 {
     let lines = kernel_lines(p);
@@ -1900,17 +2121,25 @@ pub proof fn lemma_pipe_step_ctrl(
     let th = pre.threads[t];
     let pc = th.pc;
     let ctx = members[t];
-    assert(g.phase <= 1 && cta_state_shapes(pre, plan.rl.num_threads as nat)
-        && g.t_iter.len() == plan.rl.num_threads as nat
-        && plan.sym_at@[pc as int].agrees(
-            s, l, inp, place, ctx, thread_eval_ctx(l, inp, plan, g, t), th,
-            IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal },
-        )) by {
+    assert(g.phase <= 1 && cta_state_shapes(pre, plan.rl.num_threads as nat) && g.t_iter.len()
+        == plan.rl.num_threads as nat && plan.sym_at@[pc as int].agrees(
+        s,
+        l,
+        inp,
+        place,
+        ctx,
+        thread_eval_ctx(l, inp, plan, g, t),
+        th,
+        IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal },
+    )) by {
         reveal(pipe_ghost_ok);
     }
-    assert((pc == plan.wait_empty_pc + 1 ==> th.p[wait_pred_at(lines, plan.wait_empty_pc).id as int]
-        is Some) && (pc == plan.wait_full_pc + 1 ==> th.p[wait_pred_at(
-        lines, plan.wait_full_pc,
+    assert((pc == plan.wait_empty_pc + 1 ==> th.p[wait_pred_at(
+        lines,
+        plan.wait_empty_pc,
+    ).id as int] is Some) && (pc == plan.wait_full_pc + 1 ==> th.p[wait_pred_at(
+        lines,
+        plan.wait_full_pc,
     ).id as int] is Some)) by {
         if pc == plan.wait_empty_pc + 1 || pc == plan.wait_full_pc + 1 {
             assert(g.phase == 1) by {
@@ -1926,16 +2155,16 @@ pub proof fn lemma_pipe_step_ctrl(
     }
     let (post, g2) = lemma_pipe_ctrl_raw(s, p, l, inp, place, lines, members, plan, pre, g, t);
     assert(plan.init_br_pc < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc
-        && plan.init_join_pc < plan.barsync_pc
-        && plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc
-        && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-        && plan.wait_empty_pc + 1 < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc
-        && plan.wait_full_pc + 1 < compute_last_pc(plan)
-        && compute_last_pc(plan) < plan.arrive_empty_pc
-        && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc
-        && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len() && (forall|i: int|
-            0 <= i < plan.init_sites@.len() ==> plan.init_br_pc < (#[trigger] plan.init_sites@[i]).pc
-                < plan.init_fence_pc)) by {
+        && plan.init_join_pc < plan.barsync_pc && plan.barsync_pc < plan.loop_hdr_pc
+        && plan.loop_hdr_pc < plan.loop_br_pc && plan.loop_br_pc < plan.prod_br_pc
+        && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1 < plan.prod_join_pc
+        && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc + 1 < compute_last_pc(
+        plan,
+    ) && compute_last_pc(plan) < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
+        && plan.loop_back_pc < plan.loop_exit_pc && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc
+        + 1 == lines.len() && (forall|i: int|
+        0 <= i < plan.init_sites@.len() ==> plan.init_br_pc < (#[trigger] plan.init_sites@[i]).pc
+            < plan.init_fence_pc)) by {
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
     }
@@ -1951,8 +2180,7 @@ pub proof fn lemma_pipe_step_ctrl(
     }
     if pc == plan.loop_br_pc as nat {
         assert((g.t_iter[t] * (plan.rl.tile_k as nat) < (plan.cs.k_dim.eval(inp) as nat)) <==> (
-            g.t_iter[t] < num_iters
-        )) by {
+        g.t_iter[t] < num_iters)) by {
             reveal(PipelinePlan::geo_valid);
             reveal(binding);
             lemma_fundamental_div_mod(plan.cs.k_dim.eval(inp), plan.rl.tile_k as int);
@@ -1972,16 +2200,26 @@ pub proof fn lemma_pipe_step_ctrl(
         let k_steps = plan.kind.k_steps();
         let _ = pre.threads[t];
         assert forall|u: int| 0 <= u < n implies pipe_ghost_thread_ok(
-            s, l, inp, place, lines, members, mem, plan, num_iters, post, #[trigger] post.threads[u],
-            g2, u,
+            s,
+            l,
+            inp,
+            place,
+            lines,
+            members,
+            mem,
+            plan,
+            num_iters,
+            post,
+            #[trigger] post.threads[u],
+            g2,
+            u,
         ) by {
             let _ = pre.threads[u];
             assert(g2.t_iter[u] * k_steps <= (g2.t_iter[u] + 1) * k_steps) by (nonlinear_arith);
             let ec_pre = thread_eval_ctx(l, inp, plan, g, u);
             let ec_post = thread_eval_ctx(l, inp, plan, g2, u);
-            assert(ec_post.scaled_words =~= ec_pre.scaled_words
-                && ec_post.scaled_ideals =~= ec_pre.scaled_ideals
-                && ec_post.acc_has_override =~= ec_pre.acc_has_override);
+            assert(ec_post.scaled_words =~= ec_pre.scaled_words && ec_post.scaled_ideals
+                =~= ec_pre.scaled_ideals && ec_post.acc_has_override =~= ec_pre.acc_has_override);
             if u != t {
                 assert(ec_post == ec_pre);
             } else if pc == plan.loop_back_pc as nat {
@@ -1993,7 +2231,12 @@ pub proof fn lemma_pipe_step_ctrl(
                 assert(g2.t_iter[t] == num_iters);
             }
             assert forall|ai: int| 0 <= ai < num_acc implies #[trigger] acc_elem_ok(
-                plan, inp, members[0], g2, u, ai,
+                plan,
+                inp,
+                members[0],
+                g2,
+                u,
+                ai,
             ) by {
                 assert(acc_elem_ok(plan, inp, members[0], g, u, ai));
             }
@@ -2021,8 +2264,8 @@ pub proof fn lemma_pipe_step_ctrl(
         assert(g2 == g);
         lemma_pipe_phase0_pc_frame(l, place, plan, pre, post, g, t, pc);
     } else {
-        assert(plan.rl.valid(s, l, &plan.cs)
-            && (plan.cs.k_dim.eval(inp) as nat) == num_iters * (plan.rl.tile_k as nat)) by {
+        assert(plan.rl.valid(s, l, &plan.cs) && (plan.cs.k_dim.eval(inp) as nat) == num_iters * (
+        plan.rl.tile_k as nat)) by {
             reveal(PipelinePlan::geo_valid);
             reveal(binding);
             lemma_fundamental_div_mod(plan.cs.k_dim.eval(inp), plan.rl.tile_k as int);
@@ -2036,15 +2279,13 @@ pub proof fn lemma_pipe_step_ctrl(
         }
         assert(plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc
             && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
-            && plan.prod_sites[0].pc < plan.prod_sites[1].pc
-            && plan.prod_sites[1].pc < plan.prod_sites[2].pc
-            && plan.prod_sites[2].pc < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 1 < col_advance_pc(plan)
-            && col_advance_pc(plan) <= plan.arrive_empty_pc
-            && plan.arrive_empty_pc < plan.loop_back_pc
-            && plan.loop_back_pc < plan.loop_exit_pc) by {
+            && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc && plan.prod_sites[0].pc
+            < plan.prod_sites[1].pc && plan.prod_sites[1].pc < plan.prod_sites[2].pc
+            && plan.prod_sites[2].pc < plan.prod_join_pc && plan.prod_join_pc + 1
+            < plan.wait_full_pc && plan.wait_full_pc + 1 < col_advance_pc(plan) && col_advance_pc(
+            plan,
+        ) <= plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc
+            < plan.loop_exit_pc) by {
             reveal(PipelinePlan::sites_valid);
             reveal(PipelinePlan::compute_valid);
         }
@@ -2054,19 +2295,47 @@ pub proof fn lemma_pipe_step_ctrl(
         }
         if pc == plan.loop_back_pc as nat {
             lemma_pipe_ctrl_phase1_backedge(
-                s, l, inp, place, lines, members[0], mem, plan, num_iters, pre, post, g, g2, t,
+                s,
+                l,
+                inp,
+                place,
+                lines,
+                members[0],
+                mem,
+                plan,
+                num_iters,
+                pre,
+                post,
+                g,
+                g2,
+                t,
             );
         } else {
             lemma_pipe_ctrl_phase1_same_iter(
-                s, l, inp, place, lines, members[0], mem, plan, num_iters, pre, post, g, t, pc,
+                s,
+                l,
+                inp,
+                place,
+                lines,
+                members[0],
+                mem,
+                plan,
+                num_iters,
+                pre,
+                post,
+                g,
+                t,
+                pc,
             );
         }
     }
-    assert(plan.store_sites@.len() == plan.kind.num_acc() && (pc <= plan.loop_exit_pc as nat)
-        && (pc < plan.loop_exit_pc as nat ==> post.threads[t].pc <= plan.loop_exit_pc as nat)
-        && (pc == plan.loop_exit_pc as nat ==> post.threads[t].pc == plan.loop_exit_pc + 1
-            && forall|si: int| 0 <= si < plan.kind.num_acc() ==> (#[trigger] plan.store_sites@[si]).pc
-                >= plan.loop_exit_pc + 1)) by {
+    assert(plan.store_sites@.len() == plan.kind.num_acc() && (pc <= plan.loop_exit_pc as nat) && (pc
+        < plan.loop_exit_pc as nat ==> post.threads[t].pc <= plan.loop_exit_pc as nat) && (pc
+        == plan.loop_exit_pc as nat ==> post.threads[t].pc == plan.loop_exit_pc + 1 && forall|
+        si: int,
+    |
+        0 <= si < plan.kind.num_acc() ==> (#[trigger] plan.store_sites@[si]).pc >= plan.loop_exit_pc
+            + 1)) by {
         reveal(PipelinePlan::sites_valid);
     }
     lemma_pipe_events_frame(s, l, inp, base, members[0], plan, pre, post, g, g2);

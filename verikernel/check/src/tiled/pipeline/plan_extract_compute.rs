@@ -72,42 +72,40 @@ fn eq_swizzle(a: SwizzleKind, b: SwizzleKind) -> (ok: bool)
     ensures
         ok == (a == b),
 {
-    match (a, b) {
+    matches!(
+        (a, b),
         (SwizzleKind::Linear, SwizzleKind::Linear)
-        | (SwizzleKind::Xor32B, SwizzleKind::Xor32B)
-        | (SwizzleKind::Xor64B, SwizzleKind::Xor64B)
-        | (SwizzleKind::Xor128B, SwizzleKind::Xor128B)
-        | (SwizzleKind::Pad16B, SwizzleKind::Pad16B) => true,
-        _ => false,
-    }
+            | (SwizzleKind::Xor32B, SwizzleKind::Xor32B)
+            | (SwizzleKind::Xor64B, SwizzleKind::Xor64B)
+            | (SwizzleKind::Xor128B, SwizzleKind::Xor128B)
+            | (SwizzleKind::Pad16B, SwizzleKind::Pad16B)
+    )
 }
 
 fn eq_local_mat_row(a: LocalMatRow, b: LocalMatRow) -> (ok: bool)
     ensures
         ok == (a == b),
 {
-    match (a, b) {
-        (LocalMatRow::Lane16, LocalMatRow::Lane16) | (LocalMatRow::Lane8, LocalMatRow::Lane8) => {
-            true
-        },
-        _ => false,
-    }
+    matches!(
+        (a, b),
+        (LocalMatRow::Lane16, LocalMatRow::Lane16) | (LocalMatRow::Lane8, LocalMatRow::Lane8)
+    )
 }
 
 fn eq_thread_row(a: ThreadRowSpec, b: ThreadRowSpec) -> (ok: bool)
     ensures
         ok == (a == b),
 {
-    eq_axis(a.axis, b.axis) && a.tile == b.tile && a.warp_mul == b.warp_mul
-        && a.use_quad == b.use_quad && a.extra_row == b.extra_row
+    eq_axis(a.axis, b.axis) && a.tile == b.tile && a.warp_mul == b.warp_mul && a.use_quad
+        == b.use_quad && a.extra_row == b.extra_row
 }
 
 fn eq_thread_col(a: ThreadColSpec, b: ThreadColSpec) -> (ok: bool)
     ensures
         ok == (a == b),
 {
-    eq_axis(a.axis, b.axis) && a.tile == b.tile && a.use_pair == b.use_pair
-        && a.extra_col == b.extra_col
+    eq_axis(a.axis, b.axis) && a.tile == b.tile && a.use_pair == b.use_pair && a.extra_col
+        == b.extra_col
 }
 
 fn eq_opt_axis(a: Option<GridAxis>, b: Option<GridAxis>) -> (ok: bool)
@@ -175,8 +173,10 @@ pub fn eq_sym_u32(a: SymU32, b: SymU32) -> (ok: bool)
         (
             SymU32::RowStride { batch_axis: b1, m_dim: m1, n_dim: n1, row: r1 },
             SymU32::RowStride { batch_axis: b2, m_dim: m2, n_dim: n2, row: r2 },
-        ) => eq_opt_axis(b1, b2) && eq_dim_source(m1, m2) && eq_dim_source(n1, n2)
-            && eq_thread_row(r1, r2),
+        ) => eq_opt_axis(b1, b2) && eq_dim_source(m1, m2) && eq_dim_source(n1, n2) && eq_thread_row(
+            r1,
+            r2,
+        ),
         (SymU32::FlatOut(x), SymU32::FlatOut(y)) => eq_flat_out(x, y),
         (SymU32::RingSlotScaled { stride: s1 }, SymU32::RingSlotScaled { stride: s2 }) => s1 == s2,
         (
@@ -260,8 +260,20 @@ pub fn eq_sym_u64(a: SymU64, b: SymU64) -> (ok: bool)
             SymU64::GmmaWideLo14 { region: r2, slot_stride: s2, tile_off: t2 },
         ) => r1 == r2 && s1 == s2 && t1 == t2,
         (
-            SymU64::GmmaDesc { region: r1, slot_stride: s1, tile_off: t1, sub_off: u1, swizzle: w1 },
-            SymU64::GmmaDesc { region: r2, slot_stride: s2, tile_off: t2, sub_off: u2, swizzle: w2 },
+            SymU64::GmmaDesc {
+                region: r1,
+                slot_stride: s1,
+                tile_off: t1,
+                sub_off: u1,
+                swizzle: w1,
+            },
+            SymU64::GmmaDesc {
+                region: r2,
+                slot_stride: s2,
+                tile_off: t2,
+                sub_off: u2,
+                swizzle: w2,
+            },
         ) => r1 == r2 && s1 == s2 && t1 == t2 && u1 == u2 && eq_swizzle(w1, w2),
         _ => false,
     }
@@ -271,13 +283,13 @@ pub fn eq_sym_pred(a: SymPred, b: SymPred) -> (ok: bool)
     ensures
         ok == (a == b),
 {
-    match (a, b) {
+    matches!(
+        (a, b),
         (SymPred::Unknown, SymPred::Unknown)
-        | (SymPred::TidIsZero, SymPred::TidIsZero)
-        | (SymPred::LoopCond, SymPred::LoopCond)
-        | (SymPred::RingWrap, SymPred::RingWrap) => true,
-        _ => false,
-    }
+            | (SymPred::TidIsZero, SymPred::TidIsZero)
+            | (SymPred::LoopCond, SymPred::LoopCond)
+            | (SymPred::RingWrap, SymPred::RingWrap)
+    )
 }
 
 pub fn eq_sym_f32(a: SymF32, b: SymF32) -> (ok: bool)
@@ -296,7 +308,7 @@ pub fn eq_sym_f32(a: SymF32, b: SymF32) -> (ok: bool)
 }
 
 /// Pointwise intersection of two symbolic register files (join of `if/else` arms).
-pub fn sym_intersect(a: &SymRegFile, b: &SymRegFile) -> (out: SymRegFile)
+pub(super) fn sym_intersect(a: &SymRegFile, b: &SymRegFile) -> (out: SymRegFile)
     requires
         a.r@.len() == b.r@.len(),
         a.rd@.len() == b.rd@.len(),
@@ -439,8 +451,8 @@ pub fn check_sym_subsumes(strong: &SymRegFile, weak: &SymRegFile) -> (ok: bool)
     proof {
         reveal(sym_subsumes);
     }
-    if strong.r.len() != weak.r.len() || strong.rd.len() != weak.rd.len()
-        || strong.p.len() != weak.p.len() || strong.f.len() != weak.f.len() {
+    if strong.r.len() != weak.r.len() || strong.rd.len() != weak.rd.len() || strong.p.len()
+        != weak.p.len() || strong.f.len() != weak.f.len() {
         return false;
     }
     let mut i: usize = 0;
@@ -452,7 +464,9 @@ pub fn check_sym_subsumes(strong: &SymRegFile, weak: &SymRegFile) -> (ok: bool)
         decreases weak.r@.len() - i,
     {
         if !matches!(weak.r[i], SymU32::Unknown) && !eq_sym_u32(strong.r[i], weak.r[i]) {
-            proof { reveal(sym_subsumes); }
+            proof {
+                reveal(sym_subsumes);
+            }
             return false;
         }
         i += 1;
@@ -466,7 +480,9 @@ pub fn check_sym_subsumes(strong: &SymRegFile, weak: &SymRegFile) -> (ok: bool)
         decreases weak.rd@.len() - i,
     {
         if !matches!(weak.rd[i], SymU64::Unknown) && !eq_sym_u64(strong.rd[i], weak.rd[i]) {
-            proof { reveal(sym_subsumes); }
+            proof {
+                reveal(sym_subsumes);
+            }
             return false;
         }
         i += 1;
@@ -480,7 +496,9 @@ pub fn check_sym_subsumes(strong: &SymRegFile, weak: &SymRegFile) -> (ok: bool)
         decreases weak.p@.len() - i,
     {
         if !matches!(weak.p[i], SymPred::Unknown) && !eq_sym_pred(strong.p[i], weak.p[i]) {
-            proof { reveal(sym_subsumes); }
+            proof {
+                reveal(sym_subsumes);
+            }
             return false;
         }
         i += 1;
@@ -494,7 +512,9 @@ pub fn check_sym_subsumes(strong: &SymRegFile, weak: &SymRegFile) -> (ok: bool)
         decreases weak.f@.len() - i,
     {
         if !matches!(weak.f[i], SymF32::Unknown) && !eq_sym_f32(strong.f[i], weak.f[i]) {
-            proof { reveal(sym_subsumes); }
+            proof {
+                reveal(sym_subsumes);
+            }
             return false;
         }
         i += 1;
@@ -541,7 +561,9 @@ pub fn check_sym_entry_compat(pre: &SymRegFile, hdr: &SymRegFile) -> (ok: bool)
             v => eq_sym_u32(pre.r[i], v),
         };
         if !ok_r {
-            proof { reveal(sym_entry_compat); }
+            proof {
+                reveal(sym_entry_compat);
+            }
             return false;
         }
         i += 1;
@@ -555,7 +577,9 @@ pub fn check_sym_entry_compat(pre: &SymRegFile, hdr: &SymRegFile) -> (ok: bool)
         decreases hdr.rd@.len() - i,
     {
         if !matches!(hdr.rd[i], SymU64::Unknown) && !eq_sym_u64(pre.rd[i], hdr.rd[i]) {
-            proof { reveal(sym_entry_compat); }
+            proof {
+                reveal(sym_entry_compat);
+            }
             return false;
         }
         i += 1;
@@ -569,7 +593,9 @@ pub fn check_sym_entry_compat(pre: &SymRegFile, hdr: &SymRegFile) -> (ok: bool)
         decreases hdr.p@.len() - i,
     {
         if !matches!(hdr.p[i], SymPred::Unknown) && !eq_sym_pred(pre.p[i], hdr.p[i]) {
-            proof { reveal(sym_entry_compat); }
+            proof {
+                reveal(sym_entry_compat);
+            }
             return false;
         }
         i += 1;
@@ -592,7 +618,9 @@ pub fn check_sym_entry_compat(pre: &SymRegFile, hdr: &SymRegFile) -> (ok: bool)
             v => eq_sym_f32(pre.f[i], v),
         };
         if !ok_f {
-            proof { reveal(sym_entry_compat); }
+            proof {
+                reveal(sym_entry_compat);
+            }
             return false;
         }
         i += 1;
@@ -635,7 +663,9 @@ pub fn check_sym_backedge_compat(back: &SymRegFile, hdr: &SymRegFile) -> (ok: bo
             v => eq_sym_u32(back.r[i], v) && sym_u32_iter_indep_exec(v),
         };
         if !ok_r {
-            proof { reveal(sym_backedge_compat); }
+            proof {
+                reveal(sym_backedge_compat);
+            }
             return false;
         }
         i += 1;
@@ -651,7 +681,9 @@ pub fn check_sym_backedge_compat(back: &SymRegFile, hdr: &SymRegFile) -> (ok: bo
     {
         if !matches!(hdr.rd[i], SymU64::Unknown) && !(eq_sym_u64(back.rd[i], hdr.rd[i])
             && sym_u64_iter_indep_exec(hdr.rd[i])) {
-            proof { reveal(sym_backedge_compat); }
+            proof {
+                reveal(sym_backedge_compat);
+            }
             return false;
         }
         i += 1;
@@ -667,7 +699,9 @@ pub fn check_sym_backedge_compat(back: &SymRegFile, hdr: &SymRegFile) -> (ok: bo
     {
         if !matches!(hdr.p[i], SymPred::Unknown) && !(eq_sym_pred(back.p[i], hdr.p[i])
             && sym_pred_iter_indep_exec(hdr.p[i])) {
-            proof { reveal(sym_backedge_compat); }
+            proof {
+                reveal(sym_backedge_compat);
+            }
             return false;
         }
         i += 1;
@@ -681,7 +715,9 @@ pub fn check_sym_backedge_compat(back: &SymRegFile, hdr: &SymRegFile) -> (ok: bo
         decreases hdr.f@.len() - i,
     {
         if !matches!(hdr.f[i], SymF32::Unknown) && !eq_sym_f32(back.f[i], hdr.f[i]) {
-            proof { reveal(sym_backedge_compat); }
+            proof {
+                reveal(sym_backedge_compat);
+            }
             return false;
         }
         i += 1;
@@ -752,7 +788,8 @@ pub fn line_writes_r_exec(line: &FlatPtxLine, id: u32) -> (ok: bool)
 }
 
 /// Check that no line in `(lo .. hi)` writes `%r` register `id`.
-pub fn check_r_unwritten(lines: &Vec<FlatPtxLine>, lo: usize, hi: usize, id: u32) -> (ok: bool)
+pub(super) fn check_r_unwritten(lines: &Vec<FlatPtxLine>, lo: usize, hi: usize, id: u32) -> (ok:
+    bool)
     requires
         lo < hi <= lines@.len(),
     ensures
@@ -774,7 +811,7 @@ pub fn check_r_unwritten(lines: &Vec<FlatPtxLine>, lo: usize, hi: usize, id: u32
 }
 
 /// Check `flat_out_in_bounds_spec(env, fo)` in executable code.
-pub fn check_flat_out_in_bounds(env: &SymEnv, fo: FlatOutSpec) -> (ok: bool)
+pub(super) fn check_flat_out_in_bounds(env: &SymEnv, fo: FlatOutSpec) -> (ok: bool)
     requires
         32 <= env.num_threads <= 128 && env.num_threads % 32 == 0,
     ensures
@@ -802,13 +839,20 @@ pub fn check_flat_out_in_bounds(env: &SymEnv, fo: FlatOutSpec) -> (ok: bool)
             0 <= max_warp <= 3,
             0 <= (fo.row.warp_mul as int) <= u32::MAX as int,
     ;
-    let r_hi: u64 = max_warp * (fo.row.warp_mul as u64) + (if fo.row.use_quad { 7u64 } else { 0u64 })
-        + (fo.row.extra_row as u64);
-    let c_hi: u64 = (if fo.col.use_pair { 6u64 } else { 0u64 }) + (fo.col.extra_col as u64);
+    let r_hi: u64 = max_warp * (fo.row.warp_mul as u64) + (if fo.row.use_quad {
+        7u64
+    } else {
+        0u64
+    }) + (fo.row.extra_row as u64);
+    let c_hi: u64 = (if fo.col.use_pair {
+        6u64
+    } else {
+        0u64
+    }) + (fo.col.extra_col as u64);
     r_hi < env.tile_m as u64 && c_hi < env.tile_n as u64
 }
 
-pub fn acc_offset_exec(kind: PipelineKind, i: u32) -> (out: (u32, u32))
+pub(super) fn acc_offset_exec(kind: PipelineKind, i: u32) -> (out: (u32, u32))
     requires
         (i as nat) < kind.num_acc(),
         match kind {
@@ -843,7 +887,7 @@ pub fn acc_offset_exec(kind: PipelineKind, i: u32) -> (out: (u32, u32))
 }
 
 /// Check that a global store site matches accumulator `acc_idx` and its exact `(row, col)` offset.
-pub fn check_store_site_exec(
+pub(super) fn check_store_site_exec(
     env: &SymEnv,
     cs: &ContractionSpec,
     kind: PipelineKind,
@@ -1079,8 +1123,8 @@ pub fn check_f_slots_exact_acc(sym: &SymRegFile, acc_regs: &Vec<RegF32>) -> (ok:
             forall|k: int|
                 0 <= k < r ==> match #[trigger] sym.f@[k] {
                     SymF32::Unknown => true,
-                    SymF32::Acc(idx) => (idx as int) < acc_regs@.len() && acc_regs@[idx as int].id
-                        as int == k,
+                    SymF32::Acc(idx) => (idx as int) < acc_regs@.len()
+                        && acc_regs@[idx as int].id as int == k,
                     _ => false,
                 },
         decreases sym.f@.len() - r,
@@ -1161,7 +1205,9 @@ pub fn match_wgmma_line(line: &FlatPtxLine) -> (out: Option<WgmmaLineKind>)
                 dc.push(d_regs[i]);
                 i += 1;
             }
-            proof { assert(dc@ =~= d_regs@); }
+            proof {
+                assert(dc@ =~= d_regs@);
+            }
             Some(
                 WgmmaLineKind::Mma {
                     d_regs: dc,

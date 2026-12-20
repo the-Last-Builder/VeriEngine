@@ -2,10 +2,10 @@
 //! `OpSpec` recognizer and `spec_valid` proof (`rank >= 2`, arbitrary buffer IDs,
 //! `Expr::Fold` or `Expr::Reduce(Sum)`, optional constant-scale epilogue).
 use super::contraction_eval::*;
-use verimath_check::numerics::policy::valid_policies;
 use verimath_check::model_proofs::number::*;
 use verimath_check::model_proofs::opspec::value::*;
 use verimath_check::model_proofs::rounding::*;
+use verimath_check::numerics::policy::valid_policies;
 use verimath_check::numerics::*;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::*;
@@ -37,8 +37,8 @@ impl ContractionSpec {
         &&& (self.lhs_buf as int) < s.domain.buffers@.len()
         &&& (self.rhs_buf as int) < s.domain.buffers@.len()
         &&& (self.out_buf as int) < s.domain.buffers@.len()
-        &&& self.lhs_buf != self.rhs_buf && self.lhs_buf != self.out_buf
-            && self.rhs_buf != self.out_buf
+        &&& self.lhs_buf != self.rhs_buf && self.lhs_buf != self.out_buf && self.rhs_buf
+            != self.out_buf
         &&& s.math.outputs@[0].target == self.out_buf
         &&& s.effects.access@[self.lhs_buf as int] == Access::In
         &&& s.effects.access@[self.rhs_buf as int] == Access::In
@@ -98,8 +98,7 @@ impl ContractionSpec {
                 &&& (forall|j: int|
                     0 <= j < r ==> self.batch_dims@[j].min_val() as int <= (#[trigger] bsh[j])
                         <= self.batch_dims@[j].max_val() as int && bsh[j] % (
-                        self.batch_dims@[j].multiple() as int
-                    ) == 0)
+                    self.batch_dims@[j].multiple() as int) == 0)
                 &&& (forall|cs: Shape|
                     inside(bsh.push(m).push(k), cs) ==> {
                         let bits = #[trigger] tensor_bits(&inp, self.lhs_buf as int, cs);
@@ -129,8 +128,8 @@ impl ContractionSpec {
                             col,
                             k as nat,
                         );
-                        ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real
-                            && ev->Real_0.x == self.epilogue.apply_real(raw)
+                        ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real && ev->Real_0.x
+                            == self.epilogue.apply_real(raw)
                     })
             }
     }
@@ -316,8 +315,10 @@ fn check_graph_ordered(nodes: &Vec<Expr>) -> (ok: bool)
                 before_ok(*lo, end) && before_ok(*hi, end) && before_ok(*body, end)
             },
             Expr::Fold { init, lo, hi, step } => {
-                before_ok(*init, end) && before_ok(*lo, end) && before_ok(*hi, end)
-                    && before_ok(*step, end)
+                before_ok(*init, end) && before_ok(*lo, end) && before_ok(*hi, end) && before_ok(
+                    *step,
+                    end,
+                )
             },
         };
         if !ok {
@@ -328,7 +329,7 @@ fn check_graph_ordered(nodes: &Vec<Expr>) -> (ok: bool)
     true
 }
 
-fn node_get<'a>(nodes: &'a Vec<Expr>, id: ValueId) -> (out: Option<&'a Expr>)
+fn node_get(nodes: &Vec<Expr>, id: ValueId) -> (out: Option<&Expr>)
     requires
         graph_ordered(nodes@),
     ensures
@@ -433,7 +434,10 @@ fn check_contraction_read(
     if check_dim_expr(nodes, *kid, k_dim) {
         return true;
     }
-    matches!(node_get(nodes, *kid), Some(Expr::Length { buf: lb, axis }) if *lb == buf && *axis == dims.len() as u32)
+    match node_get(nodes, *kid) {
+        Some(Expr::Length { buf: lb, axis }) => *lb == buf && *axis == (dims.len() as u32),
+        _ => false,
+    }
 }
 
 /// Extract a zero-valued finite bit pattern for any input storage type (for witness non-emptiness).
@@ -458,8 +462,8 @@ proof fn lemma_zero_input_ok(dtype: Storage, rng: Option<CoreValueRange>)
             assert(dtype.finite(0) && dtype.decode(0) == 0real);
         },
         Storage::I32 => {
-            assert(Storage::I32.bits() == 32 && Storage::I32.sign_bit() == 0x80000000
-                && pow2(32) == 0x100000000) by (compute);
+            assert(Storage::I32.bits() == 32 && Storage::I32.sign_bit() == 0x80000000 && pow2(32)
+                == 0x100000000) by (compute);
             assert(Storage::I32.finite(0) && Storage::I32.decode(0) == 0real);
         },
         Storage::F16 => {
@@ -514,8 +518,8 @@ proof fn lemma_fold_red_eval(
 )
     requires
         graph_ordered(s.math.nodes@),
-        (cs.lhs_buf as int) < s.domain.buffers@.len()
-            && (cs.rhs_buf as int) < s.domain.buffers@.len(),
+        (cs.lhs_buf as int) < s.domain.buffers@.len() && (cs.rhs_buf as int)
+            < s.domain.buffers@.len(),
         readable_buffer(s, cs.lhs_buf as int) && readable_buffer(s, cs.rhs_buf as int),
         s.domain.buffers@[cs.lhs_buf as int].dtype == Storage::Bf16,
         s.domain.buffers@[cs.rhs_buf as int].dtype == Storage::Bf16,
@@ -529,12 +533,18 @@ proof fn lemma_fold_red_eval(
         rhs_axes[cs.batch_dims@.len() as int] == (cs.batch_dims@.len() + 1) as u32,
         s.domain.buffers@[cs.lhs_buf as int].shape@.len() == cs.batch_dims@.len() + 2,
         s.domain.buffers@[cs.rhs_buf as int].shape@.len() == cs.batch_dims@.len() + 2,
-        buffer_shape(s, inp, cs.lhs_buf as int) == eval_dims(lhs_dims, inp).push(cs.k_dim.eval(inp)),
-        buffer_shape(s, inp, cs.rhs_buf as int) == eval_dims(rhs_dims, inp).push(cs.k_dim.eval(inp)),
+        buffer_shape(s, inp, cs.lhs_buf as int) == eval_dims(lhs_dims, inp).push(
+            cs.k_dim.eval(inp),
+        ),
+        buffer_shape(s, inp, cs.rhs_buf as int) == eval_dims(rhs_dims, inp).push(
+            cs.k_dim.eval(inp),
+        ),
         buffer_input_ok(s, inp, cs.lhs_buf as int) && buffer_input_ok(s, inp, cs.rhs_buf as int),
         cs.k_dim.valid_in(s.domain.dims@) && cs.k_dim.eval(inp) > 0,
-        forall|j: int| 0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
-        forall|j: int| 0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
         inside(eval_dims(cs.batch_dims@, inp).push(cs.m_dim.eval(inp)).push(cs.n_dim.eval(inp)), p),
         contraction_read_matches(s.math.nodes@, a_read, cs.lhs_buf, lhs_dims, lhs_axes, cs.k_dim),
         contraction_read_matches(s.math.nodes@, b_read, cs.rhs_buf, rhs_dims, rhs_axes, cs.k_dim),
@@ -570,8 +580,8 @@ proof fn lemma_fold_red_eval(
                 cs.k_dim.eval(inp) as nat,
             );
             let ev = eval_node(s, s.math.nodes@, inp, p, Seq::empty(), &red_id);
-            ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real
-                && abs(ev->Real_0.x) <= ev->Real_0.mag && ev->Real_0.x == raw
+            ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real && abs(ev->Real_0.x)
+                <= ev->Real_0.mag && ev->Real_0.x == raw
         }),
 {
     let k = cs.k_dim.eval(inp);
@@ -662,8 +672,8 @@ proof fn lemma_reduce_red_eval(
 )
     requires
         graph_ordered(s.math.nodes@),
-        (cs.lhs_buf as int) < s.domain.buffers@.len()
-            && (cs.rhs_buf as int) < s.domain.buffers@.len(),
+        (cs.lhs_buf as int) < s.domain.buffers@.len() && (cs.rhs_buf as int)
+            < s.domain.buffers@.len(),
         readable_buffer(s, cs.lhs_buf as int) && readable_buffer(s, cs.rhs_buf as int),
         s.domain.buffers@[cs.lhs_buf as int].dtype == Storage::Bf16,
         s.domain.buffers@[cs.rhs_buf as int].dtype == Storage::Bf16,
@@ -677,12 +687,18 @@ proof fn lemma_reduce_red_eval(
         rhs_axes[cs.batch_dims@.len() as int] == (cs.batch_dims@.len() + 1) as u32,
         s.domain.buffers@[cs.lhs_buf as int].shape@.len() == cs.batch_dims@.len() + 2,
         s.domain.buffers@[cs.rhs_buf as int].shape@.len() == cs.batch_dims@.len() + 2,
-        buffer_shape(s, inp, cs.lhs_buf as int) == eval_dims(lhs_dims, inp).push(cs.k_dim.eval(inp)),
-        buffer_shape(s, inp, cs.rhs_buf as int) == eval_dims(rhs_dims, inp).push(cs.k_dim.eval(inp)),
+        buffer_shape(s, inp, cs.lhs_buf as int) == eval_dims(lhs_dims, inp).push(
+            cs.k_dim.eval(inp),
+        ),
+        buffer_shape(s, inp, cs.rhs_buf as int) == eval_dims(rhs_dims, inp).push(
+            cs.k_dim.eval(inp),
+        ),
         buffer_input_ok(s, inp, cs.lhs_buf as int) && buffer_input_ok(s, inp, cs.rhs_buf as int),
         cs.k_dim.valid_in(s.domain.dims@) && cs.k_dim.eval(inp) > 0,
-        forall|j: int| 0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
-        forall|j: int| 0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
         inside(eval_dims(cs.batch_dims@, inp).push(cs.m_dim.eval(inp)).push(cs.n_dim.eval(inp)), p),
         contraction_read_matches(s.math.nodes@, a_read, cs.lhs_buf, lhs_dims, lhs_axes, cs.k_dim),
         contraction_read_matches(s.math.nodes@, b_read, cs.rhs_buf, rhs_dims, rhs_axes, cs.k_dim),
@@ -710,8 +726,8 @@ proof fn lemma_reduce_red_eval(
                 cs.k_dim.eval(inp) as nat,
             );
             let ev = eval_node(s, s.math.nodes@, inp, p, Seq::empty(), &red_id);
-            ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real
-                && abs(ev->Real_0.x) <= ev->Real_0.mag && ev->Real_0.x == raw
+            ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real && abs(ev->Real_0.x)
+                <= ev->Real_0.mag && ev->Real_0.x == raw
         }),
 {
     let r = cs.batch_dims@.len();
@@ -761,28 +777,46 @@ proof fn lemma_reduce_red_eval(
     assert(expr_sort(s, p.len() as int, Seq::empty(), &lo) == Some(Sort::Int));
     assert(expr_sort(s, p.len() as int, Seq::empty(), &red_id) == Some(Sort::Real));
     assert(eval_node(s, s.math.nodes@, inp, p, Seq::empty(), &lo) == Value::Int(0));
-    assert(Seq::new(lhs_dims.len(), |j: int| p[lhs_axes[j] as int]).push(0)
-        =~= batch.push(row).push(0));
-    assert(Seq::new(rhs_dims.len(), |j: int| p[rhs_axes[j] as int]).push(0)
-        =~= batch.push(col).push(0));
+    assert(Seq::new(lhs_dims.len(), |j: int| p[lhs_axes[j] as int]).push(0) =~= batch.push(
+        row,
+    ).push(0));
+    assert(Seq::new(rhs_dims.len(), |j: int| p[rhs_axes[j] as int]).push(0) =~= batch.push(
+        col,
+    ).push(0));
     let a0 = Storage::Bf16.decode(old_bits(inp, cs.lhs_buf as int, batch.push(row).push(0)));
     let b0 = Storage::Bf16.decode(old_bits(inp, cs.rhs_buf as int, batch.push(col).push(0)));
     let prod0 = exact(a0).times(exact(b0));
     assert(abs(a0 * b0) == abs(a0) * abs(b0)) by {
-        let aa = if a0 >= 0real { a0 } else { -a0 };
-        let bb = if b0 >= 0real { b0 } else { -b0 };
+        let aa = if a0 >= 0real {
+            a0
+        } else {
+            -a0
+        };
+        let bb = if b0 >= 0real {
+            b0
+        } else {
+            -b0
+        };
         if a0 >= 0real && b0 >= 0real {
             assert(a0 * b0 >= 0real && a0 * b0 == aa * bb) by (nonlinear_arith)
-                requires a0 >= 0real && b0 >= 0real && aa == a0 && bb == b0;
+                requires
+                    a0 >= 0real && b0 >= 0real && aa == a0 && bb == b0,
+            ;
         } else if a0 >= 0real && b0 < 0real {
             assert(a0 * b0 <= 0real && -(a0 * b0) == aa * bb) by (nonlinear_arith)
-                requires a0 >= 0real && b0 < 0real && aa == a0 && bb == -b0;
+                requires
+                    a0 >= 0real && b0 < 0real && aa == a0 && bb == -b0,
+            ;
         } else if a0 < 0real && b0 >= 0real {
             assert(a0 * b0 <= 0real && -(a0 * b0) == aa * bb) by (nonlinear_arith)
-                requires a0 < 0real && b0 >= 0real && aa == -a0 && bb == b0;
+                requires
+                    a0 < 0real && b0 >= 0real && aa == -a0 && bb == b0,
+            ;
         } else {
             assert(a0 * b0 >= 0real && a0 * b0 == aa * bb) by (nonlinear_arith)
-                requires a0 < 0real && b0 < 0real && aa == -a0 && bb == -b0;
+                requires
+                    a0 < 0real && b0 < 0real && aa == -a0 && bb == -b0,
+            ;
         }
     }
     assert(eval_node(s, s.math.nodes@, inp, p, frame0, &body) == Value::Real(prod0));
@@ -836,9 +870,8 @@ proof fn lemma_contraction_output_eval(
     requires
         graph_ordered(s.math.nodes@),
         s.math.outputs@.len() == 1 && s.math.outputs@[0].target == cs.out_buf,
-        (cs.lhs_buf as int) < s.domain.buffers@.len()
-            && (cs.rhs_buf as int) < s.domain.buffers@.len()
-            && (cs.out_buf as int) < s.domain.buffers@.len(),
+        (cs.lhs_buf as int) < s.domain.buffers@.len() && (cs.rhs_buf as int)
+            < s.domain.buffers@.len() && (cs.out_buf as int) < s.domain.buffers@.len(),
         readable_buffer(s, cs.lhs_buf as int) && readable_buffer(s, cs.rhs_buf as int),
         s.domain.buffers@[cs.lhs_buf as int].dtype == Storage::Bf16,
         s.domain.buffers@[cs.rhs_buf as int].dtype == Storage::Bf16,
@@ -853,12 +886,18 @@ proof fn lemma_contraction_output_eval(
         s.domain.buffers@[cs.lhs_buf as int].shape@.len() == cs.batch_dims@.len() + 2,
         s.domain.buffers@[cs.rhs_buf as int].shape@.len() == cs.batch_dims@.len() + 2,
         s.domain.buffers@[cs.out_buf as int].shape@.len() == cs.batch_dims@.len() + 2,
-        buffer_shape(s, inp, cs.lhs_buf as int) == eval_dims(lhs_dims, inp).push(cs.k_dim.eval(inp)),
-        buffer_shape(s, inp, cs.rhs_buf as int) == eval_dims(rhs_dims, inp).push(cs.k_dim.eval(inp)),
+        buffer_shape(s, inp, cs.lhs_buf as int) == eval_dims(lhs_dims, inp).push(
+            cs.k_dim.eval(inp),
+        ),
+        buffer_shape(s, inp, cs.rhs_buf as int) == eval_dims(rhs_dims, inp).push(
+            cs.k_dim.eval(inp),
+        ),
         buffer_input_ok(s, inp, cs.lhs_buf as int) && buffer_input_ok(s, inp, cs.rhs_buf as int),
         cs.k_dim.valid_in(s.domain.dims@) && cs.k_dim.eval(inp) > 0,
-        forall|j: int| 0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
-        forall|j: int| 0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < lhs_dims.len() ==> (#[trigger] lhs_dims[j]).valid_in(s.domain.dims@),
+        forall|j: int|
+            0 <= j < rhs_dims.len() ==> (#[trigger] rhs_dims[j]).valid_in(s.domain.dims@),
         inside(eval_dims(cs.batch_dims@, inp).push(cs.m_dim.eval(inp)).push(cs.n_dim.eval(inp)), p),
         contraction_read_matches(s.math.nodes@, a_read, cs.lhs_buf, lhs_dims, lhs_axes, cs.k_dim),
         contraction_read_matches(s.math.nodes@, b_read, cs.rhs_buf, rhs_dims, rhs_axes, cs.k_dim),
@@ -901,8 +940,16 @@ proof fn lemma_contraction_output_eval(
                 &&& node_at(s.math.nodes@, s.math.outputs@[0].body) == Some(
                     Expr::Binary {
                         binary_op: BinaryOp::Mul,
-                        lhs: if lit_on_left { lit_id } else { red_id },
-                        rhs: if lit_on_left { red_id } else { lit_id },
+                        lhs: if lit_on_left {
+                            lit_id
+                        } else {
+                            red_id
+                        },
+                        rhs: if lit_on_left {
+                            red_id
+                        } else {
+                            lit_id
+                        },
                     },
                 )
             },
@@ -926,9 +973,8 @@ proof fn lemma_contraction_output_eval(
                 k as nat,
             );
             let ev = out_expr_eval(s, inp, p);
-            ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real
-                && abs(ev->Real_0.x) <= ev->Real_0.mag
-                && ev->Real_0.x == cs.epilogue.apply_real(raw)
+            ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real && abs(ev->Real_0.x)
+                <= ev->Real_0.mag && ev->Real_0.x == cs.epilogue.apply_real(raw)
         }),
 {
     let r = cs.batch_dims@.len();
@@ -985,8 +1031,9 @@ proof fn lemma_contraction_output_eval(
         },
     }
     let red_ev = eval_node(s, s.math.nodes@, inp, p, Seq::empty(), &red_id);
-    assert(red_ev is Real && red_ev->Real_0.valid && red_ev->Real_0.mag >= 0real
-        && abs(red_ev->Real_0.x) <= red_ev->Real_0.mag && red_ev->Real_0.x == raw);
+    assert(red_ev is Real && red_ev->Real_0.valid && red_ev->Real_0.mag >= 0real && abs(
+        red_ev->Real_0.x,
+    ) <= red_ev->Real_0.mag && red_ev->Real_0.x == raw);
     match (cs.epilogue, scale_lit_opt) {
         (EpilogueOp::Identity, None) => {},
         (EpilogueOp::Scale { factor }, Some((lit_id, lit_on_left))) => {
@@ -1025,20 +1072,32 @@ proof fn lemma_contraction_output_eval(
             ;
             assert(abs(prod.x) <= prod.mag) by {
                 let fa = real_dy(factor);
-                let ar = if raw >= 0real { raw } else { -raw };
+                let ar = if raw >= 0real {
+                    raw
+                } else {
+                    -raw
+                };
                 assert(abs(fa * raw) == af * ar) by {
                     if fa >= 0real && raw >= 0real {
                         assert(fa * raw >= 0real && fa * raw == af * ar) by (nonlinear_arith)
-                            requires fa >= 0real && raw >= 0real && af == fa && ar == raw;
+                            requires
+                                fa >= 0real && raw >= 0real && af == fa && ar == raw,
+                        ;
                     } else if fa >= 0real && raw < 0real {
                         assert(fa * raw <= 0real && -(fa * raw) == af * ar) by (nonlinear_arith)
-                            requires fa >= 0real && raw < 0real && af == fa && ar == -raw;
+                            requires
+                                fa >= 0real && raw < 0real && af == fa && ar == -raw,
+                        ;
                     } else if fa < 0real && raw >= 0real {
                         assert(fa * raw <= 0real && -(fa * raw) == af * ar) by (nonlinear_arith)
-                            requires fa < 0real && raw >= 0real && af == -fa && ar == raw;
+                            requires
+                                fa < 0real && raw >= 0real && af == -fa && ar == raw,
+                        ;
                     } else {
                         assert(fa * raw >= 0real && fa * raw == af * ar) by (nonlinear_arith)
-                            requires fa < 0real && raw < 0real && af == -fa && ar == -raw;
+                            requires
+                                fa < 0real && raw < 0real && af == -fa && ar == -raw,
+                        ;
                     }
                 }
                 assert(af * ar <= af * r_num.mag) by (nonlinear_arith)
@@ -1058,9 +1117,8 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
         out is Some ==> out->Some_0.valid(s),
 {
     if s.domain.buffers.len() < 3 || s.domain.buffers.len() > 64 || !s.domain.constraints.is_empty()
-        || s.effects.access.len() != s.domain.buffers.len()
-        || s.effects.null_slot_protected.len() != s.domain.buffers.len()
-        || s.numerics.output_tolerance.len() != s.domain.buffers.len()
+        || s.effects.access.len() != s.domain.buffers.len() || s.effects.null_slot_protected.len()
+        != s.domain.buffers.len() || s.numerics.output_tolerance.len() != s.domain.buffers.len()
         || s.math.outputs.len() != 1 {
         return None;
     }
@@ -1079,8 +1137,8 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
         || s.effects.null_slot_protected[out_buf as usize] {
         return None;
     }
-
     // Check every declared DimBound has a positive witness in [min, max] divisible by multiple_of.
+
     let mut dim_witnesses: Vec<u64> = Vec::with_capacity(s.domain.dims.len());
     let mut di: usize = 0;
     while di < s.domain.dims.len()
@@ -1290,72 +1348,66 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
     if !check_graph_ordered(&s.math.nodes) {
         return None;
     }
-
     // Peel optional constant-scale epilogue off `out_def.body`.
+
     let (red_id, epilogue, scale_lit_opt): (ValueId, EpilogueOp, Option<(ValueId, bool)>) =
         match node_get(&s.math.nodes, out_def.body) {
-            Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs, rhs }) => {
-                match (node_get(&s.math.nodes, *lhs), node_get(&s.math.nodes, *rhs)) {
-                    (Some(Expr::RealLit { real_val }), _) => {
-                        (*rhs, EpilogueOp::Scale { factor: *real_val }, Some((*lhs, true)))
-                    },
-                    (_, Some(Expr::RealLit { real_val })) => {
-                        (*lhs, EpilogueOp::Scale { factor: *real_val }, Some((*rhs, false)))
-                    },
-                    _ => return None,
-                }
-            },
-            _ => (out_def.body, EpilogueOp::Identity, None),
-        };
+        Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs, rhs }) => {
+            match (node_get(&s.math.nodes, *lhs), node_get(&s.math.nodes, *rhs)) {
+                (Some(Expr::RealLit { real_val }), _) => {
+                    (*rhs, EpilogueOp::Scale { factor: *real_val }, Some((*lhs, true)))
+                },
+                (_, Some(Expr::RealLit { real_val })) => {
+                    (*lhs, EpilogueOp::Scale { factor: *real_val }, Some((*rhs, false)))
+                },
+                _ => return None,
+            }
+        },
+        _ => (out_def.body, EpilogueOp::Identity, None),
+    };
 
     // Match either `Expr::Fold` or `Expr::Reduce(Sum)` and discover `(lhs_buf, rhs_buf)` from the reads!
     let (red_kind, hi_id, mul_lhs, mul_rhs): (Ghost<RedKind>, ValueId, ValueId, ValueId) =
         match node_get(&s.math.nodes, red_id) {
-            Some(Expr::Fold { init, lo, hi, step }) => {
-                let Some(Expr::RealLit { real_val }) = node_get(&s.math.nodes, *init) else {
-                    return None;
-                };
-                if real_val.m != 0 {
-                    return None;
-                }
-                if !matches!(node_get(&s.math.nodes, *lo), Some(Expr::IntLit { int_val: 0 })) {
-                    return None;
-                }
-                let Some(Expr::Binary { binary_op: BinaryOp::Add, lhs: acc_id, rhs: mul_id }) =
-                    node_get(&s.math.nodes, *step)
-                else {
-                    return None;
-                };
-                if !matches!(node_get(&s.math.nodes, *acc_id), Some(Expr::Local { depth: 1 })) {
-                    return None;
-                }
-                let Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs: a_r, rhs: b_r }) = node_get(
-                    &s.math.nodes,
-                    *mul_id,
-                ) else {
-                    return None;
-                };
-                (
-                    Ghost(RedKind::Fold { init: *init, lo: *lo, hi: *hi, step: *step }),
-                    *hi,
-                    *a_r,
-                    *b_r,
-                )
-            },
-            Some(Expr::Reduce { kind: ReduceKind::Sum, lo, hi, body }) => {
-                if !matches!(node_get(&s.math.nodes, *lo), Some(Expr::IntLit { int_val: 0 })) {
-                    return None;
-                }
-                let Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs: a_r, rhs: b_r }) = node_get(
-                    &s.math.nodes,
-                    *body,
-                ) else {
-                    return None;
-                };
-                (Ghost(RedKind::Reduce { lo: *lo, hi: *hi, body: *body }), *hi, *a_r, *b_r)
-            },
-            _ => return None,
-        };
+        Some(Expr::Fold { init, lo, hi, step }) => {
+            let Some(Expr::RealLit { real_val }) = node_get(&s.math.nodes, *init) else {
+                return None;
+            };
+            if real_val.m != 0 {
+                return None;
+            }
+            if !matches!(node_get(&s.math.nodes, *lo), Some(Expr::IntLit { int_val: 0 })) {
+                return None;
+            }
+            let Some(Expr::Binary { binary_op: BinaryOp::Add, lhs: acc_id, rhs: mul_id }) =
+                node_get(&s.math.nodes, *step) else {
+                return None;
+            };
+            if !matches!(node_get(&s.math.nodes, *acc_id), Some(Expr::Local { depth: 1 })) {
+                return None;
+            }
+            let Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs: a_r, rhs: b_r }) = node_get(
+                &s.math.nodes,
+                *mul_id,
+            ) else {
+                return None;
+            };
+            (Ghost(RedKind::Fold { init: *init, lo: *lo, hi: *hi, step: *step }), *hi, *a_r, *b_r)
+        },
+        Some(Expr::Reduce { kind: ReduceKind::Sum, lo, hi, body }) => {
+            if !matches!(node_get(&s.math.nodes, *lo), Some(Expr::IntLit { int_val: 0 })) {
+                return None;
+            }
+            let Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs: a_r, rhs: b_r }) = node_get(
+                &s.math.nodes,
+                *body,
+            ) else {
+                return None;
+            };
+            (Ghost(RedKind::Reduce { lo: *lo, hi: *hi, body: *body }), *hi, *a_r, *b_r)
+        },
+        _ => return None,
+    };
 
     let Some(Expr::Read { buf: lhs_buf_val, .. }) = node_get(&s.math.nodes, mul_lhs) else {
         return None;
@@ -1365,8 +1417,7 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
     };
     let lhs_buf = *lhs_buf_val;
     let rhs_buf = *rhs_buf_val;
-    if (lhs_buf as usize) >= s.domain.buffers.len()
-        || (rhs_buf as usize) >= s.domain.buffers.len()
+    if (lhs_buf as usize) >= s.domain.buffers.len() || (rhs_buf as usize) >= s.domain.buffers.len()
         || lhs_buf == rhs_buf || lhs_buf == out_buf || rhs_buf == out_buf {
         return None;
     }
@@ -1376,16 +1427,15 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
         || blhs.shape.len() != rank || brhs.shape.len() != rank {
         return None;
     }
-
     // Verify LHS/RHS shapes match `[batch_dims.., m_dim, k_dim]` and `[batch_dims.., n_dim, k_dim]`.
+
     let mut k_idx_j: usize = 0;
     while k_idx_j < b_rank
         invariant
             k_idx_j <= b_rank && b_rank + 2 == rank,
             batch_dims@.len() == b_rank,
             blhs.shape@.len() == rank && brhs.shape@.len() == rank,
-            forall|k: int|
-                0 <= k < b_rank ==> (#[trigger] batch_dims@[k]).valid_in(s.domain.dims@),
+            forall|k: int| 0 <= k < b_rank ==> (#[trigger] batch_dims@[k]).valid_in(s.domain.dims@),
             forall|k: int|
                 0 <= k < k_idx_j ==> (#[trigger] batch_dims@[k]).matches_extent(blhs.shape@[k])
                     && batch_dims@[k].matches_extent(brhs.shape@[k]),
@@ -1402,8 +1452,10 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
     let k_dim = extract_dim_source(&s.domain.dims, &blhs.shape[b_rank + 1])?;
     let n_rhs = extract_dim_source(&s.domain.dims, &brhs.shape[b_rank])?;
     let k_rhs = extract_dim_source(&s.domain.dims, &brhs.shape[b_rank + 1])?;
-    if !dim_source_eq(m_lhs, m_dim) || !dim_source_eq(n_rhs, n_dim) || !dim_source_eq(k_rhs, k_dim)
-    {
+    if !dim_source_eq(m_lhs, m_dim) || !dim_source_eq(n_rhs, n_dim) || !dim_source_eq(
+        k_rhs,
+        k_dim,
+    ) {
         return None;
     }
     let bound_lhs = check_symmetric_range(blhs.value_range)?;
@@ -1445,7 +1497,6 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
         || !check_contraction_read(&s.math.nodes, mul_rhs, rhs_buf, &rhs_dims, &rhs_axes, k_dim) {
         return None;
     }
-
     let cs = ContractionSpec {
         lhs_buf,
         rhs_buf,
@@ -1527,17 +1578,17 @@ proof fn lemma_contraction_spec_valid(
         s.math.outputs@.len() == 1 && s.math.outputs@[0].target == cs.out_buf,
         s.numerics.mode == Mode::ExactAlgebraic && numerics_well_formed(s),
         graph_ordered(s.math.nodes@),
-        (cs.lhs_buf as int) < s.domain.buffers@.len()
-            && (cs.rhs_buf as int) < s.domain.buffers@.len()
-            && (cs.out_buf as int) < s.domain.buffers@.len(),
+        (cs.lhs_buf as int) < s.domain.buffers@.len() && (cs.rhs_buf as int)
+            < s.domain.buffers@.len() && (cs.out_buf as int) < s.domain.buffers@.len(),
         cs.lhs_buf != cs.rhs_buf && cs.lhs_buf != cs.out_buf && cs.rhs_buf != cs.out_buf,
         s.effects.access@[cs.out_buf as int] == Access::Out,
         s.domain.buffers@[cs.lhs_buf as int].dtype == Storage::Bf16,
         s.domain.buffers@[cs.rhs_buf as int].dtype == Storage::Bf16,
-        (cs.out_dtype is Bf16 || cs.out_dtype is F32)
-            && s.domain.buffers@[cs.out_buf as int].dtype == cs.out_dtype,
+        (cs.out_dtype is Bf16 || cs.out_dtype is F32) && s.domain.buffers@[cs.out_buf as int].dtype
+            == cs.out_dtype,
         dim_witnesses.len() == s.domain.dims@.len(),
-        s.domain.dims@.len() <= 64 && s.domain.scalars@.len() <= 64 && s.domain.buffers@.len() <= 64,
+        s.domain.dims@.len() <= 64 && s.domain.scalars@.len() <= 64 && s.domain.buffers@.len()
+            <= 64,
         forall|k: int|
             0 <= k < s.domain.dims@.len() ==> {
                 let d = #[trigger] s.domain.dims@[k];
@@ -1597,8 +1648,9 @@ proof fn lemma_contraction_spec_valid(
                 &&& d.matches_extent(s.domain.buffers@[cs.rhs_buf as int].shape@[j])
                 &&& d.matches_extent(s.domain.buffers@[cs.out_buf as int].shape@[j])
             },
-        cs.m_dim.valid_in(s.domain.dims@) && cs.n_dim.valid_in(s.domain.dims@)
-            && cs.k_dim.valid_in(s.domain.dims@),
+        cs.m_dim.valid_in(s.domain.dims@) && cs.n_dim.valid_in(s.domain.dims@) && cs.k_dim.valid_in(
+            s.domain.dims@,
+        ),
         cs.m_dim.matches_extent(
             s.domain.buffers@[cs.lhs_buf as int].shape@[cs.batch_dims@.len() as int],
         ),
@@ -1618,24 +1670,20 @@ proof fn lemma_contraction_spec_valid(
             s.domain.buffers@[cs.out_buf as int].shape@[(cs.batch_dims@.len() + 1) as int],
         ),
         resolved_policy(s, cs.out_buf as int) == Some(
-            TolerancePolicy::Bounded {
-                abs_tol: cs.abs_tol,
-                rel_tol: cs.rel_tol,
-                scale: cs.scale,
-            },
+            TolerancePolicy::Bounded { abs_tol: cs.abs_tol, rel_tol: cs.rel_tol, scale: cs.scale },
         ),
         real_dy(cs.abs_tol) >= 0real && real_dy(cs.rel_tol) >= 0real,
         real_dy(cs.bound_lhs) >= 0real && real_dy(cs.bound_rhs) >= 0real,
         s.domain.buffers@[cs.lhs_buf as int].value_range is Some,
         s.domain.buffers@[cs.rhs_buf as int].value_range is Some,
         forall|x: real|
-            real_dy(s.domain.buffers@[cs.lhs_buf as int].value_range->Some_0.lo) <= x
-                && x <= real_dy(s.domain.buffers@[cs.lhs_buf as int].value_range->Some_0.hi)
-                ==> abs(x) <= real_dy(cs.bound_lhs),
+            real_dy(s.domain.buffers@[cs.lhs_buf as int].value_range->Some_0.lo) <= x && x
+                <= real_dy(s.domain.buffers@[cs.lhs_buf as int].value_range->Some_0.hi) ==> abs(x)
+                <= real_dy(cs.bound_lhs),
         forall|x: real|
-            real_dy(s.domain.buffers@[cs.rhs_buf as int].value_range->Some_0.lo) <= x
-                && x <= real_dy(s.domain.buffers@[cs.rhs_buf as int].value_range->Some_0.hi)
-                ==> abs(x) <= real_dy(cs.bound_rhs),
+            real_dy(s.domain.buffers@[cs.rhs_buf as int].value_range->Some_0.lo) <= x && x
+                <= real_dy(s.domain.buffers@[cs.rhs_buf as int].value_range->Some_0.hi) ==> abs(x)
+                <= real_dy(cs.bound_rhs),
         contraction_read_matches(s.math.nodes@, a_read, cs.lhs_buf, lhs_dims, lhs_axes, cs.k_dim),
         contraction_read_matches(s.math.nodes@, b_read, cs.rhs_buf, rhs_dims, rhs_axes, cs.k_dim),
         match red_kind {
@@ -1677,8 +1725,16 @@ proof fn lemma_contraction_spec_valid(
                 &&& node_at(s.math.nodes@, s.math.outputs@[0].body) == Some(
                     Expr::Binary {
                         binary_op: BinaryOp::Mul,
-                        lhs: if lit_on_left { lit_id } else { red_id },
-                        rhs: if lit_on_left { red_id } else { lit_id },
+                        lhs: if lit_on_left {
+                            lit_id
+                        } else {
+                            red_id
+                        },
+                        rhs: if lit_on_left {
+                            red_id
+                        } else {
+                            lit_id
+                        },
                     },
                 )
             },
@@ -1778,10 +1834,8 @@ proof fn lemma_contraction_spec_valid(
     );
     assert(math_well_formed(s)) by {
         assert(s.math.outputs@[0].target == cs.out_buf);
-        assert forall|bid: int| 0 <= bid < s.domain.buffers@.len() implies match #[trigger] access_at(
-            s,
-            bid,
-        ) {
+        assert forall|bid: int|
+            0 <= bid < s.domain.buffers@.len() implies match #[trigger] access_at(s, bid) {
             Some(Access::Out) | Some(Access::InOut) => exists|oi: int|
                 0 <= oi < s.math.outputs@.len() && s.math.outputs@[oi].target == bid,
             Some(Access::In) => true,
@@ -1801,10 +1855,8 @@ proof fn lemma_contraction_spec_valid(
     assert(constraints_defined(s));
 
     // Prove outputs_defined and exact evaluation for every valid input.
-    assert forall|inp: InputState| #[trigger] domain_assumptions(s, &inp) && constraints_hold(
-        s,
-        &inp,
-    ) implies {
+    assert forall|inp: InputState| #[trigger]
+        domain_assumptions(s, &inp) && constraints_hold(s, &inp) implies {
         let bsh = eval_dims(cs.batch_dims@, &inp);
         let m = cs.m_dim.eval(&inp);
         let n = cs.n_dim.eval(&inp);
@@ -1822,8 +1874,7 @@ proof fn lemma_contraction_spec_valid(
         &&& (forall|j: int|
             0 <= j < r ==> cs.batch_dims@[j].min_val() as int <= (#[trigger] bsh[j])
                 <= cs.batch_dims@[j].max_val() as int && bsh[j] % (
-                cs.batch_dims@[j].multiple() as int
-            ) == 0)
+            cs.batch_dims@[j].multiple() as int) == 0)
         &&& (forall|coord_v: Shape|
             inside(bsh.push(m).push(k), coord_v) ==> {
                 let bits = #[trigger] tensor_bits(&inp, cs.lhs_buf as int, coord_v);
@@ -1853,8 +1904,8 @@ proof fn lemma_contraction_spec_valid(
                     col,
                     k as nat,
                 );
-                ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real
-                    && ev->Real_0.x == cs.epilogue.apply_real(raw)
+                ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real && ev->Real_0.x
+                    == cs.epilogue.apply_real(raw)
             })
     } by {
         lemma_contraction_domain_eval(
@@ -1876,8 +1927,8 @@ proof fn lemma_contraction_spec_valid(
     assert(spec_valid(s));
     let _bl = s.domain.buffers@[cs.lhs_buf as int];
     let _br = s.domain.buffers@[cs.rhs_buf as int];
-    assert forall|bid: int| 0 <= bid < s.domain.buffers@.len() && bid != cs.out_buf as int implies
-        (#[trigger] s.effects.access@[bid]) == Access::In by {
+    assert forall|bid: int| 0 <= bid < s.domain.buffers@.len() && bid != cs.out_buf as int implies (
+    #[trigger] s.effects.access@[bid]) == Access::In by {
         let _b = s.domain.buffers@[bid];
     }
     assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
@@ -1911,14 +1962,13 @@ proof fn lemma_contraction_domain_eval(
         domain_assumptions(s, inp) && constraints_hold(s, inp),
         s.math.outputs@.len() == 1 && s.math.outputs@[0].target == cs.out_buf,
         graph_ordered(s.math.nodes@),
-        (cs.lhs_buf as int) < s.domain.buffers@.len()
-            && (cs.rhs_buf as int) < s.domain.buffers@.len()
-            && (cs.out_buf as int) < s.domain.buffers@.len(),
+        (cs.lhs_buf as int) < s.domain.buffers@.len() && (cs.rhs_buf as int)
+            < s.domain.buffers@.len() && (cs.out_buf as int) < s.domain.buffers@.len(),
         readable_buffer(s, cs.lhs_buf as int) && readable_buffer(s, cs.rhs_buf as int),
         s.domain.buffers@[cs.lhs_buf as int].dtype == Storage::Bf16,
         s.domain.buffers@[cs.rhs_buf as int].dtype == Storage::Bf16,
-        (cs.out_dtype is Bf16 || cs.out_dtype is F32)
-            && s.domain.buffers@[cs.out_buf as int].dtype == cs.out_dtype,
+        (cs.out_dtype is Bf16 || cs.out_dtype is F32) && s.domain.buffers@[cs.out_buf as int].dtype
+            == cs.out_dtype,
         s.domain.buffers@[cs.lhs_buf as int].shape@.len() == cs.batch_dims@.len() + 2,
         s.domain.buffers@[cs.rhs_buf as int].shape@.len() == cs.batch_dims@.len() + 2,
         s.domain.buffers@[cs.out_buf as int].shape@.len() == cs.batch_dims@.len() + 2,
@@ -1938,8 +1988,9 @@ proof fn lemma_contraction_domain_eval(
                 &&& d.matches_extent(s.domain.buffers@[cs.rhs_buf as int].shape@[j])
                 &&& d.matches_extent(s.domain.buffers@[cs.out_buf as int].shape@[j])
             },
-        cs.m_dim.valid_in(s.domain.dims@) && cs.n_dim.valid_in(s.domain.dims@)
-            && cs.k_dim.valid_in(s.domain.dims@),
+        cs.m_dim.valid_in(s.domain.dims@) && cs.n_dim.valid_in(s.domain.dims@) && cs.k_dim.valid_in(
+            s.domain.dims@,
+        ),
         cs.m_dim.matches_extent(
             s.domain.buffers@[cs.lhs_buf as int].shape@[cs.batch_dims@.len() as int],
         ),
@@ -1961,13 +2012,13 @@ proof fn lemma_contraction_domain_eval(
         s.domain.buffers@[cs.lhs_buf as int].value_range is Some,
         s.domain.buffers@[cs.rhs_buf as int].value_range is Some,
         forall|x: real|
-            real_dy(s.domain.buffers@[cs.lhs_buf as int].value_range->Some_0.lo) <= x
-                && x <= real_dy(s.domain.buffers@[cs.lhs_buf as int].value_range->Some_0.hi)
-                ==> abs(x) <= real_dy(cs.bound_lhs),
+            real_dy(s.domain.buffers@[cs.lhs_buf as int].value_range->Some_0.lo) <= x && x
+                <= real_dy(s.domain.buffers@[cs.lhs_buf as int].value_range->Some_0.hi) ==> abs(x)
+                <= real_dy(cs.bound_lhs),
         forall|x: real|
-            real_dy(s.domain.buffers@[cs.rhs_buf as int].value_range->Some_0.lo) <= x
-                && x <= real_dy(s.domain.buffers@[cs.rhs_buf as int].value_range->Some_0.hi)
-                ==> abs(x) <= real_dy(cs.bound_rhs),
+            real_dy(s.domain.buffers@[cs.rhs_buf as int].value_range->Some_0.lo) <= x && x
+                <= real_dy(s.domain.buffers@[cs.rhs_buf as int].value_range->Some_0.hi) ==> abs(x)
+                <= real_dy(cs.bound_rhs),
         contraction_read_matches(s.math.nodes@, a_read, cs.lhs_buf, lhs_dims, lhs_axes, cs.k_dim),
         contraction_read_matches(s.math.nodes@, b_read, cs.rhs_buf, rhs_dims, rhs_axes, cs.k_dim),
         match red_kind {
@@ -2009,8 +2060,16 @@ proof fn lemma_contraction_domain_eval(
                 &&& node_at(s.math.nodes@, s.math.outputs@[0].body) == Some(
                     Expr::Binary {
                         binary_op: BinaryOp::Mul,
-                        lhs: if lit_on_left { lit_id } else { red_id },
-                        rhs: if lit_on_left { red_id } else { lit_id },
+                        lhs: if lit_on_left {
+                            lit_id
+                        } else {
+                            red_id
+                        },
+                        rhs: if lit_on_left {
+                            red_id
+                        } else {
+                            lit_id
+                        },
                     },
                 )
             },
@@ -2036,8 +2095,7 @@ proof fn lemma_contraction_domain_eval(
             &&& (forall|j: int|
                 0 <= j < r ==> cs.batch_dims@[j].min_val() as int <= (#[trigger] bsh[j])
                     <= cs.batch_dims@[j].max_val() as int && bsh[j] % (
-                    cs.batch_dims@[j].multiple() as int
-                ) == 0)
+                cs.batch_dims@[j].multiple() as int) == 0)
             &&& (forall|coord_v: Shape|
                 inside(bsh.push(m).push(k), coord_v) ==> {
                     let bits = #[trigger] tensor_bits(inp, cs.lhs_buf as int, coord_v);
@@ -2067,8 +2125,8 @@ proof fn lemma_contraction_domain_eval(
                         col,
                         k as nat,
                     );
-                    ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real
-                        && ev->Real_0.x == cs.epilogue.apply_real(raw)
+                    ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real && ev->Real_0.x
+                        == cs.epilogue.apply_real(raw)
                 })
         }),
 {
@@ -2080,22 +2138,36 @@ proof fn lemma_contraction_domain_eval(
     let n = cs.n_dim.eval(inp);
     let k = cs.k_dim.eval(inp);
     match cs.m_dim {
-        DimSource::Const(v) => { lemma_mod_self_0(v as int); },
-        DimSource::Sym { dim_id, .. } => { assert(dim_assignment_ok(s, inp, dim_id as int)); },
+        DimSource::Const(v) => {
+            lemma_mod_self_0(v as int);
+        },
+        DimSource::Sym { dim_id, .. } => {
+            assert(dim_assignment_ok(s, inp, dim_id as int));
+        },
     }
     match cs.n_dim {
-        DimSource::Const(v) => { lemma_mod_self_0(v as int); },
-        DimSource::Sym { dim_id, .. } => { assert(dim_assignment_ok(s, inp, dim_id as int)); },
+        DimSource::Const(v) => {
+            lemma_mod_self_0(v as int);
+        },
+        DimSource::Sym { dim_id, .. } => {
+            assert(dim_assignment_ok(s, inp, dim_id as int));
+        },
     }
     match cs.k_dim {
-        DimSource::Const(v) => { lemma_mod_self_0(v as int); },
-        DimSource::Sym { dim_id, .. } => { assert(dim_assignment_ok(s, inp, dim_id as int)); },
+        DimSource::Const(v) => {
+            lemma_mod_self_0(v as int);
+        },
+        DimSource::Sym { dim_id, .. } => {
+            assert(dim_assignment_ok(s, inp, dim_id as int));
+        },
     }
-    assert forall|j: int| 0 <= j < r implies cs.batch_dims@[j].min_val() as int <= (#[trigger] bsh[j])
-        <= cs.batch_dims@[j].max_val() as int && bsh[j] % (cs.batch_dims@[j].multiple() as int)
-        == 0 by {
+    assert forall|j: int| 0 <= j < r implies cs.batch_dims@[j].min_val() as int <= (
+    #[trigger] bsh[j]) <= cs.batch_dims@[j].max_val() as int && bsh[j] % (
+    cs.batch_dims@[j].multiple() as int) == 0 by {
         match cs.batch_dims@[j] {
-            DimSource::Const(v) => { lemma_mod_self_0(v as int); },
+            DimSource::Const(v) => {
+                lemma_mod_self_0(v as int);
+            },
             DimSource::Sym { dim_id, .. } => {
                 assert(dim_assignment_ok(s, inp, dim_id as int));
             },
@@ -2122,8 +2194,8 @@ proof fn lemma_contraction_domain_eval(
             col,
             k as nat,
         );
-        ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real
-            && abs(ev->Real_0.x) <= ev->Real_0.mag && ev->Real_0.x == cs.epilogue.apply_real(raw)
+        ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real && abs(ev->Real_0.x)
+            <= ev->Real_0.mag && ev->Real_0.x == cs.epilogue.apply_real(raw)
     } by {
         lemma_contraction_output_eval(
             s,
@@ -2142,8 +2214,8 @@ proof fn lemma_contraction_domain_eval(
         );
     }
     assert(outputs_defined(s, inp)) by {
-        assert forall|p: Shape| #[trigger] inside(buffer_shape(s, inp, cs.out_buf as int), p)
-            implies reference_value_defined(
+        assert forall|p: Shape| #[trigger]
+            inside(buffer_shape(s, inp, cs.out_buf as int), p) implies reference_value_defined(
             cs.out_dtype,
             eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[0].body),
         ) by {

@@ -40,15 +40,14 @@ impl PipelineKind {
         match self {
             PipelineKind::WgmmaSs { n_dim, .. } => (n_dim / 2) as nat,
             PipelineKind::MmaSync { m_panels, n_panels, .. } => 4nat * (m_panels as nat) * (
-                n_panels as nat
-            ),
+            n_panels as nat),
         }
     }
 
     pub open spec fn k_steps(self) -> nat {
         match self {
-            PipelineKind::WgmmaSs { k_steps, .. } | PipelineKind::MmaSync { k_steps, .. } => k_steps
-                as nat,
+            PipelineKind::WgmmaSs { k_steps, .. }
+            | PipelineKind::MmaSync { k_steps, .. } => k_steps as nat,
         }
     }
 
@@ -120,16 +119,8 @@ pub struct MmaStepSite {
 /// Compute-region landmark sites for either `WgmmaSs` or `MmaSync`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ComputeSites {
-    Wgmma {
-        fence_pc: usize,
-        step_pcs: Vec<usize>,
-        commit_pc: usize,
-        wait_pc: usize,
-    },
-    Mma {
-        loads: Vec<MmaLoadSite>,
-        steps: Vec<MmaStepSite>,
-    },
+    Wgmma { fence_pc: usize, step_pcs: Vec<usize>, commit_pc: usize, wait_pc: usize },
+    Mma { loads: Vec<MmaLoadSite>, steps: Vec<MmaStepSite> },
 }
 
 /// One global output store site in the epilogue.
@@ -220,14 +211,17 @@ pub open spec fn sym_subsumes(strong: SymRegFile, weak: SymRegFile) -> bool {
     &&& strong.p@.len() == weak.p@.len()
     &&& strong.f@.len() == weak.f@.len()
     &&& (forall|i: int|
-        0 <= i < weak.r@.len() && !(#[trigger] weak.r@[i] is Unknown) ==> strong.r@[i] == weak.r@[i])
+        0 <= i < weak.r@.len() && !(#[trigger] weak.r@[i] is Unknown) ==> strong.r@[i]
+            == weak.r@[i])
     &&& (forall|i: int|
         0 <= i < weak.rd@.len() && !(#[trigger] weak.rd@[i] is Unknown) ==> strong.rd@[i]
             == weak.rd@[i])
     &&& (forall|i: int|
-        0 <= i < weak.p@.len() && !(#[trigger] weak.p@[i] is Unknown) ==> strong.p@[i] == weak.p@[i])
+        0 <= i < weak.p@.len() && !(#[trigger] weak.p@[i] is Unknown) ==> strong.p@[i]
+            == weak.p@[i])
     &&& (forall|i: int|
-        0 <= i < weak.f@.len() && !(#[trigger] weak.f@[i] is Unknown) ==> strong.f@[i] == weak.f@[i])
+        0 <= i < weak.f@.len() && !(#[trigger] weak.f@[i] is Unknown) ==> strong.f@[i]
+            == weak.f@[i])
 }
 
 pub proof fn lemma_sym_subsumes_refl(a: SymRegFile)
@@ -318,7 +312,11 @@ pub open spec fn grid_matches_ring(
         GridAxis::Y => l.grid[1],
         GridAxis::Z => l.grid[2],
     };
-    let out_bytes: int = if cs.out_dtype is Bf16 { 2 } else { 4 };
+    let out_bytes: int = if cs.out_dtype is Bf16 {
+        2
+    } else {
+        4
+    };
     &&& l.block[0] == rl.num_threads && l.block[1] == 1 && l.block[2] == 1
     &&& rl.m_axis != rl.n_axis
     &&& match rl.batch_dim {
@@ -422,8 +420,8 @@ pub open spec fn has_init_site(sites: Seq<InitBarSite>, si: u32, is_full: bool) 
 #[verifier::opaque]
 pub open spec fn has_mma_step(steps: Seq<MmaStepSite>, mp: u32, np: u32, ks: u32) -> bool {
     exists|i: int|
-        0 <= i < steps.len() && (#[trigger] steps[i]).mp == mp && steps[i].np == np
-            && steps[i].ks == ks
+        0 <= i < steps.len() && (#[trigger] steps[i]).mp == mp && steps[i].np == np && steps[i].ks
+            == ks
 }
 
 /// Named existential predicate for `OutStoreSite` coverage (opaque to prevent Skolem loops).
@@ -439,8 +437,8 @@ pub open spec fn ldmatrix_r_slot_ok(
     dst_r4: [Reg32; 4],
     r: int,
 ) -> bool {
-    if r == dst_r4[0].id as int || r == dst_r4[1].id as int || r == dst_r4[2].id as int
-        || r == dst_r4[3].id as int {
+    if r == dst_r4[0].id as int || r == dst_r4[1].id as int || r == dst_r4[2].id as int || r
+        == dst_r4[3].id as int {
         next_sym.r@[r] == SymU32::Unknown
     } else {
         next_sym.r@[r] == sym.r@[r]
@@ -498,9 +496,10 @@ pub open spec fn mma_step_regs_live(
     };
     &&& (forall|pc2: int|
         a_ld.pc < pc2 < st.pc ==> !line_writes_r(#[trigger] lines[pc2], a_ld.dst_r4[0].id)
-            && !line_writes_r(lines[pc2], a_ld.dst_r4[1].id)
-            && !line_writes_r(lines[pc2], a_ld.dst_r4[2].id)
-            && !line_writes_r(lines[pc2], a_ld.dst_r4[3].id))
+            && !line_writes_r(lines[pc2], a_ld.dst_r4[1].id) && !line_writes_r(
+            lines[pc2],
+            a_ld.dst_r4[2].id,
+        ) && !line_writes_r(lines[pc2], a_ld.dst_r4[3].id))
     &&& (forall|pc2: int|
         b_ld.pc < pc2 < st.pc ==> !line_writes_r(#[trigger] lines[pc2], b_r2[0].id)
             && !line_writes_r(lines[pc2], b_r2[1].id))
@@ -515,9 +514,10 @@ pub proof fn lemma_mma_step_regs_live_intro(
     requires
         forall|pc2: int|
             a_ld.pc < pc2 < st.pc ==> !line_writes_r(#[trigger] lines[pc2], a_ld.dst_r4[0].id)
-                && !line_writes_r(lines[pc2], a_ld.dst_r4[1].id)
-                && !line_writes_r(lines[pc2], a_ld.dst_r4[2].id)
-                && !line_writes_r(lines[pc2], a_ld.dst_r4[3].id),
+                && !line_writes_r(lines[pc2], a_ld.dst_r4[1].id) && !line_writes_r(
+                lines[pc2],
+                a_ld.dst_r4[2].id,
+            ) && !line_writes_r(lines[pc2], a_ld.dst_r4[3].id),
         ({
             let b_r2 = if st.b_half == 0 {
                 [b_ld.dst_r4[0], b_ld.dst_r4[2]]
@@ -615,8 +615,8 @@ pub proof fn lemma_pure_line_at_weaken(
     reveal(pure_line_at);
     let m0 = choose|m0: SymRegFile|
         match line {
-            FlatPtxLine::Inst { inst } => pure_step_valid(l, env, pre, inst, m0) && (allow_mul
-                || !(inst is MulRnF32)),
+            FlatPtxLine::Inst { inst } => pure_step_valid(l, env, pre, inst, m0) && (allow_mul || !(
+            inst is MulRnF32)),
             _ => false,
         } && sym_subsumes(m0, mid);
     lemma_sym_subsumes_trans(m0, mid, post);
@@ -659,8 +659,7 @@ pub open spec fn acc_regs_distinct(regs: Seq<RegF32>) -> bool {
 pub open spec fn init_sites_sorted(sites: Seq<InitBarSite>) -> bool {
     forall|i: int, j: int|
         0 <= i < j < sites.len() ==> (#[trigger] sites[i]).pc < (#[trigger] sites[j]).pc && (
-            sites[i].slot != sites[j].slot || sites[i].is_full != sites[j].is_full
-        )
+        sites[i].slot != sites[j].slot || sites[i].is_full != sites[j].is_full)
 }
 
 pub proof fn lemma_init_sites_sorted_empty()
@@ -688,8 +687,7 @@ pub proof fn lemma_init_sites_sorted_elim(sites: Seq<InitBarSite>)
     ensures
         forall|i: int, j: int|
             0 <= i < j < sites.len() ==> (#[trigger] sites[i]).pc < (#[trigger] sites[j]).pc && (
-                sites[i].slot != sites[j].slot || sites[i].is_full != sites[j].is_full
-            ),
+            sites[i].slot != sites[j].slot || sites[i].is_full != sites[j].is_full),
 {
     reveal(init_sites_sorted);
 }
@@ -853,7 +851,11 @@ pub open spec fn mma_compute_sites_ok(
     } else {
         LocalMatRow::Lane16
     };
-    let b_panels: nat = if n_panels == 1 { 1nat } else { (n_panels / 2) as nat };
+    let b_panels: nat = if n_panels == 1 {
+        1nat
+    } else {
+        (n_panels / 2) as nat
+    };
     &&& loads.len() > 0 && steps.len() == (m_panels as nat) * (n_panels as nat) * (k_steps as nat)
     &&& mma_loads_sorted(loads)
     &&& mma_loads_steps_disjoint(loads, steps)
@@ -864,9 +866,21 @@ pub open spec fn mma_compute_sites_ok(
             let ld = #[trigger] loads[i];
             let sym = sym_at[ld.pc as int];
             let next_sym = sym_at[(ld.pc + 1) as int];
-            let off_base = if ld.is_a { rl.a_off } else { rl.b_off };
-            let sw = if ld.is_a { rl.swizzle_a } else { rl.swizzle_b };
-            let rk = if ld.is_a { LocalMatRow::Lane16 } else { row_kind_b };
+            let off_base = if ld.is_a {
+                rl.a_off
+            } else {
+                rl.b_off
+            };
+            let sw = if ld.is_a {
+                rl.swizzle_a
+            } else {
+                rl.swizzle_b
+            };
+            let rk = if ld.is_a {
+                LocalMatRow::Lane16
+            } else {
+                row_kind_b
+            };
             &&& start <= ld.pc < arrive_empty_pc
             &&& (if ld.is_a {
                 (ld.panel as nat) < m_panels as nat
@@ -964,13 +978,31 @@ pub proof fn lemma_mma_compute_sites_frame(
 )
     requires
         mma_compute_sites_ok(
-            rl, m_panels, n_panels, k_steps, acc_regs, lines, sa1, start, arrive_empty_pc, loads,
+            rl,
+            m_panels,
+            n_panels,
+            k_steps,
+            acc_regs,
+            lines,
+            sa1,
+            start,
+            arrive_empty_pc,
+            loads,
             steps,
         ),
         forall|k: int| start <= k <= arrive_empty_pc ==> sa2[k] == sa1[k],
     ensures
         mma_compute_sites_ok(
-            rl, m_panels, n_panels, k_steps, acc_regs, lines, sa2, start, arrive_empty_pc, loads,
+            rl,
+            m_panels,
+            n_panels,
+            k_steps,
+            acc_regs,
+            lines,
+            sa2,
+            start,
+            arrive_empty_pc,
+            loads,
             steps,
         ),
 {
@@ -1006,8 +1038,8 @@ impl PipelinePlan {
         &&& pc != self.loop_br_pc
         &&& pc != self.prod_br_pc
         &&& pc != self.wait_empty_pc - 1 && pc != self.wait_empty_pc && pc != self.wait_empty_pc + 1
-        &&& pc != self.prod_sites[0].pc && pc != self.prod_sites[1].pc
-            && pc != self.prod_sites[2].pc
+        &&& pc != self.prod_sites[0].pc && pc != self.prod_sites[1].pc && pc
+            != self.prod_sites[2].pc
         &&& pc != self.prod_join_pc
         &&& pc != self.wait_full_pc - 1 && pc != self.wait_full_pc && pc != self.wait_full_pc + 1
         &&& !is_compute_pc(&self.compute, pc)
@@ -1015,7 +1047,8 @@ impl PipelinePlan {
         &&& pc != self.loop_back_pc
         &&& pc != self.loop_exit_pc
         &&& pc != self.ret_pc
-        &&& !(exists|i: int| 0 <= i < self.init_sites@.len() && (#[trigger] self.init_sites@[i]).pc == pc)
+        &&& !(exists|i: int|
+            0 <= i < self.init_sites@.len() && (#[trigger] self.init_sites@[i]).pc == pc)
         &&& !(exists|i: int|
             0 <= i < self.store_sites@.len() && (#[trigger] self.store_sites@[i]).pc == pc)
     }
@@ -1033,7 +1066,11 @@ impl PipelinePlan {
         &&& self.env.tile_n == self.rl.tile_n
         &&& self.env.tile_k == self.rl.tile_k
         &&& self.env.out_buf == self.rl.out_buf
-        &&& self.env.out_elem_bytes == (if self.cs.out_dtype is Bf16 { 2u32 } else { 4u32 })
+        &&& self.env.out_elem_bytes == (if self.cs.out_dtype is Bf16 {
+            2u32
+        } else {
+            4u32
+        })
         &&& self.env.ring_stages == self.rl.stages
         &&& self.env.full_region == self.rl.full_region
         &&& self.env.empty_region == self.rl.empty_region
@@ -1042,8 +1079,9 @@ impl PipelinePlan {
         &&& match (self.cs.epilogue, self.env.scale_bits) {
             (EpilogueOp::Identity, None) => true,
             (EpilogueOp::Scale { factor }, Some(sb)) => factor.m != i128::MIN
-                && Storage::F32.finite(sb as int)
-                && Storage::F32.decode(sb as int) == real_dy(factor),
+                && Storage::F32.finite(sb as int) && Storage::F32.decode(sb as int) == real_dy(
+                factor,
+            ),
             _ => false,
         }
     }
@@ -1068,15 +1106,18 @@ impl PipelinePlan {
                     || self.rl.swizzle_b is Xor128B)
                 &&& swizzle_period_bytes(self.rl.swizzle_a) == 2 * (self.rl.tile_k as int)
                 &&& swizzle_period_bytes(self.rl.swizzle_b) == 2 * (self.rl.tile_k as int)
-                &&& self.wait_full_pc + 1 < *fence_pc && *commit_pc < *wait_pc
-                    && *wait_pc < self.arrive_empty_pc
+                &&& self.wait_full_pc + 1 < *fence_pc && *commit_pc < *wait_pc && *wait_pc
+                    < self.arrive_empty_pc
                 &&& step_pcs@.len() == k_steps as nat
                 &&& *fence_pc < step_pcs@[0]
                 &&& step_pcs@[0] <= step_pcs@[(k_steps - 1) as int]
                 &&& step_pcs@[(k_steps - 1) as int] < *commit_pc
                 &&& wgmma_pcs_sorted(step_pcs@)
                 &&& lines[*fence_pc as int] == (FlatPtxLine::Inst { inst: KernelInst::WgmmaFence })
-                &&& sym_subsumes(self.sym_at@[*fence_pc as int], self.sym_at@[(*fence_pc + 1) as int])
+                &&& sym_subsumes(
+                    self.sym_at@[*fence_pc as int],
+                    self.sym_at@[(*fence_pc + 1) as int],
+                )
                 &&& lines[*commit_pc as int] == (FlatPtxLine::Inst {
                     inst: KernelInst::WgmmaCommitGroup,
                 })
@@ -1109,24 +1150,22 @@ impl PipelinePlan {
                                     trans_a,
                                     trans_b,
                                 },
-                            } => nd == n_dim && scale_d && !trans_a && !trans_b
-                                && d_regs@ == self.acc_regs@
-                                && (desc_a.id as int) < sym.rd@.len()
-                                && (desc_b.id as int) < sym.rd@.len()
-                                && sym.rd@[desc_a.id as int] == (SymU64::GmmaDesc {
-                                    region: self.rl.arena_region,
-                                    slot_stride: self.rl.slot_stride,
-                                    tile_off: self.rl.a_off,
-                                    sub_off: (32 * ks) as u32,
-                                    swizzle: self.rl.swizzle_a,
-                                })
-                                && sym.rd@[desc_b.id as int] == (SymU64::GmmaDesc {
-                                    region: self.rl.arena_region,
-                                    slot_stride: self.rl.slot_stride,
-                                    tile_off: self.rl.b_off,
-                                    sub_off: (32 * ks) as u32,
-                                    swizzle: self.rl.swizzle_b,
-                                }),
+                            } => nd == n_dim && scale_d && !trans_a && !trans_b && d_regs@
+                                == self.acc_regs@ && (desc_a.id as int) < sym.rd@.len() && (
+                            desc_b.id as int) < sym.rd@.len() && sym.rd@[desc_a.id as int] == (
+                            SymU64::GmmaDesc {
+                                region: self.rl.arena_region,
+                                slot_stride: self.rl.slot_stride,
+                                tile_off: self.rl.a_off,
+                                sub_off: (32 * ks) as u32,
+                                swizzle: self.rl.swizzle_a,
+                            }) && sym.rd@[desc_b.id as int] == (SymU64::GmmaDesc {
+                                region: self.rl.arena_region,
+                                slot_stride: self.rl.slot_stride,
+                                tile_off: self.rl.b_off,
+                                sub_off: (32 * ks) as u32,
+                                swizzle: self.rl.swizzle_b,
+                            }),
                             _ => false,
                         }
                     })
@@ -1143,8 +1182,7 @@ impl PipelinePlan {
                 &&& self.rl.tile_m == 16 * m_panels && self.rl.tile_n == 8 * n_panels
                     && self.rl.tile_k == 16 * k_steps
                 &&& loads@.len() > 0 && steps@.len() == (m_panels as nat) * (n_panels as nat) * (
-                    k_steps as nat
-                )
+                k_steps as nat)
                 &&& self.wait_full_pc + 1 < loads@[0].pc < self.arrive_empty_pc
                 &&& self.wait_full_pc + 1 < steps@.last().pc < self.arrive_empty_pc
                 &&& mma_compute_sites_ok(
@@ -1172,7 +1210,11 @@ impl PipelinePlan {
         let scale_abs = match self.cs.epilogue {
             EpilogueOp::Identity => CoreDy { m: 1, e: 0 },
             EpilogueOp::Scale { factor } => CoreDy {
-                m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+                m: if factor.m < 0 {
+                    (-factor.m) as i128
+                } else {
+                    factor.m
+                },
                 e: factor.e,
             },
         };
@@ -1195,8 +1237,8 @@ impl PipelinePlan {
     /// Pure straight-line instruction validity for all `is_pure_pc` positions.
     #[verifier::opaque]
     pub open spec fn pure_lines_valid(&self, l: &CoreLaunch, lines: Seq<FlatPtxLine>) -> bool {
-        forall|pc: usize|
-            #[trigger] self.is_pure_pc(pc) ==> (pc as int) + 1 < lines.len() && pure_line_at(
+        forall|pc: usize| #[trigger]
+            self.is_pure_pc(pc) ==> (pc as int) + 1 < lines.len() && pure_line_at(
                 l,
                 self.env,
                 lines[pc as int],
@@ -1208,29 +1250,41 @@ impl PipelinePlan {
 
     /// Structural skeleton, control-flow, barrier/TMA, and epilogue store-site validity.
     #[verifier::opaque]
-    pub open spec fn sites_valid(&self, p: &KernelProgram, l: &CoreLaunch, lines: Seq<FlatPtxLine>) -> bool {
+    pub open spec fn sites_valid(
+        &self,
+        p: &KernelProgram,
+        l: &CoreLaunch,
+        lines: Seq<FlatPtxLine>,
+    ) -> bool {
         let num_acc = self.kind.num_acc();
         &&& lines.len() >= 10
         &&& self.sym_at@.len() == lines.len()
         &&& self.ret_pc + 1 == lines.len()
         &&& lines[self.ret_pc as int] is Ret
         &&& (forall|pc: int|
-            0 <= pc < self.sym_at@.len() ==> (#[trigger] self.sym_at@[pc]).r@.len() == p.reg_r_count as nat
-                && self.sym_at@[pc].rd@.len() == p.reg_rd_count as nat
-                && self.sym_at@[pc].p@.len() == p.reg_p_count as nat
-                && self.sym_at@[pc].f@.len() == p.reg_f_count as nat)
-        &&& (forall|i: int| 0 <= i < p.reg_r_count as int ==> self.sym_at@[0].r@[i] == SymU32::Unknown)
-        &&& (forall|i: int| 0 <= i < p.reg_rd_count as int ==> self.sym_at@[0].rd@[i] == SymU64::Unknown)
-        &&& (forall|i: int| 0 <= i < p.reg_p_count as int ==> self.sym_at@[0].p@[i] == SymPred::Unknown)
-        &&& (forall|i: int| 0 <= i < p.reg_f_count as int ==> self.sym_at@[0].f@[i] == SymF32::Unknown)
+            0 <= pc < self.sym_at@.len() ==> (#[trigger] self.sym_at@[pc]).r@.len()
+                == p.reg_r_count as nat && self.sym_at@[pc].rd@.len() == p.reg_rd_count as nat
+                && self.sym_at@[pc].p@.len() == p.reg_p_count as nat && self.sym_at@[pc].f@.len()
+                == p.reg_f_count as nat)
+        &&& (forall|i: int|
+            0 <= i < p.reg_r_count as int ==> self.sym_at@[0].r@[i] == SymU32::Unknown)
+        &&& (forall|i: int|
+            0 <= i < p.reg_rd_count as int ==> self.sym_at@[0].rd@[i] == SymU64::Unknown)
+        &&& (forall|i: int|
+            0 <= i < p.reg_p_count as int ==> self.sym_at@[0].p@[i] == SymPred::Unknown)
+        &&& (forall|i: int|
+            0 <= i < p.reg_f_count as int ==> self.sym_at@[0].f@[i]
+                == SymF32::Unknown)
         // Accumulator registers
         &&& self.acc_regs@.len() == num_acc
-        &&& (forall|i: int| 0 <= i < num_acc ==> (self.acc_regs@[i].id as int) < p.reg_f_count as int)
+        &&& (forall|i: int|
+            0 <= i < num_acc ==> (self.acc_regs@[i].id as int) < p.reg_f_count as int)
         &&& acc_regs_distinct(self.acc_regs@)
         &&& self.pre_loop_sym.r@.len() == p.reg_r_count as nat
         &&& self.pre_loop_sym.rd@.len() == p.reg_rd_count as nat
         &&& self.pre_loop_sym.p@.len() == p.reg_p_count as nat
-        &&& self.pre_loop_sym.f@.len() == p.reg_f_count as nat
+        &&& self.pre_loop_sym.f@.len()
+            == p.reg_f_count as nat
         // Landmark ordering
         &&& 0 < self.init_br_pc < self.init_fence_pc && self.init_fence_pc < self.init_join_pc
         &&& self.init_join_pc < self.barsync_pc && self.barsync_pc < self.loop_hdr_pc
@@ -1245,7 +1299,8 @@ impl PipelinePlan {
         &&& self.wait_full_pc + 1 < self.arrive_empty_pc
         &&& self.arrive_empty_pc < self.loop_back_pc
         &&& self.loop_exit_pc == self.loop_back_pc + 1
-        &&& self.loop_exit_pc < self.ret_pc
+        &&& self.loop_exit_pc
+            < self.ret_pc
         // Init block: BranchIf(tid == 0) + 2*stages MbarrierInit + Fence + Label(join)
         &&& match (lines[self.init_br_pc as int], lines[self.init_join_pc as int]) {
             (
@@ -1256,9 +1311,9 @@ impl PipelinePlan {
             ) && (pred.id as int) < p.reg_p_count as int
                 && self.sym_at@[self.init_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero
                 && sym_subsumes(
-                    self.sym_at@[self.init_br_pc as int],
-                    self.sym_at@[(self.init_br_pc + 1) as int],
-                ) && sym_subsumes(
+                self.sym_at@[self.init_br_pc as int],
+                self.sym_at@[(self.init_br_pc + 1) as int],
+            ) && sym_subsumes(
                 self.sym_at@[self.init_br_pc as int],
                 self.sym_at@[self.init_join_pc as int],
             ) && sym_subsumes(
@@ -1272,8 +1327,16 @@ impl PipelinePlan {
         &&& (forall|i: int|
             0 <= i < self.init_sites@.len() ==> {
                 let st = #[trigger] self.init_sites@[i];
-                let expected = if st.is_full { 1u32 } else { self.rl.num_threads };
-                let reg = if st.is_full { self.rl.full_region } else { self.rl.empty_region };
+                let expected = if st.is_full {
+                    1u32
+                } else {
+                    self.rl.num_threads
+                };
+                let reg = if st.is_full {
+                    self.rl.full_region
+                } else {
+                    self.rl.empty_region
+                };
                 &&& self.init_br_pc < st.pc < self.init_fence_pc
                 &&& (st.slot as nat) < self.rl.stages as nat
                 &&& lines[st.pc as int] == (FlatPtxLine::Inst {
@@ -1311,18 +1374,14 @@ impl PipelinePlan {
             self.next_sym_after(self.barsync_pc),
         )
         // Loop header, condition, branch, backedge, exit
-        &&& sym_entry_compat(
-            self.pre_loop_sym,
-            self.sym_at@[self.loop_hdr_pc as int],
-        )
+        &&& sym_entry_compat(self.pre_loop_sym, self.sym_at@[self.loop_hdr_pc as int])
         &&& sym_backedge_compat(
             self.sym_at@[self.loop_back_pc as int],
             self.sym_at@[self.loop_hdr_pc as int],
         )
         &&& (forall|i: int|
-            0 <= i < num_acc ==> self.sym_at@[self.loop_hdr_pc as int].f@[
-                (#[trigger] self.acc_regs@[i]).id as int
-            ] == SymF32::Acc(i as u32))
+            0 <= i < num_acc ==> self.sym_at@[self.loop_hdr_pc as int].f@[(
+            #[trigger] self.acc_regs@[i]).id as int] == SymF32::Acc(i as u32))
         &&& match (
             lines[self.loop_hdr_pc as int],
             lines[self.loop_br_pc as int],
@@ -1334,15 +1393,14 @@ impl PipelinePlan {
                 FlatPtxLine::BranchIf { pred, negated: true, target_label: l_ex },
                 FlatPtxLine::Branch { target_label: l_bk },
                 FlatPtxLine::Label { id: l_ex2 },
-            ) => l_bk == l_hdr && l_ex == l_ex2
-                && spec_find_label(lines, l_hdr) == Some(self.loop_hdr_pc as nat)
-                && spec_find_label(lines, l_ex) == Some(self.loop_exit_pc as nat)
-                && (pred.id as int) < p.reg_p_count as int
-                && self.sym_at@[self.loop_br_pc as int].p@[pred.id as int] == SymPred::LoopCond
-                && sym_subsumes(
-                    self.sym_at@[self.loop_hdr_pc as int],
-                    self.sym_at@[(self.loop_hdr_pc + 1) as int],
-                ) && sym_subsumes(
+            ) => l_bk == l_hdr && l_ex == l_ex2 && spec_find_label(lines, l_hdr) == Some(
+                self.loop_hdr_pc as nat,
+            ) && spec_find_label(lines, l_ex) == Some(self.loop_exit_pc as nat) && (pred.id as int)
+                < p.reg_p_count as int && self.sym_at@[self.loop_br_pc as int].p@[pred.id as int]
+                == SymPred::LoopCond && sym_subsumes(
+                self.sym_at@[self.loop_hdr_pc as int],
+                self.sym_at@[(self.loop_hdr_pc + 1) as int],
+            ) && sym_subsumes(
                 self.sym_at@[self.loop_br_pc as int],
                 self.sym_at@[(self.loop_br_pc + 1) as int],
             ) && sym_subsumes(
@@ -1364,9 +1422,9 @@ impl PipelinePlan {
             ) && (pred.id as int) < p.reg_p_count as int
                 && self.sym_at@[self.prod_br_pc as int].p@[pred.id as int] == SymPred::TidIsZero
                 && sym_subsumes(
-                    self.sym_at@[self.prod_br_pc as int],
-                    self.sym_at@[(self.prod_br_pc + 1) as int],
-                ) && sym_subsumes(
+                self.sym_at@[self.prod_br_pc as int],
+                self.sym_at@[(self.prod_br_pc + 1) as int],
+            ) && sym_subsumes(
                 self.sym_at@[self.prod_br_pc as int],
                 self.sym_at@[self.prod_join_pc as int],
             ) && sym_subsumes(
@@ -1384,46 +1442,38 @@ impl PipelinePlan {
                 FlatPtxLine::Label { id: l_we },
                 FlatPtxLine::Inst { inst: KernelInst::MbarrierWaitParity { target, parity, pred } },
                 FlatPtxLine::BranchIf { pred: pred2, negated: true, target_label: l_we2 },
-            ) => l_we == l_we2 && pred == pred2
-                && spec_find_label(lines, l_we) == Some((self.wait_empty_pc - 1) as nat)
-                && (pred.id as int) < p.reg_p_count as int
-                && mbar_target_matches(
+            ) => l_we == l_we2 && pred == pred2 && spec_find_label(lines, l_we) == Some(
+                (self.wait_empty_pc - 1) as nat,
+            ) && (pred.id as int) < p.reg_p_count as int && mbar_target_matches(
+                self.sym_at@[self.wait_empty_pc as int],
+                target,
+                self.rl.empty_region,
+                8,
+                0,
+            ) && parity_matches(
+                self.sym_at@[self.wait_empty_pc as int],
+                parity,
+                SymU32::RingParityFlip,
+            ) && sym_subsumes(
+                self.sym_at@[(self.wait_empty_pc - 1) as int],
+                self.sym_at@[self.wait_empty_pc as int],
+            ) && sym_subsumes(
+                self.sym_at@[(self.wait_empty_pc + 1) as int],
+                self.sym_at@[(self.wait_empty_pc - 1) as int],
+            ) && sym_subsumes(
+                self.sym_at@[(self.wait_empty_pc + 1) as int],
+                self.sym_at@[(self.wait_empty_pc + 2) as int],
+            ) && self.sym_at@[(self.wait_empty_pc + 1) as int].r@
+                == self.sym_at@[self.wait_empty_pc as int].r@ && self.sym_at@[(self.wait_empty_pc
+                + 1) as int].rd@ == self.sym_at@[self.wait_empty_pc as int].rd@ && self.sym_at@[(
+            self.wait_empty_pc + 1) as int].f@ == self.sym_at@[self.wait_empty_pc as int].f@ && (
+            forall|k: int|
+                0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
                     self.sym_at@[self.wait_empty_pc as int],
-                    target,
-                    self.rl.empty_region,
-                    8,
-                    0,
-                )
-                && parity_matches(
-                    self.sym_at@[self.wait_empty_pc as int],
-                    parity,
-                    SymU32::RingParityFlip,
-                )
-                && sym_subsumes(
-                    self.sym_at@[(self.wait_empty_pc - 1) as int],
-                    self.sym_at@[self.wait_empty_pc as int],
-                )
-                && sym_subsumes(
                     self.sym_at@[(self.wait_empty_pc + 1) as int],
-                    self.sym_at@[(self.wait_empty_pc - 1) as int],
-                )
-                && sym_subsumes(
-                    self.sym_at@[(self.wait_empty_pc + 1) as int],
-                    self.sym_at@[(self.wait_empty_pc + 2) as int],
-                )
-                && self.sym_at@[(self.wait_empty_pc + 1) as int].r@
-                    == self.sym_at@[self.wait_empty_pc as int].r@
-                && self.sym_at@[(self.wait_empty_pc + 1) as int].rd@
-                    == self.sym_at@[self.wait_empty_pc as int].rd@
-                && self.sym_at@[(self.wait_empty_pc + 1) as int].f@
-                    == self.sym_at@[self.wait_empty_pc as int].f@
-                && (forall|k: int|
-                    0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
-                        self.sym_at@[self.wait_empty_pc as int],
-                        self.sym_at@[(self.wait_empty_pc + 1) as int],
-                        pred.id,
-                        k,
-                    )),
+                    pred.id,
+                    k,
+                )),
             _ => false,
         }
         &&& self.prod_sites[0].op != self.prod_sites[1].op
@@ -1438,82 +1488,87 @@ impl PipelinePlan {
                     (
                         ProducerOp::TmaA,
                         FlatPtxLine::Inst {
-                            inst: KernelInst::TmaLoadG2S { map_id, desc_rd, dst_smem, coords, mbar },
+                            inst: KernelInst::TmaLoadG2S {
+                                map_id,
+                                desc_rd,
+                                dst_smem,
+                                coords,
+                                mbar,
+                            },
                         },
-                    ) => map_id == self.rl.a_map_id
-                        && (desc_rd.id as int) < sym.rd@.len()
+                    ) => map_id == self.rl.a_map_id && (desc_rd.id as int) < sym.rd@.len()
                         && sym.rd@[desc_rd.id as int] == (SymU64::TmaDesc {
-                            param_id: self.rl.a_param_id,
-                            map_id: self.rl.a_map_id,
-                        })
-                        && (dst_smem.id as int) < sym.r@.len()
-                        && sym.r@[dst_smem.id as int] == (SymU32::SmemAddr {
-                            region: self.rl.arena_region,
-                            slot_stride: self.rl.slot_stride,
-                            const_off: self.rl.a_off,
-                        })
-                        && mbar_target_matches(sym, mbar, self.rl.full_region, 8, 0)
+                        param_id: self.rl.a_param_id,
+                        map_id: self.rl.a_map_id,
+                    }) && (dst_smem.id as int) < sym.r@.len() && sym.r@[dst_smem.id as int] == (
+                    SymU32::SmemAddr {
+                        region: self.rl.arena_region,
+                        slot_stride: self.rl.slot_stride,
+                        const_off: self.rl.a_off,
+                    }) && mbar_target_matches(sym, mbar, self.rl.full_region, 8, 0)
                         && match self.rl.batch_dim {
-                            None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len()
-                                && (coords@[1].id as int) < sym.r@.len()
-                                && sym.r@[coords@[0].id as int] == SymU32::LoopK
-                                && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                                    axis: self.rl.m_axis,
-                                    tile: self.rl.tile_m,
-                                }),
-                            Some((ba, _)) => coords@.len() == 3
-                                && (coords@[0].id as int) < sym.r@.len()
-                                && (coords@[1].id as int) < sym.r@.len()
-                                && (coords@[2].id as int) < sym.r@.len()
-                                && sym.r@[coords@[0].id as int] == SymU32::LoopK
-                                && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                                    axis: self.rl.m_axis,
-                                    tile: self.rl.tile_m,
-                                }) && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
-                        },
+                        None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len() && (
+                        coords@[1].id as int) < sym.r@.len() && sym.r@[coords@[0].id as int]
+                            == SymU32::LoopK && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
+                            axis: self.rl.m_axis,
+                            tile: self.rl.tile_m,
+                        }),
+                        Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len()
+                            && (coords@[1].id as int) < sym.r@.len() && (coords@[2].id as int)
+                            < sym.r@.len() && sym.r@[coords@[0].id as int] == SymU32::LoopK
+                            && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
+                            axis: self.rl.m_axis,
+                            tile: self.rl.tile_m,
+                        }) && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
+                    },
                     (
                         ProducerOp::TmaB,
                         FlatPtxLine::Inst {
-                            inst: KernelInst::TmaLoadG2S { map_id, desc_rd, dst_smem, coords, mbar },
+                            inst: KernelInst::TmaLoadG2S {
+                                map_id,
+                                desc_rd,
+                                dst_smem,
+                                coords,
+                                mbar,
+                            },
                         },
-                    ) => map_id == self.rl.b_map_id
-                        && (desc_rd.id as int) < sym.rd@.len()
+                    ) => map_id == self.rl.b_map_id && (desc_rd.id as int) < sym.rd@.len()
                         && sym.rd@[desc_rd.id as int] == (SymU64::TmaDesc {
-                            param_id: self.rl.b_param_id,
-                            map_id: self.rl.b_map_id,
-                        })
-                        && (dst_smem.id as int) < sym.r@.len()
-                        && sym.r@[dst_smem.id as int] == (SymU32::SmemAddr {
-                            region: self.rl.arena_region,
-                            slot_stride: self.rl.slot_stride,
-                            const_off: self.rl.b_off,
-                        })
-                        && mbar_target_matches(sym, mbar, self.rl.full_region, 8, 0)
+                        param_id: self.rl.b_param_id,
+                        map_id: self.rl.b_map_id,
+                    }) && (dst_smem.id as int) < sym.r@.len() && sym.r@[dst_smem.id as int] == (
+                    SymU32::SmemAddr {
+                        region: self.rl.arena_region,
+                        slot_stride: self.rl.slot_stride,
+                        const_off: self.rl.b_off,
+                    }) && mbar_target_matches(sym, mbar, self.rl.full_region, 8, 0)
                         && match self.rl.batch_dim {
-                            None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len()
-                                && (coords@[1].id as int) < sym.r@.len()
-                                && sym.r@[coords@[0].id as int] == SymU32::LoopK
-                                && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                                    axis: self.rl.n_axis,
-                                    tile: self.rl.tile_n,
-                                }),
-                            Some((ba, _)) => coords@.len() == 3
-                                && (coords@[0].id as int) < sym.r@.len()
-                                && (coords@[1].id as int) < sym.r@.len()
-                                && (coords@[2].id as int) < sym.r@.len()
-                                && sym.r@[coords@[0].id as int] == SymU32::LoopK
-                                && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
-                                    axis: self.rl.n_axis,
-                                    tile: self.rl.tile_n,
-                                }) && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
-                        },
+                        None => coords@.len() == 2 && (coords@[0].id as int) < sym.r@.len() && (
+                        coords@[1].id as int) < sym.r@.len() && sym.r@[coords@[0].id as int]
+                            == SymU32::LoopK && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
+                            axis: self.rl.n_axis,
+                            tile: self.rl.tile_n,
+                        }),
+                        Some((ba, _)) => coords@.len() == 3 && (coords@[0].id as int) < sym.r@.len()
+                            && (coords@[1].id as int) < sym.r@.len() && (coords@[2].id as int)
+                            < sym.r@.len() && sym.r@[coords@[0].id as int] == SymU32::LoopK
+                            && sym.r@[coords@[1].id as int] == (SymU32::TileBase {
+                            axis: self.rl.n_axis,
+                            tile: self.rl.tile_n,
+                        }) && sym.r@[coords@[2].id as int] == SymU32::Cta(ba),
+                    },
                     (
                         ProducerOp::ExpectTx,
                         FlatPtxLine::Inst {
                             inst: KernelInst::MbarrierArriveExpectTx { target, tx_bytes },
                         },
-                    ) => tx_bytes == self.rl.a_bytes + self.rl.b_bytes
-                        && mbar_target_matches(sym, target, self.rl.full_region, 8, 0),
+                    ) => tx_bytes == self.rl.a_bytes + self.rl.b_bytes && mbar_target_matches(
+                        sym,
+                        target,
+                        self.rl.full_region,
+                        8,
+                        0,
+                    ),
                     _ => false,
                 }
             })
@@ -1527,63 +1582,53 @@ impl PipelinePlan {
                 FlatPtxLine::Label { id: l_wf },
                 FlatPtxLine::Inst { inst: KernelInst::MbarrierWaitParity { target, parity, pred } },
                 FlatPtxLine::BranchIf { pred: pred2, negated: true, target_label: l_wf2 },
-            ) => l_wf == l_wf2 && pred == pred2
-                && spec_find_label(lines, l_wf) == Some((self.wait_full_pc - 1) as nat)
-                && (pred.id as int) < p.reg_p_count as int
-                && mbar_target_matches(
-                    self.sym_at@[self.wait_full_pc as int],
-                    target,
-                    self.rl.full_region,
-                    8,
-                    0,
-                )
-                && parity_matches(
-                    self.sym_at@[self.wait_full_pc as int],
-                    parity,
-                    SymU32::RingParity,
-                )
+            ) => l_wf == l_wf2 && pred == pred2 && spec_find_label(lines, l_wf) == Some(
+                (self.wait_full_pc - 1) as nat,
+            ) && (pred.id as int) < p.reg_p_count as int && mbar_target_matches(
+                self.sym_at@[self.wait_full_pc as int],
+                target,
+                self.rl.full_region,
+                8,
+                0,
+            ) && parity_matches(self.sym_at@[self.wait_full_pc as int], parity, SymU32::RingParity)
                 && sym_subsumes(
-                    self.sym_at@[(self.wait_full_pc - 1) as int],
+                self.sym_at@[(self.wait_full_pc - 1) as int],
+                self.sym_at@[self.wait_full_pc as int],
+            ) && sym_subsumes(
+                self.sym_at@[(self.wait_full_pc + 1) as int],
+                self.sym_at@[(self.wait_full_pc - 1) as int],
+            ) && sym_subsumes(
+                self.sym_at@[(self.wait_full_pc + 1) as int],
+                self.sym_at@[(self.wait_full_pc + 2) as int],
+            ) && self.sym_at@[(self.wait_full_pc + 1) as int].r@
+                == self.sym_at@[self.wait_full_pc as int].r@ && self.sym_at@[(self.wait_full_pc
+                + 1) as int].rd@ == self.sym_at@[self.wait_full_pc as int].rd@ && self.sym_at@[(
+            self.wait_full_pc + 1) as int].f@ == self.sym_at@[self.wait_full_pc as int].f@ && (
+            forall|k: int|
+                0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
                     self.sym_at@[self.wait_full_pc as int],
-                )
-                && sym_subsumes(
                     self.sym_at@[(self.wait_full_pc + 1) as int],
-                    self.sym_at@[(self.wait_full_pc - 1) as int],
-                )
-                && sym_subsumes(
-                    self.sym_at@[(self.wait_full_pc + 1) as int],
-                    self.sym_at@[(self.wait_full_pc + 2) as int],
-                )
-                && self.sym_at@[(self.wait_full_pc + 1) as int].r@
-                    == self.sym_at@[self.wait_full_pc as int].r@
-                && self.sym_at@[(self.wait_full_pc + 1) as int].rd@
-                    == self.sym_at@[self.wait_full_pc as int].rd@
-                && self.sym_at@[(self.wait_full_pc + 1) as int].f@
-                    == self.sym_at@[self.wait_full_pc as int].f@
-                && (forall|k: int|
-                    0 <= k < p.reg_p_count as int ==> #[trigger] wait_pred_slot_ok(
-                        self.sym_at@[self.wait_full_pc as int],
-                        self.sym_at@[(self.wait_full_pc + 1) as int],
-                        pred.id,
-                        k,
-                    )),
+                    pred.id,
+                    k,
+                )),
             _ => false,
         }
         // Compute region
         &&& self.compute_valid(l, lines)
         // Consumer arrive_empty
         &&& match lines[self.arrive_empty_pc as int] {
-            FlatPtxLine::Inst { inst: KernelInst::MbarrierArrive { target } } =>
-                mbar_target_matches(
-                    self.sym_at@[self.arrive_empty_pc as int],
-                    target,
-                    self.rl.empty_region,
-                    8,
-                    0,
-                ) && sym_subsumes(
-                    self.sym_at@[self.arrive_empty_pc as int],
-                    self.sym_at@[(self.arrive_empty_pc + 1) as int],
-                ),
+            FlatPtxLine::Inst {
+                inst: KernelInst::MbarrierArrive { target },
+            } => mbar_target_matches(
+                self.sym_at@[self.arrive_empty_pc as int],
+                target,
+                self.rl.empty_region,
+                8,
+                0,
+            ) && sym_subsumes(
+                self.sym_at@[self.arrive_empty_pc as int],
+                self.sym_at@[(self.arrive_empty_pc + 1) as int],
+            ),
             _ => false,
         }
         // Epilogue stores covering 0..num_acc bijectively
@@ -1615,8 +1660,8 @@ impl PipelinePlan {
                     Storage::Bf16 => match lines[st.pc as int] {
                         FlatPtxLine::Inst {
                             inst: KernelInst::StGlobalF32AsBf16 { addr_rd, val_f, tmp_h },
-                        } => addr_rd == st.addr_rd && val_f == st.val_f
-                            && (tmp_h.id as int) < p.reg_h_count as int,
+                        } => addr_rd == st.addr_rd && val_f == st.val_f && (tmp_h.id as int)
+                            < p.reg_h_count as int,
                         _ => false,
                     },
                     _ => false,
@@ -1649,7 +1694,13 @@ impl PipelinePlan {
     }
 
     /// Full structural, symbolic, ring, and numerical soundness of `PipelinePlan`.
-    pub open spec fn valid(&self, s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, lines: Seq<FlatPtxLine>) -> bool {
+    pub open spec fn valid(
+        &self,
+        s: &OpSpec,
+        p: &KernelProgram,
+        l: &CoreLaunch,
+        lines: Seq<FlatPtxLine>,
+    ) -> bool {
         &&& self.geo_valid(s, l)
         &&& self.compute_valid(l, lines)
         &&& self.pure_lines_valid(l, lines)

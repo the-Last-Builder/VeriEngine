@@ -37,9 +37,9 @@ impl GridAxis {
 /// Local row/col index form used by `swizzled_smem_addr` for warp `ldmatrix.x4` tiles.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LocalMatRow {
-    /// `lane & 15` (`0..15`), col byte `lane & 16` (`0` or `16`) — standard `16 x 16` tile.
+    /// `lane & 15` (`0..15`), col byte `lane & 16` (`0` or `16`) -- standard `16 x 16` tile.
     Lane16,
-    /// `lane & 7` (`0..7`), col byte `lane & 16` (`0` or `16`) — `8 x 16` half-panel tile.
+    /// `lane & 7` (`0..7`), col byte `lane & 16` (`0` or `16`) -- `8 x 16` half-panel tile.
     Lane8,
 }
 
@@ -76,8 +76,8 @@ impl ThreadRowSpec {
     pub open spec fn eval(self, ctx: ThreadContext) -> int {
         let warp = (ctx.coords.tid_x as int) / 32;
         let quad = (ctx.coords.lane_id as int) / 4;
-        self.axis.eval(ctx) * (self.tile as int) + warp * (self.warp_mul as int) + (if self.use_quad
-        {
+        self.axis.eval(ctx) * (self.tile as int) + warp * (self.warp_mul as int) + (
+        if self.use_quad {
             quad
         } else {
             0int
@@ -156,7 +156,12 @@ pub enum SymU32 {
     /// `batch * M + row` (intermediate for 3D batched output indexing).
     BatchRow { batch: GridAxis, m_dim: DimSource, row: ThreadRowSpec },
     /// `row * N` or `(batch * M + row) * N` (before adding `col`).
-    RowStride { batch_axis: Option<GridAxis>, m_dim: DimSource, n_dim: DimSource, row: ThreadRowSpec },
+    RowStride {
+        batch_axis: Option<GridAxis>,
+        m_dim: DimSource,
+        n_dim: DimSource,
+        row: ThreadRowSpec,
+    },
     /// Flat element index `(batch * M + row) * N + col` (or `row * N + col`).
     FlatOut(FlatOutSpec),
     /// Counted K-loop induction variable `iter * tile_k`.
@@ -322,14 +327,23 @@ pub open spec fn eval_sym_u32(
         SymU32::LaneMod4 => Some(lane % 4),
         SymU32::PairCol => Some(2 * (lane % 4)),
         SymU32::LaneMod16 => Some(lane % 16),
-        SymU32::LaneBit4Plus(off) => Some((if lane >= 16 { 16int } else { 0int }) + (off as int)),
+        SymU32::LaneBit4Plus(off) => Some(
+            (if lane >= 16 {
+                16int
+            } else {
+                0int
+            }) + (off as int),
+        ),
         SymU32::LaneMod8 => Some(lane % 8),
         SymU32::Cta(ax) => Some(ax.eval(ctx)),
         SymU32::Dim(did) => Some(scalar_dim_param_value(s, inp, did)),
         SymU32::TileBase { axis, tile } => Some(axis.eval(ctx) * (tile as int)),
         SymU32::LocalRow { warp_mul, use_quad, extra } => Some(
-            (tid / 32) * (warp_mul as int) + (if use_quad { lane / 4 } else { 0int })
-                + (extra as int),
+            (tid / 32) * (warp_mul as int) + (if use_quad {
+                lane / 4
+            } else {
+                0int
+            }) + (extra as int),
         ),
         SymU32::GlobalRow(r) => Some(r.eval(ctx)),
         SymU32::GlobalCol(c) => Some(c.eval(ctx)),
@@ -365,28 +379,28 @@ pub open spec fn eval_sym_u32(
             None => None,
         },
         SymU32::SmemLinOff { row_kind, row_bytes, col_off } => Some(
-            row_kind.eval_row(ctx) * (row_bytes as int) + row_kind.eval_col_base(ctx)
-                + (col_off as int),
+            row_kind.eval_row(ctx) * (row_bytes as int) + row_kind.eval_col_base(ctx) + (
+            col_off as int),
         ),
         SymU32::SmemSwzShr7 { row_kind, row_bytes, col_off } => {
-            let off = row_kind.eval_row(ctx) * (row_bytes as int) + row_kind.eval_col_base(ctx)
-                + (col_off as int);
+            let off = row_kind.eval_row(ctx) * (row_bytes as int) + row_kind.eval_col_base(ctx) + (
+            col_off as int);
             Some(off / 128)
         },
         SymU32::SmemSwzMask { row_kind, row_bytes, col_off, mask } => {
-            let off = row_kind.eval_row(ctx) * (row_bytes as int) + row_kind.eval_col_base(ctx)
-                + (col_off as int);
+            let off = row_kind.eval_row(ctx) * (row_bytes as int) + row_kind.eval_col_base(ctx) + (
+            col_off as int);
             Some(((off / 128) as u32 & mask) as int)
         },
         SymU32::SmemSwzShift { row_kind, row_bytes, col_off, swizzle } => {
-            let off = row_kind.eval_row(ctx) * (row_bytes as int) + row_kind.eval_col_base(ctx)
-                + (col_off as int);
+            let off = row_kind.eval_row(ctx) * (row_bytes as int) + row_kind.eval_col_base(ctx) + (
+            col_off as int);
             let m = swizzle_mask_u32(swizzle);
             Some((((off / 128) as u32 & m) as int) * 16)
         },
         SymU32::SmemSwzOff { row_kind, row_bytes, col_off, swizzle } => {
-            let off = row_kind.eval_row(ctx) * (row_bytes as int) + row_kind.eval_col_base(ctx)
-                + (col_off as int);
+            let off = row_kind.eval_row(ctx) * (row_bytes as int) + row_kind.eval_col_base(ctx) + (
+            col_off as int);
             Some(tma_swizzle_addr(off, swizzle))
         },
         SymU32::SmemSwzAddr {
@@ -454,11 +468,15 @@ pub open spec fn eval_sym_u64(
             None
         },
         SymU64::WideBytes { elem, elem_bytes } => Some(elem.eval(inp, ctx) * (elem_bytes as int)),
-        SymU64::GlobalOutAddr { buf_id, elem, elem_bytes, extra_bytes } => if ctx.params_u64.dom()
-            .contains(buf_id) {
+        SymU64::GlobalOutAddr {
+            buf_id,
+            elem,
+            elem_bytes,
+            extra_bytes,
+        } => if ctx.params_u64.dom().contains(buf_id) {
             Some(
-                (ctx.params_u64[buf_id] as int) + elem.eval(inp, ctx) * (elem_bytes as int)
-                    + (extra_bytes as int),
+                (ctx.params_u64[buf_id] as int) + elem.eval(inp, ctx) * (elem_bytes as int) + (
+                extra_bytes as int),
             )
         } else {
             None
@@ -473,14 +491,16 @@ pub open spec fn eval_sym_u64(
             ),
             None => None,
         },
-        SymU64::GmmaDesc { region, slot_stride, tile_off, sub_off, swizzle } => match region_base_addr(
-            l,
-            place,
+        SymU64::GmmaDesc {
             region,
-        ) {
+            slot_stride,
+            tile_off,
+            sub_off,
+            swizzle,
+        } => match region_base_addr(l, place, region) {
             Some(base) => {
-                let addr = base + slot * (slot_stride as int) + (tile_off as int)
-                    + (sub_off as int);
+                let addr = base + slot * (slot_stride as int) + (tile_off as int) + (
+                sub_off as int);
                 let sw_p = swizzle_period_bytes(swizzle);
                 Some(encode_general_wgmma_desc(addr, 16, 8 * sw_p, swizzle))
             },
@@ -509,8 +529,8 @@ pub open spec fn eval_sym_f32(ec: SymEvalCtx, f: SymF32) -> Option<(int, Cut)> {
         } else {
             None
         },
-        SymF32::ScaledAcc { idx, factor_bits } => if (idx as int) < ec.scaled_words.len()
-            && (idx as int) < ec.scaled_ideals.len() && factor_bits as int == ec.scale_bits {
+        SymF32::ScaledAcc { idx, factor_bits } => if (idx as int) < ec.scaled_words.len() && (
+        idx as int) < ec.scaled_ideals.len() && factor_bits as int == ec.scale_bits {
             Some((ec.scaled_words[idx as int], ec.scaled_ideals[idx as int]))
         } else {
             None
@@ -591,6 +611,7 @@ impl SymRegFile {
         }
         SymRegFile { r, rd, p, f }
     }
+
     pub fn empty(n_r: usize, n_rd: usize, n_p: usize, n_f: usize) -> (out: Self)
         ensures
             out.r@.len() == n_r,
@@ -658,11 +679,9 @@ impl SymRegFile {
             }
         &&& forall|i: int|
             0 <= i < self.f@.len() ==> match eval_sym_f32(ec, #[trigger] self.f@[i]) {
-                Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits)
-                    && th.f[i] == Some(bits) && ideal_reg(th, iv, RegF32 { id: i as u32 })
-                    == Some(cut) && (sym_f32_needs_override(ec, self.f@[i]) ==> iv.regs.get(
-                    i as u32,
-                ) == Some(cut)),
+                Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th.f[i]
+                    == Some(bits) && ideal_reg(th, iv, RegF32 { id: i as u32 }) == Some(cut) && (
+                sym_f32_needs_override(ec, self.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)),
                 None => true,
             }
     }
@@ -816,7 +835,16 @@ pub proof fn lemma_agrees_update_r(
         eval_sym_u32(s, l, inp, place, ctx, ec, next.r@[dst_id as int]) == Some(v),
         0 <= v < 4294967296,
     ensures
-        next.agrees(s, l, inp, place, ctx, ec, spec_with_pc(spec_set_r(th, dst_id, v), next_pc), iv),
+        next.agrees(
+            s,
+            l,
+            inp,
+            place,
+            ctx,
+            ec,
+            spec_with_pc(spec_set_r(th, dst_id, v), next_pc),
+            iv,
+        ),
 {
     reveal(SymRegFile::agrees);
     let th2 = spec_with_pc(spec_set_r(th, dst_id, v), next_pc);
@@ -865,8 +893,7 @@ pub proof fn lemma_agrees_update_r(
     ) {
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th2.f[i]
             == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut) && (
-            sym_f32_needs_override(ec, next.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)
-        ),
+        sym_f32_needs_override(ec, next.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)),
         None => true,
     } by {
         let _ = st.f@[i];
@@ -954,8 +981,7 @@ pub proof fn lemma_agrees_update_rd(
     ) {
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th2.f[i]
             == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut) && (
-            sym_f32_needs_override(ec, next.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)
-        ),
+        sym_f32_needs_override(ec, next.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)),
         None => true,
     } by {
         let _ = st.f@[i];
@@ -1042,8 +1068,7 @@ pub proof fn lemma_agrees_update_p(
     ) {
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th2.f[i]
             == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut) && (
-            sym_f32_needs_override(ec, next.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)
-        ),
+        sym_f32_needs_override(ec, next.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)),
         None => true,
     } by {
         let _ = st.f@[i];
@@ -1127,9 +1152,10 @@ pub proof fn lemma_agrees_update_f(
         #[trigger] next.f@[i],
     ) {
         Some((b2, c2)) => 0 <= b2 < 4294967296 && Storage::F32.finite(b2) && th2.f[i] == Some(b2)
-            && ideal_reg(th2, iv2, RegF32 { id: i as u32 }) == Some(c2) && (
-            sym_f32_needs_override(ec, next.f@[i]) ==> iv2.regs.get(i as u32) == Some(c2)
-        ),
+            && ideal_reg(th2, iv2, RegF32 { id: i as u32 }) == Some(c2) && (sym_f32_needs_override(
+            ec,
+            next.f@[i],
+        ) ==> iv2.regs.get(i as u32) == Some(c2)),
         None => true,
     } by {
         if i != dst_id as int {

@@ -231,8 +231,8 @@ pub fn check_general_shared(l: &CoreLaunch) -> (ok: bool)
                     },
             decreases i - j,
         {
-            if ds[j].region_id == d.region_id || same_bytes(&ds[j].name, &d.name) || (ds[j].is_extern
-                && d.is_extern) {
+            if ds[j].region_id == d.region_id || same_bytes(&ds[j].name, &d.name) || (
+            ds[j].is_extern && d.is_extern) {
                 return false;
             }
             j += 1;
@@ -381,7 +381,8 @@ fn check_tensor_map_valid(s: &OpSpec, l: &CoreLaunch, idx: usize) -> (ok: bool)
     if bytes == 0 || bytes > 1_048_575 || bytes % 16 != 0 {
         return false;
     }
-    let inner_cnt = ((m.box_dims[0] as u64) + (m.elem_strides[0] as u64) - 1) / (m.elem_strides[0] as u64);
+    let inner_cnt = ((m.box_dims[0] as u64) + (m.elem_strides[0] as u64) - 1) / (
+    m.elem_strides[0] as u64);
     let inner_bytes = inner_cnt * w;
     proof {
         assert(general::tma_box_elements(m.box_dims@, m.elem_strides@) == elems as nat);
@@ -428,8 +429,8 @@ pub fn check_parameters_valid(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
                     &&& param.param_id == k
                     &&& kernel_symbol(param.name@) && param.name@ != l.entry_name@
                     &&& match param.kind {
-                        CoreParamKind::Ptr { buf_id } => k < s.domain.buffers@.len() && buf_id == k
-                            as u32,
+                        CoreParamKind::Ptr { buf_id } => k < s.domain.buffers@.len() && buf_id
+                            == k as u32,
                         CoreParamKind::ScalarDim { dim_id } => general::scalar_dim_param_valid(
                             s,
                             dim_id,
@@ -439,7 +440,8 @@ pub fn check_parameters_valid(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
                     }
                 },
             forall|a: int, b: int|
-                0 <= a < b < i ==> (#[trigger] l.params@[a]).name@ != (#[trigger] l.params@[b]).name@,
+                0 <= a < b < i ==> (#[trigger] l.params@[a]).name@ != (
+                #[trigger] l.params@[b]).name@,
         decreases l.params.len() - i,
     {
         let param = &l.params[i];
@@ -460,7 +462,8 @@ pub fn check_parameters_valid(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
                 let valid = if !s.domain.dims.is_empty() {
                     (dim_id as usize) < s.domain.dims.len()
                 } else {
-                    (dim_id as usize) < s.domain.scalars.len() && matches!(
+                    (dim_id as usize) < s.domain.scalars.len()
+                        && matches!(
                         s.domain.scalars[dim_id as usize].dtype,
                         Storage::U32
                     )
@@ -770,7 +773,7 @@ fn check_tma_rank(l: &CoreLaunch, map_id: u32, rank: usize) -> (ok: bool)
         return false;
     }
     let m = &l.tensor_maps[map_id as usize];
-    m.map_id == map_id && 1 <= rank && rank <= 5 && m.box_dims.len() == rank && m.elem_strides.len()
+    m.map_id == map_id && rank != 0 && rank <= 5 && m.box_dims.len() == rank && m.elem_strides.len()
         == rank
 }
 
@@ -857,7 +860,7 @@ fn scan_line_features(lines: &Vec<FlatPtxLine>) -> (res: (bool, bool))
 }
 
 /// Verify `general::abi_valid(s, p, l)` given lowered lines `lines@ == kernel_lines(p)`.
-pub fn check_abi_valid(
+pub(crate) fn check_abi_valid(
     s: &OpSpec,
     p: &KernelProgram,
     l: &CoreLaunch,
@@ -994,7 +997,11 @@ fn count_label_need_rec(body: &[KernelStmt]) -> (out: Option<u32>)
 }
 
 /// Verify `general::program_valid(p, l)` and `general::block_register_budget(p, l)`.
-pub fn check_program_valid(p: &KernelProgram, l: &CoreLaunch, module: &VerifiedPtxModule) -> (ok: bool)
+pub(crate) fn check_program_valid(
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    module: &VerifiedPtxModule,
+) -> (ok: bool)
     requires
         spec_ast_refines_program(*l, *p, *module),
         module.lines@ == kernel_lines(p),
@@ -1030,7 +1037,8 @@ pub fn check_program_valid(p: &KernelProgram, l: &CoreLaunch, module: &VerifiedP
         return false;
     }
     if let Some(limit) = l.maxnreg {
-        if limit < 24 || limit > caps.max_regs_per_thread || limit % 8 != 0 || words > limit as u64 {
+        if limit < 24 || limit > caps.max_regs_per_thread || limit % 8 != 0 || words
+            > limit as u64 {
             return false;
         }
     }
@@ -1131,8 +1139,10 @@ fn eval_dim_expr_bounds(dims: &Vec<DimBound>, e: DimExpr) -> (out: Option<(u64, 
             proof {
                 lemma_div_is_ordered(d.min as int, d.max as int, divisor as int);
                 assert forall|env: spec_fn(u32) -> int|
-                    env_matches_dims(dims@, env) implies lo as int
-                    <= #[trigger] spec_eval_dim_expr(e, env) <= hi as int by {
+                    env_matches_dims(dims@, env) implies lo as int <= #[trigger] spec_eval_dim_expr(
+                    e,
+                    env,
+                ) <= hi as int by {
                     let v = env(dim_id);
                     assert(d.min as int <= v <= d.max as int);
                     lemma_div_is_ordered(d.min as int, v, divisor as int);
@@ -1153,8 +1163,10 @@ fn eval_dim_expr_bounds(dims: &Vec<DimBound>, e: DimExpr) -> (out: Option<(u64, 
             proof {
                 lemma_div_is_ordered(lo_num as int, hi_num as int, divisor as int);
                 assert forall|env: spec_fn(u32) -> int|
-                    env_matches_dims(dims@, env) implies lo as int
-                    <= #[trigger] spec_eval_dim_expr(e, env) <= hi as int by {
+                    env_matches_dims(dims@, env) implies lo as int <= #[trigger] spec_eval_dim_expr(
+                    e,
+                    env,
+                ) <= hi as int by {
                     let v = env(dim_id);
                     assert(d.min as int <= v <= d.max as int);
                     lemma_div_is_ordered(lo_num as int, v + (divisor as int) - 1, divisor as int);
@@ -1206,7 +1218,7 @@ pub fn check_grid_geometry(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
     let bx = l.block[0] as u64;
     let by = l.block[1] as u64;
     let bz = l.block[2] as u64;
-    if bx < 1 || bx > 1024 || by < 1 || by > 1024 || bz < 1 || bz > 64 {
+    if bx == 0 || bx > 1024 || by == 0 || by > 1024 || bz == 0 || bz > 64 {
         return false;
     }
     let Some(bxy) = bx.checked_mul(by) else {
@@ -1220,17 +1232,15 @@ pub fn check_grid_geometry(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
         return false;
     }
     proof {
-        assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies general::grid_geometry(
-            s,
-            l,
-            &inp,
-        ) by {
+        assert forall|inp: InputState| #[trigger]
+            input_valid(s, &inp) implies general::grid_geometry(s, l, &inp) by {
             reveal(general::grid_geometry);
             assert(env_matches_dims(s.domain.dims@, inp.dims)) by {
                 assert(domain_assumptions(s, &inp));
-                assert forall|id: u32| (id as int) < s.domain.dims@.len() implies s.domain.dims@[id
-                    as int].min <= #[trigger] (inp.dims)(id) <= s.domain.dims@[id as int].max
-                    && (inp.dims)(id) % (s.domain.dims@[id as int].multiple_of as int) == 0 by {
+                assert forall|id: u32|
+                    (id as int) < s.domain.dims@.len() implies s.domain.dims@[id as int].min
+                    <= #[trigger] (inp.dims)(id) <= s.domain.dims@[id as int].max && (inp.dims)(id)
+                    % (s.domain.dims@[id as int].multiple_of as int) == 0 by {
                     let i = id as int;
                     let d = s.domain.dims@[i];
                     assert((i as u32) == id);
@@ -1275,7 +1285,8 @@ fn eval_extent_max(dims: &Vec<DimBound>, e: &Extent) -> (out: Option<u64>)
             let hi = dims[*dim_id as usize].max;
             proof {
                 assert forall|env: spec_fn(u32) -> int|
-                    env_matches_dims(dims@, env) implies #[trigger] extent(*e, env) <= hi as int by {
+                    env_matches_dims(dims@, env) implies #[trigger] extent(*e, env)
+                    <= hi as int by {
                     let v = env(*dim_id);
                     assert(v <= hi as int);
                 }
@@ -1289,7 +1300,8 @@ fn eval_extent_max(dims: &Vec<DimBound>, e: &Extent) -> (out: Option<u64>)
             let hi = dims[*dim_id as usize].max / *divisor;
             proof {
                 assert forall|env: spec_fn(u32) -> int|
-                    env_matches_dims(dims@, env) implies #[trigger] extent(*e, env) <= hi as int by {
+                    env_matches_dims(dims@, env) implies #[trigger] extent(*e, env)
+                    <= hi as int by {
                     let v = env(*dim_id);
                     if v >= 0 && v % (*divisor as int) == 0 {
                         lemma_div_is_ordered(v, dims@[*dim_id as int].max as int, *divisor as int);
@@ -1306,10 +1318,15 @@ fn eval_extent_max(dims: &Vec<DimBound>, e: &Extent) -> (out: Option<u64>)
             let hi = num / *divisor;
             proof {
                 assert forall|env: spec_fn(u32) -> int|
-                    env_matches_dims(dims@, env) implies #[trigger] extent(*e, env) <= hi as int by {
+                    env_matches_dims(dims@, env) implies #[trigger] extent(*e, env)
+                    <= hi as int by {
                     let v = env(*dim_id);
                     if v >= 0 {
-                        lemma_div_is_ordered(v + (*divisor as int) - 1, num as int, *divisor as int);
+                        lemma_div_is_ordered(
+                            v + (*divisor as int) - 1,
+                            num as int,
+                            *divisor as int,
+                        );
                     }
                 }
             }
@@ -1324,10 +1341,15 @@ fn eval_extent_max(dims: &Vec<DimBound>, e: &Extent) -> (out: Option<u64>)
             let hi = num / *divisor;
             proof {
                 assert forall|env: spec_fn(u32) -> int|
-                    env_matches_dims(dims@, env) implies #[trigger] extent(*e, env) <= hi as int by {
+                    env_matches_dims(dims@, env) implies #[trigger] extent(*e, env)
+                    <= hi as int by {
                     let v = extent(**inner, env);
                     if v >= 0 {
-                        lemma_div_is_ordered(v + (*divisor as int) - 1, num as int, *divisor as int);
+                        lemma_div_is_ordered(
+                            v + (*divisor as int) - 1,
+                            num as int,
+                            *divisor as int,
+                        );
                     }
                 }
             }
@@ -1430,7 +1452,12 @@ proof fn lemma_offset_bounds_and_coord(sh: Shape, p: Shape)
                         off == (p[0] * q) * s_j + off_tail,
                         off_tail == s_j * (off_tail / s_j) + off_tail % s_j,
                 ;
-                lemma_fundamental_div_mod_converse(off, s_j, p[0] * q + off_tail / s_j, off_tail % s_j);
+                lemma_fundamental_div_mod_converse(
+                    off,
+                    s_j,
+                    p[0] * q + off_tail / s_j,
+                    off_tail % s_j,
+                );
                 assert(off / s_j == p[0] * q + off_tail / s_j);
                 let r_q = q / sh[j];
                 lemma_fundamental_div_mod(q, sh[j]);
@@ -1492,8 +1519,9 @@ proof fn lemma_size_multiple_axis(sh: Shape, j: int)
         0 <= j < sh.len(),
     ensures
         size(sh.skip(j + 1)) >= 1,
-        (size(sh) as int) == ((size(sh) as int) / (size(sh.skip(j + 1)) as int)) * (
-        size(sh.skip(j + 1)) as int),
+        (size(sh) as int) == ((size(sh) as int) / (size(sh.skip(j + 1)) as int)) * (size(
+            sh.skip(j + 1),
+        ) as int),
         (((size(sh) as int) / (size(sh.skip(j + 1)) as int)) % sh[j]) == 0,
     decreases j,
 {
@@ -1630,22 +1658,13 @@ proof fn lemma_general_input_mem(
 ) -> (mem: Map<int, int>)
     requires
         input_valid(s, inp),
-        forall|b: u32| b < s.domain.buffers@.len() ==> #[trigger] general::buffer_interval(
-            s,
-            l,
-            inp,
-            ctx,
-            b,
-        ),
+        forall|b: u32|
+            b < s.domain.buffers@.len() ==> #[trigger] general::buffer_interval(s, l, inp, ctx, b),
         forall|a: u32, b: u32|
             #![trigger ctx.params_u64[a], ctx.params_u64[b]]
-            a < s.domain.buffers@.len() && b < s.domain.buffers@.len() && a != b ==>
-            general::buffer_end(s, inp, ctx, a) <= ctx.params_u64[b] as int || general::buffer_end(
-                s,
-                inp,
-                ctx,
-                b,
-            ) <= ctx.params_u64[a] as int,
+            a < s.domain.buffers@.len() && b < s.domain.buffers@.len() && a != b
+                ==> general::buffer_end(s, inp, ctx, a) <= ctx.params_u64[b] as int
+                || general::buffer_end(s, inp, ctx, b) <= ctx.params_u64[a] as int,
     ensures
         spec_mem_well_formed(mem),
         forall|b: u32, p: Shape| #[trigger]
@@ -1738,7 +1757,8 @@ proof fn lemma_construct_general_binding(
     requires
         input_valid(s, inp),
         general::parameters_valid(s, l),
-        forall|i: int| 0 <= i < s.domain.dims@.len() ==> (#[trigger] s.domain.dims@[i]).max <= u32::MAX,
+        forall|i: int|
+            0 <= i < s.domain.dims@.len() ==> (#[trigger] s.domain.dims@[i]).max <= u32::MAX,
         bases.len() == s.domain.buffers@.len(),
         caps.len() == s.domain.buffers@.len(),
         forall|b: int|
@@ -1857,7 +1877,11 @@ proof fn lemma_construct_general_binding(
         assert(element::width(d) == 2 || element::width(d) == 4);
         assert(bases[b as int] % 16 == 0);
         let sz = size(sh) as int;
-        assert(if d is Bf16 { 2 * sz == sz * 2 } else { 4 * sz == sz * 4 }) by (nonlinear_arith);
+        assert(if d is Bf16 {
+            2 * sz == sz * 2
+        } else {
+            4 * sz == sz * 4
+        }) by (nonlinear_arith);
         assert(general::buffer_end(s, inp, ctx, b) == (bases[b as int] as int) + sz * (
         element::width(d) as int));
         assert(general::buffer_end(s, inp, ctx, b) <= (bases[b as int] as int) + (
@@ -1865,13 +1889,9 @@ proof fn lemma_construct_general_binding(
     }
     assert forall|a: u32, b: u32|
         #![trigger ctx.params_u64[a], ctx.params_u64[b]]
-        a < s.domain.buffers@.len() && b < s.domain.buffers@.len() && a != b implies
-        general::buffer_end(s, inp, ctx, a) <= ctx.params_u64[b] as int || general::buffer_end(
-            s,
-            inp,
-            ctx,
-            b,
-        ) <= ctx.params_u64[a] as int by {
+        a < s.domain.buffers@.len() && b < s.domain.buffers@.len() && a
+            != b implies general::buffer_end(s, inp, ctx, a) <= ctx.params_u64[b] as int
+        || general::buffer_end(s, inp, ctx, b) <= ctx.params_u64[a] as int by {
         assert(general::buffer_interval(s, l, inp, ctx, a));
         assert(general::buffer_interval(s, l, inp, ctx, b));
         assert(l.params@[a as int].kind == (CoreParamKind::Ptr { buf_id: a }));
@@ -1882,10 +1902,16 @@ proof fn lemma_construct_general_binding(
         let db = buffer_dtype_at(s, b as int);
         let sza = size(buffer_shape(s, inp, a as int)) as int;
         let szb = size(buffer_shape(s, inp, b as int)) as int;
-        assert(if da is Bf16 { 2 * sza == sza * 2 } else { 4 * sza == sza * 4 })
-            by (nonlinear_arith);
-        assert(if db is Bf16 { 2 * szb == szb * 2 } else { 4 * szb == szb * 4 })
-            by (nonlinear_arith);
+        assert(if da is Bf16 {
+            2 * sza == sza * 2
+        } else {
+            4 * sza == sza * 4
+        }) by (nonlinear_arith);
+        assert(if db is Bf16 {
+            2 * szb == szb * 2
+        } else {
+            4 * szb == szb * 4
+        }) by (nonlinear_arith);
         assert(general::buffer_end(s, inp, ctx, a) == (bases[a as int] as int) + sza * (
         element::width(da) as int));
         assert(general::buffer_end(s, inp, ctx, b) == (bases[b as int] as int) + szb * (
@@ -1900,7 +1926,7 @@ proof fn lemma_construct_general_binding(
 }
 
 /// Verify `forall|inp| input_valid(s, &inp) ==> exists|base, mem| general::binding(s, l, &inp, base, mem)`.
-pub fn check_binding_realizable(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
+pub(crate) fn check_binding_realizable(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
     requires
         general::parameters_valid(s, l),
     ensures
@@ -1998,10 +2024,10 @@ pub fn check_binding_realizable(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
                     assert(sub[0] == sh[ax as int]);
                     assert(env_matches_dims(s.domain.dims@, inp.dims)) by {
                         assert(domain_assumptions(s, &inp));
-                        assert forall|id: u32| (id as int) < s.domain.dims@.len() implies
-                            s.domain.dims@[id as int].min <= #[trigger] (inp.dims)(id)
-                                <= s.domain.dims@[id as int].max && (inp.dims)(id) % (
-                            s.domain.dims@[id as int].multiple_of as int) == 0 by {
+                        assert forall|id: u32|
+                            (id as int) < s.domain.dims@.len() implies s.domain.dims@[id as int].min
+                            <= #[trigger] (inp.dims)(id) <= s.domain.dims@[id as int].max && (
+                        inp.dims)(id) % (s.domain.dims@[id as int].multiple_of as int) == 0 by {
                             let i = id as int;
                             let d = s.domain.dims@[i];
                             assert((i as u32) == id);
@@ -2037,9 +2063,9 @@ pub fn check_binding_realizable(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
             return false;
         }
         proof {
-            assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies (
-                size(buffer_shape(s, &inp, b as int)) as int
-            ) * (element::width(buffer_dtype_at(s, b as int)) as int) <= cap as int by {
+            assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies (size(
+                buffer_shape(s, &inp, b as int),
+            ) as int) * (element::width(buffer_dtype_at(s, b as int)) as int) <= cap as int by {
                 assert(buffer_shape(s, &inp, b as int).skip(0) =~= buffer_shape(s, &inp, b as int));
                 assert(size(buffer_shape(s, &inp, b as int)) <= max_elems as nat);
                 assert((size(buffer_shape(s, &inp, b as int)) as int) * (w as int) <= (
@@ -2060,7 +2086,8 @@ pub fn check_binding_realizable(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
         assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies exists|
             base: ThreadContext,
             mem: Map<int, int>,
-        | general::binding(s, l, &inp, base, mem) by {
+        |
+            general::binding(s, l, &inp, base, mem) by {
             lemma_construct_general_binding(s, l, &inp, bases@, caps@);
         }
     }

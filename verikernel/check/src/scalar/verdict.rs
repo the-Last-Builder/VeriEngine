@@ -540,14 +540,17 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
 }
 
 fn try_tiled<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], v: Verdict<'a>) -> (out: Verdict<'a>)
-    requires v.justified(s@, p@, l@),
-    ensures out.justified(s@, p@, l@),
+    requires
+        v.justified(s@, p@, l@),
+    ensures
+        out.justified(s@, p@, l@),
 {
-    if !matches!(v, Verdict::Inconclusive(_)) { return v; }
-    match crate::tiled::try_verify(s, p, l) {
-        Some(ptx) => Verdict::Pass(CheckedKernel { s, p, l, ptx }),
-        None => v,
+    if let Verdict::Inconclusive(_) = v {
+        if let Some(ptx) = crate::tiled::try_verify(s, p, l) {
+            return Verdict::Pass(CheckedKernel { s, p, l, ptx });
+        }
     }
+    v
 }
 
 /// Check the three authoritative frames. Suggestions borrow independently:

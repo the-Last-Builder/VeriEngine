@@ -44,4 +44,4 @@ pub mod sym_step_u32;
 pub mod sym_val;
 pub mod verify;
 
-pub use verify::verify_contraction_pipeline;
+pub(crate) use verify::verify_contraction_pipeline;

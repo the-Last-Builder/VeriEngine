@@ -70,7 +70,11 @@ pub open spec fn count_unarrived(arr: Seq<bool>, n: nat) -> nat
     if n == 0 {
         0nat
     } else {
-        count_unarrived(arr, (n - 1) as nat) + if arr[(n - 1) as int] { 0nat } else { 1nat }
+        count_unarrived(arr, (n - 1) as nat) + if arr[(n - 1) as int] {
+            0nat
+        } else {
+            1nat
+        }
     }
 }
 
@@ -202,8 +206,7 @@ pub open spec fn cta_batch_prefix(rl: RingLayout, ctx0: ThreadContext) -> Shape 
 pub open spec fn scaled_word_for(arch: TargetArch, w: int, scale_bits: Option<u32>) -> int {
     match scale_bits {
         None => w,
-        Some(sb) => choose|y: int|
-            mul_rn_f32(arch, w, sb as int) == ScalarResult::Finite(set![y]),
+        Some(sb) => choose|y: int| mul_rn_f32(arch, w, sb as int) == ScalarResult::Finite(set![y]),
     }
 }
 
@@ -414,19 +417,17 @@ pub open spec fn pipe_store_tail_ok(plan: &PipelinePlan, st: CtaState, g: PipeGh
                 g.store_done[t] == Set::<nat>::empty()
             } else {
                 &&& (forall|si: int|
-                    0 <= si < num_acc ==> (
-                        g.store_done[t].contains(plan.store_sites@[si].acc_idx as nat) <==> (
-                            #[trigger] plan.store_sites@[si]
-                        ).pc < pc
-                    ))
+                    0 <= si < num_acc ==> (g.store_done[t].contains(
+                        plan.store_sites@[si].acc_idx as nat,
+                    ) <==> (#[trigger] plan.store_sites@[si]).pc < pc))
                 &&& (forall|si: int|
-                    0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).pc < pc ==>
-                        g.store_ev_idx[t][plan.store_sites@[si].acc_idx as nat]
-                            == (st.events[t].len() as int) - stores_before(
-                            plan.store_sites@,
-                            num_acc as int,
-                            pc,
-                        ) + si)
+                    0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).pc < pc
+                        ==> g.store_ev_idx[t][plan.store_sites@[si].acc_idx as nat] == (
+                    st.events[t].len() as int) - stores_before(
+                        plan.store_sites@,
+                        num_acc as int,
+                        pc,
+                    ) + si)
             }
         }
 }
@@ -466,8 +467,7 @@ pub proof fn lemma_pipe_events_empty(
         st.global_ideal == Map::<int, Cut>::empty(),
         forall|t: int|
             0 <= t < plan.rl.num_threads as int ==> (#[trigger] st.events[t]).len() == 0
-                && st.threads[t].pc <= plan.loop_exit_pc && g.store_done[t]
-                == Set::<nat>::empty(),
+                && st.threads[t].pc <= plan.loop_exit_pc && g.store_done[t] == Set::<nat>::empty(),
     ensures
         pipe_events_ok(s, l, inp, base, ctx0, plan, st, g),
 {
@@ -475,9 +475,8 @@ pub proof fn lemma_pipe_events_empty(
     reveal(pipe_stores_ok);
     reveal(pipe_global_ideal_dom_ok);
     reveal(pipe_store_tail_ok);
-    assert forall|t: int| 0 <= t < plan.rl.num_threads as int implies
-        st.threads[t].pc <= plan.loop_exit_pc && g.store_done[t] == Set::<nat>::empty()
-    by {
+    assert forall|t: int| 0 <= t < plan.rl.num_threads as int implies st.threads[t].pc
+        <= plan.loop_exit_pc && g.store_done[t] == Set::<nat>::empty() by {
         let _ = st.events[t];
     }
 }
@@ -508,18 +507,14 @@ pub proof fn lemma_pipe_events_frame(
             0 <= t < plan.rl.num_threads as int ==> {
                 let pc1 = (#[trigger] pre.threads[t]).pc;
                 let pc2 = post.threads[t].pc;
-                (pc1 == pc2)
-                    || (pc1 <= plan.loop_exit_pc && pc2 <= plan.loop_exit_pc)
-                    || (pc1 == plan.loop_exit_pc && pc2 == plan.loop_exit_pc + 1 && (forall|si: int|
-                        0 <= si < plan.kind.num_acc() ==> (#[trigger] plan.store_sites@[si]).pc
-                            >= plan.loop_exit_pc + 1))
-                    || (pc1 > plan.loop_exit_pc && pc2 == pc1 + 1 && (forall|si: int|
-                        0 <= si < plan.kind.num_acc() ==> (#[trigger] plan.store_sites@[si]).pc
-                            != pc1) && stores_before(
-                        plan.store_sites@,
-                        plan.kind.num_acc() as int,
-                        pc2,
-                    ) == stores_before(plan.store_sites@, plan.kind.num_acc() as int, pc1))
+                (pc1 == pc2) || (pc1 <= plan.loop_exit_pc && pc2 <= plan.loop_exit_pc) || (pc1
+                    == plan.loop_exit_pc && pc2 == plan.loop_exit_pc + 1 && (forall|si: int|
+                    0 <= si < plan.kind.num_acc() ==> (#[trigger] plan.store_sites@[si]).pc
+                        >= plan.loop_exit_pc + 1)) || (pc1 > plan.loop_exit_pc && pc2 == pc1 + 1
+                    && (forall|si: int|
+                    0 <= si < plan.kind.num_acc() ==> (#[trigger] plan.store_sites@[si]).pc != pc1)
+                    && stores_before(plan.store_sites@, plan.kind.num_acc() as int, pc2)
+                    == stores_before(plan.store_sites@, plan.kind.num_acc() as int, pc1))
             },
     ensures
         pipe_events_ok(s, l, inp, base, ctx0, plan, post, g2),
@@ -535,19 +530,14 @@ pub proof fn lemma_pipe_events_frame(
             g2.store_done[t] == Set::<nat>::empty()
         } else {
             &&& (forall|si: int|
-                0 <= si < num_acc ==> (
-                    g2.store_done[t].contains(plan.store_sites@[si].acc_idx as nat) <==> (
-                        #[trigger] plan.store_sites@[si]
-                    ).pc < pc
-                ))
+                0 <= si < num_acc ==> (g2.store_done[t].contains(
+                    plan.store_sites@[si].acc_idx as nat,
+                ) <==> (#[trigger] plan.store_sites@[si]).pc < pc))
             &&& (forall|si: int|
-                0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).pc < pc ==>
-                    g2.store_ev_idx[t][plan.store_sites@[si].acc_idx as nat]
-                        == (post.events[t].len() as int) - stores_before(
-                        plan.store_sites@,
-                        num_acc as int,
-                        pc,
-                    ) + si)
+                0 <= si < num_acc && (#[trigger] plan.store_sites@[si]).pc < pc
+                    ==> g2.store_ev_idx[t][plan.store_sites@[si].acc_idx as nat] == (
+                post.events[t].len() as int) - stores_before(plan.store_sites@, num_acc as int, pc)
+                    + si)
         }
     } by {
         let _ = pre.threads[t];
@@ -561,7 +551,9 @@ pub open spec fn stores_before(sites: Seq<OutStoreSite>, k: int, cur_pc: nat) ->
     if k <= 0 {
         0
     } else {
-        stores_before(sites, k - 1, cur_pc) + if (sites[k - 1].pc as nat) < cur_pc { 1int } else {
+        stores_before(sites, k - 1, cur_pc) + if (sites[k - 1].pc as nat) < cur_pc {
+            1int
+        } else {
             0int
         }
     }
@@ -580,12 +572,7 @@ pub proof fn lemma_stores_before_all(sites: Seq<OutStoreSite>, k: int, cur_pc: n
     }
 }
 
-pub proof fn lemma_stores_before_step(
-    sites: Seq<OutStoreSite>,
-    k: int,
-    pc: nat,
-    hit: Option<int>,
-)
+pub proof fn lemma_stores_before_step(sites: Seq<OutStoreSite>, k: int, pc: nat, hit: Option<int>)
     requires
         0 <= k <= sites.len(),
         forall|i: int, j: int|
@@ -649,8 +636,8 @@ proof fn lemma_grid_ctx_valid_ec(
             None => true,
             Some((ba, bd)) => 0 <= ba.eval(ctx) < bd.eval(inp),
         },
-        ec.stages == plan.rl.stages as nat && ec.tile_k == plan.rl.tile_k as nat
-            && ec.k_limit == plan.cs.k_dim.eval(inp) as nat && ec.iter * ec.tile_k <= ec.k_limit,
+        ec.stages == plan.rl.stages as nat && ec.tile_k == plan.rl.tile_k as nat && ec.k_limit
+            == plan.cs.k_dim.eval(inp) as nat && ec.iter * ec.tile_k <= ec.k_limit,
         match plan.env.scale_bits {
             None => true,
             Some(sb) => ec.scale_bits == sb as int && ec.scaled_words.len() == ec.acc_words.len()
@@ -675,8 +662,8 @@ proof fn lemma_grid_ctx_valid_ec(
     }
     lemma_ring_regions_disjoint(s, l, &plan.cs, place, plan.rl);
     assert(plan.env.m_dim is Sym || plan.env.n_dim is Sym || plan.env.k_dim is Sym
-        || matches!(plan.env.batch_dim, Some((_, DimSource::Sym { .. })))
-        ==> s.domain.dims@.len() > 0);
+        || matches!(plan.env.batch_dim, Some((_, DimSource::Sym { .. }))) ==> s.domain.dims@.len()
+        > 0);
     assert(buffer_interval(s, l, inp, ctx, plan.env.out_buf)) by {
         reveal(binding);
         assert(plan.env.out_buf < s.domain.buffers@.len());
@@ -716,25 +703,24 @@ proof fn lemma_grid_ctx_valid_ec(
             },
         }
     }
-    assert(plan.env.out_elem_bytes as int == element::width(buffer_dtype_at(
-        s,
-        plan.env.out_buf as int,
-    )) as int);
+    assert(plan.env.out_elem_bytes as int == element::width(
+        buffer_dtype_at(s, plan.env.out_buf as int),
+    ) as int);
     assert forall|i: int| 0 <= i < l.params@.len() implies match #[trigger] l.params@[i].kind {
         CoreParamKind::Ptr { buf_id } => ctx.params_u64.dom().contains(buf_id),
         CoreParamKind::ScalarDim { dim_id } => ctx.params_u32.dom().contains(i as u32) && (
-            ctx.params_u32[i as u32] as int
-        ) == scalar_dim_param_value(s, inp, dim_id),
+        ctx.params_u32[i as u32] as int) == scalar_dim_param_value(s, inp, dim_id),
         CoreParamKind::TensorMap { .. } => ctx.params_u64.dom().contains(i as u32),
     } by {
         reveal(binding);
         reveal(parameters_valid);
         let _ = l.params@[i];
     }
-    assert forall|rid: u32| match #[trigger] placement::general_binding(l, place, rid) {
-        Some(r) => (r.base as int) + (r.bytes as int) <= 4294967296,
-        None => true,
-    } by {
+    assert forall|rid: u32|
+        match #[trigger] placement::general_binding(l, place, rid) {
+            Some(r) => (r.base as int) + (r.bytes as int) <= 4294967296,
+            None => true,
+        } by {
         match placement::general_binding(l, place, rid) {
             Some(r) => {
                 let i = choose|i: int| placement::names(l.shared_regions@, rid, i);
@@ -745,17 +731,18 @@ proof fn lemma_grid_ctx_valid_ec(
     }
     assert(match placement::general_binding(l, place, plan.rl.arena_region) {
         Some(r) => (r.base as int) % 128 == 0 && (plan.rl.slot_stride as int) % 128 == 0 && (
-            plan.rl.stages as int
-        ) * (plan.rl.slot_stride as int) <= (r.bytes as int) && (r.bytes as int) <= 1048576,
+        plan.rl.stages as int) * (plan.rl.slot_stride as int) <= (r.bytes as int) && (
+        r.bytes as int) <= 1048576,
         None => false,
     }) by {
         let i = choose|i: int|
-            placement::names(l.shared_regions@, plan.rl.arena_region, i)
-                && placement::region_bytes(l, l.shared_regions@[i]) >= (plan.rl.stages as nat) * (
-                plan.rl.slot_stride as nat
-            ) && placement::region_bytes(l, l.shared_regions@[i]) <= 1048576 && (
-                l.shared_regions@[i].align_bytes as int
-            ) % 128 == 0;
+            placement::names(l.shared_regions@, plan.rl.arena_region, i) && placement::region_bytes(
+                l,
+                l.shared_regions@[i],
+            ) >= (plan.rl.stages as nat) * (plan.rl.slot_stride as nat) && placement::region_bytes(
+                l,
+                l.shared_regions@[i],
+            ) <= 1048576 && (l.shared_regions@[i].align_bytes as int) % 128 == 0;
         let r = placement::general_binding(l, place, plan.rl.arena_region)->Some_0;
         let al = l.shared_regions@[i].align_bytes as int;
         reveal(placement::general_shared);
@@ -769,8 +756,8 @@ proof fn lemma_grid_ctx_valid_ec(
             requires
                 plan.rl.a_bytes == 2 * plan.rl.tile_m * plan.rl.tile_k,
                 plan.rl.tile_m >= 16 && plan.rl.tile_k >= 16,
-                plan.rl.a_off + plan.rl.a_bytes <= plan.rl.b_off
-                    && plan.rl.b_off + plan.rl.b_bytes <= plan.rl.slot_stride,
+                plan.rl.a_off + plan.rl.a_bytes <= plan.rl.b_off && plan.rl.b_off + plan.rl.b_bytes
+                    <= plan.rl.slot_stride,
         ;
         lemma_fundamental_div_mod(plan.rl.slot_stride as int, 128);
         assert(plan.rl.slot_stride >= 128) by (nonlinear_arith)
@@ -778,16 +765,15 @@ proof fn lemma_grid_ctx_valid_ec(
                 plan.rl.slot_stride > 0,
                 (plan.rl.slot_stride as int) == 128 * ((plan.rl.slot_stride as int) / 128),
         ;
-        assert(r.bytes >= (plan.rl.stages as nat) * (plan.rl.slot_stride as nat)
-            && plan.rl.stages >= 2 && plan.rl.slot_stride >= 128 && r.bytes > 0)
-            by (nonlinear_arith)
+        assert(r.bytes >= (plan.rl.stages as nat) * (plan.rl.slot_stride as nat) && plan.rl.stages
+            >= 2 && plan.rl.slot_stride >= 128 && r.bytes > 0) by (nonlinear_arith)
             requires
                 r.bytes >= (plan.rl.stages as nat) * (plan.rl.slot_stride as nat),
                 plan.rl.stages >= 2,
                 plan.rl.slot_stride >= 128,
         ;
-        assert((place.origin as int) + (place.offsets[i] as int) < 4294967296
-            && (r.base as int) == (place.origin as int) + (place.offsets[i] as int));
+        assert((place.origin as int) + (place.offsets[i] as int) < 4294967296 && (r.base as int)
+            == (place.origin as int) + (place.offsets[i] as int));
         assert(al > 0 && al % 128 == 0 && (r.base as int) % al == 0);
         lemma_fundamental_div_mod(r.base as int, al);
         lemma_fundamental_div_mod(al, 128);
@@ -846,14 +832,12 @@ pub proof fn lemma_grid_ctx_env_valid(
             &&& ctx.coords.cta_x as int == c % gx
             &&& ctx.coords.cta_y as int == (c / gx) % gy
             &&& ctx.coords.cta_z as int == c / (gx * gy)
-            &&& 0 <= ctx.coords.cta_x < gx && 0 <= ctx.coords.cta_y < gy
-                && 0 <= ctx.coords.cta_z < gz
+            &&& 0 <= ctx.coords.cta_x < gx && 0 <= ctx.coords.cta_y < gy && 0 <= ctx.coords.cta_z
+                < gz
             &&& 0 <= plan.rl.m_axis.eval(ctx) && (plan.rl.m_axis.eval(ctx) + 1) * (
-                plan.rl.tile_m as int
-            ) <= plan.cs.m_dim.eval(inp)
+            plan.rl.tile_m as int) <= plan.cs.m_dim.eval(inp)
             &&& 0 <= plan.rl.n_axis.eval(ctx) && (plan.rl.n_axis.eval(ctx) + 1) * (
-                plan.rl.tile_n as int
-            ) <= plan.cs.n_dim.eval(inp)
+            plan.rl.tile_n as int) <= plan.cs.n_dim.eval(inp)
             &&& match plan.rl.batch_dim {
                 None => true,
                 Some((ba, bd)) => 0 <= ba.eval(ctx) < bd.eval(inp),
@@ -941,9 +925,12 @@ pub proof fn lemma_grid_ctx_env_valid(
     lemma_fundamental_div_mod_converse(c * b, b, c, 0);
     assert(ctx.coords.cta_x as int == c % gx && ctx.coords.cta_y as int == (c / gx) % gy
         && ctx.coords.cta_z as int == c / (gx * gy));
-    assert(ctx.coords.cta_x == cta_members(l, contexts, c)[0].coords.cta_x
-        && ctx.coords.cta_y == cta_members(l, contexts, c)[0].coords.cta_y
-        && ctx.coords.cta_z == cta_members(l, contexts, c)[0].coords.cta_z);
+    assert(ctx.coords.cta_x == cta_members(l, contexts, c)[0].coords.cta_x && ctx.coords.cta_y
+        == cta_members(l, contexts, c)[0].coords.cta_y && ctx.coords.cta_z == cta_members(
+        l,
+        contexts,
+        c,
+    )[0].coords.cta_z);
     assert(binding(s, l, inp, ctx, mem)) by {
         reveal(binding);
         assert(ctx.params_u64 == base.params_u64 && ctx.params_u32 == base.params_u32);
@@ -1073,7 +1060,19 @@ pub proof fn lemma_ring_advance_col(
         k_col < num_iters,
         tma_active_done(ta),
         ring_post_barsync_inv(
-            s, l, inp, place, ctx0, mem, rl, num_iters, k_col, ta, 0, col_end_vc, pre,
+            s,
+            l,
+            inp,
+            place,
+            ctx0,
+            mem,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            0,
+            col_end_vc,
+            pre,
         ),
         cta_state_shapes(post, rl.num_threads as nat),
         pre.barriers[full_bar_addr(l, place, rl, k_col % (rl.stages as nat))].observed,
@@ -1103,8 +1102,8 @@ pub proof fn lemma_ring_advance_col(
         post.barrier_phase_vclock == pre.barrier_phase_vclock,
         post.barrier_phase_tma == pre.barrier_phase_tma,
         forall|u: int, r: int|
-            0 <= u < rl.num_threads as int && 0 <= r < rl.num_threads as int
-                ==> post.vclock[u][r] >= pre.vclock[u][r],
+            0 <= u < rl.num_threads as int && 0 <= r < rl.num_threads as int ==> post.vclock[u][r]
+                >= pre.vclock[u][r],
     ensures
         ring_post_barsync_inv(
             s,
@@ -1159,12 +1158,30 @@ pub proof fn lemma_ring_advance_col(
         }
     }
     assert(ring_active_tiles(
-        s, l, inp, place, ctx0, mem, rl, num_iters, k_col + 1, tma_active_idle(), post,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        mem,
+        rl,
+        num_iters,
+        k_col + 1,
+        tma_active_idle(),
+        post,
     )) by {
         reveal(ring_active_tiles);
     }
     assert(ring_slot_tracking(
-        l, place, rl, num_iters, k_col + 1, tma_active_idle(), n, vc_after, post,
+        l,
+        place,
+        rl,
+        num_iters,
+        k_col + 1,
+        tma_active_idle(),
+        n,
+        vc_after,
+        post,
     )) by {
         reveal(ring_slot_tracking);
         let sa = slot_a_addr(l, place, rl, s_cur);
@@ -1173,10 +1190,8 @@ pub proof fn lemma_ring_advance_col(
             #![trigger post.smem_tma_sync.dom().contains(a), slot_a_addr(l, place, rl, si)]
             #![trigger post.smem_last_reads.dom().contains(a), slot_a_addr(l, place, rl, si)]
             si < stgs && (slot_a_addr(l, place, rl, si) <= a < slot_a_addr(l, place, rl, si) + (
-                rl.a_bytes as int
-            ) || slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si) + (
-                rl.b_bytes as int
-            )) implies {
+            rl.a_bytes as int) || slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si)
+                + (rl.b_bytes as int)) implies {
             let done = slot_laps_done(k_col + 1, stgs, si);
             &&& (post.smem_tma_sync.dom().contains(a) ==> {
                 let (mb, ep) = post.smem_tma_sync[a];
@@ -1281,8 +1296,8 @@ pub proof fn lemma_ring_record_extra_reads(
         post.barrier_phase_vclock == pre.barrier_phase_vclock,
         post.barrier_phase_tma == pre.barrier_phase_tma,
         forall|u: int, r: int|
-            0 <= u < rl.num_threads as int && 0 <= r < rl.num_threads as int
-                ==> post.vclock[u][r] >= pre.vclock[u][r],
+            0 <= u < rl.num_threads as int && 0 <= r < rl.num_threads as int ==> post.vclock[u][r]
+                >= pre.vclock[u][r],
     ensures
         ring_post_barsync_inv(
             s,
@@ -1316,13 +1331,22 @@ pub proof fn lemma_ring_record_extra_reads(
     lemma_ring_full_bars_frame(l, place, rl, num_iters, k_col, tma_active_idle(), pre, post);
     lemma_ring_empty_bars_frame(l, place, rl, num_iters, k_col, tma_active_idle(), n, pre, post);
     assert(ring_active_tiles(
-        s, l, inp, place, ctx0, mem, rl, num_iters, k_col, tma_active_idle(), post,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        mem,
+        rl,
+        num_iters,
+        k_col,
+        tma_active_idle(),
+        post,
     )) by {
         reveal(ring_active_tiles);
     }
-    assert(ring_slot_tracking(
-        l, place, rl, num_iters, k_col, tma_active_idle(), n, vc_after, post,
-    )) by {
+    assert(ring_slot_tracking(l, place, rl, num_iters, k_col, tma_active_idle(), n, vc_after, post))
+        by {
         reveal(ring_slot_tracking);
         let sa = slot_a_addr(l, place, rl, s_prev);
         let sb = slot_b_addr(l, place, rl, s_prev);
@@ -1330,10 +1354,8 @@ pub proof fn lemma_ring_record_extra_reads(
             #![trigger post.smem_tma_sync.dom().contains(a), slot_a_addr(l, place, rl, si)]
             #![trigger post.smem_last_reads.dom().contains(a), slot_a_addr(l, place, rl, si)]
             si < stgs && (slot_a_addr(l, place, rl, si) <= a < slot_a_addr(l, place, rl, si) + (
-                rl.a_bytes as int
-            ) || slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si) + (
-                rl.b_bytes as int
-            )) implies {
+            rl.a_bytes as int) || slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si)
+                + (rl.b_bytes as int)) implies {
             let done = slot_laps_done(k_col, stgs, si);
             &&& (post.smem_tma_sync.dom().contains(a) ==> {
                 let (mb, ep) = post.smem_tma_sync[a];
@@ -1353,9 +1375,9 @@ pub proof fn lemma_ring_record_extra_reads(
         } by {
             if si == s_prev {
                 if post.smem_last_reads.dom().contains(a) {
-                    assert forall|r: nat| #[trigger] post.smem_last_reads[a].dom().contains(r)
-                        implies (r as int) < n && post.smem_last_reads[a][r] <= vc_after[r as int]
-                    by {
+                    assert forall|r: nat| #[trigger]
+                        post.smem_last_reads[a].dom().contains(r) implies (r as int) < n
+                        && post.smem_last_reads[a][r] <= vc_after[r as int] by {
                         if byte_in_rows16(rows, a) && r == 0 {
                             if pre.smem_last_reads.dom().contains(a)
                                 && pre.smem_last_reads[a].dom().contains(0nat) {

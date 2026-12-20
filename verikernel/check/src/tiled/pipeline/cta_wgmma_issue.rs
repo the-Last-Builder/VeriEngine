@@ -65,10 +65,26 @@ pub open spec fn wgmma_half_elem_ok(
     } else {
         slot_b_addr(l, place, plan.rl, s_cur)
     };
-    let tile_bytes = if is_a { plan.rl.a_bytes as int } else { plan.rl.b_bytes as int };
-    let rows = if is_a { 64int } else { plan.rl.tile_n as int };
-    let buf_id = if is_a { plan.cs.lhs_buf as int } else { plan.cs.rhs_buf as int };
-    let bound = if is_a { plan.cs.bound_lhs } else { plan.cs.bound_rhs };
+    let tile_bytes = if is_a {
+        plan.rl.a_bytes as int
+    } else {
+        plan.rl.b_bytes as int
+    };
+    let rows = if is_a {
+        64int
+    } else {
+        plan.rl.tile_n as int
+    };
+    let buf_id = if is_a {
+        plan.cs.lhs_buf as int
+    } else {
+        plan.cs.rhs_buf as int
+    };
+    let bound = if is_a {
+        plan.cs.bound_lhs
+    } else {
+        plan.cs.bound_rhs
+    };
     let tile_orig = if is_a {
         plan.rl.m_axis.eval(ctx0) * 64
     } else {
@@ -140,7 +156,18 @@ proof fn lemma_dot16_exact_step(
     } else {
         let nm1 = (n - 1) as nat;
         lemma_dot16_exact_step(
-            inp, lhs_buf, rhs_buf, batch, row, col, k_start, a_seq, b_seq, c_bits, terms, nm1,
+            inp,
+            lhs_buf,
+            rhs_buf,
+            batch,
+            row,
+            col,
+            k_start,
+            a_seq,
+            b_seq,
+            c_bits,
+            terms,
+            nm1,
         );
         let mid = contraction_exact_real(inp, lhs_buf, rhs_buf, batch, row, col, k_start + nm1);
         let kk = nm1 as int;
@@ -181,43 +208,67 @@ proof fn lemma_wgmma_tile_one_coord(
             let stgs = rl.stages as nat;
             let s_cur = g.k_col % stgs;
             let lap_cur = g.k_col / stgs;
-            let sw = if is_a { rl.swizzle_a } else { rl.swizzle_b };
+            let sw = if is_a {
+                rl.swizzle_a
+            } else {
+                rl.swizzle_b
+            };
             let tile_base = if is_a {
                 slot_a_addr(l, place, rl, s_cur)
             } else {
                 slot_b_addr(l, place, rl, s_cur)
             };
-            let tile_bytes = if is_a { rl.a_bytes as int } else { rl.b_bytes as int };
-            let rows = if is_a { 64int } else { rl.tile_n as int };
+            let tile_bytes = if is_a {
+                rl.a_bytes as int
+            } else {
+                rl.b_bytes as int
+            };
+            let rows = if is_a {
+                64int
+            } else {
+                rl.tile_n as int
+            };
             let sw_period = 2 * (rl.tile_k as int);
-            let buf_id = if is_a { plan.cs.lhs_buf as int } else { plan.cs.rhs_buf as int };
-            let bound = if is_a { plan.cs.bound_lhs } else { plan.cs.bound_rhs };
+            let buf_id = if is_a {
+                plan.cs.lhs_buf as int
+            } else {
+                plan.cs.rhs_buf as int
+            };
+            let bound = if is_a {
+                plan.cs.bound_lhs
+            } else {
+                plan.cs.bound_rhs
+            };
             let tile_orig = if is_a {
                 rl.m_axis.eval(ctx0) * 64
             } else {
                 rl.n_axis.eval(ctx0) * (rl.tile_n as int)
             };
             let k_base = (g.k_col as int) * (rl.tile_k as int) + 16 * ks;
-            let dim_outer = if is_a { plan.cs.m_dim.eval(inp) } else { plan.cs.n_dim.eval(inp) };
+            let dim_outer = if is_a {
+                plan.cs.m_dim.eval(inp)
+            } else {
+                plan.cs.n_dim.eval(inp)
+            };
             let k_total = plan.cs.k_dim.eval(inp);
-            &&& rl.stages >= 2 && rl.tile_m == 64 && rl.tile_k > 0
-                && rl.lhs_buf == plan.cs.lhs_buf && rl.rhs_buf == plan.cs.rhs_buf
+            &&& rl.stages >= 2 && rl.tile_m == 64 && rl.tile_k > 0 && rl.lhs_buf == plan.cs.lhs_buf
+                && rl.rhs_buf == plan.cs.rhs_buf
             &&& placement::general_binding(l, place, rl.arena_region) == Some(range)
             &&& range.base % 128 == 0 && (sw is Xor32B || sw is Xor64B || sw is Xor128B)
             &&& swizzle_period_bytes(sw) == sw_period
             &&& w == encode_general_wgmma_desc(tile_base + 32 * ks, 16, 8 * sw_period, sw)
-            &&& tile_base % tma_base_align(sw) == 0 && range.base <= tile_base
-                && tile_base + rows * sw_period <= range.base + range.bytes
-                && tile_bytes == rows * sw_period && 0 <= 32 * ks && (32 * ks) % 16 == 0
-                && 32 * ks + 32 <= sw_period
+            &&& tile_base % tma_base_align(sw) == 0 && range.base <= tile_base && tile_base + rows
+                * sw_period <= range.base + range.bytes && tile_bytes == rows * sw_period && 0 <= 32
+                * ks && (32 * ks) % 16 == 0 && 32 * ks + 32 <= sw_period
             &&& pre.pending_loads.len() == 0 && spec_mem_well_formed(mem)
             &&& (is_a ==> tile_a_loaded(s, l, inp, place, ctx0, mem, rl, g.k_col, pre))
             &&& (!is_a ==> tile_b_loaded(s, l, inp, place, ctx0, mem, rl, g.k_col, pre))
             &&& tma_has_acquired(acq_wg, full_bar_addr(l, place, rl, s_cur), lap_cur)
             &&& (match rl.batch_dim {
                 None => sh =~= seq![dim_outer, k_total],
-                Some((ba, bd)) => sh =~= seq![bd.eval(inp), dim_outer, k_total]
-                    && 0 <= ba.eval(ctx0) < bd.eval(inp),
+                Some((ba, bd)) => sh =~= seq![bd.eval(inp), dim_outer, k_total] && 0 <= ba.eval(
+                    ctx0,
+                ) < bd.eval(inp),
             })
             &&& 0 <= tile_orig && tile_orig + rows <= dim_outer && 0 <= k_base && k_base + 16
                 <= k_total
@@ -234,7 +285,11 @@ proof fn lemma_wgmma_tile_one_coord(
         }),
     ensures
         ({
-            let rows = if is_a { 64int } else { plan.rl.tile_n as int };
+            let rows = if is_a {
+                64int
+            } else {
+                plan.rl.tile_n as int
+            };
             let halves = smem_halves(pre.smem);
             let a0_opt = general_wgmma_row(l, place, w, rows, line, k);
             let half = general_wgmma_half_addr(l, place, w, rows, line, k);
@@ -245,7 +300,11 @@ proof fn lemma_wgmma_tile_one_coord(
             &&& smem_ideal_typed(Storage::Bf16, pre.smem_ideal, half) is Some
             &&& (forall|a: int|
                 a0_opt->Some_0 <= a < a0_opt->Some_0 + 16 ==> #[trigger] smem_byte_readable(
-                    vc_wg, acq_wg, pre, a, true,
+                    vc_wg,
+                    acq_wg,
+                    pre,
+                    a,
+                    true,
                 ))
             &&& wgmma_half_elem_ok(l, inp, place, ctx0, plan, pre, g, ks, w, is_a, line, k)
         }),
@@ -259,16 +318,32 @@ proof fn lemma_wgmma_tile_one_coord(
     let stgs = rl.stages as nat;
     let s_cur = g.k_col % stgs;
     let lap_cur = g.k_col / stgs;
-    let sw = if is_a { rl.swizzle_a } else { rl.swizzle_b };
+    let sw = if is_a {
+        rl.swizzle_a
+    } else {
+        rl.swizzle_b
+    };
     let tile_base = if is_a {
         slot_a_addr(l, place, rl, s_cur)
     } else {
         slot_b_addr(l, place, rl, s_cur)
     };
-    let tile_bytes = if is_a { rl.a_bytes as int } else { rl.b_bytes as int };
-    let rows = if is_a { 64int } else { rl.tile_n as int };
+    let tile_bytes = if is_a {
+        rl.a_bytes as int
+    } else {
+        rl.b_bytes as int
+    };
+    let rows = if is_a {
+        64int
+    } else {
+        rl.tile_n as int
+    };
     let sw_period = 2 * (rl.tile_k as int);
-    let buf_id = if is_a { plan.cs.lhs_buf as int } else { plan.cs.rhs_buf as int };
+    let buf_id = if is_a {
+        plan.cs.lhs_buf as int
+    } else {
+        plan.cs.rhs_buf as int
+    };
     let tile_orig = if is_a {
         rl.m_axis.eval(ctx0) * 64
     } else {
@@ -277,14 +352,22 @@ proof fn lemma_wgmma_tile_one_coord(
     let k_base = (g.k_col as int) * (rl.tile_k as int) + 16 * ks;
     let halves = smem_halves(pre.smem);
     lemma_general_wgmma_row_swizzled(
-        l, place, rl.arena_region, range, tile_base, 32 * ks, sw, rows, line, k,
+        l,
+        place,
+        rl.arena_region,
+        range,
+        tile_base,
+        32 * ks,
+        sw,
+        rows,
+        line,
+        k,
     );
     let a0 = general_wgmma_row(l, place, w, rows, line, k)->Some_0;
     let kk = 16 * ks + k;
     assert(0 <= line < rows && 0 <= kk < rl.tile_k as int);
-    assert(tile_base + line * sw_period + 32 * ks + 16 * (k / 8) + 2 * (k % 8) == tile_base + (
-        line * (rl.tile_k as int) + kk
-    ) * 2) by (nonlinear_arith)
+    assert(tile_base + line * sw_period + 32 * ks + 16 * (k / 8) + 2 * (k % 8) == tile_base + (line
+        * (rl.tile_k as int) + kk) * 2) by (nonlinear_arith)
         requires
             sw_period == 2 * (rl.tile_k as int),
             kk == 16 * ks + k,
@@ -324,7 +407,11 @@ proof fn lemma_wgmma_tile_one_coord(
         reveal(smem_ideal_typed);
     }
     assert forall|a: int| a0 <= a < a0 + 16 implies #[trigger] smem_byte_readable(
-        vc_wg, acq_wg, pre, a, true,
+        vc_wg,
+        acq_wg,
+        pre,
+        a,
+        true,
     ) by {
         assert(tile_base <= a < tile_base + tile_bytes);
         assert(pre.smem.dom().contains(a));
@@ -359,46 +446,73 @@ proof fn lemma_wgmma_tile_elems_ok(
             let stgs = rl.stages as nat;
             let s_cur = g.k_col % stgs;
             let lap_cur = g.k_col / stgs;
-            let sw = if is_a { rl.swizzle_a } else { rl.swizzle_b };
+            let sw = if is_a {
+                rl.swizzle_a
+            } else {
+                rl.swizzle_b
+            };
             let tile_base = if is_a {
                 slot_a_addr(l, place, rl, s_cur)
             } else {
                 slot_b_addr(l, place, rl, s_cur)
             };
-            let tile_bytes = if is_a { rl.a_bytes as int } else { rl.b_bytes as int };
-            let rows = if is_a { 64int } else { rl.tile_n as int };
+            let tile_bytes = if is_a {
+                rl.a_bytes as int
+            } else {
+                rl.b_bytes as int
+            };
+            let rows = if is_a {
+                64int
+            } else {
+                rl.tile_n as int
+            };
             let sw_period = 2 * (rl.tile_k as int);
-            let buf_id = if is_a { plan.cs.lhs_buf as int } else { plan.cs.rhs_buf as int };
-            let bound = if is_a { plan.cs.bound_lhs } else { plan.cs.bound_rhs };
+            let buf_id = if is_a {
+                plan.cs.lhs_buf as int
+            } else {
+                plan.cs.rhs_buf as int
+            };
+            let bound = if is_a {
+                plan.cs.bound_lhs
+            } else {
+                plan.cs.bound_rhs
+            };
             let tile_orig = if is_a {
                 rl.m_axis.eval(ctx0) * 64
             } else {
                 rl.n_axis.eval(ctx0) * (rl.tile_n as int)
             };
             let k_base = (g.k_col as int) * (rl.tile_k as int) + 16 * ks;
-            let dim_outer = if is_a { plan.cs.m_dim.eval(inp) } else { plan.cs.n_dim.eval(inp) };
+            let dim_outer = if is_a {
+                plan.cs.m_dim.eval(inp)
+            } else {
+                plan.cs.n_dim.eval(inp)
+            };
             let k_total = plan.cs.k_dim.eval(inp);
             let wg_pre = pre.threads.subrange(0, 128);
             let acq_wg = tma_acq_join_range(pre.tma_acquired, 0, 128);
-            &&& rl.stages >= 2 && rl.tile_m == 64 && rl.tile_k > 0
-                && rl.lhs_buf == plan.cs.lhs_buf && rl.rhs_buf == plan.cs.rhs_buf
+            &&& rl.stages >= 2 && rl.tile_m == 64 && rl.tile_k > 0 && rl.lhs_buf == plan.cs.lhs_buf
+                && rl.rhs_buf == plan.cs.rhs_buf
             &&& placement::general_binding(l, place, rl.arena_region) == Some(range)
             &&& range.base % 128 == 0 && (sw is Xor32B || sw is Xor64B || sw is Xor128B)
             &&& swizzle_period_bytes(sw) == sw_period
             &&& w == encode_general_wgmma_desc(tile_base + 32 * ks, 16, 8 * sw_period, sw)
-            &&& tile_base % tma_base_align(sw) == 0 && range.base <= tile_base
-                && tile_base + rows * sw_period <= range.base + range.bytes
-                && tile_bytes == rows * sw_period && 0 <= 32 * ks && (32 * ks) % 16 == 0
-                && 32 * ks + 32 <= sw_period
-            &&& pre.threads.len() == 128 && pre.pending_loads.len() == 0 && spec_mem_well_formed(mem)
-            &&& (forall|t: int| 0 <= t < 128 ==> #[trigger] spec_current_rd(wg_pre[t], reg) == Ok(w))
+            &&& tile_base % tma_base_align(sw) == 0 && range.base <= tile_base && tile_base + rows
+                * sw_period <= range.base + range.bytes && tile_bytes == rows * sw_period && 0 <= 32
+                * ks && (32 * ks) % 16 == 0 && 32 * ks + 32 <= sw_period
+            &&& pre.threads.len() == 128 && pre.pending_loads.len() == 0 && spec_mem_well_formed(
+                mem,
+            )
+            &&& (forall|t: int|
+                0 <= t < 128 ==> #[trigger] spec_current_rd(wg_pre[t], reg) == Ok(w))
             &&& (is_a ==> tile_a_loaded(s, l, inp, place, ctx0, mem, rl, g.k_col, pre))
             &&& (!is_a ==> tile_b_loaded(s, l, inp, place, ctx0, mem, rl, g.k_col, pre))
             &&& tma_has_acquired(acq_wg, full_bar_addr(l, place, rl, s_cur), lap_cur)
             &&& (match rl.batch_dim {
                 None => sh =~= seq![dim_outer, k_total],
-                Some((ba, bd)) => sh =~= seq![bd.eval(inp), dim_outer, k_total]
-                    && 0 <= ba.eval(ctx0) < bd.eval(inp),
+                Some((ba, bd)) => sh =~= seq![bd.eval(inp), dim_outer, k_total] && 0 <= ba.eval(
+                    ctx0,
+                ) < bd.eval(inp),
             })
             &&& 0 <= tile_orig && tile_orig + rows <= dim_outer && 0 <= k_base && k_base + 16
                 <= k_total
@@ -414,7 +528,11 @@ proof fn lemma_wgmma_tile_elems_ok(
         }),
     ensures
         ({
-            let rows = if is_a { 64int } else { plan.rl.tile_n as int };
+            let rows = if is_a {
+                64int
+            } else {
+                plan.rl.tile_n as int
+            };
             let wg_pre = pre.threads.subrange(0, 128);
             let halves = smem_halves(pre.smem);
             let vc_wg = vclock_join_range(pre.vclock, 0, 128, 128);
@@ -423,7 +541,18 @@ proof fn lemma_wgmma_tile_elems_ok(
             &&& spec_current_rd(wg_pre[0], reg) == Ok(w)
             &&& (forall|line: int, k: int|
                 wgmma_desc::coordinate(rows, line, k) ==> #[trigger] wgmma_half_elem_ok(
-                    l, inp, place, ctx0, plan, pre, g, ks, w, is_a, line, k,
+                    l,
+                    inp,
+                    place,
+                    ctx0,
+                    plan,
+                    pre,
+                    g,
+                    ks,
+                    w,
+                    is_a,
+                    line,
+                    k,
                 ))
         }),
 {
@@ -435,7 +564,11 @@ proof fn lemma_wgmma_tile_elems_ok(
     hide(smem_ideal_typed);
     hide(tile_a_loaded);
     hide(tile_b_loaded);
-    let rows = if is_a { 64int } else { plan.rl.tile_n as int };
+    let rows = if is_a {
+        64int
+    } else {
+        plan.rl.tile_n as int
+    };
     let wg_pre = pre.threads.subrange(0, 128);
     let halves = smem_halves(pre.smem);
     let vc_wg = vclock_join_range(pre.vclock, 0, 128, 128);
@@ -451,17 +584,50 @@ proof fn lemma_wgmma_tile_elems_ok(
         &&& smem_ideal_typed(Storage::Bf16, pre.smem_ideal, half) is Some
         &&& (forall|a: int|
             a0_opt->Some_0 <= a < a0_opt->Some_0 + 16 ==> #[trigger] smem_byte_readable(
-                vc_wg, acq_wg, pre, a, true,
+                vc_wg,
+                acq_wg,
+                pre,
+                a,
+                true,
             ))
         &&& wgmma_half_elem_ok(l, inp, place, ctx0, plan, pre, g, ks, w, is_a, line, k)
     } by {
         lemma_wgmma_tile_one_coord(
-            s, l, inp, place, ctx0, mem, plan, pre, g, ks, is_a, w, range, sh, vc_wg, acq_wg, line,
+            s,
+            l,
+            inp,
+            place,
+            ctx0,
+            mem,
+            plan,
+            pre,
+            g,
+            ks,
+            is_a,
+            w,
+            range,
+            sh,
+            vc_wg,
+            acq_wg,
+            line,
             k,
         );
     }
-    assert forall|line: int, k: int| wgmma_desc::coordinate(rows, line, k) implies #[trigger]
-    wgmma_half_elem_ok(l, inp, place, ctx0, plan, pre, g, ks, w, is_a, line, k) by {
+    assert forall|line: int, k: int|
+        wgmma_desc::coordinate(rows, line, k) implies #[trigger] wgmma_half_elem_ok(
+        l,
+        inp,
+        place,
+        ctx0,
+        plan,
+        pre,
+        g,
+        ks,
+        w,
+        is_a,
+        line,
+        k,
+    ) by {
         let _ = general_wgmma_row(l, place, w, rows, line, k);
     }
 }
@@ -497,24 +663,42 @@ proof fn lemma_wgmma_tile_readable_one(
             let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g)
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
+            )
             &&& g.phase == 1 && g.k_col < num_iters && tma_active_done(g.ta)
             &&& match (plan.kind, &plan.compute) {
-                (
-                    PipelineKind::WgmmaSs { k_steps, .. },
-                    ComputeSites::Wgmma { step_pcs, .. },
-                ) => {
+                (PipelineKind::WgmmaSs { k_steps, .. }, ComputeSites::Wgmma { step_pcs, .. }) => {
                     &&& 0 <= ks < k_steps as int
                     &&& (forall|t: int|
-                        0 <= t < 128 ==> pre.threads[t].pc == step_pcs@[ks] as nat
-                            && g.t_iter[t] == g.k_col)
+                        0 <= t < 128 ==> pre.threads[t].pc == step_pcs@[ks] as nat && g.t_iter[t]
+                            == g.k_col)
                     &&& (reg.id as int) < plan.sym_at@[step_pcs@[ks] as int].rd@.len()
                     &&& plan.sym_at@[step_pcs@[ks] as int].rd@[reg.id as int] == (SymU64::GmmaDesc {
                         region: plan.rl.arena_region,
                         slot_stride: plan.rl.slot_stride,
-                        tile_off: if is_a { plan.rl.a_off } else { plan.rl.b_off },
+                        tile_off: if is_a {
+                            plan.rl.a_off
+                        } else {
+                            plan.rl.b_off
+                        },
                         sub_off: (32 * ks) as u32,
-                        swizzle: if is_a { plan.rl.swizzle_a } else { plan.rl.swizzle_b },
+                        swizzle: if is_a {
+                            plan.rl.swizzle_a
+                        } else {
+                            plan.rl.swizzle_b
+                        },
                     })
                 },
                 _ => false,
@@ -524,20 +708,33 @@ proof fn lemma_wgmma_tile_readable_one(
         ({
             let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
             let place = (svc.placements)(c);
-            let rows = if is_a { 64int } else { plan.rl.tile_n as int };
+            let rows = if is_a {
+                64int
+            } else {
+                plan.rl.tile_n as int
+            };
             let wg_pre = pre.threads.subrange(0, 128);
             let halves = smem_halves(pre.smem);
             let vc_wg = vclock_join_range(pre.vclock, 0, 128, 128);
             let acq_wg = tma_acq_join_range(pre.tma_acquired, 0, 128);
-            &&& general_wgmma_tile_readable(
-                l, place, wg_pre, vc_wg, acq_wg, pre, halves, reg, rows,
-            )
+            &&& general_wgmma_tile_readable(l, place, wg_pre, vc_wg, acq_wg, pre, halves, reg, rows)
             &&& spec_current_rd(wg_pre[0], reg) is Ok
             &&& ({
                 let w = spec_current_rd(wg_pre[0], reg)->Ok_0;
                 forall|line: int, k: int|
                     wgmma_desc::coordinate(rows, line, k) ==> #[trigger] wgmma_half_elem_ok(
-                        l, inp, place, members[0], plan, pre, g, ks, w, is_a, line, k,
+                        l,
+                        inp,
+                        place,
+                        members[0],
+                        plan,
+                        pre,
+                        g,
+                        ks,
+                        w,
+                        is_a,
+                        line,
+                        k,
                     )
             })
         }),
@@ -558,8 +755,8 @@ proof fn lemma_wgmma_tile_readable_one(
     let lap_cur = g.k_col / stgs;
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, 0);
-    assert(rl.valid(s, l, &plan.cs) && stgs >= 2 && plan.cs.valid(s) && rl.tile_m == 64
-        && rl.tile_k > 0) by {
+    assert(rl.valid(s, l, &plan.cs) && stgs >= 2 && plan.cs.valid(s) && rl.tile_m == 64 && rl.tile_k
+        > 0) by {
         reveal(PipelinePlan::geo_valid);
     }
     lemma_mod_bound(g.k_col as int, stgs as int);
@@ -572,15 +769,31 @@ proof fn lemma_wgmma_tile_readable_one(
         ),
         _ => (0u32, 0u32, 0usize),
     };
-    let sw = if is_a { rl.swizzle_a } else { rl.swizzle_b };
-    let tile_off = if is_a { rl.a_off } else { rl.b_off };
+    let sw = if is_a {
+        rl.swizzle_a
+    } else {
+        rl.swizzle_b
+    };
+    let tile_off = if is_a {
+        rl.a_off
+    } else {
+        rl.b_off
+    };
     let tile_base = if is_a {
         slot_a_addr(l, place, rl, s_cur)
     } else {
         slot_b_addr(l, place, rl, s_cur)
     };
-    let tile_bytes = if is_a { rl.a_bytes as int } else { rl.b_bytes as int };
-    let rows = if is_a { 64int } else { rl.tile_n as int };
+    let tile_bytes = if is_a {
+        rl.a_bytes as int
+    } else {
+        rl.b_bytes as int
+    };
+    let rows = if is_a {
+        64int
+    } else {
+        rl.tile_n as int
+    };
     assert(pre.threads.len() == 128) by {
         reveal(pipe_ghost_ok);
     }
@@ -596,10 +809,9 @@ proof fn lemma_wgmma_tile_readable_one(
         reveal(PipelinePlan::compute_valid);
         lemma_ring_regions_disjoint(s, l, &plan.cs, place, rl);
     }
-    assert(tile_base % tma_base_align(sw) == 0 && range.base <= tile_base
-        && tile_base + rows * sw_period <= range.base + range.bytes
-        && tile_bytes == rows * sw_period && 0 <= 32 * ks && (32 * ks) % 16 == 0
-        && 32 * ks + 32 <= sw_period) by {
+    assert(tile_base % tma_base_align(sw) == 0 && range.base <= tile_base && tile_base + rows
+        * sw_period <= range.base + range.bytes && tile_bytes == rows * sw_period && 0 <= 32 * ks
+        && (32 * ks) % 16 == 0 && 32 * ks + 32 <= sw_period) by {
         reveal(PipelinePlan::geo_valid);
         reveal(PipelinePlan::compute_valid);
         lemma_ring_bytes_bound(s, l, &plan.cs, place, rl);
@@ -613,8 +825,9 @@ proof fn lemma_wgmma_tile_readable_one(
                     == rl.tile_n as int,
         ;
     }
-    assert forall|t: int| 0 <= t < 128 implies #[trigger] spec_current_rd(wg_pre[t], reg) == Ok(w)
-    by {
+    assert forall|t: int| 0 <= t < 128 implies #[trigger] spec_current_rd(wg_pre[t], reg) == Ok(
+        w,
+    ) by {
         lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, t);
         reveal(pipe_ghost_ok);
         let _ = pre.threads[t];
@@ -624,8 +837,7 @@ proof fn lemma_wgmma_tile_readable_one(
             assert(ec.iter == g.k_col && ec.stages == stgs);
             assert(region_base_addr(l, place, rl.arena_region) == Some(range.base as int));
             assert((range.base as int) + (s_cur as int) * (rl.slot_stride as int) + (
-                tile_off as int
-            ) == tile_base);
+            tile_off as int) == tile_base);
             assert(swizzle_period_bytes(sw) == sw_period) by {
                 reveal(PipelinePlan::compute_valid);
             }
@@ -646,7 +858,15 @@ proof fn lemma_wgmma_tile_readable_one(
         assert(wg_pre[t] == pre.threads[t]);
     }
     assert(pre.pending_loads.len() == 0 && (is_a ==> tile_a_loaded(
-        s, l, inp, place, ctx0, mem, rl, g.k_col, pre,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        mem,
+        rl,
+        g.k_col,
+        pre,
     )) && (!is_a ==> tile_b_loaded(s, l, inp, place, ctx0, mem, rl, g.k_col, pre))
         && tma_has_acquired(acq_wg, full_bar_addr(l, place, rl, s_cur), lap_cur)) by {
         reveal(pipe_phase1_ok);
@@ -661,11 +881,24 @@ proof fn lemma_wgmma_tile_readable_one(
         }
         assert(tma_has_acquired(pre.tma_acquired[0], full_bar_addr(l, place, rl, s_cur), lap_cur));
         lemma_tma_acq_join_ge(
-            pre.tma_acquired, 0, 128, 0, full_bar_addr(l, place, rl, s_cur), lap_cur,
+            pre.tma_acquired,
+            0,
+            128,
+            0,
+            full_bar_addr(l, place, rl, s_cur),
+            lap_cur,
         );
     }
-    let buf_id = if is_a { plan.cs.lhs_buf as int } else { plan.cs.rhs_buf as int };
-    let bound = if is_a { plan.cs.bound_lhs } else { plan.cs.bound_rhs };
+    let buf_id = if is_a {
+        plan.cs.lhs_buf as int
+    } else {
+        plan.cs.rhs_buf as int
+    };
+    let bound = if is_a {
+        plan.cs.bound_lhs
+    } else {
+        plan.cs.bound_rhs
+    };
     let tile_orig = if is_a {
         rl.m_axis.eval(ctx0) * 64
     } else {
@@ -673,14 +906,18 @@ proof fn lemma_wgmma_tile_readable_one(
     };
     let k_base = (g.k_col as int) * (rl.tile_k as int) + 16 * ks;
     let sh = buffer_shape(s, inp, buf_id);
-    let dim_outer = if is_a { plan.cs.m_dim.eval(inp) } else { plan.cs.n_dim.eval(inp) };
+    let dim_outer = if is_a {
+        plan.cs.m_dim.eval(inp)
+    } else {
+        plan.cs.n_dim.eval(inp)
+    };
     let k_total = plan.cs.k_dim.eval(inp);
-    assert(readable_buffer(s, buf_id) && buffer_dtype_at(s, buf_id) == Storage::Bf16
-        && (match rl.batch_dim {
-            None => sh =~= seq![dim_outer, k_total],
-            Some((ba, bd)) => sh =~= seq![bd.eval(inp), dim_outer, k_total]
-                && 0 <= ba.eval(ctx0) < bd.eval(inp),
-        }) && (forall|pos: Shape| #[trigger]
+    assert(readable_buffer(s, buf_id) && buffer_dtype_at(s, buf_id) == Storage::Bf16 && (
+    match rl.batch_dim {
+        None => sh =~= seq![dim_outer, k_total],
+        Some((ba, bd)) => sh =~= seq![bd.eval(inp), dim_outer, k_total] && 0 <= ba.eval(ctx0)
+            < bd.eval(inp),
+    }) && (forall|pos: Shape| #[trigger]
         inside(sh, pos) ==> {
             let ga = cell_address(s, inp, ctx0, buf_id as u32, pos);
             let bits = old_bits(inp, buf_id, pos);
@@ -725,12 +962,11 @@ proof fn lemma_wgmma_tile_readable_one(
         requires
             rl.tile_k > 0,
             k_total == (rl.tile_k as int) * (k_total / (rl.tile_k as int)) + (k_total % (
-                rl.tile_k as int
-            )),
+            rl.tile_k as int)),
             0 <= k_total % (rl.tile_k as int),
     ;
-    assert(0 <= tile_orig && tile_orig + rows <= dim_outer && 0 <= k_base && k_base + 16
-        <= k_total) by (nonlinear_arith)
+    assert(0 <= tile_orig && tile_orig + rows <= dim_outer && 0 <= k_base && k_base + 16 <= k_total)
+        by (nonlinear_arith)
         requires
             is_a ==> 0 <= rl.m_axis.eval(ctx0) && (rl.m_axis.eval(ctx0) + 1) * 64 <= dim_outer
                 && tile_orig == rl.m_axis.eval(ctx0) * 64 && rows == 64,
@@ -746,7 +982,23 @@ proof fn lemma_wgmma_tile_readable_one(
     assert(swizzle_period_bytes(sw) == sw_period) by {
         reveal(PipelinePlan::compute_valid);
     }
-    lemma_wgmma_tile_elems_ok(s, l, inp, place, ctx0, mem, plan, pre, g, ks, reg, is_a, w, range, sh);
+    lemma_wgmma_tile_elems_ok(
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        mem,
+        plan,
+        pre,
+        g,
+        ks,
+        reg,
+        is_a,
+        w,
+        range,
+        sh,
+    );
 }
 
 /// Resolve `wgmma_latest_pending` for accumulator `ai` at step `ks`: from thread `%f` register
@@ -783,10 +1035,10 @@ proof fn lemma_wgmma_latest_pending_elem(
                 &&& pre.threads.len() == 128 && pre.ideal_regs.len() == 128
                 &&& members.len() == 128 && members[0] == ctx0
                 &&& g.t_iter.len() == 128 && g.t_iter[lt] == g.k_col
-                &&& g.acc_words.len() == 128 && g.acc_ideals.len() == 128 && g.acc_steps.len() == 128
-                &&& g.acc_words[lt].len() == (n_dim / 2) as nat
-                    && g.acc_ideals[lt].len() == (n_dim / 2) as nat
-                    && g.acc_steps[lt].len() == (n_dim / 2) as nat
+                &&& g.acc_words.len() == 128 && g.acc_ideals.len() == 128 && g.acc_steps.len()
+                    == 128
+                &&& g.acc_words[lt].len() == (n_dim / 2) as nat && g.acc_ideals[lt].len() == (n_dim
+                    / 2) as nat && g.acc_steps[lt].len() == (n_dim / 2) as nat
                 &&& pre.threads[lt].pc == step_pcs@[ks] as nat
                 &&& f_slots_exact_acc(plan.sym_at@[step_pcs@[0] as int], plan.acc_regs@)
                 &&& plan.sym_at@[step_pcs@[ks] as int].agrees(
@@ -834,8 +1086,11 @@ proof fn lemma_wgmma_latest_pending_elem(
                     && prev_pw.result_ideals[lt].dom().contains(d_reg.id)
                     && prev_pw.result_words[lt][d_reg.id] == c_bits as int
                     && prev_pw.result_ideals[lt].get(d_reg.id) == Some(c_ideal),
-                None => spec_current_f(pre.threads[lt], d_reg) == Ok(c_bits as int)
-                    && ideal_reg(pre.threads[lt], pre_iv, d_reg) == Some(c_ideal),
+                None => spec_current_f(pre.threads[lt], d_reg) == Ok(c_bits as int) && ideal_reg(
+                    pre.threads[lt],
+                    pre_iv,
+                    d_reg,
+                ) == Some(c_ideal),
             }
         }),
 {
@@ -864,7 +1119,18 @@ proof fn lemma_wgmma_latest_pending_elem(
         let sym = plan.sym_at@[spc0 as int];
         assert(sym.f@[d_reg.id as int] == SymF32::Acc(ai as u32));
         lemma_agrees_f(
-            &sym, s, l, inp, place, members[lt], ec, pre.threads[lt], pre_iv, d_reg, w, idl,
+            &sym,
+            s,
+            l,
+            inp,
+            place,
+            members[lt],
+            ec,
+            pre.threads[lt],
+            pre_iv,
+            d_reg,
+            w,
+            idl,
         );
         let exact = contraction_exact_real(
             inp,
@@ -879,7 +1145,17 @@ proof fn lemma_wgmma_latest_pending_elem(
     } else {
         let pi = ks - 1;
         assert(wgmma_pending_entry_ok(
-            l, inp, place, ctx0, plan, g, n_dim, k_steps, false, pre, pi,
+            l,
+            inp,
+            place,
+            ctx0,
+            plan,
+            g,
+            n_dim,
+            k_steps,
+            false,
+            pre,
+            pi,
         ));
         let prev_pw = pre.pending_wgmmas.last();
         assert(prev_pw == pre.pending_wgmmas[pi]);
@@ -931,9 +1207,7 @@ pub open spec fn wgmma_dot_k_ok(
     &&& abs(Storage::Bf16.decode(av)) <= real_dy(plan.cs.bound_lhs)
     &&& dot.b[k] as int == bv && Storage::Bf16.finite(bv)
     &&& abs(Storage::Bf16.decode(bv)) <= real_dy(plan.cs.bound_rhs)
-    &&& terms(k) == Cut::point(Storage::Bf16.decode(av)).mul(
-        Cut::point(Storage::Bf16.decode(bv)),
-    )
+    &&& terms(k) == Cut::point(Storage::Bf16.decode(av)).mul(Cut::point(Storage::Bf16.decode(bv)))
 }
 
 /// Per-cell BF16 WGMMA numerical bound and ideal Cut proof for `(row_loc, col_loc)`.
@@ -956,7 +1230,11 @@ proof fn lemma_wgmma_dot_cell_ok(
             let scale_abs = match plan.cs.epilogue {
                 EpilogueOp::Identity => verimath_model::CoreDy { m: 1, e: 0 },
                 EpilogueOp::Scale { factor } => verimath_model::CoreDy {
-                    m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+                    m: if factor.m < 0 {
+                        (-factor.m) as i128
+                    } else {
+                        factor.m
+                    },
                     e: factor.e,
                 },
             };
@@ -999,7 +1277,15 @@ proof fn lemma_wgmma_dot_cell_ok(
         ) <= (stp as real) * real_dy(plan.err.eps_step),
         forall|k: int|
             0 <= k < 16 ==> #[trigger] wgmma_dot_k_ok(
-                inp, ctx0, plan, dot, terms, stp, row_loc, col_loc, k,
+                inp,
+                ctx0,
+                plan,
+                dot,
+                terms,
+                stp,
+                row_loc,
+                col_loc,
+                k,
             ),
     ensures
         ({
@@ -1036,10 +1322,22 @@ proof fn lemma_wgmma_dot_cell_ok(
     let col = plan.rl.n_axis.eval(ctx0) * (plan.rl.tile_n as int) + col_loc;
     let batch = cta_batch_prefix(plan.rl, ctx0);
     let prev = contraction_exact_real(
-        inp, plan.cs.lhs_buf as int, plan.cs.rhs_buf as int, batch, row, col, 16 * stp,
+        inp,
+        plan.cs.lhs_buf as int,
+        plan.cs.rhs_buf as int,
+        batch,
+        row,
+        col,
+        16 * stp,
     );
     let next = contraction_exact_real(
-        inp, plan.cs.lhs_buf as int, plan.cs.rhs_buf as int, batch, row, col, 16 * (stp + 1),
+        inp,
+        plan.cs.lhs_buf as int,
+        plan.cs.rhs_buf as int,
+        batch,
+        row,
+        col,
+        16 * (stp + 1),
     );
     assert forall|k: int| 0 <= k < 16 implies {
         let av = old_bits(inp, plan.cs.lhs_buf as int, batch.push(row).push((16 * stp) as int + k));
@@ -1078,7 +1376,11 @@ proof fn lemma_wgmma_dot_cell_ok(
     let scale_abs = match plan.cs.epilogue {
         EpilogueOp::Identity => verimath_model::CoreDy { m: 1, e: 0 },
         EpilogueOp::Scale { factor } => verimath_model::CoreDy {
-            m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+            m: if factor.m < 0 {
+                (-factor.m) as i128
+            } else {
+                factor.m
+            },
             e: factor.e,
         },
     };
@@ -1134,8 +1436,7 @@ proof fn lemma_wgmma_issue_cell_ok(
         },
         (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64),
         plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim && plan.rl.tile_k as int == 16 * (
-            k_steps as int
-        ),
+        k_steps as int),
         plan.acc_regs@.len() == (n_dim / 2) as nat,
         pre.pending_wgmmas.len() == ks as nat,
         pre.threads.len() == 128 && pre.ideal_regs.len() == 128 && members.len() == 128
@@ -1171,7 +1472,11 @@ proof fn lemma_wgmma_issue_cell_ok(
             let scale_abs = match plan.cs.epilogue {
                 EpilogueOp::Identity => verimath_model::CoreDy { m: 1, e: 0 },
                 EpilogueOp::Scale { factor } => verimath_model::CoreDy {
-                    m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+                    m: if factor.m < 0 {
+                        (-factor.m) as i128
+                    } else {
+                        factor.m
+                    },
                     e: factor.e,
                 },
             };
@@ -1193,15 +1498,48 @@ proof fn lemma_wgmma_issue_cell_ok(
             let wa = spec_current_rd(pre.threads[0], desc_a)->Ok_0;
             let wb = spec_current_rd(pre.threads[0], desc_b)->Ok_0;
             &&& wgmma_cell_dot_ok(
-                l, svc, c, place, pre, pw, plan.acc_regs@, desc_a, desc_b, n_dim, r_loc, c_loc,
+                l,
+                svc,
+                c,
+                place,
+                pre,
+                pw,
+                plan.acc_regs@,
+                desc_a,
+                desc_b,
+                n_dim,
+                r_loc,
+                c_loc,
             )
             &&& (forall|k: int|
                 0 <= k < 16 ==> #[trigger] wgmma_half_elem_ok(
-                    l, inp, place, ctx0, plan, pre, g, ks, wa, true, r_loc, k,
+                    l,
+                    inp,
+                    place,
+                    ctx0,
+                    plan,
+                    pre,
+                    g,
+                    ks,
+                    wa,
+                    true,
+                    r_loc,
+                    k,
                 ))
             &&& (forall|k: int|
                 0 <= k < 16 ==> #[trigger] wgmma_half_elem_ok(
-                    l, inp, place, ctx0, plan, pre, g, ks, wb, false, c_loc, k,
+                    l,
+                    inp,
+                    place,
+                    ctx0,
+                    plan,
+                    pre,
+                    g,
+                    ks,
+                    wb,
+                    false,
+                    c_loc,
+                    k,
                 ))
         }),
     ensures
@@ -1241,16 +1579,25 @@ proof fn lemma_wgmma_issue_cell_ok(
     assert(0 <= r_loc < 64 && 0 <= c_loc < n_dim as int);
     assert(wg::d_slot(r_loc, c_loc) == (lt, ai));
     let (c_bits, c_ideal, _, stp) = lemma_wgmma_latest_pending_elem(
-        s, l, inp, place, ctx0, members, plan, num_iters, pre, g, ks, lt, ai,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        members,
+        plan,
+        num_iters,
+        pre,
+        g,
+        ks,
+        lt,
+        ai,
     );
     let wa = spec_current_rd(pre.threads[0], desc_a)->Ok_0;
     let wb = spec_current_rd(pre.threads[0], desc_b)->Ok_0;
     let halves = smem_halves(pre.smem);
     let ord = pre.wgmma_ordinal[0];
-    let a_seq = Seq::new(
-        16,
-        |k: int| halves[general_wgmma_half_addr(l, place, wa, 64, r_loc, k)],
-    );
+    let a_seq = Seq::new(16, |k: int| halves[general_wgmma_half_addr(l, place, wa, 64, r_loc, k)]);
     let b_seq = Seq::new(
         16,
         |k: int| halves[general_wgmma_half_addr(l, place, wb, n_dim as int, c_loc, k)],
@@ -1276,7 +1623,15 @@ proof fn lemma_wgmma_issue_cell_ok(
             plan.rl.tile_k as int == 16 * (k_steps as int),
     ;
     assert forall|k: int| 0 <= k < 16 implies #[trigger] wgmma_dot_k_ok(
-        inp, ctx0, plan, dot, terms, stp, r_loc, c_loc, k,
+        inp,
+        ctx0,
+        plan,
+        dot,
+        terms,
+        stp,
+        r_loc,
+        c_loc,
+        k,
     ) by {
         assert(wgmma_half_elem_ok(l, inp, place, ctx0, plan, pre, g, ks, wa, true, r_loc, k));
         assert(wgmma_half_elem_ok(l, inp, place, ctx0, plan, pre, g, ks, wb, false, c_loc, k));
@@ -1297,20 +1652,30 @@ proof fn lemma_wgmma_issue_cell_ok(
     let stp1 = (g.k_col * (k_steps as nat) + (ks as nat) + 1) as nat;
     assert(stp + 1 == stp1);
     let resolved = resolve_bf16_dot(
-        dot, l.target_arch, (svc.wgmma_choices)(c, 0, ord, r_loc, c_loc),
+        dot,
+        l.target_arch,
+        (svc.wgmma_choices)(c, 0, ord, r_loc, c_loc),
     );
     let rid = plan.acc_regs@[ai].id;
     assert(pw.result_words[lt][rid] == resolved->Some_0 as int && pw.result_ideals[lt][rid]
         == c_ideal.add(quantity::sum_cuts(16, terms))) by {
         reveal(wgmma_cell_dot_ok);
         assert forall|f1: spec_fn(int) -> u16, f2: spec_fn(int) -> u16|
-            (forall|k: int| 0 <= k < 16 ==> #[trigger] f1(k) == #[trigger] f2(k)) implies
-            #[trigger] Seq::new(16, f1) == #[trigger] Seq::new(16, f2) by {
+            (forall|k: int|
+                0 <= k < 16 ==> #[trigger] f1(k) == #[trigger] f2(k)) implies #[trigger] Seq::new(
+            16,
+            f1,
+        ) == #[trigger] Seq::new(16, f2) by {
             assert(Seq::new(16, f1) =~= Seq::new(16, f2));
         }
         assert forall|f1: spec_fn(int) -> Cut, f2: spec_fn(int) -> Cut|
-            (forall|k: int| 0 <= k < 16 ==> #[trigger] f1(k) == #[trigger] f2(k)) implies
-            #[trigger] quantity::sum_cuts(16, f1) == #[trigger] quantity::sum_cuts(16, f2) by {
+            (forall|k: int|
+                0 <= k < 16 ==> #[trigger] f1(k) == #[trigger] f2(
+                    k,
+                )) implies #[trigger] quantity::sum_cuts(16, f1) == #[trigger] quantity::sum_cuts(
+            16,
+            f2,
+        ) by {
             lemma_sum_cuts_ext(16, f1, f2);
         }
     }
@@ -1350,8 +1715,7 @@ proof fn lemma_wgmma_issue_cell_ready(
         },
         (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64),
         plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim && plan.rl.tile_k as int == 16 * (
-            k_steps as int
-        ),
+        k_steps as int),
         plan.acc_regs@.len() == (n_dim / 2) as nat,
         pre.pending_wgmmas.len() == ks as nat,
         pre.threads.len() == 128 && pre.ideal_regs.len() == 128 && members.len() == 128
@@ -1391,7 +1755,11 @@ proof fn lemma_wgmma_issue_cell_ready(
             let scale_abs = match plan.cs.epilogue {
                 EpilogueOp::Identity => verimath_model::CoreDy { m: 1, e: 0 },
                 EpilogueOp::Scale { factor } => verimath_model::CoreDy {
-                    m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+                    m: if factor.m < 0 {
+                        (-factor.m) as i128
+                    } else {
+                        factor.m
+                    },
                     e: factor.e,
                 },
             };
@@ -1413,17 +1781,37 @@ proof fn lemma_wgmma_issue_cell_ready(
             let wb = spec_current_rd(pre.threads[0], desc_b)->Ok_0;
             &&& (forall|k: int|
                 0 <= k < 16 ==> #[trigger] wgmma_half_elem_ok(
-                    l, inp, place, ctx0, plan, pre, g, ks, wa, true, row, k,
+                    l,
+                    inp,
+                    place,
+                    ctx0,
+                    plan,
+                    pre,
+                    g,
+                    ks,
+                    wa,
+                    true,
+                    row,
+                    k,
                 ))
             &&& (forall|k: int|
                 0 <= k < 16 ==> #[trigger] wgmma_half_elem_ok(
-                    l, inp, place, ctx0, plan, pre, g, ks, wb, false, col, k,
+                    l,
+                    inp,
+                    place,
+                    ctx0,
+                    plan,
+                    pre,
+                    g,
+                    ks,
+                    wb,
+                    false,
+                    col,
+                    k,
                 ))
         }),
     ensures
-        wgmma_cell_ready(
-            l, svc, c, place, pre, plan.acc_regs@, desc_a, desc_b, n_dim, row, col,
-        ),
+        wgmma_cell_ready(l, svc, c, place, pre, plan.acc_regs@, desc_a, desc_b, n_dim, row, col),
 {
     hide(contraction_exact_real);
     hide(general_wgmma_row);
@@ -1443,16 +1831,25 @@ proof fn lemma_wgmma_issue_cell_ready(
     }
     assert(acc_local_coord(plan.kind, lt, ai as nat) == (row, col));
     let (c_bits, _, _, stp) = lemma_wgmma_latest_pending_elem(
-        s, l, inp, place, ctx0, members, plan, num_iters, pre, g, ks, lt, ai,
+        s,
+        l,
+        inp,
+        place,
+        ctx0,
+        members,
+        plan,
+        num_iters,
+        pre,
+        g,
+        ks,
+        lt,
+        ai,
     );
     let wa = spec_current_rd(pre.threads[0], desc_a)->Ok_0;
     let wb = spec_current_rd(pre.threads[0], desc_b)->Ok_0;
     let halves = smem_halves(pre.smem);
     let ord = pre.wgmma_ordinal[0];
-    let a_seq = Seq::new(
-        16,
-        |k: int| halves[general_wgmma_half_addr(l, place, wa, 64, row, k)],
-    );
+    let a_seq = Seq::new(16, |k: int| halves[general_wgmma_half_addr(l, place, wa, 64, row, k)]);
     let b_seq = Seq::new(
         16,
         |k: int| halves[general_wgmma_half_addr(l, place, wb, n_dim as int, col, k)],
@@ -1478,7 +1875,15 @@ proof fn lemma_wgmma_issue_cell_ready(
             plan.rl.tile_k as int == 16 * (k_steps as int),
     ;
     assert forall|k: int| 0 <= k < 16 implies #[trigger] wgmma_dot_k_ok(
-        inp, ctx0, plan, dot, terms, stp, row, col, k,
+        inp,
+        ctx0,
+        plan,
+        dot,
+        terms,
+        stp,
+        row,
+        col,
+        k,
     ) by {
         assert(wgmma_half_elem_ok(l, inp, place, ctx0, plan, pre, g, ks, wa, true, row, k));
         assert(wgmma_half_elem_ok(l, inp, place, ctx0, plan, pre, g, ks, wb, false, col, k));
@@ -1496,20 +1901,17 @@ proof fn lemma_wgmma_issue_cell_ready(
         col,
         (svc.wgmma_choices)(c, 0, ord, row, col),
     );
-    assert(wgmma_cell_ready(
-        l, svc, c, place, pre, plan.acc_regs@, desc_a, desc_b, n_dim, row, col,
-    )) by {
+    assert(wgmma_cell_ready(l, svc, c, place, pre, plan.acc_regs@, desc_a, desc_b, n_dim, row, col))
+        by {
         reveal(wgmma_cell_ready);
         assert forall|f: spec_fn(int) -> u16|
             (forall|k: int| 0 <= k < 16 ==> #[trigger] f(k) == a_seq[k]) implies (
-            #[trigger] Seq::new(16, f)
-        ) == a_seq by {
+        #[trigger] Seq::new(16, f)) == a_seq by {
             assert(Seq::new(16, f) =~= a_seq);
         }
         assert forall|f: spec_fn(int) -> u16|
             (forall|k: int| 0 <= k < 16 ==> #[trigger] f(k) == b_seq[k]) implies (
-            #[trigger] Seq::new(16, f)
-        ) == b_seq by {
+        #[trigger] Seq::new(16, f)) == b_seq by {
             assert(Seq::new(16, f) =~= b_seq);
         }
     }
@@ -1547,8 +1949,7 @@ proof fn lemma_wgmma_issue_entry_ok(
         },
         (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64),
         plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim && plan.rl.tile_k as int == 16 * (
-            k_steps as int
-        ),
+        k_steps as int),
         plan.acc_regs@.len() == (n_dim / 2) as nat,
         pre.pending_wgmmas.len() == ks as nat,
         post.pending_wgmmas.len() == ks + 1,
@@ -1570,7 +1971,11 @@ proof fn lemma_wgmma_issue_entry_ok(
             let scale_abs = match plan.cs.epilogue {
                 EpilogueOp::Identity => verimath_model::CoreDy { m: 1, e: 0 },
                 EpilogueOp::Scale { factor } => verimath_model::CoreDy {
-                    m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+                    m: if factor.m < 0 {
+                        (-factor.m) as i128
+                    } else {
+                        factor.m
+                    },
                     e: factor.e,
                 },
             };
@@ -1603,7 +2008,12 @@ proof fn lemma_wgmma_issue_entry_ok(
                 )
                 &&& (forall|ai: int|
                     0 <= ai < (n_dim / 2) as int ==> #[trigger] acc_elem_ok(
-                        plan, inp, ctx0, g, lt, ai,
+                        plan,
+                        inp,
+                        ctx0,
+                        g,
+                        lt,
+                        ai,
                     ))
             },
         spec_current_rd(pre.threads[0], desc_a) is Ok,
@@ -1613,11 +2023,33 @@ proof fn lemma_wgmma_issue_entry_ok(
             let wb = spec_current_rd(pre.threads[0], desc_b)->Ok_0;
             &&& (forall|line: int, k: int|
                 wgmma_desc::coordinate(64, line, k) ==> #[trigger] wgmma_half_elem_ok(
-                    l, inp, place, ctx0, plan, pre, g, ks, wa, true, line, k,
+                    l,
+                    inp,
+                    place,
+                    ctx0,
+                    plan,
+                    pre,
+                    g,
+                    ks,
+                    wa,
+                    true,
+                    line,
+                    k,
                 ))
             &&& (forall|line: int, k: int|
                 wgmma_desc::coordinate(n_dim as int, line, k) ==> #[trigger] wgmma_half_elem_ok(
-                    l, inp, place, ctx0, plan, pre, g, ks, wb, false, line, k,
+                    l,
+                    inp,
+                    place,
+                    ctx0,
+                    plan,
+                    pre,
+                    g,
+                    ks,
+                    wb,
+                    false,
+                    line,
+                    k,
                 ))
         }),
         ({
@@ -1635,14 +2067,35 @@ proof fn lemma_wgmma_issue_entry_ok(
             &&& (forall|r: int| #[trigger]
                 pw.smem_rows.contains(r) ==> (exists|row: int, k: int|
                     wgmma_desc::coordinate(64, row, k) && #[trigger] general_wgmma_row(
-                        l, place, wa, 64, row, k,
+                        l,
+                        place,
+                        wa,
+                        64,
+                        row,
+                        k,
                     ) == Some(r)) || (exists|col: int, k: int|
                     wgmma_desc::coordinate(n_dim as int, col, k) && #[trigger] general_wgmma_row(
-                        l, place, wb, n_dim as int, col, k,
+                        l,
+                        place,
+                        wb,
+                        n_dim as int,
+                        col,
+                        k,
                     ) == Some(r)))
             &&& (forall|row: int, col: int|
                 0 <= row < 64 && 0 <= col < n_dim as int ==> #[trigger] wgmma_cell_dot_ok(
-                    l, svc, c, place, pre, pw, plan.acc_regs@, desc_a, desc_b, n_dim, row, col,
+                    l,
+                    svc,
+                    c,
+                    place,
+                    pre,
+                    pw,
+                    plan.acc_regs@,
+                    desc_a,
+                    desc_b,
+                    n_dim,
+                    row,
+                    col,
                 ))
         }),
     ensures
@@ -1661,22 +2114,36 @@ proof fn lemma_wgmma_issue_entry_ok(
     let wb = spec_current_rd(pre.threads[0], desc_b)->Ok_0;
     assert(post.pending_wgmmas[ks] == pw);
     assert forall|r: int| #[trigger] pw.smem_rows.contains(r) implies (sa <= r && r + 16 <= sa + (
-        plan.rl.a_bytes as int
-    )) || (sb <= r && r + 16 <= sb + (plan.rl.b_bytes as int)) by {
+    plan.rl.a_bytes as int)) || (sb <= r && r + 16 <= sb + (plan.rl.b_bytes as int)) by {
         if exists|row: int, k: int|
             wgmma_desc::coordinate(64, row, k) && #[trigger] general_wgmma_row(
-                l, place, wa, 64, row, k,
+                l,
+                place,
+                wa,
+                64,
+                row,
+                k,
             ) == Some(r) {
             let (row, k) = choose|row: int, k: int|
                 wgmma_desc::coordinate(64, row, k) && #[trigger] general_wgmma_row(
-                    l, place, wa, 64, row, k,
+                    l,
+                    place,
+                    wa,
+                    64,
+                    row,
+                    k,
                 ) == Some(r);
             assert(wgmma_half_elem_ok(l, inp, place, ctx0, plan, pre, g, ks, wa, true, row, k));
             reveal(wgmma_half_elem_ok);
         } else {
             let (col, k) = choose|col: int, k: int|
                 wgmma_desc::coordinate(n_dim as int, col, k) && #[trigger] general_wgmma_row(
-                    l, place, wb, n_dim as int, col, k,
+                    l,
+                    place,
+                    wb,
+                    n_dim as int,
+                    col,
+                    k,
                 ) == Some(r);
             assert(wgmma_half_elem_ok(l, inp, place, ctx0, plan, pre, g, ks, wb, false, col, k));
             reveal(wgmma_half_elem_ok);
@@ -1708,18 +2175,59 @@ proof fn lemma_wgmma_issue_entry_ok(
         let (r_loc, c_loc) = wg::d_coord(lt, ai);
         assert(0 <= r_loc < 64 && 0 <= c_loc < n_dim as int);
         assert forall|k: int| 0 <= k < 16 implies #[trigger] wgmma_half_elem_ok(
-            l, inp, place, ctx0, plan, pre, g, ks, wa, true, r_loc, k,
+            l,
+            inp,
+            place,
+            ctx0,
+            plan,
+            pre,
+            g,
+            ks,
+            wa,
+            true,
+            r_loc,
+            k,
         ) by {
             assert(wgmma_desc::coordinate(64, r_loc, k));
         }
         assert forall|k: int| 0 <= k < 16 implies #[trigger] wgmma_half_elem_ok(
-            l, inp, place, ctx0, plan, pre, g, ks, wb, false, c_loc, k,
+            l,
+            inp,
+            place,
+            ctx0,
+            plan,
+            pre,
+            g,
+            ks,
+            wb,
+            false,
+            c_loc,
+            k,
         ) by {
             assert(wgmma_desc::coordinate(n_dim as int, c_loc, k));
         }
         lemma_wgmma_issue_cell_ok(
-            s, l, inp, svc, c, place, ctx0, members, plan, num_iters, pre, pw, g, ks, n_dim,
-            k_steps, desc_a, desc_b, spc, lt, ai,
+            s,
+            l,
+            inp,
+            svc,
+            c,
+            place,
+            ctx0,
+            members,
+            plan,
+            num_iters,
+            pre,
+            pw,
+            g,
+            ks,
+            n_dim,
+            k_steps,
+            desc_a,
+            desc_b,
+            spc,
+            lt,
+            ai,
         );
     }
 }
@@ -1754,7 +2262,20 @@ pub proof fn lemma_wgmma_step_issue_post(
             let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g)
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
+            )
             &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, pre, g)
             &&& match (plan.kind, &plan.compute) {
                 (PipelineKind::WgmmaSs { k_steps, .. }, ComputeSites::Wgmma { step_pcs, .. }) => {
@@ -1763,7 +2284,15 @@ pub proof fn lemma_wgmma_step_issue_post(
                     &&& (forall|t: int|
                         0 <= t < 128 ==> (#[trigger] pre.threads[t]).pc == step_pcs@[ks] as nat)
                     &&& cta_step_warpgroup(
-                        l, svc, c, place, lines, pre, post, 0, step_pcs@[ks] as nat,
+                        l,
+                        svc,
+                        c,
+                        place,
+                        lines,
+                        pre,
+                        post,
+                        0,
+                        step_pcs@[ks] as nat,
                     )
                 },
                 _ => false,
@@ -1775,7 +2304,20 @@ pub proof fn lemma_wgmma_step_issue_post(
             let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g)
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g,
+            )
             &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g)
         }),
 {
@@ -1822,8 +2364,9 @@ pub proof fn lemma_wgmma_step_issue_post(
         ),
         _ => (Reg64 { id: 0 }, Reg64 { id: 0 }),
     };
-    assert(cta_state_shapes(pre, 128) && g.phase == 1 && g.k_col < num_iters
-        && tma_active_done(g.ta) && (forall|t: int| 0 <= t < 128 ==> g.t_iter[t] == g.k_col)) by {
+    assert(cta_state_shapes(pre, 128) && g.phase == 1 && g.k_col < num_iters && tma_active_done(
+        g.ta,
+    ) && (forall|t: int| 0 <= t < 128 ==> g.t_iter[t] == g.k_col)) by {
         reveal(pipe_ghost_ok);
         reveal(wgmma_extra_inv);
         let _ = pre.threads[0];
@@ -1832,16 +2375,69 @@ pub proof fn lemma_wgmma_step_issue_post(
         }
     }
     lemma_wgmma_tile_readable_one(
-        s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, ks, desc_a, true,
+        s,
+        p,
+        l,
+        inp,
+        base,
+        mem,
+        choices,
+        svc,
+        plan,
+        c,
+        pre,
+        g,
+        ks,
+        desc_a,
+        true,
     );
     lemma_wgmma_tile_readable_one(
-        s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, ks, desc_b, false,
+        s,
+        p,
+        l,
+        inp,
+        base,
+        mem,
+        choices,
+        svc,
+        plan,
+        c,
+        pre,
+        g,
+        ks,
+        desc_b,
+        false,
     );
     lemma_wgmma_issue_unpack(
-        l, svc, c, place, lines, pre, post, spc as nat, plan.acc_regs@, desc_a, desc_b, n_dim,
+        l,
+        svc,
+        c,
+        place,
+        lines,
+        pre,
+        post,
+        spc as nat,
+        plan.acc_regs@,
+        desc_a,
+        desc_b,
+        n_dim,
     );
     lemma_wgmma_adv_common_inv(
-        s, p, l, inp, base, place, lines, members, mem, plan, num_iters, pre, post, g, spc,
+        s,
+        p,
+        l,
+        inp,
+        base,
+        place,
+        lines,
+        members,
+        mem,
+        plan,
+        num_iters,
+        pre,
+        post,
+        g,
+        spc,
     );
     let stp = (g.k_col * (k_steps as nat) + (ks as nat)) as nat;
     assert(stp < plan.err.steps_max) by {
@@ -1852,8 +2448,7 @@ pub proof fn lemma_wgmma_step_issue_post(
             reveal(binding);
         }
         assert(0 <= k_total / (plan.rl.tile_k as int) && num_iters as int == k_total / (
-            plan.rl.tile_k as int
-        ));
+        plan.rl.tile_k as int));
         assert(16 * (stp as int) < 16 * (plan.err.steps_max as int)) by (nonlinear_arith)
             requires
                 0 <= g.k_col < (k_total / (plan.rl.tile_k as int)),
@@ -1909,19 +2504,56 @@ pub proof fn lemma_wgmma_step_issue_post(
         }
     }
     lemma_wgmma_issue_entry_ok(
-        s, l, inp, svc, c, place, ctx0, members, plan, num_iters, pre, post, g, ks, n_dim, k_steps,
-        desc_a, desc_b, spc,
+        s,
+        l,
+        inp,
+        svc,
+        c,
+        place,
+        ctx0,
+        members,
+        plan,
+        num_iters,
+        pre,
+        post,
+        g,
+        ks,
+        n_dim,
+        k_steps,
+        desc_a,
+        desc_b,
+        spc,
     );
     assert(wgmma_extra_inv(l, inp, place, ctx0, plan, num_iters, post, g)) by {
         reveal(wgmma_extra_inv);
         reveal(wgmma_pcs_sorted);
         assert forall|pi: int| 0 <= pi < ks + 1 implies #[trigger] wgmma_pending_entry_ok(
-            l, inp, place, ctx0, plan, g, n_dim, k_steps, false, post, pi,
+            l,
+            inp,
+            place,
+            ctx0,
+            plan,
+            g,
+            n_dim,
+            k_steps,
+            false,
+            post,
+            pi,
         ) by {
             if pi < ks {
                 assert(post.pending_wgmmas[pi] == pre.pending_wgmmas[pi]);
                 assert(wgmma_pending_entry_ok(
-                    l, inp, place, ctx0, plan, g, n_dim, k_steps, false, pre, pi,
+                    l,
+                    inp,
+                    place,
+                    ctx0,
+                    plan,
+                    g,
+                    n_dim,
+                    k_steps,
+                    false,
+                    pre,
+                    pi,
                 ));
             }
         }
@@ -1959,8 +2591,7 @@ proof fn lemma_wgmma_issue_all_ready(
         },
         (n_dim == 8 || n_dim == 16 || n_dim == 32 || n_dim == 64),
         plan.rl.tile_m == 64 && plan.rl.tile_n == n_dim && plan.rl.tile_k as int == 16 * (
-            k_steps as int
-        ),
+        k_steps as int),
         plan.acc_regs@.len() == (n_dim / 2) as nat,
         pre.pending_wgmmas.len() == ks as nat,
         pre.threads.len() == 128 && pre.ideal_regs.len() == 128 && members.len() == 128
@@ -1981,7 +2612,11 @@ proof fn lemma_wgmma_issue_all_ready(
             let scale_abs = match plan.cs.epilogue {
                 EpilogueOp::Identity => verimath_model::CoreDy { m: 1, e: 0 },
                 EpilogueOp::Scale { factor } => verimath_model::CoreDy {
-                    m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+                    m: if factor.m < 0 {
+                        (-factor.m) as i128
+                    } else {
+                        factor.m
+                    },
                     e: factor.e,
                 },
             };
@@ -2014,7 +2649,12 @@ proof fn lemma_wgmma_issue_all_ready(
                 )
                 &&& (forall|ai: int|
                     0 <= ai < (n_dim / 2) as int ==> #[trigger] acc_elem_ok(
-                        plan, inp, ctx0, g, lt, ai,
+                        plan,
+                        inp,
+                        ctx0,
+                        g,
+                        lt,
+                        ai,
                     ))
             },
         spec_current_rd(pre.threads[0], desc_a) is Ok,
@@ -2024,40 +2664,124 @@ proof fn lemma_wgmma_issue_all_ready(
             let wb = spec_current_rd(pre.threads[0], desc_b)->Ok_0;
             &&& (forall|line: int, k: int|
                 wgmma_desc::coordinate(64, line, k) ==> #[trigger] wgmma_half_elem_ok(
-                    l, inp, place, ctx0, plan, pre, g, ks, wa, true, line, k,
+                    l,
+                    inp,
+                    place,
+                    ctx0,
+                    plan,
+                    pre,
+                    g,
+                    ks,
+                    wa,
+                    true,
+                    line,
+                    k,
                 ))
             &&& (forall|line: int, k: int|
                 wgmma_desc::coordinate(n_dim as int, line, k) ==> #[trigger] wgmma_half_elem_ok(
-                    l, inp, place, ctx0, plan, pre, g, ks, wb, false, line, k,
+                    l,
+                    inp,
+                    place,
+                    ctx0,
+                    plan,
+                    pre,
+                    g,
+                    ks,
+                    wb,
+                    false,
+                    line,
+                    k,
                 ))
         }),
     ensures
         forall|row: int, col: int|
             0 <= row < 64 && 0 <= col < n_dim as int ==> #[trigger] wgmma_cell_ready(
-                l, svc, c, place, pre, plan.acc_regs@, desc_a, desc_b, n_dim, row, col,
+                l,
+                svc,
+                c,
+                place,
+                pre,
+                plan.acc_regs@,
+                desc_a,
+                desc_b,
+                n_dim,
+                row,
+                col,
             ),
 {
     hide(contraction_exact_real);
     let wa = spec_current_rd(pre.threads[0], desc_a)->Ok_0;
     let wb = spec_current_rd(pre.threads[0], desc_b)->Ok_0;
-    assert forall|row: int, col: int| 0 <= row < 64 && 0 <= col < n_dim as int implies #[trigger]
-    wgmma_cell_ready(l, svc, c, place, pre, plan.acc_regs@, desc_a, desc_b, n_dim, row, col) by {
+    assert forall|row: int, col: int|
+        0 <= row < 64 && 0 <= col < n_dim as int implies #[trigger] wgmma_cell_ready(
+        l,
+        svc,
+        c,
+        place,
+        pre,
+        plan.acc_regs@,
+        desc_a,
+        desc_b,
+        n_dim,
+        row,
+        col,
+    ) by {
         let (lt, ai) = wg::d_slot(row, col);
         assert(0 <= lt < 128 && 0 <= ai < (n_dim / 2) as int);
         let _ = pre.threads[lt];
         assert forall|k: int| 0 <= k < 16 implies #[trigger] wgmma_half_elem_ok(
-            l, inp, place, ctx0, plan, pre, g, ks, wa, true, row, k,
+            l,
+            inp,
+            place,
+            ctx0,
+            plan,
+            pre,
+            g,
+            ks,
+            wa,
+            true,
+            row,
+            k,
         ) by {
             assert(wgmma_desc::coordinate(64, row, k));
         }
         assert forall|k: int| 0 <= k < 16 implies #[trigger] wgmma_half_elem_ok(
-            l, inp, place, ctx0, plan, pre, g, ks, wb, false, col, k,
+            l,
+            inp,
+            place,
+            ctx0,
+            plan,
+            pre,
+            g,
+            ks,
+            wb,
+            false,
+            col,
+            k,
         ) by {
             assert(wgmma_desc::coordinate(n_dim as int, col, k));
         }
         lemma_wgmma_issue_cell_ready(
-            s, l, inp, svc, c, place, ctx0, members, plan, num_iters, pre, g, ks, n_dim, k_steps,
-            desc_a, desc_b, spc, row, col,
+            s,
+            l,
+            inp,
+            svc,
+            c,
+            place,
+            ctx0,
+            members,
+            plan,
+            num_iters,
+            pre,
+            g,
+            ks,
+            n_dim,
+            k_steps,
+            desc_a,
+            desc_b,
+            spc,
+            row,
+            col,
         );
     }
 }
@@ -2090,7 +2814,20 @@ pub proof fn lemma_wgmma_step_issue_exists(
             let members = cta_members(l, grid_contexts(l, inp, base, choices), c);
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g)
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
+            )
             &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, pre, g)
             &&& match (plan.kind, &plan.compute) {
                 (PipelineKind::WgmmaSs { k_steps, .. }, ComputeSites::Wgmma { step_pcs, .. }) => {
@@ -2113,7 +2850,20 @@ pub proof fn lemma_wgmma_step_issue_exists(
                 _ => 0usize,
             };
             &&& cta_step_warpgroup(l, svc, c, place, lines, pre, post, 0, spc as nat)
-            &&& pipe_common_inv(s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g)
+            &&& pipe_common_inv(
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g,
+            )
             &&& wgmma_extra_inv(l, inp, place, members[0], plan, num_iters, post, g)
         }),
 {
@@ -2157,19 +2907,20 @@ pub proof fn lemma_wgmma_step_issue_exists(
         ),
         _ => (Reg64 { id: 0 }, Reg64 { id: 0 }),
     };
-    assert(cta_state_shapes(pre, 128) && g.phase == 1 && g.k_col < num_iters
-        && tma_active_done(g.ta) && pre.wgmma_seen_fence[0] && pre.wgmma_unfenced_f[0]
-        == Set::<u32>::empty() && (forall|t: int| 0 <= t < 128 ==> g.t_iter[t] == g.k_col) && (
-        forall|t: int|
-            0 <= t < 128 ==> #[trigger] pre.wg_branch_history[t] == pre.wg_branch_history[0]
-    )) by {
+    assert(cta_state_shapes(pre, 128) && g.phase == 1 && g.k_col < num_iters && tma_active_done(
+        g.ta,
+    ) && pre.wgmma_seen_fence[0] && pre.wgmma_unfenced_f[0] == Set::<u32>::empty() && (forall|
+        t: int,
+    |
+        0 <= t < 128 ==> g.t_iter[t] == g.k_col) && (forall|t: int|
+        0 <= t < 128 ==> #[trigger] pre.wg_branch_history[t] == pre.wg_branch_history[0])) by {
         reveal(pipe_ghost_ok);
         reveal(wgmma_extra_inv);
         reveal(pipe_phase1_ok);
         reveal(wgmma_pcs_sorted);
         let _ = pre.threads[0];
-        assert(plan.loop_br_pc < spc && spc < plan.loop_back_pc
-            && plan.loop_back_pc < plan.loop_exit_pc);
+        assert(plan.loop_br_pc < spc && spc < plan.loop_back_pc && plan.loop_back_pc
+            < plan.loop_exit_pc);
         assert forall|t: int| 0 <= t < 128 implies g.t_iter[t] == g.k_col by {
             let _ = pre.threads[t];
         }
@@ -2180,20 +2931,46 @@ pub proof fn lemma_wgmma_step_issue_exists(
         }
     }
     lemma_wgmma_tile_readable_one(
-        s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, ks, desc_a, true,
+        s,
+        p,
+        l,
+        inp,
+        base,
+        mem,
+        choices,
+        svc,
+        plan,
+        c,
+        pre,
+        g,
+        ks,
+        desc_a,
+        true,
     );
     lemma_wgmma_tile_readable_one(
-        s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, ks, desc_b, false,
+        s,
+        p,
+        l,
+        inp,
+        base,
+        mem,
+        choices,
+        svc,
+        plan,
+        c,
+        pre,
+        g,
+        ks,
+        desc_b,
+        false,
     );
     let d_regs = plan.acc_regs@;
     assert forall|i: int, j: int| 0 <= i < j < d_regs.len() implies (#[trigger] d_regs[i]).id != (
-        #[trigger] d_regs[j]
-    ).id by {
+    #[trigger] d_regs[j]).id by {
         reveal(acc_regs_distinct);
     }
     assert forall|t: int, i: int| 0 <= t < 128 && 0 <= i < d_regs.len() implies (
-        #[trigger] d_regs[i]
-    ).id < (#[trigger] pre.threads[t]).f.len() by {
+    #[trigger] d_regs[i]).id < (#[trigger] pre.threads[t]).f.len() by {
         reveal(pipe_ghost_ok);
         let _ = pre.threads[t];
         lemma_agrees_shapes(
@@ -2209,11 +2986,21 @@ pub proof fn lemma_wgmma_step_issue_exists(
         );
     }
     assert forall|pi: int|
-        0 <= pi < pre.pending_wgmmas.len() && (#[trigger] pre.pending_wgmmas[pi]).warpgroup == 0nat
-        implies pre.pending_wgmmas[pi].n_dim == n_dim by {
+        0 <= pi < pre.pending_wgmmas.len() && (#[trigger] pre.pending_wgmmas[pi]).warpgroup
+            == 0nat implies pre.pending_wgmmas[pi].n_dim == n_dim by {
         reveal(wgmma_extra_inv);
         assert(wgmma_pending_entry_ok(
-            l, inp, place, ctx0, plan, g, n_dim, k_steps, false, pre, pi,
+            l,
+            inp,
+            place,
+            ctx0,
+            plan,
+            g,
+            n_dim,
+            k_steps,
+            false,
+            pre,
+            pi,
         ));
     }
     let stp = (g.k_col * (k_steps as nat) + (ks as nat)) as nat;
@@ -2225,8 +3012,7 @@ pub proof fn lemma_wgmma_step_issue_exists(
             reveal(binding);
         }
         assert(0 <= k_total / (plan.rl.tile_k as int) && num_iters as int == k_total / (
-            plan.rl.tile_k as int
-        ));
+        plan.rl.tile_k as int));
         assert(16 * (stp as int) < 16 * (plan.err.steps_max as int)) by (nonlinear_arith)
             requires
                 0 <= g.k_col < (k_total / (plan.rl.tile_k as int)),
@@ -2282,15 +3068,39 @@ pub proof fn lemma_wgmma_step_issue_exists(
         }
     }
     lemma_wgmma_issue_all_ready(
-        s, l, inp, svc, c, place, ctx0, members, plan, num_iters, pre, g, ks, n_dim, k_steps,
-        desc_a, desc_b, spc,
+        s,
+        l,
+        inp,
+        svc,
+        c,
+        place,
+        ctx0,
+        members,
+        plan,
+        num_iters,
+        pre,
+        g,
+        ks,
+        n_dim,
+        k_steps,
+        desc_a,
+        desc_b,
+        spc,
     );
     let post = lemma_wgmma_issue_pack(
-        l, svc, c, place, lines, pre, spc as nat, d_regs, desc_a, desc_b, n_dim,
+        l,
+        svc,
+        c,
+        place,
+        lines,
+        pre,
+        spc as nat,
+        d_regs,
+        desc_a,
+        desc_b,
+        n_dim,
     );
-    lemma_wgmma_step_issue_post(
-        s, p, l, inp, base, mem, choices, svc, plan, c, pre, post, g, ks,
-    );
+    lemma_wgmma_step_issue_post(s, p, l, inp, base, mem, choices, svc, plan, c, pre, post, g, ks);
     post
 }
 

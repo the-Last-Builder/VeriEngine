@@ -620,7 +620,10 @@ pub proof fn lemma_online_rescale_step(
     verimath_check::model_proofs::analysis::exponential::lemma_exp(Cut::point(diff_m));
     verimath_check::model_proofs::analysis::exponential::lemma_exp_zero();
     limits::lemma_point_order(diff_m, 0real);
-    verimath_check::model_proofs::analysis::exponential::lemma_exp_order(Cut::point(diff_m), Cut::point(0real));
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_order(
+        Cut::point(diff_m),
+        Cut::point(0real),
+    );
     let eps = 6real / 1024real + (t as real) / 4096real + (k as real) / 2097152real;
     let del = ((t + k) as real) / 1048576real;
     let a_err = av / 16384real + two(-123);

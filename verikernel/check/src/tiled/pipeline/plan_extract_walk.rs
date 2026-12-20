@@ -48,7 +48,7 @@ pub open spec fn pure_range_ok(
 }
 
 /// Step all pure straight-line instructions in `[start .. end)`, pushing `sym_at[start..end]`.
-pub fn step_pure_range(
+pub(super) fn step_pure_range(
     p: &KernelProgram,
     l: &CoreLaunch,
     env: &SymEnv,
@@ -118,15 +118,20 @@ spec fn walk_init_inv(
     &&& (forall|i: int|
         0 <= i < sites.len() ==> {
             let st = #[trigger] sites[i];
-            let expected = if st.is_full { 1u32 } else { rl.num_threads };
-            let reg = if st.is_full { rl.full_region } else { rl.empty_region };
+            let expected = if st.is_full {
+                1u32
+            } else {
+                rl.num_threads
+            };
+            let reg = if st.is_full {
+                rl.full_region
+            } else {
+                rl.empty_region
+            };
             &&& start <= st.pc < pc
             &&& (st.slot as nat) < stgs
             &&& lines[st.pc as int] == (FlatPtxLine::Inst {
-                inst: KernelInst::MbarrierInit {
-                    target: st.target,
-                    expected_arrivals: expected,
-                },
+                inst: KernelInst::MbarrierInit { target: st.target, expected_arrivals: expected },
             })
             &&& mbar_target_matches(
                 sym_at[st.pc as int],
@@ -181,17 +186,29 @@ proof fn lemma_walk_init_step_site(
         old_sf.len() == rl.stages as nat && old_se.len() == rl.stages as nat,
         walk_init_inv(l, env, rl, lines, old_sa, cur, old_sites, old_sf, old_se, start, pc),
         item.pc == pc && (item.slot as nat) < rl.stages as nat,
-        if item.is_full { !old_sf[item.slot as int] } else { !old_se[item.slot as int] },
+        if item.is_full {
+            !old_sf[item.slot as int]
+        } else {
+            !old_se[item.slot as int]
+        },
         lines[pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::MbarrierInit {
                 target: item.target,
-                expected_arrivals: if item.is_full { 1u32 } else { rl.num_threads },
+                expected_arrivals: if item.is_full {
+                    1u32
+                } else {
+                    rl.num_threads
+                },
             },
         }),
         mbar_target_matches(
             cur,
             item.target,
-            if item.is_full { rl.full_region } else { rl.empty_region },
+            if item.is_full {
+                rl.full_region
+            } else {
+                rl.empty_region
+            },
             0,
             ((item.slot as int) * 8) as u32,
         ),
@@ -205,8 +222,16 @@ proof fn lemma_walk_init_step_site(
             old_sa.push(cur),
             next,
             old_sites.push(item),
-            if item.is_full { old_sf.update(item.slot as int, true) } else { old_sf },
-            if item.is_full { old_se } else { old_se.update(item.slot as int, true) },
+            if item.is_full {
+                old_sf.update(item.slot as int, true)
+            } else {
+                old_sf
+            },
+            if item.is_full {
+                old_se
+            } else {
+                old_se.update(item.slot as int, true)
+            },
             start,
             (pc + 1) as usize,
         ),
@@ -219,25 +244,53 @@ proof fn lemma_walk_init_step_site(
     lemma_init_sites_sorted_push(old_sites, item);
     let new_sa = old_sa.push(cur);
     let new_sites = old_sites.push(item);
-    let new_sf = if item.is_full { old_sf.update(item.slot as int, true) } else { old_sf };
-    let new_se = if item.is_full { old_se } else { old_se.update(item.slot as int, true) };
+    let new_sf = if item.is_full {
+        old_sf.update(item.slot as int, true)
+    } else {
+        old_sf
+    };
+    let new_se = if item.is_full {
+        old_se
+    } else {
+        old_se.update(item.slot as int, true)
+    };
     let idx = old_sites.len() as int;
     assert forall|i: int| 0 <= i < new_sites.len() implies {
         let st = #[trigger] new_sites[i];
-        let expected = if st.is_full { 1u32 } else { rl.num_threads };
-        let reg = if st.is_full { rl.full_region } else { rl.empty_region };
+        let expected = if st.is_full {
+            1u32
+        } else {
+            rl.num_threads
+        };
+        let reg = if st.is_full {
+            rl.full_region
+        } else {
+            rl.empty_region
+        };
         &&& start <= st.pc < pc + 1
         &&& (st.slot as nat) < rl.stages as nat
         &&& lines[st.pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::MbarrierInit { target: st.target, expected_arrivals: expected },
         })
-        &&& mbar_target_matches(new_sa[st.pc as int], st.target, reg, 0, ((st.slot as int) * 8) as u32)
-        &&& sym_subsumes(new_sa[st.pc as int], sym_next_at(new_sa, next, (pc + 1) as usize, st.pc as int))
+        &&& mbar_target_matches(
+            new_sa[st.pc as int],
+            st.target,
+            reg,
+            0,
+            ((st.slot as int) * 8) as u32,
+        )
+        &&& sym_subsumes(
+            new_sa[st.pc as int],
+            sym_next_at(new_sa, next, (pc + 1) as usize, st.pc as int),
+        )
     } by {
         if i < idx {
             let st = old_sites[i];
             assert(sym_next_at(new_sa, next, (pc + 1) as usize, st.pc as int) == sym_next_at(
-                old_sa, cur, pc, st.pc as int,
+                old_sa,
+                cur,
+                pc,
+                st.pc as int,
             ));
         }
     }
@@ -311,7 +364,19 @@ proof fn lemma_walk_init_step_pure(
         walk_init_inv(l, env, rl, lines, old_sa, cur, sites, sf, se, start, pc),
         pure_line_at(l, env, lines[pc as int], cur, next, false),
     ensures
-        walk_init_inv(l, env, rl, lines, old_sa.push(cur), next, sites, sf, se, start, (pc + 1) as usize),
+        walk_init_inv(
+            l,
+            env,
+            rl,
+            lines,
+            old_sa.push(cur),
+            next,
+            sites,
+            sf,
+            se,
+            start,
+            (pc + 1) as usize,
+        ),
 {
     reveal(walk_init_inv);
     let new_sa = old_sa.push(cur);
@@ -320,7 +385,10 @@ proof fn lemma_walk_init_step_pure(
         sym_next_at(new_sa, next, (pc + 1) as usize, sites[i].pc as int),
     ) by {
         assert(sym_next_at(new_sa, next, (pc + 1) as usize, sites[i].pc as int) == sym_next_at(
-            old_sa, cur, pc, sites[i].pc as int,
+            old_sa,
+            cur,
+            pc,
+            sites[i].pc as int,
         ));
     }
     assert forall|q: int|
@@ -334,14 +402,19 @@ proof fn lemma_walk_init_step_pure(
         false,
     ) by {
         if q < pc {
-            assert(sym_next_at(new_sa, next, (pc + 1) as usize, q) == sym_next_at(old_sa, cur, pc, q));
+            assert(sym_next_at(new_sa, next, (pc + 1) as usize, q) == sym_next_at(
+                old_sa,
+                cur,
+                pc,
+                q,
+            ));
         }
     }
 }
 
 /// Walk the leader `MbarrierInit` block `(init_br_pc + 1 .. init_fence_pc)`, collecting
 /// `2 * stages` bijective `InitBarSite`s and verifying pure address steps between them.
-pub fn walk_init_sites(
+pub(super) fn walk_init_sites(
     p: &KernelProgram,
     l: &CoreLaunch,
     env: &SymEnv,
@@ -373,8 +446,16 @@ pub fn walk_init_sites(
             &&& (forall|i: int|
                 0 <= i < sites@.len() ==> {
                     let st = #[trigger] sites@[i];
-                    let expected = if st.is_full { 1u32 } else { rl.num_threads };
-                    let reg = if st.is_full { rl.full_region } else { rl.empty_region };
+                    let expected = if st.is_full {
+                        1u32
+                    } else {
+                        rl.num_threads
+                    };
+                    let reg = if st.is_full {
+                        rl.full_region
+                    } else {
+                        rl.empty_region
+                    };
                     &&& start <= st.pc < init_fence_pc
                     &&& (st.slot as nat) < rl.stages as nat
                     &&& lines@[st.pc as int] == (FlatPtxLine::Inst {
@@ -439,7 +520,19 @@ pub fn walk_init_sites(
             seen_full@.len() == stgs && seen_empty@.len() == stgs,
             forall|k: int| 0 <= k < start ==> sym_at@[k] == old(sym_at)@[k],
             forall|k: int| start <= k < pc ==> sym_dims_ok(#[trigger] sym_at@[k], p),
-            walk_init_inv(l, *env, *rl, lines@, sym_at@, cur, sites@, seen_full@, seen_empty@, start, pc),
+            walk_init_inv(
+                l,
+                *env,
+                *rl,
+                lines@,
+                sym_at@,
+                cur,
+                sites@,
+                seen_full@,
+                seen_empty@,
+                start,
+                pc,
+            ),
         decreases init_fence_pc - pc,
     {
         if let Some((target, expected_arrivals)) = match_mbar_init_line(&lines[pc]) {
@@ -450,7 +543,11 @@ pub fn walk_init_sites(
             } else {
                 return None;
             };
-            let reg = if is_full { rl.full_region } else { rl.empty_region };
+            let reg = if is_full {
+                rl.full_region
+            } else {
+                rl.empty_region
+            };
             let mut found: Option<u32> = None;
             let mut si: usize = 0;
             while si < stgs
@@ -490,15 +587,28 @@ pub fn walk_init_sites(
                 seen_empty.set(slot as usize, true);
             }
             let next = cur.clone_file();
-            proof { lemma_sym_subsumes_eq(cur, next); }
+            proof {
+                lemma_sym_subsumes_eq(cur, next);
+            }
             sym_at.push(cur);
             cur = next;
             let item = InitBarSite { pc, target, is_full, slot };
             sites.push(item);
             proof {
                 lemma_walk_init_step_site(
-                    l, *env, *rl, lines@, old_sa, old_cur, cur, old_sites, old_sf, old_se, start,
-                    pc, item,
+                    l,
+                    *env,
+                    *rl,
+                    lines@,
+                    old_sa,
+                    old_cur,
+                    cur,
+                    old_sites,
+                    old_sf,
+                    old_se,
+                    start,
+                    pc,
+                    item,
                 );
             }
             pc += 1;
@@ -510,8 +620,18 @@ pub fn walk_init_sites(
             cur = next;
             proof {
                 lemma_walk_init_step_pure(
-                    l, *env, *rl, lines@, old_sa, old_cur, cur, sites@, seen_full@, seen_empty@,
-                    start, pc,
+                    l,
+                    *env,
+                    *rl,
+                    lines@,
+                    old_sa,
+                    old_cur,
+                    cur,
+                    sites@,
+                    seen_full@,
+                    seen_empty@,
+                    start,
+                    pc,
                 );
             }
             pc += 1;
@@ -553,7 +673,7 @@ pub fn walk_init_sites(
 }
 
 /// Walk the WGMMA compute region `(wait_full_pc + 2 .. arrive_empty_pc)`.
-pub fn walk_compute_wgmma(
+pub(super) fn walk_compute_wgmma(
     p: &KernelProgram,
     l: &CoreLaunch,
     env: &SymEnv,
@@ -629,24 +749,22 @@ pub fn walk_compute_wgmma(
                                         trans_a,
                                         trans_b,
                                     },
-                                } => nd == n_dim && scale_d && !trans_a && !trans_b
-                                    && d_regs@ == acc_regs@
-                                    && (desc_a.id as int) < sym.rd@.len()
-                                    && (desc_b.id as int) < sym.rd@.len()
-                                    && sym.rd@[desc_a.id as int] == (SymU64::GmmaDesc {
-                                        region: rl.arena_region,
-                                        slot_stride: rl.slot_stride,
-                                        tile_off: rl.a_off,
-                                        sub_off: (32 * ks) as u32,
-                                        swizzle: rl.swizzle_a,
-                                    })
-                                    && sym.rd@[desc_b.id as int] == (SymU64::GmmaDesc {
-                                        region: rl.arena_region,
-                                        slot_stride: rl.slot_stride,
-                                        tile_off: rl.b_off,
-                                        sub_off: (32 * ks) as u32,
-                                        swizzle: rl.swizzle_b,
-                                    }),
+                                } => nd == n_dim && scale_d && !trans_a && !trans_b && d_regs@
+                                    == acc_regs@ && (desc_a.id as int) < sym.rd@.len() && (
+                                desc_b.id as int) < sym.rd@.len() && sym.rd@[desc_a.id as int] == (
+                                SymU64::GmmaDesc {
+                                    region: rl.arena_region,
+                                    slot_stride: rl.slot_stride,
+                                    tile_off: rl.a_off,
+                                    sub_off: (32 * ks) as u32,
+                                    swizzle: rl.swizzle_a,
+                                }) && sym.rd@[desc_b.id as int] == (SymU64::GmmaDesc {
+                                    region: rl.arena_region,
+                                    slot_stride: rl.slot_stride,
+                                    tile_off: rl.b_off,
+                                    sub_off: (32 * ks) as u32,
+                                    swizzle: rl.swizzle_b,
+                                }),
                                 _ => false,
                             }
                         })
@@ -673,7 +791,9 @@ pub fn walk_compute_wgmma(
     let mut pc = start;
     let mut fence_pc_opt: Option<usize> = None;
     let mut step_pcs: Vec<usize> = Vec::new();
-    proof { lemma_wgmma_pcs_sorted_empty(); }
+    proof {
+        lemma_wgmma_pcs_sorted_empty();
+    }
     let mut commit_pc_opt: Option<usize> = None;
     let mut wait_pc_opt: Option<usize> = None;
     while pc < arrive_empty_pc
@@ -689,8 +809,8 @@ pub fn walk_compute_wgmma(
             forall|k: int| start <= k < pc ==> sym_dims_ok(#[trigger] sym_at@[k], p),
             fence_pc_opt is Some ==> start <= fence_pc_opt->Some_0 < pc
                 && lines@[fence_pc_opt->Some_0 as int] == (FlatPtxLine::Inst {
-                    inst: KernelInst::WgmmaFence,
-                }) && sym_subsumes(
+                inst: KernelInst::WgmmaFence,
+            }) && sym_subsumes(
                 sym_at@[fence_pc_opt->Some_0 as int],
                 if fence_pc_opt->Some_0 + 1 == pc {
                     cur
@@ -707,7 +827,11 @@ pub fn walk_compute_wgmma(
                     &&& start <= spc < pc
                     &&& sym_subsumes(
                         sym,
-                        if spc + 1 == pc { cur } else { sym_at@[(spc + 1) as int] },
+                        if spc + 1 == pc {
+                            cur
+                        } else {
+                            sym_at@[(spc + 1) as int]
+                        },
                     )
                     &&& match lines@[spc as int] {
                         FlatPtxLine::Inst {
@@ -721,21 +845,20 @@ pub fn walk_compute_wgmma(
                                 trans_b,
                             },
                         } => nd == n_dim && scale_d && !trans_a && !trans_b && d_regs@ == acc_regs@
-                            && (desc_a.id as int) < sym.rd@.len()
-                            && (desc_b.id as int) < sym.rd@.len()
-                            && sym.rd@[desc_a.id as int] == (SymU64::GmmaDesc {
-                                region: rl.arena_region,
-                                slot_stride: rl.slot_stride,
-                                tile_off: rl.a_off,
-                                sub_off: (32 * ks) as u32,
-                                swizzle: rl.swizzle_a,
-                            }) && sym.rd@[desc_b.id as int] == (SymU64::GmmaDesc {
-                                region: rl.arena_region,
-                                slot_stride: rl.slot_stride,
-                                tile_off: rl.b_off,
-                                sub_off: (32 * ks) as u32,
-                                swizzle: rl.swizzle_b,
-                            }),
+                            && (desc_a.id as int) < sym.rd@.len() && (desc_b.id as int)
+                            < sym.rd@.len() && sym.rd@[desc_a.id as int] == (SymU64::GmmaDesc {
+                            region: rl.arena_region,
+                            slot_stride: rl.slot_stride,
+                            tile_off: rl.a_off,
+                            sub_off: (32 * ks) as u32,
+                            swizzle: rl.swizzle_a,
+                        }) && sym.rd@[desc_b.id as int] == (SymU64::GmmaDesc {
+                            region: rl.arena_region,
+                            slot_stride: rl.slot_stride,
+                            tile_off: rl.b_off,
+                            sub_off: (32 * ks) as u32,
+                            swizzle: rl.swizzle_b,
+                        }),
                         _ => false,
                     }
                 },
@@ -744,27 +867,34 @@ pub fn walk_compute_wgmma(
                 let cpc = commit_pc_opt->Some_0;
                 step_pcs@.len() == k_steps as nat && step_pcs@[(k_steps - 1) as int] < cpc < pc
                     && lines@[cpc as int] == (FlatPtxLine::Inst {
-                        inst: KernelInst::WgmmaCommitGroup,
-                    }) && sym_subsumes(
+                    inst: KernelInst::WgmmaCommitGroup,
+                }) && sym_subsumes(
                     sym_at@[cpc as int],
-                    if cpc + 1 == pc { cur } else { sym_at@[(cpc + 1) as int] },
+                    if cpc + 1 == pc {
+                        cur
+                    } else {
+                        sym_at@[(cpc + 1) as int]
+                    },
                 )
             },
             wait_pc_opt is Some ==> {
                 let wpc = wait_pc_opt->Some_0;
-                commit_pc_opt is Some && commit_pc_opt->Some_0 < wpc < pc
-                    && lines@[wpc as int] == (FlatPtxLine::Inst {
-                        inst: KernelInst::WgmmaWaitGroup { max_pending: 0 },
-                    }) && f_slots_exact_acc(sym_at@[wpc as int], acc_regs@) && sym_subsumes(
+                commit_pc_opt is Some && commit_pc_opt->Some_0 < wpc < pc && lines@[wpc as int] == (
+                FlatPtxLine::Inst { inst: KernelInst::WgmmaWaitGroup { max_pending: 0 } })
+                    && f_slots_exact_acc(sym_at@[wpc as int], acc_regs@) && sym_subsumes(
                     sym_at@[wpc as int],
-                    if wpc + 1 == pc { cur } else { sym_at@[(wpc + 1) as int] },
+                    if wpc + 1 == pc {
+                        cur
+                    } else {
+                        sym_at@[(wpc + 1) as int]
+                    },
                 )
             },
             forall|q: int|
-                start <= q < pc && (fence_pc_opt != Some(q as usize))
-                    && (commit_pc_opt != Some(q as usize)) && (wait_pc_opt != Some(q as usize))
-                    && !(exists|i: int| 0 <= i < step_pcs@.len() && (#[trigger] step_pcs@[i]) == q)
-                    ==> pure_line_at(
+                start <= q < pc && (fence_pc_opt != Some(q as usize)) && (commit_pc_opt != Some(
+                    q as usize,
+                )) && (wait_pc_opt != Some(q as usize)) && !(exists|i: int|
+                    0 <= i < step_pcs@.len() && (#[trigger] step_pcs@[i]) == q) ==> pure_line_at(
                     l,
                     *env,
                     #[trigger] lines@[q],
@@ -772,8 +902,9 @@ pub fn walk_compute_wgmma(
                     sym_next_at(sym_at@, cur, pc, q),
                     false,
                 ) && (fence_pc_opt is Some && (fence_pc_opt->Some_0 as int) < q && (
-                    wait_pc_opt is None || q < (wait_pc_opt->Some_0 as int)
-                ) ==> !line_is_mov_f32(lines@[q])),
+                wait_pc_opt is None || q < (wait_pc_opt->Some_0 as int)) ==> !line_is_mov_f32(
+                    lines@[q],
+                )),
         decreases arrive_empty_pc - pc,
     {
         match match_wgmma_line(&lines[pc]) {
@@ -783,28 +914,21 @@ pub fn walk_compute_wgmma(
                 }
                 fence_pc_opt = Some(pc);
                 let next = cur.clone_file();
-                proof { lemma_sym_subsumes_eq(cur, next); }
+                proof {
+                    lemma_sym_subsumes_eq(cur, next);
+                }
                 sym_at.push(cur);
                 cur = next;
                 pc += 1;
             },
             Some(
-                WgmmaLineKind::Mma {
-                    d_regs,
-                    desc_a,
-                    desc_b,
-                    n_dim: nd,
-                    scale_d,
-                    trans_a,
-                    trans_b,
-                },
+                WgmmaLineKind::Mma { d_regs, desc_a, desc_b, n_dim: nd, scale_d, trans_a, trans_b },
             ) => {
-                if fence_pc_opt.is_none() || commit_pc_opt.is_some() || step_pcs.len() >= k_steps
-                    as usize {
+                if fence_pc_opt.is_none() || commit_pc_opt.is_some() || step_pcs.len()
+                    >= k_steps as usize {
                     return None;
                 }
-                if nd != n_dim || !scale_d || trans_a || trans_b || d_regs.len()
-                    != acc_regs.len() {
+                if nd != n_dim || !scale_d || trans_a || trans_b || d_regs.len() != acc_regs.len() {
                     return None;
                 }
                 let mut di: usize = 0;
@@ -846,14 +970,16 @@ pub fn walk_compute_wgmma(
                 ) {
                     return None;
                 }
-                if step_pcs.len() == 0 && !check_f_slots_exact_acc(&cur, acc_regs) {
+                if step_pcs.is_empty() && !check_f_slots_exact_acc(&cur, acc_regs) {
                     return None;
                 }
                 let ghost old_sa = sym_at@;
                 let ghost old_cur = cur;
                 let ghost old_steps = step_pcs@;
                 let next = cur.clone_file();
-                proof { lemma_sym_subsumes_eq(cur, next); }
+                proof {
+                    lemma_sym_subsumes_eq(cur, next);
+                }
                 sym_at.push(cur);
                 cur = next;
                 step_pcs.push(pc);
@@ -862,19 +988,19 @@ pub fn walk_compute_wgmma(
                     let idx = (step_pcs@.len() - 1) as int;
                     assert(step_pcs@[idx] == pc);
                     assert forall|q: int|
-                        start <= q < pc + 1 && (fence_pc_opt != Some(q as usize))
-                            && (commit_pc_opt != Some(q as usize)) && (wait_pc_opt != Some(
-                            q as usize,
-                        )) && !(exists|i: int|
-                            0 <= i < step_pcs@.len() && (#[trigger] step_pcs@[i]) == q) implies
-                        pure_line_at(
-                            l,
-                            *env,
-                            #[trigger] lines@[q],
-                            sym_at@[q],
-                            sym_next_at(sym_at@, cur, (pc + 1) as usize, q),
-                            false,
-                        ) by {
+                        start <= q < pc + 1 && (fence_pc_opt != Some(q as usize)) && (commit_pc_opt
+                            != Some(q as usize)) && (wait_pc_opt != Some(q as usize)) && !(exists|
+                            i: int,
+                        |
+                            0 <= i < step_pcs@.len() && (#[trigger] step_pcs@[i])
+                                == q) implies pure_line_at(
+                        l,
+                        *env,
+                        #[trigger] lines@[q],
+                        sym_at@[q],
+                        sym_next_at(sym_at@, cur, (pc + 1) as usize, q),
+                        false,
+                    ) by {
                         assert(q != pc);
                         assert(!(exists|i: int|
                             0 <= i < old_steps.len() && (#[trigger] old_steps[i]) == q)) by {
@@ -900,7 +1026,9 @@ pub fn walk_compute_wgmma(
                 }
                 commit_pc_opt = Some(pc);
                 let next = cur.clone_file();
-                proof { lemma_sym_subsumes_eq(cur, next); }
+                proof {
+                    lemma_sym_subsumes_eq(cur, next);
+                }
                 sym_at.push(cur);
                 cur = next;
                 pc += 1;
@@ -914,7 +1042,9 @@ pub fn walk_compute_wgmma(
                 }
                 wait_pc_opt = Some(pc);
                 let next = cur.clone_file();
-                proof { lemma_sym_subsumes_eq(cur, next); }
+                proof {
+                    lemma_sym_subsumes_eq(cur, next);
+                }
                 sym_at.push(cur);
                 cur = next;
                 pc += 1;
@@ -947,7 +1077,8 @@ pub fn walk_compute_wgmma(
         ) by {
             assert(fence_pc_opt != Some(q as usize) && commit_pc_opt != Some(q as usize)
                 && wait_pc_opt != Some(q as usize));
-            assert(!(exists|i: int| 0 <= i < step_pcs@.len() && (#[trigger] step_pcs@[i]) == q)) by {
+            assert(!(exists|i: int| 0 <= i < step_pcs@.len() && (#[trigger] step_pcs@[i]) == q))
+                by {
                 if exists|i: int| 0 <= i < step_pcs@.len() && step_pcs@[i] == q {
                     let i = choose|i: int| 0 <= i < step_pcs@.len() && step_pcs@[i] == q;
                     match &comp {
@@ -966,12 +1097,17 @@ pub fn walk_compute_wgmma(
             *env,
             #[trigger] lines@[q],
             sym_at@[q],
-            if q + 1 == arrive_empty_pc { cur } else { sym_at@[q + 1] },
+            if q + 1 == arrive_empty_pc {
+                cur
+            } else {
+                sym_at@[q + 1]
+            },
             false,
         ) by {
             assert(fence_pc_opt != Some(q as usize) && commit_pc_opt != Some(q as usize)
                 && wait_pc_opt != Some(q as usize));
-            assert(!(exists|i: int| 0 <= i < step_pcs@.len() && (#[trigger] step_pcs@[i]) == q)) by {
+            assert(!(exists|i: int| 0 <= i < step_pcs@.len() && (#[trigger] step_pcs@[i]) == q))
+                by {
                 if exists|i: int| 0 <= i < step_pcs@.len() && step_pcs@[i] == q {
                     let i = choose|i: int| 0 <= i < step_pcs@.len() && step_pcs@[i] == q;
                     match &comp {
@@ -994,7 +1130,7 @@ pub fn walk_compute_wgmma(
 }
 
 /// Walk the epilogue `(loop_exit_pc + 1 .. ret_pc)`, checking `num_acc` bijective global stores.
-pub fn walk_epilogue_stores(
+pub(super) fn walk_epilogue_stores(
     p: &KernelProgram,
     l: &CoreLaunch,
     env: &SymEnv,
@@ -1045,23 +1181,24 @@ pub fn walk_epilogue_stores(
                     &&& (st.acc_idx as nat) < num_acc
                     &&& sym_subsumes(
                         sym,
-                        if st.pc + 1 == ret_pc { cur_out } else { sa[(st.pc + 1) as int] },
+                        if st.pc + 1 == ret_pc {
+                            cur_out
+                        } else {
+                            sa[(st.pc + 1) as int]
+                        },
                     )
                     &&& (st.addr_rd.id as int) < sym.rd@.len()
                     &&& (st.val_f.id as int) < sym.f@.len()
                     &&& sym.f@[st.val_f.id as int] == expected_f
                     &&& match cs.out_dtype {
                         Storage::F32 => lines@[st.pc as int] == (FlatPtxLine::Inst {
-                            inst: KernelInst::StGlobalF32 {
-                                addr_rd: st.addr_rd,
-                                val_f: st.val_f,
-                            },
+                            inst: KernelInst::StGlobalF32 { addr_rd: st.addr_rd, val_f: st.val_f },
                         }),
                         Storage::Bf16 => match lines@[st.pc as int] {
                             FlatPtxLine::Inst {
                                 inst: KernelInst::StGlobalF32AsBf16 { addr_rd, val_f, tmp_h },
-                            } => addr_rd == st.addr_rd && val_f == st.val_f
-                                && (tmp_h.id as int) < p.reg_h_count as int,
+                            } => addr_rd == st.addr_rd && val_f == st.val_f && (tmp_h.id as int)
+                                < p.reg_h_count as int,
                             _ => false,
                         },
                         _ => false,
@@ -1089,8 +1226,7 @@ pub fn walk_epilogue_stores(
                         _ => false,
                     }
                 })
-            &&& (forall|a: u32|
-                (a as nat) < num_acc ==> #[trigger] has_store_site(stores@, a))
+            &&& (forall|a: u32| (a as nat) < num_acc ==> #[trigger] has_store_site(stores@, a))
             &&& (forall|q: int|
                 start <= q < ret_pc && !(exists|i: int|
                     0 <= i < num_acc && (#[trigger] stores@[i]).pc == q) ==> pure_line_at(
@@ -1098,7 +1234,11 @@ pub fn walk_epilogue_stores(
                     *env,
                     #[trigger] lines@[q],
                     sa[q],
-                    if q + 1 == ret_pc { cur_out } else { sa[q + 1] },
+                    if q + 1 == ret_pc {
+                        cur_out
+                    } else {
+                        sa[q + 1]
+                    },
                     true,
                 ))
         },
@@ -1115,7 +1255,9 @@ pub fn walk_epilogue_stores(
     };
     let mut seen: Vec<bool> = vec![false; num_acc];
     let mut stores: Vec<OutStoreSite> = Vec::new();
-    proof { lemma_store_sites_sorted_empty(); }
+    proof {
+        lemma_store_sites_sorted_empty();
+    }
     let mut cur = cur_in;
     let mut pc = start;
     while pc < ret_pc
@@ -1152,23 +1294,24 @@ pub fn walk_epilogue_stores(
                     &&& (st.acc_idx as nat) < num_acc
                     &&& sym_subsumes(
                         sym,
-                        if st.pc + 1 == pc { cur } else { sym_at@[(st.pc + 1) as int] },
+                        if st.pc + 1 == pc {
+                            cur
+                        } else {
+                            sym_at@[(st.pc + 1) as int]
+                        },
                     )
                     &&& (st.addr_rd.id as int) < sym.rd@.len()
                     &&& (st.val_f.id as int) < sym.f@.len()
                     &&& sym.f@[st.val_f.id as int] == expected_f
                     &&& match cs.out_dtype {
                         Storage::F32 => lines@[st.pc as int] == (FlatPtxLine::Inst {
-                            inst: KernelInst::StGlobalF32 {
-                                addr_rd: st.addr_rd,
-                                val_f: st.val_f,
-                            },
+                            inst: KernelInst::StGlobalF32 { addr_rd: st.addr_rd, val_f: st.val_f },
                         }),
                         Storage::Bf16 => match lines@[st.pc as int] {
                             FlatPtxLine::Inst {
                                 inst: KernelInst::StGlobalF32AsBf16 { addr_rd, val_f, tmp_h },
-                            } => addr_rd == st.addr_rd && val_f == st.val_f
-                                && (tmp_h.id as int) < p.reg_h_count as int,
+                            } => addr_rd == st.addr_rd && val_f == st.val_f && (tmp_h.id as int)
+                                < p.reg_h_count as int,
                             _ => false,
                         },
                         _ => false,
@@ -1211,7 +1354,8 @@ pub fn walk_epilogue_stores(
                 ),
         decreases ret_pc - pc,
     {
-        let is_store = matches!(
+        let is_store =
+            matches!(
             lines[pc],
             FlatPtxLine::Inst {
                 inst: KernelInst::StGlobalF32 { .. } | KernelInst::StGlobalF32AsBf16 { .. }
@@ -1256,8 +1400,8 @@ pub fn walk_epilogue_stores(
                                         val_f: v2,
                                         tmp_h,
                                     },
-                                } => a2 == addr_rd && v2 == val_f
-                                    && (tmp_h.id as int) < p.reg_h_count as int,
+                                } => a2 == addr_rd && v2 == val_f && (tmp_h.id as int)
+                                    < p.reg_h_count as int,
                                 _ => false,
                             },
                             _ => false,
@@ -1277,8 +1421,7 @@ pub fn walk_epilogue_stores(
                                 } else {
                                     match cs.n_dim {
                                         DimSource::Const(nv) => extra_bytes as int == (dr * (
-                                            nv as int
-                                        ) + dc) * eb,
+                                        nv as int) + dc) * eb,
                                         _ => false,
                                     }
                                 }
@@ -1312,7 +1455,9 @@ pub fn walk_epilogue_stores(
             let ghost old_seen = seen@;
             seen.set(acc_idx as usize, true);
             let next = cur.clone_file();
-            proof { lemma_sym_subsumes_eq(cur, next); }
+            proof {
+                lemma_sym_subsumes_eq(cur, next);
+            }
             sym_at.push(cur);
             cur = next;
             let item = OutStoreSite { pc, acc_idx, addr_rd, val_f };
@@ -1334,15 +1479,15 @@ pub fn walk_epilogue_stores(
                 }
                 assert forall|q: int|
                     start <= q < pc + 1 && !(exists|i: int|
-                        0 <= i < stores@.len() && (#[trigger] stores@[i]).pc == q) implies
-                    pure_line_at(
-                        l,
-                        *env,
-                        #[trigger] lines@[q],
-                        sym_at@[q],
-                        sym_next_at(sym_at@, cur, (pc + 1) as usize, q),
-                        true,
-                    ) by {
+                        0 <= i < stores@.len() && (#[trigger] stores@[i]).pc
+                            == q) implies pure_line_at(
+                    l,
+                    *env,
+                    #[trigger] lines@[q],
+                    sym_at@[q],
+                    sym_next_at(sym_at@, cur, (pc + 1) as usize, q),
+                    true,
+                ) by {
                     assert(q != pc);
                     assert(!(exists|i: int|
                         0 <= i < old_stores.len() && (#[trigger] old_stores[i]).pc == q)) by {
@@ -1385,8 +1530,10 @@ pub fn walk_epilogue_stores(
     }
     proof {
         reveal(has_store_site);
-        assert forall|a: u32| (a as nat) < num_acc implies #[trigger] has_store_site(stores@, a)
-        by {
+        assert forall|a: u32| (a as nat) < num_acc implies #[trigger] has_store_site(
+            stores@,
+            a,
+        ) by {
             assert(seen@[a as int]);
         }
     }

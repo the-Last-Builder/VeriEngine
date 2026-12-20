@@ -126,7 +126,12 @@ pub proof fn lemma_sum_thread_ranks_delta(
         n <= 32,
         -1 <= t < n as int,
         t >= 0 ==> thread_rem_rank(lines, plan, num_iters, st2, g2, t) + delta <= thread_rem_rank(
-            lines, plan, num_iters, st1, g1, t,
+            lines,
+            plan,
+            num_iters,
+            st1,
+            g1,
+            t,
         ),
         t >= 0 ==> forall|u: int|
             0 <= u < n as int && u != t ==> thread_rem_rank(lines, plan, num_iters, st2, g2, u)
@@ -136,7 +141,12 @@ pub proof fn lemma_sum_thread_ranks_delta(
                 <= thread_rem_rank(lines, plan, num_iters, st1, g1, u),
     ensures
         t >= 0 ==> sum_thread_ranks(lines, plan, num_iters, st2, g2, n) + delta <= sum_thread_ranks(
-            lines, plan, num_iters, st1, g1, n,
+            lines,
+            plan,
+            num_iters,
+            st1,
+            g1,
+            n,
         ),
         t == -1 ==> sum_thread_ranks(lines, plan, num_iters, st2, g2, n) + n * delta
             <= sum_thread_ranks(lines, plan, num_iters, st1, g1, n),
@@ -145,7 +155,16 @@ pub proof fn lemma_sum_thread_ranks_delta(
     if n > 0 {
         if t == -1 {
             lemma_sum_thread_ranks_delta(
-                lines, plan, num_iters, st1, g1, st2, g2, (n - 1) as nat, -1, delta,
+                lines,
+                plan,
+                num_iters,
+                st1,
+                g1,
+                st2,
+                g2,
+                (n - 1) as nat,
+                -1,
+                delta,
             );
             assert(((n - 1) as nat) * delta + delta == n * delta) by (nonlinear_arith)
                 requires
@@ -153,11 +172,29 @@ pub proof fn lemma_sum_thread_ranks_delta(
             ;
         } else if t == (n - 1) as int {
             lemma_sum_thread_ranks_delta(
-                lines, plan, num_iters, st1, g1, st2, g2, (n - 1) as nat, -1, 0,
+                lines,
+                plan,
+                num_iters,
+                st1,
+                g1,
+                st2,
+                g2,
+                (n - 1) as nat,
+                -1,
+                0,
             );
         } else {
             lemma_sum_thread_ranks_delta(
-                lines, plan, num_iters, st1, g1, st2, g2, (n - 1) as nat, t, delta,
+                lines,
+                plan,
+                num_iters,
+                st1,
+                g1,
+                st2,
+                g2,
+                (n - 1) as nat,
+                t,
+                delta,
             );
         }
     }
@@ -179,15 +216,12 @@ pub proof fn lemma_mma_single_rank_dec(
         g.t_iter.len() == 32 && g2.t_iter.len() == 32,
         plan.barsync_pc < plan.loop_hdr_pc && plan.loop_br_pc == plan.loop_hdr_pc + 2
             && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
-            && plan.prod_sites[0].pc < plan.prod_sites[1].pc
-            && plan.prod_sites[1].pc < plan.prod_sites[2].pc
-            && plan.prod_sites[2].pc < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 1 < plan.arrive_empty_pc
-            && plan.arrive_empty_pc < plan.loop_back_pc
-            && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc
-            && plan.ret_pc + 1 == lines.len(),
+            && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc && plan.prod_sites[0].pc
+            < plan.prod_sites[1].pc && plan.prod_sites[1].pc < plan.prod_sites[2].pc
+            && plan.prod_sites[2].pc < plan.prod_join_pc && plan.prod_join_pc + 1
+            < plan.wait_full_pc && plan.wait_full_pc + 1 < plan.arrive_empty_pc
+            && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_exit_pc == plan.loop_back_pc
+            + 1 && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len(),
         forall|u: int|
             0 <= u < 32 && u != t ==> post.threads[u] == pre.threads[u] && g2.t_iter[u]
                 == g.t_iter[u],
@@ -200,48 +234,49 @@ pub proof fn lemma_mma_single_rank_dec(
             &&& g.t_iter[t] <= num_iters && g2.t_iter[t] <= num_iters
             &&& (is_prod ==> post.pending_loads.len() <= pre.pending_loads.len() + 1)
             &&& (!is_prod ==> post.pending_loads == pre.pending_loads)
-            &&& ((pc == plan.loop_back_pc as nat && pc2 == plan.loop_hdr_pc as nat
-                && g.t_iter[t] < num_iters && g2.t_iter[t] == g.t_iter[t] + 1) || (
-                pc != plan.loop_back_pc as nat && g2.t_iter[t] == g.t_iter[t] && ((
-                    pc == plan.wait_empty_pc as nat && pc2 == pc + 1
-                    && post.threads[t].p[wait_pred_at(lines, plan.wait_empty_pc).id as int] == Some(
-                        true,
-                    )) || (pc == (plan.wait_empty_pc + 1) as nat && pc2 == (
-                    if pre.threads[t].p[wait_pred_at(lines, plan.wait_empty_pc).id as int] == Some(
-                        true,
-                    ) {
-                        pc + 1
-                    } else {
-                        (plan.wait_empty_pc - 1) as nat
-                    }
-                )) || (pc == plan.wait_full_pc as nat && pc2 == pc + 1
-                    && post.threads[t].p[wait_pred_at(lines, plan.wait_full_pc).id as int] == Some(
-                        true,
-                    )) || (pc == (plan.wait_full_pc + 1) as nat && pc2 == (
-                    if pre.threads[t].p[wait_pred_at(lines, plan.wait_full_pc).id as int] == Some(
-                        true,
-                    ) {
-                        pc + 1
-                    } else {
-                        (plan.wait_full_pc - 1) as nat
-                    }
-                )) || (pc != plan.wait_empty_pc as nat && pc != (plan.wait_empty_pc + 1) as nat
-                    && pc != plan.wait_full_pc as nat && pc != (plan.wait_full_pc + 1) as nat
-                    && pc2 > pc && pc2 != (plan.wait_empty_pc + 1) as nat
-                    && pc2 != (plan.wait_full_pc + 1) as nat
-                    && (pc2 == plan.wait_empty_pc as nat ==> pc == (plan.wait_empty_pc - 1) as nat)
-                    && (pc2 == plan.wait_full_pc as nat ==> pc == (plan.wait_full_pc - 1) as nat)))
-            ))
+            &&& ((pc == plan.loop_back_pc as nat && pc2 == plan.loop_hdr_pc as nat && g.t_iter[t]
+                < num_iters && g2.t_iter[t] == g.t_iter[t] + 1) || (pc != plan.loop_back_pc as nat
+                && g2.t_iter[t] == g.t_iter[t] && ((pc == plan.wait_empty_pc as nat && pc2 == pc + 1
+                && post.threads[t].p[wait_pred_at(lines, plan.wait_empty_pc).id as int] == Some(
+                true,
+            )) || (pc == (plan.wait_empty_pc + 1) as nat && pc2 == (
+            if pre.threads[t].p[wait_pred_at(lines, plan.wait_empty_pc).id as int] == Some(true) {
+                pc + 1
+            } else {
+                (plan.wait_empty_pc - 1) as nat
+            })) || (pc == plan.wait_full_pc as nat && pc2 == pc + 1
+                && post.threads[t].p[wait_pred_at(lines, plan.wait_full_pc).id as int] == Some(
+                true,
+            )) || (pc == (plan.wait_full_pc + 1) as nat && pc2 == (if pre.threads[t].p[wait_pred_at(
+                lines,
+                plan.wait_full_pc,
+            ).id as int] == Some(true) {
+                pc + 1
+            } else {
+                (plan.wait_full_pc - 1) as nat
+            })) || (pc != plan.wait_empty_pc as nat && pc != (plan.wait_empty_pc + 1) as nat && pc
+                != plan.wait_full_pc as nat && pc != (plan.wait_full_pc + 1) as nat && pc2 > pc
+                && pc2 != (plan.wait_empty_pc + 1) as nat && pc2 != (plan.wait_full_pc + 1) as nat
+                && (pc2 == plan.wait_empty_pc as nat ==> pc == (plan.wait_empty_pc - 1) as nat) && (
+            pc2 == plan.wait_full_pc as nat ==> pc == (plan.wait_full_pc - 1) as nat)))))
         }),
     ensures
         cta_progress_rank(lines, plan, num_iters, post, g2) < cta_progress_rank(
-            lines, plan, num_iters, pre, g,
+            lines,
+            plan,
+            num_iters,
+            pre,
+            g,
         ),
 {
     let pc = pre.threads[t].pc;
     let is_prod = pc == plan.prod_sites[0].pc as nat || pc == plan.prod_sites[1].pc as nat || pc
         == plan.prod_sites[2].pc as nat;
-    let delta: nat = if is_prod { 4nat } else { 1nat };
+    let delta: nat = if is_prod {
+        4nat
+    } else {
+        1nat
+    };
     if pc == plan.loop_back_pc as nat {
         let r1 = (num_iters - g.t_iter[t]) as nat;
         let r2 = (num_iters - g2.t_iter[t]) as nat;
@@ -253,7 +288,12 @@ pub proof fn lemma_mma_single_rank_dec(
         ;
     }
     assert(thread_rem_rank(lines, plan, num_iters, post, g2, t) + delta <= thread_rem_rank(
-        lines, plan, num_iters, pre, g, t,
+        lines,
+        plan,
+        num_iters,
+        pre,
+        g,
+        t,
     ));
     lemma_sum_thread_ranks_delta(lines, plan, num_iters, pre, g, post, g2, 32, t, delta);
 }
@@ -271,12 +311,10 @@ pub proof fn lemma_mma_warp_rank_dec(
     requires
         pre.threads.len() == 32 && post.threads.len() == 32,
         g.t_iter.len() == 32 && g2.t_iter.len() == 32,
-        plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc
-            && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-            && plan.wait_empty_pc + 1 < plan.prod_join_pc
-            && plan.prod_join_pc + 1 < plan.wait_full_pc
-            && plan.wait_full_pc + 1 < plan.arrive_empty_pc
-            && plan.arrive_empty_pc < plan.loop_back_pc
+        plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc && plan.loop_br_pc
+            < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
+            < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc
+            + 1 < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
             && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc
             && plan.ret_pc + 1 == lines.len(),
         g2.t_iter == g.t_iter,
@@ -284,22 +322,27 @@ pub proof fn lemma_mma_warp_rank_dec(
             < pre.pending_loads.len(),
         !is_tma ==> post.pending_loads == pre.pending_loads && (forall|u: int|
             0 <= u < 32 ==> (#[trigger] post.threads[u]).pc == pre.threads[u].pc + 1 && (
-                pre.threads[u].pc == plan.barsync_pc as nat || (
-                    (plan.wait_full_pc as nat + 1) < pre.threads[u].pc < (
-                        plan.arrive_empty_pc as nat
-                    )
-                )
-            )),
+            pre.threads[u].pc == plan.barsync_pc as nat || ((plan.wait_full_pc as nat + 1)
+                < pre.threads[u].pc < (plan.arrive_empty_pc as nat)))),
     ensures
         cta_progress_rank(lines, plan, num_iters, post, g2) < cta_progress_rank(
-            lines, plan, num_iters, pre, g,
+            lines,
+            plan,
+            num_iters,
+            pre,
+            g,
         ),
 {
     if is_tma {
         lemma_sum_thread_ranks_delta(lines, plan, num_iters, pre, g, post, g2, 32, -1, 0);
     } else {
         assert forall|u: int| 0 <= u < 32 implies thread_rem_rank(
-            lines, plan, num_iters, post, g2, u,
+            lines,
+            plan,
+            num_iters,
+            post,
+            g2,
+            u,
         ) + 4 <= thread_rem_rank(lines, plan, num_iters, pre, g, u) by {
             let _ = post.threads[u];
         }
@@ -339,7 +382,18 @@ proof fn lemma_mma_progress_sync_init(
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             let pc = pre.threads[t].pc;
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
             &&& (pc == plan.init_fence_pc as nat || exists|i: int|
@@ -354,12 +408,27 @@ proof fn lemma_mma_progress_sync_init(
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             &&& cta_step(s, l, inp, svc, c, place, lines, members, pre, post)
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g2,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, post, g2)
             &&& cta_threads_well_formed(post)
             &&& cta_progress_rank(lines, plan, num_iters, post, g2) < cta_progress_rank(
-                lines, plan, num_iters, pre, g,
+                lines,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
         }),
 {
@@ -382,16 +451,13 @@ proof fn lemma_mma_progress_sync_init(
     assert(plan.init_br_pc < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc
         && plan.init_join_pc < plan.barsync_pc && plan.barsync_pc < plan.loop_hdr_pc
         && plan.loop_br_pc == plan.loop_hdr_pc + 2 && plan.loop_br_pc < plan.prod_br_pc
-        && plan.prod_br_pc + 1 < plan.wait_empty_pc
-        && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
-        && plan.prod_sites[0].pc < plan.prod_sites[1].pc
-        && plan.prod_sites[1].pc < plan.prod_sites[2].pc
-        && plan.prod_sites[2].pc < plan.prod_join_pc
-        && plan.prod_join_pc + 1 < plan.wait_full_pc
-        && plan.wait_full_pc + 1 < plan.arrive_empty_pc
-        && plan.arrive_empty_pc < plan.loop_back_pc
-        && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc
-        && plan.ret_pc + 1 == lines.len()) by {
+        && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
+        < plan.prod_sites[0].pc && plan.prod_sites[0].pc < plan.prod_sites[1].pc
+        && plan.prod_sites[1].pc < plan.prod_sites[2].pc && plan.prod_sites[2].pc
+        < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc + 1
+        < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_exit_pc
+        == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1
+        == lines.len()) by {
         reveal(PipelinePlan::sites_valid);
     }
     if pc == plan.init_fence_pc as nat {
@@ -404,12 +470,24 @@ proof fn lemma_mma_progress_sync_init(
             let _ = pre.threads[t];
         }
         let (post, g_raw) = lemma_pipe_step_init_fence(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
         );
         lemma_sync_inst_frame_fields(s, l, inp, place, lines, members, pre, post, 0);
         lemma_single_thread_step_frame(s, l, inp, place, lines, members, pre, post, 0);
         assert(post.threads[0] == spec_with_pc(pre.threads[0], pc + 1) && sym_subsumes(
-            plan.sym_at@[pc as int], plan.sym_at@[(pc + 1) as int],
+            plan.sym_at@[pc as int],
+            plan.sym_at@[(pc + 1) as int],
         ) && post.threads.len() == 32 && g_raw.phase == 0) by {
             reveal(cta_step_single_thread);
             reveal(pipe_ghost_ok);
@@ -420,10 +498,36 @@ proof fn lemma_mma_progress_sync_init(
             }
         }
         let g2 = lemma_mma_keep_acc_ghost(
-            s, p, l, inp, base, place, members, mem, plan, num_iters, pre, post, g, g_raw, 0,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            place,
+            members,
+            mem,
+            plan,
+            num_iters,
+            pre,
+            post,
+            g,
+            g_raw,
+            0,
         );
         lemma_mma_extra_preserve_single(
-            s, p, l, inp, place, members[0], mem, plan, pre, post, g, g2, 0,
+            s,
+            p,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan,
+            pre,
+            post,
+            g,
+            g2,
+            0,
         );
         assert(cta_step(s, l, inp, svc, c, place, lines, members, pre, post)) by {
             reveal(pipe_ghost_ok);
@@ -446,12 +550,25 @@ proof fn lemma_mma_progress_sync_init(
             let _ = pre.threads[t];
         }
         let (post, g_raw) = lemma_pipe_step_init_bar(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, i,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
+            i,
         );
         lemma_sync_inst_frame_fields(s, l, inp, place, lines, members, pre, post, 0);
         lemma_single_thread_step_frame(s, l, inp, place, lines, members, pre, post, 0);
         assert(post.threads[0] == spec_with_pc(pre.threads[0], pc + 1) && sym_subsumes(
-            plan.sym_at@[pc as int], plan.sym_at@[(pc + 1) as int],
+            plan.sym_at@[pc as int],
+            plan.sym_at@[(pc + 1) as int],
         ) && pc < plan.init_join_pc as nat && post.threads.len() == 32 && g_raw.phase == 0) by {
             reveal(cta_step_single_thread);
             reveal(pipe_ghost_ok);
@@ -463,10 +580,36 @@ proof fn lemma_mma_progress_sync_init(
             }
         }
         let g2 = lemma_mma_keep_acc_ghost(
-            s, p, l, inp, base, place, members, mem, plan, num_iters, pre, post, g, g_raw, 0,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            place,
+            members,
+            mem,
+            plan,
+            num_iters,
+            pre,
+            post,
+            g,
+            g_raw,
+            0,
         );
         lemma_mma_extra_preserve_single(
-            s, p, l, inp, place, members[0], mem, plan, pre, post, g, g2, 0,
+            s,
+            p,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan,
+            pre,
+            post,
+            g,
+            g2,
+            0,
         );
         assert(cta_step(s, l, inp, svc, c, place, lines, members, pre, post)) by {
             reveal(pipe_ghost_ok);
@@ -510,7 +653,18 @@ proof fn lemma_mma_progress_sync_prod(
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             let pc = pre.threads[t].pc;
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
             &&& (pc == plan.wait_empty_pc as nat || pc == plan.prod_sites[0].pc as nat || pc
@@ -525,12 +679,27 @@ proof fn lemma_mma_progress_sync_prod(
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             &&& cta_step(s, l, inp, svc, c, place, lines, members, pre, post)
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g2,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, post, g2)
             &&& cta_threads_well_formed(post)
             &&& cta_progress_rank(lines, plan, num_iters, post, g2) < cta_progress_rank(
-                lines, plan, num_iters, pre, g,
+                lines,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
         }),
 {
@@ -552,13 +721,10 @@ proof fn lemma_mma_progress_sync_prod(
     lemma_mma_classify_pc(plan, s, p, l, pc);
     assert(plan.barsync_pc < plan.loop_hdr_pc && plan.loop_br_pc == plan.loop_hdr_pc + 2
         && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-        && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
-        && plan.prod_sites[0].pc < plan.prod_sites[1].pc
-        && plan.prod_sites[1].pc < plan.prod_sites[2].pc
-        && plan.prod_sites[2].pc < plan.prod_join_pc
-        && plan.prod_join_pc + 1 < plan.wait_full_pc
-        && plan.wait_full_pc + 1 < plan.arrive_empty_pc
-        && plan.arrive_empty_pc < plan.loop_back_pc
+        && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc && plan.prod_sites[0].pc
+        < plan.prod_sites[1].pc && plan.prod_sites[1].pc < plan.prod_sites[2].pc
+        && plan.prod_sites[2].pc < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc
+        && plan.wait_full_pc + 1 < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc
         && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc
         && plan.ret_pc + 1 == lines.len()) by {
         reveal(PipelinePlan::sites_valid);
@@ -573,7 +739,18 @@ proof fn lemma_mma_progress_sync_prod(
     }
     if pc == plan.wait_empty_pc as nat {
         let (_, post, g2) = lemma_pipe_step_wait_empty(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
         );
         lemma_sync_inst_frame_fields(s, l, inp, place, lines, members, pre, post, 0);
         lemma_single_thread_step_frame(s, l, inp, place, lines, members, pre, post, 0);
@@ -581,7 +758,19 @@ proof fn lemma_mma_progress_sync_prod(
             reveal(cta_step_single_thread);
         }
         lemma_mma_extra_preserve_single(
-            s, p, l, inp, place, members[0], mem, plan, pre, post, g, g2, 0,
+            s,
+            p,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan,
+            pre,
+            post,
+            g,
+            g2,
+            0,
         );
         assert(cta_step(s, l, inp, svc, c, place, lines, members, pre, post)) by {
             reveal(pipe_ghost_ok);
@@ -599,12 +788,25 @@ proof fn lemma_mma_progress_sync_prod(
             2
         };
         let (post, g_raw) = lemma_pipe_step_prod_site(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, pidx,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
+            pidx,
         );
         lemma_sync_inst_frame_fields(s, l, inp, place, lines, members, pre, post, 0);
         lemma_single_thread_step_frame(s, l, inp, place, lines, members, pre, post, 0);
         assert(g_raw.phase == 1 && post.threads.len() == 32 && post.threads[0] == spec_with_pc(
-            pre.threads[0], pc + 1,
+            pre.threads[0],
+            pc + 1,
         ) && sym_subsumes(plan.sym_at@[pc as int], plan.sym_at@[(pc + 1) as int])
             && post.pending_loads.len() <= pre.pending_loads.len() + 1) by {
             reveal(cta_step_single_thread);
@@ -617,10 +819,36 @@ proof fn lemma_mma_progress_sync_prod(
             }
         }
         let g2 = lemma_mma_keep_acc_ghost(
-            s, p, l, inp, base, place, members, mem, plan, num_iters, pre, post, g, g_raw, 0,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            place,
+            members,
+            mem,
+            plan,
+            num_iters,
+            pre,
+            post,
+            g,
+            g_raw,
+            0,
         );
         lemma_mma_extra_preserve_single(
-            s, p, l, inp, place, members[0], mem, plan, pre, post, g, g2, 0,
+            s,
+            p,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan,
+            pre,
+            post,
+            g,
+            g2,
+            0,
         );
         assert(cta_step(s, l, inp, svc, c, place, lines, members, pre, post)) by {
             reveal(pipe_ghost_ok);
@@ -664,7 +892,18 @@ proof fn lemma_mma_progress_sync_cons(
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             let pc = pre.threads[t].pc;
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
             &&& (pc == plan.wait_full_pc as nat || pc == plan.arrive_empty_pc as nat)
@@ -679,12 +918,27 @@ proof fn lemma_mma_progress_sync_cons(
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             &&& cta_step(s, l, inp, svc, c, place, lines, members, pre, post)
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g2,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, post, g2)
             &&& cta_threads_well_formed(post)
             &&& cta_progress_rank(lines, plan, num_iters, post, g2) < cta_progress_rank(
-                lines, plan, num_iters, pre, g,
+                lines,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
         }),
 {
@@ -706,17 +960,14 @@ proof fn lemma_mma_progress_sync_cons(
     lemma_mma_classify_pc(plan, s, p, l, pc);
     assert(plan.barsync_pc < plan.loop_hdr_pc && plan.loop_br_pc == plan.loop_hdr_pc + 2
         && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-        && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
-        && plan.prod_sites[0].pc < plan.prod_sites[1].pc
-        && plan.prod_sites[1].pc < plan.prod_sites[2].pc
-        && plan.prod_sites[2].pc < plan.prod_join_pc
-        && plan.prod_join_pc + 1 < plan.wait_full_pc
-        && plan.wait_full_pc + 1 < plan.compute->Mma_loads@[0].pc
-        && plan.compute->Mma_loads@[0].pc < plan.compute->Mma_steps@.last().pc
-        && plan.compute->Mma_steps@.last().pc < plan.arrive_empty_pc
-        && plan.arrive_empty_pc < plan.loop_back_pc
-        && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc
-        && plan.ret_pc + 1 == lines.len()) by {
+        && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc && plan.prod_sites[0].pc
+        < plan.prod_sites[1].pc && plan.prod_sites[1].pc < plan.prod_sites[2].pc
+        && plan.prod_sites[2].pc < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc
+        && plan.wait_full_pc + 1 < plan.compute->Mma_loads@[0].pc && plan.compute->Mma_loads@[0].pc
+        < plan.compute->Mma_steps@.last().pc && plan.compute->Mma_steps@.last().pc
+        < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_exit_pc
+        == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1
+        == lines.len()) by {
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
         reveal(mma_compute_sites_ok);
@@ -732,7 +983,19 @@ proof fn lemma_mma_progress_sync_cons(
     }
     if pc == plan.wait_full_pc as nat {
         let (_, post) = lemma_pipe_step_wait_full(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, t,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
+            t,
         );
         lemma_sync_inst_frame_fields(s, l, inp, place, lines, members, pre, post, t);
         lemma_single_thread_step_frame(s, l, inp, place, lines, members, pre, post, t);
@@ -740,7 +1003,19 @@ proof fn lemma_mma_progress_sync_cons(
             reveal(cta_step_single_thread);
         }
         lemma_mma_extra_preserve_single(
-            s, p, l, inp, place, members[0], mem, plan, pre, post, g, g, t,
+            s,
+            p,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan,
+            pre,
+            post,
+            g,
+            g,
+            t,
         );
         assert(cta_step(s, l, inp, svc, c, place, lines, members, pre, post)) by {
             reveal(pipe_ghost_ok);
@@ -751,7 +1026,19 @@ proof fn lemma_mma_progress_sync_cons(
         (post, g)
     } else {
         let (post, g2) = lemma_pipe_step_arrive_empty(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, t,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
+            t,
         );
         lemma_sync_inst_frame_fields(s, l, inp, place, lines, members, pre, post, t);
         lemma_single_thread_step_frame(s, l, inp, place, lines, members, pre, post, t);
@@ -759,7 +1046,19 @@ proof fn lemma_mma_progress_sync_cons(
             reveal(cta_step_single_thread);
         }
         lemma_mma_extra_preserve_single(
-            s, p, l, inp, place, members[0], mem, plan, pre, post, g, g2, t,
+            s,
+            p,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan,
+            pre,
+            post,
+            g,
+            g2,
+            t,
         );
         assert(cta_step(s, l, inp, svc, c, place, lines, members, pre, post)) by {
             reveal(pipe_ghost_ok);
@@ -803,7 +1102,18 @@ pub proof fn lemma_mma_progress_step_single(
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             let pc = pre.threads[t].pc;
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
             &&& pc != plan.barsync_pc as nat
@@ -820,12 +1130,27 @@ pub proof fn lemma_mma_progress_step_single(
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             &&& cta_step(s, l, inp, svc, c, place, lines, members, pre, post)
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g2,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, post, g2)
             &&& cta_threads_well_formed(post)
             &&& cta_progress_rank(lines, plan, num_iters, post, g2) < cta_progress_rank(
-                lines, plan, num_iters, pre, g,
+                lines,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
         }),
 {
@@ -846,35 +1171,68 @@ pub proof fn lemma_mma_progress_step_single(
     if pc == plan.init_fence_pc as nat || exists|i: int|
         0 <= i < plan.init_sites@.len() && plan.init_sites@[i].pc as nat == pc {
         return lemma_mma_progress_sync_init(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, t,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
+            t,
         );
     }
     if pc == plan.wait_empty_pc as nat || pc == plan.prod_sites[0].pc as nat || pc
         == plan.prod_sites[1].pc as nat || pc == plan.prod_sites[2].pc as nat {
         return lemma_mma_progress_sync_prod(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, t,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
+            t,
         );
     }
     if pc == plan.wait_full_pc as nat || pc == plan.arrive_empty_pc as nat {
         return lemma_mma_progress_sync_cons(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, t,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
+            t,
         );
     }
     assert(plan.init_br_pc < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc
         && plan.init_join_pc < plan.barsync_pc && plan.barsync_pc < plan.loop_hdr_pc
         && plan.loop_br_pc == plan.loop_hdr_pc + 2 && plan.loop_br_pc < plan.prod_br_pc
-        && plan.prod_br_pc + 1 < plan.wait_empty_pc
-        && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
-        && plan.prod_sites[0].pc < plan.prod_sites[1].pc
-        && plan.prod_sites[1].pc < plan.prod_sites[2].pc
-        && plan.prod_sites[2].pc < plan.prod_join_pc
-        && plan.prod_join_pc + 1 < plan.wait_full_pc
-        && plan.wait_full_pc + 1 < plan.compute->Mma_loads@[0].pc
-        && plan.compute->Mma_loads@[0].pc < plan.compute->Mma_steps@.last().pc
-        && plan.compute->Mma_steps@.last().pc < plan.arrive_empty_pc
-        && plan.arrive_empty_pc < plan.loop_back_pc
-        && plan.loop_exit_pc == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc
-        && plan.ret_pc + 1 == lines.len()) by {
+        && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
+        < plan.prod_sites[0].pc && plan.prod_sites[0].pc < plan.prod_sites[1].pc
+        && plan.prod_sites[1].pc < plan.prod_sites[2].pc && plan.prod_sites[2].pc
+        < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc + 1
+        < plan.compute->Mma_loads@[0].pc && plan.compute->Mma_loads@[0].pc
+        < plan.compute->Mma_steps@.last().pc && plan.compute->Mma_steps@.last().pc
+        < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_exit_pc
+        == plan.loop_back_pc + 1 && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1
+        == lines.len()) by {
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
         reveal(mma_compute_sites_ok);
@@ -884,8 +1242,8 @@ pub proof fn lemma_mma_progress_step_single(
     }
     let (post, g2): (CtaState, PipeGhost) = if plan.is_pure_pc(pcu) {
         let post = lemma_pipe_step_pure(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, t);
-        assert(post.threads.len() == 32 && g.t_iter.len() == 32
-            && post.threads[t].r.len() == pre.threads[t].r.len()) by {
+        assert(post.threads.len() == 32 && g.t_iter.len() == 32 && post.threads[t].r.len()
+            == pre.threads[t].r.len()) by {
             reveal(pipe_ghost_ok);
             reveal(super::sym_val::SymRegFile::agrees);
             reveal(PipelinePlan::sites_valid);
@@ -895,12 +1253,36 @@ pub proof fn lemma_mma_progress_step_single(
             let _ = plan.sym_at@[(pc + 1) as int];
         }
         lemma_mma_extra_preserve_single(
-            s, p, l, inp, place, members[0], mem, plan, pre, post, g, g, t,
+            s,
+            p,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan,
+            pre,
+            post,
+            g,
+            g,
+            t,
         );
         (post, g)
     } else if is_ctrl_pc(plan, pc) {
         let (post, g_raw) = lemma_pipe_step_ctrl(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, t,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
+            t,
         );
         lemma_ctrl_step_frame(s, p, l, inp, place, members, plan, pre, post, t);
         assert(g_raw.phase == g.phase && post.threads.len() == 32) by {
@@ -912,24 +1294,61 @@ pub proof fn lemma_mma_progress_step_single(
             let _ = post.threads[t];
         }
         let g2 = lemma_mma_keep_acc_ghost(
-            s, p, l, inp, base, place, members, mem, plan, num_iters, pre, post, g, g_raw, t,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            place,
+            members,
+            mem,
+            plan,
+            num_iters,
+            pre,
+            post,
+            g,
+            g_raw,
+            t,
         );
         lemma_mma_extra_preserve_single(
-            s, p, l, inp, place, members[0], mem, plan, pre, post, g, g2, t,
+            s,
+            p,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan,
+            pre,
+            post,
+            g,
+            g2,
+            t,
         );
         (post, g2)
     } else {
         let si = choose|si: int|
             0 <= si < plan.kind.num_acc() && plan.store_sites@[si].pc as nat == pc;
         let (post, g2) = lemma_pipe_step_store(
-            s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, t, si,
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            svc,
+            plan,
+            c,
+            pre,
+            g,
+            t,
+            si,
         );
         lemma_single_thread_step_frame(s, l, inp, place, lines, members, pre, post, t);
-        assert(post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-            && post.pending_loads == pre.pending_loads && g2.t_iter.len() == 32
-            && pc > plan.loop_exit_pc as nat && pc < plan.ret_pc as nat && !is_compute_pc(
-            &plan.compute, pcu,
-        )) by {
+        assert(post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.pending_loads
+            == pre.pending_loads && g2.t_iter.len() == 32 && pc > plan.loop_exit_pc as nat && pc
+            < plan.ret_pc as nat && !is_compute_pc(&plan.compute, pcu)) by {
             reveal(cta_step_single_thread);
             reveal(pipe_ghost_ok);
             reveal(PipelinePlan::sites_valid);
@@ -937,7 +1356,19 @@ pub proof fn lemma_mma_progress_step_single(
             let _ = plan.store_sites@[si];
         }
         lemma_mma_extra_preserve_single(
-            s, p, l, inp, place, members[0], mem, plan, pre, post, g, g2, t,
+            s,
+            p,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan,
+            pre,
+            post,
+            g,
+            g2,
+            t,
         );
         (post, g2)
     };

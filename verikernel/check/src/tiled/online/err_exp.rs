@@ -362,7 +362,10 @@ pub proof fn lemma_rescale_factor_error(arch: TargetArch, m_prev: int, m_new: in
     verimath_check::model_proofs::analysis::exponential::lemma_exp(Cut::point(exact));
     verimath_check::model_proofs::analysis::exponential::lemma_exp_zero();
     limits::lemma_point_order(exact, 0real);
-    verimath_check::model_proofs::analysis::exponential::lemma_exp_order(Cut::point(exact), Cut::point(0real));
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_order(
+        Cut::point(exact),
+        Cut::point(0real),
+    );
     assert(z.wf() && z.sub(Cut::point(exact)).abs().le(Cut::point(1real / 65536real))) by {
         let mf = Cut::point(-f);
         let p = mf.mul(l);

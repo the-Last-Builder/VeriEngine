@@ -51,10 +51,18 @@ pub struct RingLayout {
 impl RingLayout {
     pub open spec fn valid(&self, s: &OpSpec, l: &CoreLaunch, cs: &ContractionSpec) -> bool {
         let is_3d = self.batch_dim is Some;
-        let rank: int = if is_3d { 3 } else { 2 };
+        let rank: int = if is_3d {
+            3
+        } else {
+            2
+        };
         &&& cs.valid(s)
         &&& self.lhs_buf == cs.lhs_buf && self.rhs_buf == cs.rhs_buf && self.out_buf == cs.out_buf
-        &&& cs.batch_dims@.len() == (if is_3d { 1nat } else { 0nat })
+        &&& cs.batch_dims@.len() == (if is_3d {
+            1nat
+        } else {
+            0nat
+        })
         &&& match self.batch_dim {
             None => true,
             Some((_, bd)) => bd == cs.batch_dims@[0],
@@ -85,9 +93,8 @@ impl RingLayout {
                 l,
                 l.shared_regions@[i],
             ) <= 1048576 && (l.shared_regions@[i].align_bytes as int) % 128 == 0 && (
-                l.shared_regions@[i].align_bytes as int
-            ) % tma_base_align(self.swizzle_a) == 0 && (l.shared_regions@[i].align_bytes as int)
-                % tma_base_align(self.swizzle_b) == 0)
+            l.shared_regions@[i].align_bytes as int) % tma_base_align(self.swizzle_a) == 0 && (
+            l.shared_regions@[i].align_bytes as int) % tma_base_align(self.swizzle_b) == 0)
         &&& !matches!(self.swizzle_a, SwizzleKind::Pad16B)
         &&& !matches!(self.swizzle_b, SwizzleKind::Pad16B)
         &&& (self.slot_stride as int) % 128 == 0
@@ -150,14 +157,12 @@ pub open spec fn empty_bar_addr(l: &CoreLaunch, place: Placement, rl: RingLayout
 
 pub open spec fn slot_a_addr(l: &CoreLaunch, place: Placement, rl: RingLayout, s: nat) -> int {
     region_base_addr(l, place, rl.arena_region)->Some_0 + (s as int) * (rl.slot_stride as int) + (
-        rl.a_off as int
-    )
+    rl.a_off as int)
 }
 
 pub open spec fn slot_b_addr(l: &CoreLaunch, place: Placement, rl: RingLayout, s: nat) -> int {
     region_base_addr(l, place, rl.arena_region)->Some_0 + (s as int) * (rl.slot_stride as int) + (
-        rl.b_off as int
-    )
+    rl.b_off as int)
 }
 
 pub open spec fn lhs_global_pos(
@@ -417,20 +422,16 @@ pub proof fn lemma_ring_regions_disjoint(
     let ds = l.shared_regions@;
     let i_f = choose|i: int|
         placement::names(ds, rl.full_region, i) && placement::region_bytes(l, ds[i]) >= (
-            rl.stages as nat
-        ) * 8 && ds[i].align_bytes >= 8 && ds[i].align_bytes % 8 == 0;
+        rl.stages as nat) * 8 && ds[i].align_bytes >= 8 && ds[i].align_bytes % 8 == 0;
     let i_e = choose|i: int|
         placement::names(ds, rl.empty_region, i) && placement::region_bytes(l, ds[i]) >= (
-            rl.stages as nat
-        ) * 8 && ds[i].align_bytes >= 8 && ds[i].align_bytes % 8 == 0;
+        rl.stages as nat) * 8 && ds[i].align_bytes >= 8 && ds[i].align_bytes % 8 == 0;
     let i_a = choose|i: int|
         placement::names(ds, rl.arena_region, i) && placement::region_bytes(l, ds[i]) >= (
-            rl.stages as nat
-        ) * (rl.slot_stride as nat) && placement::region_bytes(l, ds[i]) <= 1048576 && (
-            ds[i].align_bytes as int
-        ) % 128 == 0 && (ds[i].align_bytes as int) % tma_base_align(rl.swizzle_a) == 0 && (
-            ds[i].align_bytes as int
-        ) % tma_base_align(rl.swizzle_b) == 0;
+        rl.stages as nat) * (rl.slot_stride as nat) && placement::region_bytes(l, ds[i]) <= 1048576
+            && (ds[i].align_bytes as int) % 128 == 0 && (ds[i].align_bytes as int) % tma_base_align(
+            rl.swizzle_a,
+        ) == 0 && (ds[i].align_bytes as int) % tma_base_align(rl.swizzle_b) == 0;
     let i_f2 = choose|i: int| placement::names(ds, rl.full_region, i);
     let i_e2 = choose|i: int| placement::names(ds, rl.empty_region, i);
     let i_a2 = choose|i: int| placement::names(ds, rl.arena_region, i);
@@ -503,8 +504,7 @@ pub proof fn lemma_ring_regions_disjoint(
         lemma_mod_multiples_basic(qb * qa, 8);
     }
     assert((ra.base as int) % 128 == 0 && (ra.base as int) % tma_base_align(rl.swizzle_a) == 0 && (
-        ra.base as int
-    ) % tma_base_align(rl.swizzle_b) == 0) by {
+    ra.base as int) % tma_base_align(rl.swizzle_b) == 0) by {
         let a = ds[i_a].align_bytes as int;
         let qb = (ra.base as int) / a;
         lemma_fundamental_div_mod(ra.base as int, a);
@@ -560,13 +560,20 @@ pub proof fn lemma_slot_spans_disjoint(
             let a2 = slot_a_addr(l, place, rl, s2);
             let b2 = slot_b_addr(l, place, rl, s2);
             &&& ra.base <= a1 && a1 + rl.a_bytes <= b1 && b1 + rl.b_bytes <= ra.base + ra.bytes
-            &&& a1 % tma_base_align(rl.swizzle_a) == 0 && a1 % (tma_swizzle_align(rl.swizzle_a) as int) == 0
-            &&& b1 % tma_base_align(rl.swizzle_b) == 0 && b1 % (tma_swizzle_align(rl.swizzle_b) as int) == 0
+            &&& a1 % tma_base_align(rl.swizzle_a) == 0 && a1 % (tma_swizzle_align(
+                rl.swizzle_a,
+            ) as int) == 0
+            &&& b1 % tma_base_align(rl.swizzle_b) == 0 && b1 % (tma_swizzle_align(
+                rl.swizzle_b,
+            ) as int) == 0
             &&& !spans_overlap(a1, rl.a_bytes as nat, b1, rl.b_bytes as nat)
             &&& (s1 != s2 ==> !spans_overlap(a1, rl.a_bytes as nat, a2, rl.a_bytes as nat)
-                && !spans_overlap(a1, rl.a_bytes as nat, b2, rl.b_bytes as nat)
-                && !spans_overlap(b1, rl.b_bytes as nat, a2, rl.a_bytes as nat)
-                && !spans_overlap(b1, rl.b_bytes as nat, b2, rl.b_bytes as nat))
+                && !spans_overlap(a1, rl.a_bytes as nat, b2, rl.b_bytes as nat) && !spans_overlap(
+                b1,
+                rl.b_bytes as nat,
+                a2,
+                rl.a_bytes as nat,
+            ) && !spans_overlap(b1, rl.b_bytes as nat, b2, rl.b_bytes as nat))
         }),
 {
     lemma_ring_regions_disjoint(s, l, cs, place, rl);
@@ -685,10 +692,10 @@ pub proof fn lemma_ring_bar_addrs_distinct(
     lemma_ring_regions_disjoint(s, l, cs, place, rl);
     let rf = placement::general_binding(l, place, rl.full_region)->Some_0;
     let re = placement::general_binding(l, place, rl.empty_region)->Some_0;
-    assert((rf.base as int) <= full_bar_addr(l, place, rl, s1) && full_bar_addr(l, place, rl, s1) + 8
-        <= (rf.base as int) + (rf.bytes as int));
-    assert((re.base as int) <= empty_bar_addr(l, place, rl, s2) && empty_bar_addr(l, place, rl, s2) + 8
-        <= (re.base as int) + (re.bytes as int));
+    assert((rf.base as int) <= full_bar_addr(l, place, rl, s1) && full_bar_addr(l, place, rl, s1)
+        + 8 <= (rf.base as int) + (rf.bytes as int));
+    assert((re.base as int) <= empty_bar_addr(l, place, rl, s2) && empty_bar_addr(l, place, rl, s2)
+        + 8 <= (re.base as int) + (re.bytes as int));
 }
 
 /// Exact row-major coordinate identity for 2D `[rows, tile_k]` and 3D `[1, rows, tile_k]`
@@ -726,7 +733,8 @@ pub proof fn lemma_tma_box_2d_3d(
             };
             let ei = row * (tile_k as int) + kk;
             &&& tma_box_elements(box_dims, strides) == (rows as nat) * (tile_k as nat)
-            &&& tma_box_bytes(Storage::Bf16, box_dims, strides) == 2 * (rows as nat) * (tile_k as nat)
+            &&& tma_box_bytes(Storage::Bf16, box_dims, strides) == 2 * (rows as nat) * (
+            tile_k as nat)
             &&& 0 <= ei < tma_box_elements(box_dims, strides) as int
             &&& tma_global_pos(box_dims, strides, coords, ei) == if is_3d {
                 seq![batch_c, row_c + row, k_c + kk]
@@ -774,8 +782,8 @@ pub proof fn lemma_tma_box_2d_3d(
         assert(size(sh1) == tile_k as nat);
         assert(size(sh.skip(2)) == 1nat);
         assert(size(sh) == (rows as nat) * (tile_k as nat));
-        assert(tma_box_bytes(Storage::Bf16, box_dims, strides) == 2 * (rows as nat) * (tile_k as nat))
-            by (nonlinear_arith)
+        assert(tma_box_bytes(Storage::Bf16, box_dims, strides) == 2 * (rows as nat) * (
+        tile_k as nat)) by (nonlinear_arith)
             requires
                 tma_box_elements(box_dims, strides) == (rows as nat) * (tile_k as nat),
                 tma_box_bytes(Storage::Bf16, box_dims, strides) == tma_box_elements(
@@ -808,8 +816,8 @@ pub proof fn lemma_tma_box_2d_3d(
         assert(1nat * ((rows as nat) * (tile_k as nat)) == (rows as nat) * (tile_k as nat))
             by (nonlinear_arith);
         assert(size(sh) == (rows as nat) * (tile_k as nat));
-        assert(tma_box_bytes(Storage::Bf16, box_dims, strides) == 2 * (rows as nat) * (tile_k as nat))
-            by (nonlinear_arith)
+        assert(tma_box_bytes(Storage::Bf16, box_dims, strides) == 2 * (rows as nat) * (
+        tile_k as nat)) by (nonlinear_arith)
             requires
                 tma_box_elements(box_dims, strides) == (rows as nat) * (tile_k as nat),
                 tma_box_bytes(Storage::Bf16, box_dims, strides) == tma_box_elements(
@@ -824,8 +832,8 @@ pub proof fn lemma_tma_box_2d_3d(
         assert((ei / 1int) % (tile_k as int) == kk);
         assert(coord(sh, ei)[0] == 0int && coord(sh, ei)[1] == row && coord(sh, ei)[2] == kk);
         let gp = tma_global_pos(box_dims, strides, coords, ei);
-        assert(gp.len() == 3 && gp[0] == batch_c + 0int * 1 && gp[1] == row_c + row * 1
-            && gp[2] == k_c + kk * 1);
+        assert(gp.len() == 3 && gp[0] == batch_c + 0int * 1 && gp[1] == row_c + row * 1 && gp[2]
+            == k_c + kk * 1);
         assert(gp =~= seq![batch_c, row_c + row, k_c + kk]);
     }
 }

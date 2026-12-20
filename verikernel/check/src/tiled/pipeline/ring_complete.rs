@@ -44,9 +44,21 @@ proof fn lemma_tma_complete_pos(
         rl.valid(s, l, cs),
         cs.valid(s),
         binding(s, l, inp, ctx0, mem),
-        rows == (if is_a { rl.tile_m } else { rl.tile_n }),
-        buf == (if is_a { rl.lhs_buf } else { rl.rhs_buf }),
-        coords =~= if rl.batch_dim is Some { seq![k_c, row_c, batch_c] } else { seq![k_c, row_c] },
+        rows == (if is_a {
+            rl.tile_m
+        } else {
+            rl.tile_n
+        }),
+        buf == (if is_a {
+            rl.lhs_buf
+        } else {
+            rl.rhs_buf
+        }),
+        coords =~= if rl.batch_dim is Some {
+            seq![k_c, row_c, batch_c]
+        } else {
+            seq![k_c, row_c]
+        },
         0 <= k_c && k_c + (rl.tile_k as int) <= cs.k_dim.eval(inp),
         0 <= row_c && row_c + (rows as int) <= (if is_a {
             cs.m_dim.eval(inp)
@@ -60,7 +72,11 @@ proof fn lemma_tma_complete_pos(
         0 <= ei < (rows as int) * (rl.tile_k as int),
     ensures
         ({
-            let m = l.tensor_maps@[(if is_a { rl.a_map_id } else { rl.b_map_id }) as int];
+            let m = l.tensor_maps@[(if is_a {
+                rl.a_map_id
+            } else {
+                rl.b_map_id
+            }) as int];
             let pos = tma_global_pos(m.box_dims@, m.elem_strides@, coords, ei);
             let ga = cell_address(s, inp, ctx0, buf, pos);
             &&& inside(buffer_shape(s, inp, buf as int), pos)
@@ -69,9 +85,21 @@ proof fn lemma_tma_complete_pos(
 {
     reveal(binding);
     let is_3d = rl.batch_dim is Some;
-    let m = l.tensor_maps@[(if is_a { rl.a_map_id } else { rl.b_map_id }) as int];
-    assert(m.box_dims@ =~= if is_3d { seq![rl.tile_k, rows, 1u32] } else { seq![rl.tile_k, rows] });
-    assert(m.elem_strides@ =~= if is_3d { seq![1u32, 1u32, 1u32] } else { seq![1u32, 1u32] });
+    let m = l.tensor_maps@[(if is_a {
+        rl.a_map_id
+    } else {
+        rl.b_map_id
+    }) as int];
+    assert(m.box_dims@ =~= if is_3d {
+        seq![rl.tile_k, rows, 1u32]
+    } else {
+        seq![rl.tile_k, rows]
+    });
+    assert(m.elem_strides@ =~= if is_3d {
+        seq![1u32, 1u32, 1u32]
+    } else {
+        seq![1u32, 1u32]
+    });
     let row = ei / (rl.tile_k as int);
     let kk = ei % (rl.tile_k as int);
     lemma_fundamental_div_mod(ei, rl.tile_k as int);
@@ -88,13 +116,7 @@ proof fn lemma_tma_complete_pos(
     assert(cell(s, inp, buf, pos) && readable_buffer(s, buf as int));
 }
 
-proof fn lemma_tma_complete_phys(
-    sw: SwizzleKind,
-    smem_addr: int,
-    rows: int,
-    tile_k: int,
-    ei: int,
-)
+proof fn lemma_tma_complete_phys(sw: SwizzleKind, smem_addr: int, rows: int, tile_k: int, ei: int)
     requires
         !matches!(sw, SwizzleKind::Pad16B),
         smem_addr >= 0 && smem_addr % tma_base_align(sw) == 0,
@@ -116,10 +138,18 @@ proof fn lemma_tma_complete_phys(
 {
     assert(smem_addr % 16 == 0) by {
         match sw {
-            SwizzleKind::Linear => { lemma_fundamental_div_mod(smem_addr, 128); },
-            SwizzleKind::Xor32B => { lemma_fundamental_div_mod(smem_addr, 256); },
-            SwizzleKind::Xor64B => { lemma_fundamental_div_mod(smem_addr, 512); },
-            SwizzleKind::Xor128B => { lemma_fundamental_div_mod(smem_addr, 1024); },
+            SwizzleKind::Linear => {
+                lemma_fundamental_div_mod(smem_addr, 128);
+            },
+            SwizzleKind::Xor32B => {
+                lemma_fundamental_div_mod(smem_addr, 256);
+            },
+            SwizzleKind::Xor64B => {
+                lemma_fundamental_div_mod(smem_addr, 512);
+            },
+            SwizzleKind::Xor128B => {
+                lemma_fundamental_div_mod(smem_addr, 1024);
+            },
             SwizzleKind::Pad16B => {},
         }
     }
@@ -185,10 +215,7 @@ spec fn complete_next_smem_ideal(
                 let lin = swz_byte(a, m.swizzle);
                 let ei = (lin - ld.smem_addr) / 2;
                 let pos = tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
-                (
-                    Storage::Bf16,
-                    cell_ideal_value(s, inp, ctx0, mem, global_ideal, m.buf_id, pos),
-                )
+                (Storage::Bf16, cell_ideal_value(s, inp, ctx0, mem, global_ideal, m.buf_id, pos))
             } else {
                 pre_ideal[a]
             },
@@ -218,7 +245,14 @@ proof fn lemma_tma_complete_non_elem_none(
     ensures
         ({
             let ns_ideal = complete_next_smem_ideal(
-                s, m, inp, ctx0, mem, pre_ideal, global_ideal, ld,
+                s,
+                m,
+                inp,
+                ctx0,
+                mem,
+                pre_ideal,
+                global_ideal,
+                ld,
             );
             forall|a: int|
                 ld.smem_addr <= a < ld.smem_addr + ld.total_bytes && (forall|ei: int|
@@ -319,8 +353,8 @@ proof fn lemma_tma_complete_outside(
             let ns = complete_next_smem(s, m, inp, ctx0, mem, pre_smem, ld);
             let nsi = complete_next_smem_ideal(s, m, inp, ctx0, mem, pre_ideal, global_ideal, ld);
             forall|a: int|
-                !(ld.smem_addr <= a < ld.smem_addr + ld.total_bytes) ==> (
-                #[trigger] ns.get(a)) == pre_smem.get(a) && nsi.get(a) == pre_ideal.get(a)
+                !(ld.smem_addr <= a < ld.smem_addr + ld.total_bytes) ==> (#[trigger] ns.get(a))
+                    == pre_smem.get(a) && nsi.get(a) == pre_ideal.get(a)
         }),
 {
     reveal(complete_next_smem);
@@ -378,8 +412,8 @@ proof fn lemma_tma_service_cta_pack(
     elems: nat,
 )
     requires
-        contexts.len() > 0 && pre.threads.len() == contexts.len()
-            && pre.events.len() == contexts.len(),
+        contexts.len() > 0 && pre.threads.len() == contexts.len() && pre.events.len()
+            == contexts.len(),
         pre.pending_loads.len() > 0 && pre.threads[0].mem == mem,
         ({
             let ld = pre.pending_loads[0];
@@ -438,7 +472,15 @@ proof fn lemma_tma_service_cta_pack(
                 )) ==> (#[trigger] post.smem_ideal.get(a)) is None,
         forall|ei: int|
             0 <= ei < elems ==> #[trigger] tma_complete_elem_ok(
-                s, l, inp, contexts[0], mem, pre, post, reads, ei,
+                s,
+                l,
+                inp,
+                contexts[0],
+                mem,
+                pre,
+                post,
+                reads,
+                ei,
             ),
         forall|ri: int|
             0 <= ri < reads.len() ==> {
@@ -446,9 +488,7 @@ proof fn lemma_tma_service_cta_pack(
                 let m = l.tensor_maps@[ld.map_id as int];
                 let buf = m.buf_id;
                 let e = #[trigger] reads[ri];
-                !e.is_write && e.bytes == Seq::new(2, |j: int| mem[e.addr + j]) && exists|
-                    ei: int,
-                |
+                !e.is_write && e.bytes == Seq::new(2, |j: int| mem[e.addr + j]) && exists|ei: int|
                     #![trigger tma_global_pos(l.tensor_maps@[pre.pending_loads[0].map_id as int].box_dims@, l.tensor_maps@[pre.pending_loads[0].map_id as int].elem_strides@, pre.pending_loads[0].coords, ei)]
                     0 <= ei < elems && inside(
                         buffer_shape(s, inp, buf as int),
@@ -468,34 +508,31 @@ proof fn lemma_tma_service_cta_pack(
     reveal(cta_step_tma_service);
     let ld = pre.pending_loads[0];
     let m = l.tensor_maps@[ld.map_id as int];
-    assert forall|ei: int|
-        0 <= ei < elems implies {
-            let pos = #[trigger] tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
-            let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, m.swizzle);
-            let ga = cell_address(s, inp, contexts[0], m.buf_id, pos);
-            &&& ld.smem_addr <= phys && phys + 2 <= ld.smem_addr + ld.total_bytes
-            &&& inside(buffer_shape(s, inp, m.buf_id as int), pos)
-            &&& spec_bytes_initialized(mem, ga, 2)
-            &&& (forall|a: int|
-                phys <= a < phys + 2 ==> (#[trigger] post.smem.get(a)) == Some(
-                    mem[ga + (a - phys)],
-                ))
-            &&& post.smem_ideal.get(phys) == Some(
-                (
-                    Storage::Bf16,
-                    cell_ideal_value(s, inp, contexts[0], mem, pre.global_ideal, m.buf_id, pos),
-                ),
-            )
-            &&& exists|ri: int|
-                0 <= ri < reads.len() && (#[trigger] reads[ri]) == (MemoryEvent {
-                    step_index: pre.events[0].len() + ri as nat,
-                    pc: ld.issue_pc,
-                    is_write: false,
-                    addr: ga,
-                    width: 2,
-                    bytes: Seq::new(2, |j: int| mem[ga + j]),
-                })
-        } by {
+    assert forall|ei: int| 0 <= ei < elems implies {
+        let pos = #[trigger] tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
+        let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, m.swizzle);
+        let ga = cell_address(s, inp, contexts[0], m.buf_id, pos);
+        &&& ld.smem_addr <= phys && phys + 2 <= ld.smem_addr + ld.total_bytes
+        &&& inside(buffer_shape(s, inp, m.buf_id as int), pos)
+        &&& spec_bytes_initialized(mem, ga, 2)
+        &&& (forall|a: int|
+            phys <= a < phys + 2 ==> (#[trigger] post.smem.get(a)) == Some(mem[ga + (a - phys)]))
+        &&& post.smem_ideal.get(phys) == Some(
+            (
+                Storage::Bf16,
+                cell_ideal_value(s, inp, contexts[0], mem, pre.global_ideal, m.buf_id, pos),
+            ),
+        )
+        &&& exists|ri: int|
+            0 <= ri < reads.len() && (#[trigger] reads[ri]) == (MemoryEvent {
+                step_index: pre.events[0].len() + ri as nat,
+                pc: ld.issue_pc,
+                is_write: false,
+                addr: ga,
+                width: 2,
+                bytes: Seq::new(2, |j: int| mem[ga + j]),
+            })
+    } by {
         assert(tma_complete_elem_ok(s, l, inp, contexts[0], mem, pre, post, reads, ei));
     }
 }
@@ -537,7 +574,18 @@ pub proof fn lemma_tma_service_complete_exists(
             Some((ba, bd)) => 0 <= ba.eval(contexts[0]) < bd.eval(inp),
         },
         ring_post_barsync_inv(
-            s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, ta, rem_arrive, col_end_vc,
+            s,
+            l,
+            inp,
+            place,
+            contexts[0],
+            mem,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            rem_arrive,
+            col_end_vc,
             pre,
         ),
     ensures
@@ -561,9 +609,21 @@ pub proof fn lemma_tma_service_complete_exists(
     let ld = pre.pending_loads[0];
     let is_a = ld.smem_addr == slot_a_addr(l, place, rl, s_cur);
     assert(slot_a_addr(l, place, rl, s_cur) < slot_b_addr(l, place, rl, s_cur));
-    let rows: u32 = if is_a { rl.tile_m } else { rl.tile_n };
-    let sw = if is_a { rl.swizzle_a } else { rl.swizzle_b };
-    let buf = if is_a { rl.lhs_buf } else { rl.rhs_buf };
+    let rows: u32 = if is_a {
+        rl.tile_m
+    } else {
+        rl.tile_n
+    };
+    let sw = if is_a {
+        rl.swizzle_a
+    } else {
+        rl.swizzle_b
+    };
+    let buf = if is_a {
+        rl.lhs_buf
+    } else {
+        rl.rhs_buf
+    };
     let is_3d = rl.batch_dim is Some;
     let m = l.tensor_maps@[ld.map_id as int];
     let chunk = ld.remaining_bytes as u32;
@@ -571,22 +631,22 @@ pub proof fn lemma_tma_service_complete_exists(
         reveal(ring_bar_vis);
         reveal(ring_active_tiles);
     }
-    assert(ld.issuer == 0 && ld.mbar_addr == full_bar_addr(l, place, rl, s_cur)
-        && ld.generation == lap && 0 < ld.remaining_bytes <= ld.total_bytes
-        && (if is_a {
-            ta.a_state == 1 && ld.map_id == rl.a_map_id && ld.total_bytes == rl.a_bytes as nat
-        } else {
-            ta.b_state == 1 && ld.map_id == rl.b_map_id && ld.smem_addr == slot_b_addr(
-                l, place, rl, s_cur,
-            ) && ld.total_bytes == rl.b_bytes as nat
-        })) by {
+    assert(ld.issuer == 0 && ld.mbar_addr == full_bar_addr(l, place, rl, s_cur) && ld.generation
+        == lap && 0 < ld.remaining_bytes <= ld.total_bytes && (if is_a {
+        ta.a_state == 1 && ld.map_id == rl.a_map_id && ld.total_bytes == rl.a_bytes as nat
+    } else {
+        ta.b_state == 1 && ld.map_id == rl.b_map_id && ld.smem_addr == slot_b_addr(
+            l,
+            place,
+            rl,
+            s_cur,
+        ) && ld.total_bytes == rl.b_bytes as nat
+    })) by {
         reveal(ring_active_tiles);
     }
     let b = pre.barriers[ld.mbar_addr];
-    assert(b.address == ld.mbar_addr && b.expected == 1 && b.generation == lap
-        && phase::valid(b) && phase::in_range(-(chunk as int)) && phase::in_range(
-        b.debt - (chunk as int),
-    )) by {
+    assert(b.address == ld.mbar_addr && b.expected == 1 && b.generation == lap && phase::valid(b)
+        && phase::in_range(-(chunk as int)) && phase::in_range(b.debt - (chunk as int))) by {
         reveal(ring_full_bars);
         reveal(ring_active_tiles);
     }
@@ -596,14 +656,30 @@ pub proof fn lemma_tma_service_complete_exists(
         None => 0int,
         Some((ba, _)) => ba.eval(contexts[0]),
     };
-    let axis_v = (if is_a { rl.m_axis } else { rl.n_axis }).eval(contexts[0]);
+    let axis_v = (if is_a {
+        rl.m_axis
+    } else {
+        rl.n_axis
+    }).eval(contexts[0]);
     let row_c = axis_v * (rows as int);
     let k_c = (k_col as int) * (rl.tile_k as int);
     let elems = (rows as nat) * (rl.tile_k as nat);
     lemma_tma_box_2d_3d(is_3d, rows, rl.tile_k, batch_c, row_c, k_c, 0, 0);
-    assert(m.box_dims@ =~= if is_3d { seq![rl.tile_k, rows, 1u32] } else { seq![rl.tile_k, rows] });
-    assert(m.elem_strides@ =~= if is_3d { seq![1u32, 1u32, 1u32] } else { seq![1u32, 1u32] });
-    assert(ld.coords =~= if is_3d { seq![k_c, row_c, batch_c] } else { seq![k_c, row_c] }) by {
+    assert(m.box_dims@ =~= if is_3d {
+        seq![rl.tile_k, rows, 1u32]
+    } else {
+        seq![rl.tile_k, rows]
+    });
+    assert(m.elem_strides@ =~= if is_3d {
+        seq![1u32, 1u32, 1u32]
+    } else {
+        seq![1u32, 1u32]
+    });
+    assert(ld.coords =~= if is_3d {
+        seq![k_c, row_c, batch_c]
+    } else {
+        seq![k_c, row_c]
+    }) by {
         reveal(ring_active_tiles);
     }
     assert(row_c >= 0 && row_c + (rows as int) == (axis_v + 1) * (rows as int)) by (nonlinear_arith)
@@ -624,7 +700,22 @@ pub proof fn lemma_tma_service_complete_exists(
             elems == (rows as nat) * (rl.tile_k as nat),
     ;
     lemma_tma_service_complete_build(
-        s, l, cs, inp, contexts, mem, pre, rl, is_a, rows, buf, batch_c, row_c, k_c, elems, chunk,
+        s,
+        l,
+        cs,
+        inp,
+        contexts,
+        mem,
+        pre,
+        rl,
+        is_a,
+        rows,
+        buf,
+        batch_c,
+        row_c,
+        k_c,
+        elems,
+        chunk,
         next_b,
     )
 }
@@ -657,10 +748,22 @@ proof fn lemma_tma_service_complete_build(
         pre.events.len() == rl.num_threads as nat,
         pre.pending_loads.len() > 0,
         pre.threads[0].mem == mem,
-        rows == (if is_a { rl.tile_m } else { rl.tile_n }),
-        buf == (if is_a { rl.lhs_buf } else { rl.rhs_buf }),
+        rows == (if is_a {
+            rl.tile_m
+        } else {
+            rl.tile_n
+        }),
+        buf == (if is_a {
+            rl.lhs_buf
+        } else {
+            rl.rhs_buf
+        }),
         elems == (rows as nat) * (rl.tile_k as nat),
-        row_c >= 0 && row_c + (rows as int) <= (if is_a { cs.m_dim } else { cs.n_dim }).eval(inp),
+        row_c >= 0 && row_c + (rows as int) <= (if is_a {
+            cs.m_dim
+        } else {
+            cs.n_dim
+        }).eval(inp),
         k_c >= 0 && k_c + (rl.tile_k as int) <= cs.k_dim.eval(inp),
         match rl.batch_dim {
             None => true,
@@ -670,7 +773,11 @@ proof fn lemma_tma_service_complete_build(
             let ld = pre.pending_loads[0];
             let m = l.tensor_maps@[ld.map_id as int];
             &&& ld.issuer == 0
-            &&& ld.map_id == (if is_a { rl.a_map_id } else { rl.b_map_id })
+            &&& ld.map_id == (if is_a {
+                rl.a_map_id
+            } else {
+                rl.b_map_id
+            })
             &&& pre.barriers.dom().contains(ld.mbar_addr)
             &&& ld.remaining_bytes == chunk as nat && 0 < chunk as nat <= ld.total_bytes
             &&& ld.total_bytes == 2 * elems
@@ -704,10 +811,11 @@ proof fn lemma_tma_service_complete_build(
     let m = l.tensor_maps@[ld.map_id as int];
     assert(rl.num_threads > 0 && (ld.map_id as int) < l.tensor_maps@.len() && m.buf_id == buf
         && buffer_dtype_at(s, buf as int) == Storage::Bf16
-        && !matches!(m.swizzle, SwizzleKind::Pad16B)
-        && rows > 0 && rl.tile_k >= 16
-        && tma_box_row_bytes_valid(m.swizzle, 2 * (rl.tile_k as int))
-        && tma_box_elements(m.box_dims@, m.elem_strides@) == elems) by {
+        && !matches!(m.swizzle, SwizzleKind::Pad16B) && rows > 0 && rl.tile_k >= 16
+        && tma_box_row_bytes_valid(m.swizzle, 2 * (rl.tile_k as int)) && tma_box_elements(
+        m.box_dims@,
+        m.elem_strides@,
+    ) == elems) by {
         reveal(RingLayout::valid);
         reveal(ContractionSpec::valid);
         let is_3d = rl.batch_dim is Some;
@@ -726,7 +834,14 @@ proof fn lemma_tma_service_complete_build(
     let span = set_int_range(ld.smem_addr, ld.smem_addr + (ld.total_bytes as int));
     let next_smem = complete_next_smem(s, m, inp, contexts[0], mem, pre.smem, ld);
     let next_smem_ideal = complete_next_smem_ideal(
-        s, m, inp, contexts[0], mem, pre.smem_ideal, pre.global_ideal, ld,
+        s,
+        m,
+        inp,
+        contexts[0],
+        mem,
+        pre.smem_ideal,
+        pre.global_ideal,
+        ld,
     );
     let reads = Seq::new(
         elems,
@@ -774,22 +889,71 @@ proof fn lemma_tma_service_complete_build(
         ..pre
     };
     lemma_tma_complete_outside(
-        s, m, inp, contexts[0], mem, pre.smem, pre.smem_ideal, pre.global_ideal, ld,
+        s,
+        m,
+        inp,
+        contexts[0],
+        mem,
+        pre.smem,
+        pre.smem_ideal,
+        pre.global_ideal,
+        ld,
     );
     lemma_tma_complete_non_elem_none(
-        s, m, inp, contexts[0], mem, pre.smem_ideal, pre.global_ideal, ld, rows as int,
-        rl.tile_k as int, elems,
+        s,
+        m,
+        inp,
+        contexts[0],
+        mem,
+        pre.smem_ideal,
+        pre.global_ideal,
+        ld,
+        rows as int,
+        rl.tile_k as int,
+        elems,
     );
     assert forall|ei: int| 0 <= ei < elems implies #[trigger] tma_complete_elem_ok(
-        s, l, inp, contexts[0], mem, pre, post, reads, ei,
+        s,
+        l,
+        inp,
+        contexts[0],
+        mem,
+        pre,
+        post,
+        reads,
+        ei,
     ) by {
         lemma_tma_complete_pos(
-            s, l, cs, inp, contexts[0], mem, rl, is_a, rows, buf, batch_c, row_c, k_c, ld.coords,
+            s,
+            l,
+            cs,
+            inp,
+            contexts[0],
+            mem,
+            rl,
+            is_a,
+            rows,
+            buf,
+            batch_c,
+            row_c,
+            k_c,
+            ld.coords,
             ei,
         );
         lemma_tma_complete_one_elem_smem(
-            s, m, inp, contexts[0], mem, pre.smem, pre.smem_ideal, pre.global_ideal, ld,
-            rows as int, rl.tile_k as int, elems, ei,
+            s,
+            m,
+            inp,
+            contexts[0],
+            mem,
+            pre.smem,
+            pre.smem_ideal,
+            pre.global_ideal,
+            ld,
+            rows as int,
+            rl.tile_k as int,
+            elems,
+            ei,
         );
         let pos = tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
         let ga = cell_address(s, inp, contexts[0], buf, pos);
@@ -809,7 +973,11 @@ proof fn lemma_tma_service_complete_build(
                 buffer_shape(s, inp, buf as int),
                 #[trigger] tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei),
             ) && event_at(
-                s, inp, contexts[0], e, buf,
+                s,
+                inp,
+                contexts[0],
+                e,
+                buf,
                 tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei),
             )
     } by {

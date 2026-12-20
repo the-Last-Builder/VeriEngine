@@ -92,7 +92,10 @@ fn region_bytes_u64(l: &CoreLaunch, idx: usize) -> (out: Option<u64>)
     requires
         idx < l.shared_regions@.len(),
     ensures
-        out is Some ==> out->Some_0 as nat == placement::region_bytes(l, l.shared_regions@[idx as int]),
+        out is Some ==> out->Some_0 as nat == placement::region_bytes(
+            l,
+            l.shared_regions@[idx as int],
+        ),
 {
     let r = &l.shared_regions[idx];
     if r.is_extern {
@@ -216,7 +219,7 @@ fn check_grid_axis_expr(s: &OpSpec, ds: DimSource, tile: u32, e: DimExpr) -> (ok
             if val == 0 || v < t64 || v % t64 != 0 {
                 return false;
             }
-            let Some(prod) = (val as u64).checked_mul(t64) else {
+            let Some(prod) = val.checked_mul(t64) else {
                 return false;
             };
             prod == v
@@ -295,13 +298,15 @@ fn grid_at(l: &CoreLaunch, ax: GridAxis) -> (e: DimExpr)
     }
 }
 
+type GridAxesFound = (GridAxis, GridAxis, Option<(GridAxis, DimSource)>);
+
 fn find_grid_axes(
     s: &OpSpec,
     l: &CoreLaunch,
     cs: &ContractionSpec,
     tile_m: u32,
     tile_n: u32,
-) -> (out: Option<(GridAxis, GridAxis, Option<(GridAxis, DimSource)>)>)
+) -> (out: Option<GridAxesFound>)
     requires
         cs.valid(s),
         cs.batch_dims@.len() <= 1,
@@ -399,16 +404,17 @@ fn find_grid_axes(
             tile_n,
             en,
         ) {
-            if cs.batch_dims.len() == 0 {
+            if cs.batch_dims.is_empty() {
                 if matches!(eb, DimExpr::Const { val: 1 }) {
                     return Some((ma, na, None));
                 }
             } else {
                 let bds = cs.batch_dims[0];
                 proof {
-                    assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies
-                        bds.min_val() as int <= bds.eval(&inp) <= bds.max_val() as int
-                            && bds.eval(&inp) % (bds.multiple() as int) == 0 by {
+                    assert forall|inp: InputState| #[trigger]
+                        input_valid(s, &inp) implies bds.min_val() as int <= bds.eval(&inp)
+                        <= bds.max_val() as int && bds.eval(&inp) % (bds.multiple() as int)
+                        == 0 by {
                         let bsh = eval_dims(cs.batch_dims@, &inp);
                         assert(bsh[0] == bds.eval(&inp));
                     }
@@ -445,7 +451,14 @@ pub fn f32_bits_matches_dy(bits: u32, d: CoreDy) -> (ok: bool)
     } else {
         (exp_u as i64) - 150i64
     };
-    let dec = CoreDy { m: if neg { -sig_u } else { sig_u }, e: e_i };
+    let dec = CoreDy {
+        m: if neg {
+            -sig_u
+        } else {
+            sig_u
+        },
+        e: e_i,
+    };
     let eq = dy_cmp(dec, d) == 0;
     if !eq {
         return false;
@@ -453,9 +466,9 @@ pub fn f32_bits_matches_dy(bits: u32, d: CoreDy) -> (ok: bool)
     proof {
         reveal(vstd::arithmetic::power::pow);
         assert(Storage::F32.sign_bit() == 0x8000_0000 && pow2(Storage::F32.bits()) == 0x1_0000_0000
-            && pow2(Storage::F32.fraction_bits()) == 8388608
-            && Storage::F32.sign_bit() / (2 * pow2(Storage::F32.fraction_bits()) as int) == 128)
-            by (compute);
+            && pow2(Storage::F32.fraction_bits()) == 8388608 && Storage::F32.sign_bit() / (2 * pow2(
+            Storage::F32.fraction_bits(),
+        ) as int) == 128) by (compute);
         assert(mag == bits % 0x8000_0000u32 && (neg == (bits >= 0x8000_0000u32))) by (bit_vector)
             requires
                 neg == ((bits & 0x8000_0000u32) != 0),
@@ -493,7 +506,11 @@ pub fn f32_bits_matches_dy(bits: u32, d: CoreDy) -> (ok: bool)
                 }),
                 a * two((e_i as int) + 23) == (sig_u as real) * two(e_i as int),
                 real_dy(dec) == (dec.m as real) * two(e_i as int),
-                dec.m as int == (if neg { -(sig_u as int) } else { sig_u as int }),
+                dec.m as int == (if neg {
+                    -(sig_u as int)
+                } else {
+                    sig_u as int
+                }),
         ;
         lemma_dy_to_rat_wf(dec);
         lemma_dy_to_rat_wf(d);
@@ -524,7 +541,11 @@ fn check_epilogue_and_error(
             let scale_abs = match cs.epilogue {
                 EpilogueOp::Identity => CoreDy { m: 1, e: 0 },
                 EpilogueOp::Scale { factor } => CoreDy {
-                    m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+                    m: if factor.m < 0 {
+                        (-factor.m) as i128
+                    } else {
+                        factor.m
+                    },
                     e: factor.e,
                 },
             };
@@ -541,8 +562,9 @@ fn check_epilogue_and_error(
             &&& match (cs.epilogue, scale_bits) {
                 (EpilogueOp::Identity, None) => true,
                 (EpilogueOp::Scale { factor }, Some(sb)) => factor.m != i128::MIN
-                    && Storage::F32.finite(sb as int)
-                    && Storage::F32.decode(sb as int) == real_dy(factor),
+                    && Storage::F32.finite(sb as int) && Storage::F32.decode(sb as int) == real_dy(
+                    factor,
+                ),
                 _ => false,
             }
         },
@@ -553,7 +575,11 @@ fn check_epilogue_and_error(
             if factor.m == i128::MIN || !f32_bits_matches_dy(sb, factor) {
                 return None;
             }
-            let am = if factor.m < 0 { -factor.m } else { factor.m };
+            let am = if factor.m < 0 {
+                -factor.m
+            } else {
+                factor.m
+            };
             let sa = CoreDy { m: am, e: factor.e };
             proof {
                 lemma_dy_scale(sa);
@@ -617,11 +643,15 @@ proof fn lemma_validate_geo_grid_matches(
             },
             Some((ba, _)) => ba != rl.m_axis && ba != rl.n_axis,
         },
-        out_elem_bytes == (if cs.out_dtype is Bf16 { 2u32 } else { 4u32 }),
+        out_elem_bytes == (if cs.out_dtype is Bf16 {
+            2u32
+        } else {
+            4u32
+        }),
         kind.k_steps() == k_steps as nat && rl.tile_k == 16 * k_steps,
-        cs.k_dim.min_val() >= rl.tile_k as u64 && k_mult == cs.k_dim.multiple()
-            && k_mult % (rl.tile_k as u64) == 0 && k_max == cs.k_dim.max_val()
-            && k_max < 2_147_483_648 && k_max + (rl.tile_k as u64) < 4_294_967_296,
+        cs.k_dim.min_val() >= rl.tile_k as u64 && k_mult == cs.k_dim.multiple() && k_mult % (
+        rl.tile_k as u64) == 0 && k_max == cs.k_dim.max_val() && k_max < 2_147_483_648 && k_max + (
+        rl.tile_k as u64) < 4_294_967_296,
         (err.steps_max as int) * 16 == k_max as int,
         b_max == match rl.batch_dim {
             None => 1u64,
@@ -720,7 +750,7 @@ proof fn lemma_validate_geo_grid_matches(
 
 /// Verified check of `RingLayout::valid`, `SymEnv`, `PipelineKind`, `grid_matches_ring`,
 /// and `DotLoopErrorPlan::sound` given candidate ring regions & offsets discovered by pre-scan.
-pub fn validate_pipeline_geo(
+pub(super) fn validate_pipeline_geo(
     s: &OpSpec,
     l: &CoreLaunch,
     cs: &ContractionSpec,
@@ -742,7 +772,11 @@ pub fn validate_pipeline_geo(
             let scale_abs = match cs.epilogue {
                 EpilogueOp::Identity => CoreDy { m: 1, e: 0 },
                 EpilogueOp::Scale { factor } => CoreDy {
-                    m: if factor.m < 0 { (-factor.m) as i128 } else { factor.m },
+                    m: if factor.m < 0 {
+                        (-factor.m) as i128
+                    } else {
+                        factor.m
+                    },
                     e: factor.e,
                 },
             };
@@ -763,15 +797,20 @@ pub fn validate_pipeline_geo(
             &&& env.m_axis == rl.m_axis && env.n_axis == rl.n_axis
             &&& env.tile_m == rl.tile_m && env.tile_n == rl.tile_n && env.tile_k == rl.tile_k
             &&& env.out_buf == rl.out_buf
-            &&& env.out_elem_bytes == (if cs.out_dtype is Bf16 { 2u32 } else { 4u32 })
+            &&& env.out_elem_bytes == (if cs.out_dtype is Bf16 {
+                2u32
+            } else {
+                4u32
+            })
             &&& env.ring_stages == rl.stages
             &&& env.full_region == rl.full_region && env.empty_region == rl.empty_region
             &&& env.arena_region == rl.arena_region && env.slot_stride == rl.slot_stride
             &&& match (cs.epilogue, env.scale_bits) {
                 (EpilogueOp::Identity, None) => true,
                 (EpilogueOp::Scale { factor }, Some(sb)) => factor.m != i128::MIN
-                    && Storage::F32.finite(sb as int)
-                    && Storage::F32.decode(sb as int) == real_dy(factor),
+                    && Storage::F32.finite(sb as int) && Storage::F32.decode(sb as int) == real_dy(
+                    factor,
+                ),
                 _ => false,
             }
             &&& match kind {
@@ -783,11 +822,10 @@ pub fn validate_pipeline_geo(
                     || rl.swizzle_b is Xor64B || rl.swizzle_b is Xor128B) && swizzle_period_bytes(
                     rl.swizzle_a,
                 ) == 2 * (rl.tile_k as int) && swizzle_period_bytes(rl.swizzle_b) == 2 * (
-                    rl.tile_k as int
-                ),
+                rl.tile_k as int),
                 PipelineKind::MmaSync { m_panels, n_panels, k_steps } => (
-                    l.target_arch.spec_is_hopper() || l.target_arch.spec_is_blackwell()
-                ) && rl.num_threads == 32 && (m_panels == 1 || m_panels == 2) && (n_panels == 1
+                l.target_arch.spec_is_hopper() || l.target_arch.spec_is_blackwell())
+                    && rl.num_threads == 32 && (m_panels == 1 || m_panels == 2) && (n_panels == 1
                     || n_panels == 2 || n_panels == 4) && (k_steps == 1 || k_steps == 2 || k_steps
                     == 4) && rl.tile_m == 16 * m_panels && rl.tile_n == 8 * n_panels && rl.tile_k
                     == 16 * k_steps,
@@ -798,12 +836,19 @@ pub fn validate_pipeline_geo(
         return None;
     }
     let is_3d = cs.batch_dims.len() == 1;
-    let rank: usize = if is_3d { 3 } else { 2 };
+    let rank: usize = if is_3d {
+        3
+    } else {
+        2
+    };
     if l.block[1] != 1 || l.block[2] != 1 {
         return None;
     }
     let num_threads = l.block[0];
-    if (num_threads != 32 && num_threads != 128) || stages < 2 || stages > 16 {
+    if (num_threads != 32 && num_threads != 128) || stages < 2 {
+        return None;
+    }
+    if stages > 16 {
         return None;
     }
     if full_region == empty_region || full_region == arena_region || empty_region == arena_region {
@@ -813,6 +858,7 @@ pub fn validate_pipeline_geo(
         return None;
     }
     // Locate TMA descriptor parameters for lhs_buf and rhs_buf.
+
     let mut a_info: Option<(u32, u32)> = None;
     let mut b_info: Option<(u32, u32)> = None;
     let mut pi: usize = 0;
@@ -908,8 +954,8 @@ pub fn validate_pipeline_geo(
         return None;
     }
     assert(tile_m <= 64 && tile_n <= 64 && tile_k <= 64);
-    assert(2 * (tile_m as int) * (tile_k as int) <= 8192
-        && 2 * (tile_n as int) * (tile_k as int) <= 8192) by (nonlinear_arith)
+    assert(2 * (tile_m as int) * (tile_k as int) <= 8192 && 2 * (tile_n as int) * (tile_k as int)
+        <= 8192) by (nonlinear_arith)
         requires
             0 <= tile_m <= 64 && 0 <= tile_n <= 64 && 0 <= tile_k <= 64,
     ;
@@ -931,6 +977,7 @@ pub fn validate_pipeline_geo(
         return None;
     }
     // Check shared regions exist with required size & alignment.
+
     let fi = find_shared_region(l, full_region)?;
     let ei = find_shared_region(l, empty_region)?;
     let ai = find_shared_region(l, arena_region)?;
@@ -948,17 +995,18 @@ pub fn validate_pipeline_geo(
         return None;
     }
     if ar_bytes < need_arena || ar_bytes > 1_048_576 || l.shared_regions[ai].align_bytes % 128 != 0
-        || l.shared_regions[ai].align_bytes % al_a != 0
-        || l.shared_regions[ai].align_bytes % al_b != 0 {
+        || l.shared_regions[ai].align_bytes % al_a != 0 || l.shared_regions[ai].align_bytes % al_b
+        != 0 {
         return None;
     }
     // Match grid axes and check K divisibility & output byte bounds.
+
     let (m_axis, n_axis, batch_dim) = find_grid_axes(s, l, cs, tile_m, tile_n)?;
     let k_min = dim_source_min(cs.k_dim);
     let k_max = dim_source_max(cs.k_dim);
     let k_mult = dim_source_mult(cs.k_dim);
-    if k_min < tile_k as u64 || k_mult % (tile_k as u64) != 0 || k_max >= 2_147_483_648
-        || k_max + (tile_k as u64) >= 4_294_967_296 {
+    if k_min < tile_k as u64 || k_mult % (tile_k as u64) != 0 || k_max >= 2_147_483_648 || k_max + (
+    tile_k as u64) >= 4_294_967_296 {
         return None;
     }
     let out_elem_bytes: u32 = match cs.out_dtype {
@@ -1031,34 +1079,49 @@ pub fn validate_pipeline_geo(
             assert(verikernel_model::satisfaction::general::block_threads(l) == num_threads as nat);
             assert(placement::names(l.shared_regions@, rl.full_region, fi as int)
                 && placement::region_bytes(l, l.shared_regions@[fi as int]) >= (rl.stages as nat)
-                    * 8 && l.shared_regions@[fi as int].align_bytes >= 8
+                * 8 && l.shared_regions@[fi as int].align_bytes >= 8
                 && l.shared_regions@[fi as int].align_bytes % 8 == 0);
             assert(placement::names(l.shared_regions@, rl.empty_region, ei as int)
                 && placement::region_bytes(l, l.shared_regions@[ei as int]) >= (rl.stages as nat)
-                    * 8 && l.shared_regions@[ei as int].align_bytes >= 8
+                * 8 && l.shared_regions@[ei as int].align_bytes >= 8
                 && l.shared_regions@[ei as int].align_bytes % 8 == 0);
             assert(placement::names(l.shared_regions@, rl.arena_region, ai as int)
                 && placement::region_bytes(l, l.shared_regions@[ai as int]) >= (rl.stages as nat)
-                    * (rl.slot_stride as nat)
-                && placement::region_bytes(l, l.shared_regions@[ai as int]) <= 1048576
-                && (l.shared_regions@[ai as int].align_bytes as int) % 128 == 0
-                && (l.shared_regions@[ai as int].align_bytes as int) % tma_base_align(rl.swizzle_a)
-                    == 0
+                * (rl.slot_stride as nat) && placement::region_bytes(
+                l,
+                l.shared_regions@[ai as int],
+            ) <= 1048576 && (l.shared_regions@[ai as int].align_bytes as int) % 128 == 0 && (
+            l.shared_regions@[ai as int].align_bytes as int) % tma_base_align(rl.swizzle_a) == 0
                 && (l.shared_regions@[ai as int].align_bytes as int) % tma_base_align(rl.swizzle_b)
-                    == 0);
-            assert((rl.a_bytes as int) == 2 * (rl.tile_m as int) * (rl.tile_k as int)
-                && (rl.b_bytes as int) == 2 * (rl.tile_n as int) * (rl.tile_k as int));
-            assert((rl.slot_stride as int) % tma_base_align(rl.swizzle_a) == 0
-                && (rl.slot_stride as int) % tma_base_align(rl.swizzle_b) == 0
-                && (rl.a_off as int) % tma_base_align(rl.swizzle_a) == 0
-                && (rl.b_off as int) % tma_base_align(rl.swizzle_b) == 0);
+                == 0);
+            assert((rl.a_bytes as int) == 2 * (rl.tile_m as int) * (rl.tile_k as int) && (
+            rl.b_bytes as int) == 2 * (rl.tile_n as int) * (rl.tile_k as int));
+            assert((rl.slot_stride as int) % tma_base_align(rl.swizzle_a) == 0 && (
+            rl.slot_stride as int) % tma_base_align(rl.swizzle_b) == 0 && (rl.a_off as int)
+                % tma_base_align(rl.swizzle_a) == 0 && (rl.b_off as int) % tma_base_align(
+                rl.swizzle_b,
+            ) == 0);
             assert(tma_box_row_bytes_valid(rl.swizzle_a, 2 * (rl.tile_k as int))
                 && tma_box_row_bytes_valid(rl.swizzle_b, 2 * (rl.tile_k as int)));
             assert(rl.batch_dim is Some <==> is_3d);
         }
         lemma_validate_geo_grid_matches(
-            s, l, cs, rl, kind, err, k_steps, k_mult, k_max, b_max, m_max, n_max, bm, bmn,
-            bmn_bytes, out_elem_bytes,
+            s,
+            l,
+            cs,
+            rl,
+            kind,
+            err,
+            k_steps,
+            k_mult,
+            k_max,
+            b_max,
+            m_max,
+            n_max,
+            bm,
+            bmn,
+            bmn_bytes,
+            out_elem_bytes,
         );
     }
     Some((rl, env, kind, err))

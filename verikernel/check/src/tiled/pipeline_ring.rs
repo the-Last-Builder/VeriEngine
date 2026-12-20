@@ -31,17 +31,41 @@ proof fn lemma_xor_bits_eq(a: int, b: int)
     assert(xor_bits(a / 8, b / 8, 0) == 0);
     assert(xor_bits(a, b, 1) == (a % 2 + b % 2) % 2);
     assert(xor_bits(a, b, 2) == (a % 2 + b % 2) % 2 + 2 * (((a / 2) % 2 + (b / 2) % 2) % 2));
-    assert(xor_bits(a, b, 3) == (a % 2 + b % 2) % 2 + 2 * (((a / 2) % 2 + (b / 2) % 2) % 2) + 4
-        * (((a / 4) % 2 + (b / 4) % 2) % 2));
+    assert(xor_bits(a, b, 3) == (a % 2 + b % 2) % 2 + 2 * (((a / 2) % 2 + (b / 2) % 2) % 2) + 4 * ((
+    (a / 4) % 2 + (b / 4) % 2) % 2));
 }
 
 proof fn lemma_xor_bits_involution(a: int, b: int, bits: nat)
     requires
         bits <= 3,
-        0 <= a < (if bits == 0 { 1int } else if bits == 1 { 2int } else if bits == 2 { 4int } else { 8int }),
-        0 <= b < (if bits == 0 { 1int } else if bits == 1 { 2int } else if bits == 2 { 4int } else { 8int }),
+        0 <= a < (if bits == 0 {
+            1int
+        } else if bits == 1 {
+            2int
+        } else if bits == 2 {
+            4int
+        } else {
+            8int
+        }),
+        0 <= b < (if bits == 0 {
+            1int
+        } else if bits == 1 {
+            2int
+        } else if bits == 2 {
+            4int
+        } else {
+            8int
+        }),
     ensures
-        0 <= xor_bits(a, b, bits) < (if bits == 0 { 1int } else if bits == 1 { 2int } else if bits == 2 { 4int } else { 8int }),
+        0 <= xor_bits(a, b, bits) < (if bits == 0 {
+            1int
+        } else if bits == 1 {
+            2int
+        } else if bits == 2 {
+            4int
+        } else {
+            8int
+        }),
         xor_bits(xor_bits(a, b, bits), b, bits) == a,
 {
     reveal_with_fuel(xor_bits, 4);
@@ -87,7 +111,11 @@ pub proof fn lemma_tma_swizzle_involution(kind: SwizzleKind, x: int)
             let y = nc * 16 + off;
             lemma_fundamental_div_mod_converse(y, 16, nc, off);
             lemma_div_denominator(y, 16, 8);
-            assert(nc / 8 == chunk / 8 && nc / 2 == chunk / 2 && nc % 2 == xor_bits(chunk % 2, row % 2, 1));
+            assert(nc / 8 == chunk / 8 && nc / 2 == chunk / 2 && nc % 2 == xor_bits(
+                chunk % 2,
+                row % 2,
+                1,
+            ));
         },
         SwizzleKind::Xor64B => {
             lemma_xor_bits_involution(chunk % 4, row % 4, 2);
@@ -95,7 +123,11 @@ pub proof fn lemma_tma_swizzle_involution(kind: SwizzleKind, x: int)
             let y = nc * 16 + off;
             lemma_fundamental_div_mod_converse(y, 16, nc, off);
             lemma_div_denominator(y, 16, 8);
-            assert(nc / 8 == chunk / 8 && nc / 4 == chunk / 4 && nc % 4 == xor_bits(chunk % 4, row % 4, 2));
+            assert(nc / 8 == chunk / 8 && nc / 4 == chunk / 4 && nc % 4 == xor_bits(
+                chunk % 4,
+                row % 4,
+                2,
+            ));
         },
         SwizzleKind::Xor128B => {
             lemma_xor_bits_involution(chunk % 8, row % 8, 3);
@@ -116,8 +148,7 @@ pub proof fn lemma_tma_swizzle_eq_lin_chunk(kind: SwizzleKind, byte_addr: int)
         byte_addr >= 0,
     ensures
         tma_swizzle_addr(byte_addr, kind) == 16 * swizzle_lin_chunk(kind, byte_addr / 16) + (
-            byte_addr % 16
-        ),
+        byte_addr % 16),
 {
     let off = byte_addr % 16;
     let chunk = byte_addr / 16;
@@ -171,10 +202,8 @@ pub proof fn lemma_tma_tile_swizzle_match(
             * row_bytes,
         base % (tma_swizzle_align(kind) as int) == 0,
         (!(kind is Linear) && base % 128 == 0 && 0 <= row < 8) ==> forall|r2: int|
-            0 <= r2 < 8 && r2 != row ==> (tma_swizzle_addr(
-                base + row * row_bytes + col_bytes,
-                kind,
-            ) / 16) % 8 != (#[trigger] tma_swizzle_addr(base + r2 * row_bytes + col_bytes, kind)
+            0 <= r2 < 8 && r2 != row ==> (tma_swizzle_addr(base + row * row_bytes + col_bytes, kind)
+                / 16) % 8 != (#[trigger] tma_swizzle_addr(base + r2 * row_bytes + col_bytes, kind)
                 / 16) % 8,
 {
     let lin = base + row * row_bytes + col_bytes;
@@ -184,7 +213,13 @@ pub proof fn lemma_tma_tile_swizzle_match(
             row_bytes > 0,
     ;
     lemma_tma_swizzle_eq_lin_chunk(kind, lin);
-    assert(tma_swizzle_addr(lin, kind) == tma_phys_swizzle_byte(kind, base, row, col_bytes, row_bytes));
+    assert(tma_swizzle_addr(lin, kind) == tma_phys_swizzle_byte(
+        kind,
+        base,
+        row,
+        col_bytes,
+        row_bytes,
+    ));
     lemma_tma_matches_ldmatrix_address(kind, base, row, col_bytes, rows, row_bytes);
     match kind {
         SwizzleKind::Linear => {
@@ -216,7 +251,18 @@ pub proof fn lemma_tma_tile_swizzle_match(
                     row_bytes > 0,
             ;
             lemma_tma_swizzle_eq_lin_chunk(kind, lin2);
-            lemma_tma_matches_ldmatrix_address(kind, base, r2, col_bytes, if rows >= 8 { rows } else { 8 }, row_bytes);
+            lemma_tma_matches_ldmatrix_address(
+                kind,
+                base,
+                r2,
+                col_bytes,
+                if rows >= 8 {
+                    rows
+                } else {
+                    8
+                },
+                row_bytes,
+            );
             lemma_swizzle_8row_bank_conflict_free(kind, base, row, r2, col_bytes, row_bytes);
         }
     }
@@ -398,8 +444,8 @@ proof fn lemma_tma_swizzle_intra16(kind: SwizzleKind, lin_row: int, off: int)
     lemma_fundamental_div_mod_converse(lin_row + off, 16, lin_row / 16, off);
     lemma_div_denominator(lin_row, 16, 8);
     lemma_div_denominator(lin_row + off, 16, 8);
-    assert((lin_row + off) / 16 == lin_row / 16 && (lin_row + off) % 16 == off
-        && (lin_row + off) / 128 == lin_row / 128);
+    assert((lin_row + off) / 16 == lin_row / 16 && (lin_row + off) % 16 == off && (lin_row + off)
+        / 128 == lin_row / 128);
     let phys = tma_swizzle_addr(lin_row, kind);
     assert(lin_row % 16 == 0);
     match kind {
@@ -461,9 +507,15 @@ proof fn lemma_tma_swizzle_row_bounds(
     let phys = tma_swizzle_addr(lin_row, kind);
     assert(tile_base % 16 == 0 && sw_period % 16 == 0) by {
         match kind {
-            SwizzleKind::Xor32B => { lemma_fundamental_div_mod(tile_base, 256); },
-            SwizzleKind::Xor64B => { lemma_fundamental_div_mod(tile_base, 512); },
-            SwizzleKind::Xor128B => { lemma_fundamental_div_mod(tile_base, 1024); },
+            SwizzleKind::Xor32B => {
+                lemma_fundamental_div_mod(tile_base, 256);
+            },
+            SwizzleKind::Xor64B => {
+                lemma_fundamental_div_mod(tile_base, 512);
+            },
+            SwizzleKind::Xor128B => {
+                lemma_fundamental_div_mod(tile_base, 1024);
+            },
             _ => {},
         }
     }
@@ -591,9 +643,15 @@ proof fn lemma_swizzle_tile_arith(
     let byte_addr = tile_base + k_sub;
     assert(tile_base % sw_period == 0 && tile_base % 16 == 0) by {
         match kind {
-            SwizzleKind::Xor32B => { lemma_fundamental_div_mod(tile_base, 256); },
-            SwizzleKind::Xor64B => { lemma_fundamental_div_mod(tile_base, 512); },
-            SwizzleKind::Xor128B => { lemma_fundamental_div_mod(tile_base, 1024); },
+            SwizzleKind::Xor32B => {
+                lemma_fundamental_div_mod(tile_base, 256);
+            },
+            SwizzleKind::Xor64B => {
+                lemma_fundamental_div_mod(tile_base, 512);
+            },
+            SwizzleKind::Xor128B => {
+                lemma_fundamental_div_mod(tile_base, 1024);
+            },
             _ => {},
         }
     }

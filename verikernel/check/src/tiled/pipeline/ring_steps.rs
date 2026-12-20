@@ -111,8 +111,30 @@ proof fn lemma_mbar_wait_cta(
             let inst = KernelInst::MbarrierWaitParity { target, parity, pred };
             let th = pre.threads[t];
             let b = pre.barriers[addr];
-            let post_spin = mbar_wait_post(pre, t, th, pred, addr, b, cur, init_empty_poll, inst, false);
-            let post_ready = mbar_wait_post(pre, t, th, pred, addr, b, cur, init_empty_poll, inst, true);
+            let post_spin = mbar_wait_post(
+                pre,
+                t,
+                th,
+                pred,
+                addr,
+                b,
+                cur,
+                init_empty_poll,
+                inst,
+                false,
+            );
+            let post_ready = mbar_wait_post(
+                pre,
+                t,
+                th,
+                pred,
+                addr,
+                b,
+                cur,
+                init_empty_poll,
+                inst,
+                true,
+            );
             &&& cta_step_single_thread(s, l, inp, place, lines, contexts, pre, post_spin, t)
             &&& (ready_allowed ==> cta_step_single_thread(
                 s,
@@ -252,9 +274,9 @@ proof fn lemma_ring_empty_bars_wait_preserve(
     if k_col > 0 {
         lemma_cur_ne_prev_slot(k_col, stgs);
     }
-    assert forall|si: nat| si < stgs implies
-        si == s_cur || post_ready.barriers[#[trigger] empty_bar_addr(l, place, rl, si)]
-            == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
+    assert forall|si: nat| si < stgs implies si == s_cur
+        || post_ready.barriers[#[trigger] empty_bar_addr(l, place, rl, si)]
+        == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
         if si != s_cur {
             lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, si, s_cur);
         }
@@ -275,11 +297,7 @@ proof fn lemma_ring_empty_bars_wait_preserve(
         &&& post_ready.barrier_phase_vclock.dom().contains(key)
         &&& post_ready.barrier_phase_vclock[key].len() == rl.num_threads as nat
         &&& post_ready.barrier_phase_tma.dom().contains(key)
-        &&& tma_has_acquired(
-            post_ready.barrier_phase_tma[key],
-            full_bar_addr(l, place, rl, si),
-            g,
-        )
+        &&& tma_has_acquired(post_ready.barrier_phase_tma[key], full_bar_addr(l, place, rl, si), g)
     } by {
         let mb = empty_bar_addr(l, place, rl, si);
         let key = (mb, g);
@@ -354,7 +372,11 @@ pub proof fn lemma_mbar_wait_empty_step(
             } else {
                 0nat
             };
-            cur == (if lap == 0 { 0nat } else { (lap - 1) as nat })
+            cur == (if lap == 0 {
+                0nat
+            } else {
+                (lap - 1) as nat
+            })
         }),
     ensures
         ({
@@ -362,7 +384,12 @@ pub proof fn lemma_mbar_wait_empty_step(
             let s_cur = k_col % (rl.stages as nat);
             let lap = k_col / (rl.stages as nat);
             let me = empty_bar_addr(l, place, rl, s_cur);
-            let ta_ready = TmaActive { waited_empty: true, a_state: 0, b_state: 0, expect_done: false };
+            let ta_ready = TmaActive {
+                waited_empty: true,
+                a_state: 0,
+                b_state: 0,
+                expect_done: false,
+            };
             &&& cta_step_single_thread(s, l, inp, place, lines, contexts, pre, post_spin, 0)
             &&& cta_step_single_thread(s, l, inp, place, lines, contexts, pre, post_ready, 0)
             &&& post_spin.threads[0] == spec_with_pc(
@@ -428,7 +455,15 @@ pub proof fn lemma_mbar_wait_empty_step(
         }),
 {
     lemma_ring_regions_disjoint(s, l, cs, place, rl);
-    lemma_slot_spans_disjoint(s, l, cs, place, rl, k_col % (rl.stages as nat), k_col % (rl.stages as nat));
+    lemma_slot_spans_disjoint(
+        s,
+        l,
+        cs,
+        place,
+        rl,
+        k_col % (rl.stages as nat),
+        k_col % (rl.stages as nat),
+    );
     let stgs = rl.stages as nat;
     let s_cur = k_col % stgs;
     let lap = k_col / stgs;
@@ -443,15 +478,14 @@ pub proof fn lemma_mbar_wait_empty_step(
         reveal(ring_bar_vis);
     }
     assert(pre.barriers[me].generation == lap && pre.barriers[me].pending == n
-        && pre.barriers[me].debt == 0
-        && (lap > 0 ==> pre.barrier_phase_vclock.dom().contains((me, (lap - 1) as nat))
-            && pre.barrier_phase_vclock[(me, (lap - 1) as nat)].len() == n
-            && pre.barrier_phase_tma.dom().contains((me, (lap - 1) as nat))
-            && tma_has_acquired(
-                pre.barrier_phase_tma[(me, (lap - 1) as nat)],
-                full_bar_addr(l, place, rl, s_cur),
-                (lap - 1) as nat,
-            ))) by {
+        && pre.barriers[me].debt == 0 && (lap > 0 ==> pre.barrier_phase_vclock.dom().contains(
+        (me, (lap - 1) as nat),
+    ) && pre.barrier_phase_vclock[(me, (lap - 1) as nat)].len() == n
+        && pre.barrier_phase_tma.dom().contains((me, (lap - 1) as nat)) && tma_has_acquired(
+        pre.barrier_phase_tma[(me, (lap - 1) as nat)],
+        full_bar_addr(l, place, rl, s_cur),
+        (lap - 1) as nat,
+    ))) by {
         reveal(ring_empty_bars);
     }
     let b = pre.barriers[me];
@@ -472,14 +506,40 @@ pub proof fn lemma_mbar_wait_empty_step(
             && phase::waiting_for(b, cur, bit) && phase::parity_passes(b, bit));
     }
     lemma_mbar_wait_cta(
-        s, l, inp, place, lines, contexts, pre, 0, target, parity, pred, me, bit, cur,
-        init_empty_poll, true,
+        s,
+        l,
+        inp,
+        place,
+        lines,
+        contexts,
+        pre,
+        0,
+        target,
+        parity,
+        pred,
+        me,
+        bit,
+        cur,
+        init_empty_poll,
+        true,
     );
     let post_spin = mbar_wait_post(pre, 0, th, pred, me, b, cur, init_empty_poll, inst, false);
     let post_ready = mbar_wait_post(pre, 0, th, pred, me, b, cur, init_empty_poll, inst, true);
     lemma_ring_inv_frame(
-        s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, tma_active_idle(), rem_arrive,
-        col_end_vc, pre, post_spin,
+        s,
+        l,
+        inp,
+        place,
+        contexts[0],
+        mem,
+        rl,
+        num_iters,
+        k_col,
+        tma_active_idle(),
+        rem_arrive,
+        col_end_vc,
+        pre,
+        post_spin,
     );
     if lap > 0 {
         let key = (me, (lap - 1) as nat);
@@ -487,14 +547,17 @@ pub proof fn lemma_mbar_wait_empty_step(
     }
     assert(post_ready.barriers.dom() =~= pre.barriers.dom());
     assert(forall|k: (int, nat)| #[trigger]
-        post_ready.barrier_phase_vclock.dom().contains(k) ==> post_ready.barrier_phase_vclock[k]
-            .len() == n) by {
+        post_ready.barrier_phase_vclock.dom().contains(k)
+            ==> post_ready.barrier_phase_vclock[k].len() == n) by {
         reveal(ring_bar_vis);
     }
     lemma_ring_bar_vis_preserve(l, place, rl, pre, post_ready);
-    assert forall|si: nat| si < stgs implies
-        post_ready.barriers[#[trigger] full_bar_addr(l, place, rl, si)]
-            == pre.barriers[full_bar_addr(l, place, rl, si)] by {
+    assert forall|si: nat| si < stgs implies post_ready.barriers[#[trigger] full_bar_addr(
+        l,
+        place,
+        rl,
+        si,
+    )] == pre.barriers[full_bar_addr(l, place, rl, si)] by {
         lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, si, s_cur);
     }
     lemma_ring_full_bars_frame(l, place, rl, num_iters, k_col, tma_active_idle(), pre, post_ready);
@@ -503,23 +566,50 @@ pub proof fn lemma_mbar_wait_empty_step(
         reveal(ring_full_bars);
     }
     lemma_ring_empty_bars_wait_preserve(
-        s, l, cs, place, rl, num_iters, k_col, rem_arrive, pre, post_ready, init_empty_poll,
+        s,
+        l,
+        cs,
+        place,
+        rl,
+        num_iters,
+        k_col,
+        rem_arrive,
+        pre,
+        post_ready,
+        init_empty_poll,
     );
     assert(ring_active_tiles(
-        s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, ta_ready, post_ready,
+        s,
+        l,
+        inp,
+        place,
+        contexts[0],
+        mem,
+        rl,
+        num_iters,
+        k_col,
+        ta_ready,
+        post_ready,
     )) by {
         reveal(ring_active_tiles);
         reveal(ring_slot_tracking);
         reveal(ring_bar_vis);
         assert forall|a: int|
             (slot_a_addr(l, place, rl, s_cur) <= a < slot_a_addr(l, place, rl, s_cur) + (
-                rl.a_bytes as int
-            ) || slot_b_addr(l, place, rl, s_cur) <= a < slot_b_addr(l, place, rl, s_cur) + (
-                rl.b_bytes as int
-            )) implies #[trigger] smem_byte_writable(
-            post_ready.vclock[0], post_ready.tma_acquired[0], post_ready, a, true,
+            rl.a_bytes as int) || slot_b_addr(l, place, rl, s_cur) <= a < slot_b_addr(
+                l,
+                place,
+                rl,
+                s_cur,
+            ) + (rl.b_bytes as int)) implies #[trigger] smem_byte_writable(
+            post_ready.vclock[0],
+            post_ready.tma_acquired[0],
+            post_ready,
+            a,
+            true,
         ) by {
-            assert(forall|mb: int| #[trigger] post_ready.barriers.dom().contains(mb) ==> !(mb <= a < mb + 8));
+            assert(forall|mb: int| #[trigger]
+                post_ready.barriers.dom().contains(mb) ==> !(mb <= a < mb + 8));
             if lap == 0 {
                 let _ = post_ready.smem_tma_sync.dom().contains(a);
                 let _ = post_ready.smem_last_reads.dom().contains(a);
@@ -533,7 +623,10 @@ pub proof fn lemma_mbar_wait_empty_step(
                     let _ = slot_a_addr(l, place, rl, s_cur);
                     assert(mb == full_bar_addr(l, place, rl, s_cur) && ep < lap);
                     lemma_tma_acq_mono(
-                        pre.tma_acquired[0], pre.barrier_phase_tma[key], mb, (lap - 1) as nat,
+                        pre.tma_acquired[0],
+                        pre.barrier_phase_tma[key],
+                        mb,
+                        (lap - 1) as nat,
                     );
                     assert(tma_has_acquired(post_ready.tma_acquired[0], mb, ep));
                 }
@@ -543,14 +636,23 @@ pub proof fn lemma_mbar_wait_empty_step(
                         post_ready.smem_last_reads[a].dom().contains(r) implies (r as int)
                         < post_ready.vclock[0].len() && post_ready.vclock[0][r as int]
                         >= post_ready.smem_last_reads[a][r] by {
-                        assert(post_ready.smem_last_reads[a][r] <= pre.barrier_phase_vclock[key][r as int]);
+                        assert(post_ready.smem_last_reads[a][r]
+                            <= pre.barrier_phase_vclock[key][r as int]);
                     }
                 }
             }
         }
     }
     assert(ring_slot_tracking(
-        l, place, rl, num_iters, k_col, ta_ready, rem_arrive, col_end_vc, post_ready,
+        l,
+        place,
+        rl,
+        num_iters,
+        k_col,
+        ta_ready,
+        rem_arrive,
+        col_end_vc,
+        post_ready,
     )) by {
         reveal(ring_slot_tracking);
     }
@@ -708,12 +810,15 @@ pub proof fn lemma_mbar_wait_full_step(
     lemma_slot_laps_step(k_col, stgs, s_cur);
     let mf = full_bar_addr(l, place, rl, s_cur);
     let key = (mf, lap);
-    assert(pre.barriers.dom().contains(mf) && barrier_visible_to(pre, t, mf)
-        && (pre.barrier_phase_vclock.dom().contains(key) ==> pre.barrier_phase_vclock[key].len()
-            == n)) by {
+    assert(pre.barriers.dom().contains(mf) && barrier_visible_to(pre, t, mf) && (
+    pre.barrier_phase_vclock.dom().contains(key) ==> pre.barrier_phase_vclock[key].len() == n)) by {
         reveal(ring_bar_vis);
     }
-    assert(pre.barriers[mf].generation == (if tma_active_done(ta) { lap + 1 } else { lap })) by {
+    assert(pre.barriers[mf].generation == (if tma_active_done(ta) {
+        lap + 1
+    } else {
+        lap
+    })) by {
         reveal(ring_full_bars);
     }
     let b = pre.barriers[mf];
@@ -724,13 +829,39 @@ pub proof fn lemma_mbar_wait_full_step(
     assert(phase::waiting_for(b, lap, bit));
     assert(phase::parity_passes(b, bit) == tma_active_done(ta));
     lemma_mbar_wait_cta(
-        s, l, inp, place, lines, contexts, pre, t, target, parity, pred, mf, bit, lap, false,
+        s,
+        l,
+        inp,
+        place,
+        lines,
+        contexts,
+        pre,
+        t,
+        target,
+        parity,
+        pred,
+        mf,
+        bit,
+        lap,
+        false,
         tma_active_done(ta),
     );
     let post_spin = mbar_wait_post(pre, t, th, pred, mf, b, lap, false, inst, false);
     let post_ready = mbar_wait_post(pre, t, th, pred, mf, b, lap, false, inst, true);
     lemma_ring_inv_frame(
-        s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, ta, rem_arrive, col_end_vc, pre,
+        s,
+        l,
+        inp,
+        place,
+        contexts[0],
+        mem,
+        rl,
+        num_iters,
+        k_col,
+        ta,
+        rem_arrive,
+        col_end_vc,
+        pre,
         post_spin,
     );
     if tma_active_done(ta) {
@@ -747,33 +878,70 @@ pub proof fn lemma_mbar_wait_full_step(
         lemma_ring_bar_vis_preserve(l, place, rl, pre, post_ready);
         assert(ring_full_bars(l, place, rl, num_iters, k_col, ta, post_ready)) by {
             reveal(ring_full_bars);
-            assert forall|si: nat| si < stgs && si != s_cur implies
-                post_ready.barriers[#[trigger] full_bar_addr(l, place, rl, si)]
-                    == pre.barriers[full_bar_addr(l, place, rl, si)] by {
+            assert forall|si: nat|
+                si < stgs && si != s_cur implies post_ready.barriers[#[trigger] full_bar_addr(
+                l,
+                place,
+                rl,
+                si,
+            )] == pre.barriers[full_bar_addr(l, place, rl, si)] by {
                 lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, s_cur, si);
             }
         }
-        assert forall|si: nat| si < stgs implies
-            post_ready.barriers[#[trigger] empty_bar_addr(l, place, rl, si)]
-                == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
+        assert forall|si: nat| si < stgs implies post_ready.barriers[#[trigger] empty_bar_addr(
+            l,
+            place,
+            rl,
+            si,
+        )] == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
             lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, s_cur, si);
         }
         lemma_ring_empty_bars_frame(
-            l, place, rl, num_iters, k_col, ta, rem_arrive, pre, post_ready,
+            l,
+            place,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            rem_arrive,
+            pre,
+            post_ready,
         );
         assert forall|mb: int, ep: nat|
             tma_has_acquired(pre.tma_acquired[0], mb, ep) implies tma_has_acquired(
-            post_ready.tma_acquired[0], mb, ep,
+            post_ready.tma_acquired[0],
+            mb,
+            ep,
         ) by {
             if t == 0 && pre.barrier_phase_tma.dom().contains(key) {
                 lemma_tma_acq_mono(pre.tma_acquired[0], pre.barrier_phase_tma[key], mb, ep);
             }
         }
         lemma_ring_active_tiles_mono(
-            s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, ta, pre, post_ready,
+            s,
+            l,
+            inp,
+            place,
+            contexts[0],
+            mem,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            pre,
+            post_ready,
         );
         lemma_ring_slot_tracking_frame(
-            l, place, rl, num_iters, k_col, ta, rem_arrive, col_end_vc, pre, post_ready,
+            l,
+            place,
+            rl,
+            num_iters,
+            k_col,
+            ta,
+            rem_arrive,
+            col_end_vc,
+            pre,
+            post_ready,
         );
     }
     (post_spin, post_ready)
@@ -841,8 +1009,8 @@ pub proof fn lemma_mbar_arrive_empty_step(
         post.threads[t] == spec_with_pc(pre.threads[t], pre.threads[t].pc + 1),
         forall|u: int| 0 <= u < contexts.len() && u != t ==> post.threads[u] == pre.threads[u],
         post.events == pre.events && post.ideal_regs == pre.ideal_regs && post.global_ideal
-            == pre.global_ideal && post.consumer_cursor == pre.consumer_cursor
-            && post.tma_acquired == pre.tma_acquired,
+            == pre.global_ideal && post.consumer_cursor == pre.consumer_cursor && post.tma_acquired
+            == pre.tma_acquired,
         forall|u: int| 0 <= u < contexts.len() ==> post.vclock[t][u] >= pre.vclock[t][u],
         ring_post_barsync_inv(
             s,
@@ -873,9 +1041,8 @@ pub proof fn lemma_mbar_arrive_empty_step(
     lemma_cur_ne_prev_slot(k_col, stgs);
     let me = empty_bar_addr(l, place, rl, s_prev);
     let key = (me, lap_prev);
-    assert(pre.barriers.dom().contains(me) && barrier_visible_to(pre, t, me)
-        && (pre.barrier_phase_vclock.dom().contains(key) ==> pre.barrier_phase_vclock[key].len()
-            == n)) by {
+    assert(pre.barriers.dom().contains(me) && barrier_visible_to(pre, t, me) && (
+    pre.barrier_phase_vclock.dom().contains(key) ==> pre.barrier_phase_vclock[key].len() == n)) by {
         reveal(ring_bar_vis);
     }
     assert(pre.barriers[me].address == me && pre.barriers[me].expected == n
@@ -916,7 +1083,12 @@ pub proof fn lemma_mbar_arrive_empty_step(
     };
     lemma_mbar_arrive_cta(s, l, inp, place, lines, contexts, pre, t, target, me, next_b, post);
     lemma_vclock_mono(prev_pvc, pre.vclock[t], t);
-    lemma_tma_acq_mono(prev_pacq, pre.tma_acquired[t], full_bar_addr(l, place, rl, s_prev), lap_prev);
+    lemma_tma_acq_mono(
+        prev_pacq,
+        pre.tma_acquired[t],
+        full_bar_addr(l, place, rl, s_prev),
+        lap_prev,
+    );
     assert(post.barriers.dom() =~= pre.barriers.dom());
     assert(forall|k: (int, nat)| #[trigger]
         post.barrier_phase_vclock.dom().contains(k) ==> post.barrier_phase_vclock[k].len() == n)
@@ -924,19 +1096,24 @@ pub proof fn lemma_mbar_arrive_empty_step(
         reveal(ring_bar_vis);
     }
     lemma_ring_bar_vis_preserve(l, place, rl, pre, post);
-    assert forall|si: nat| si < stgs implies
-        post.barriers[#[trigger] full_bar_addr(l, place, rl, si)]
-            == pre.barriers[full_bar_addr(l, place, rl, si)] by {
+    assert forall|si: nat| si < stgs implies post.barriers[#[trigger] full_bar_addr(
+        l,
+        place,
+        rl,
+        si,
+    )] == pre.barriers[full_bar_addr(l, place, rl, si)] by {
         lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, si, s_prev);
     }
     lemma_ring_full_bars_frame(l, place, rl, num_iters, k_col, ta, pre, post);
-    assert(ring_empty_bars(
-        l, place, rl, num_iters, k_col, ta, (rem_arrive - 1) as nat, post,
-    )) by {
+    assert(ring_empty_bars(l, place, rl, num_iters, k_col, ta, (rem_arrive - 1) as nat, post)) by {
         reveal(ring_empty_bars);
-        assert forall|si: nat| si < stgs && si != s_prev implies
-            post.barriers[#[trigger] empty_bar_addr(l, place, rl, si)]
-                == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
+        assert forall|si: nat|
+            si < stgs && si != s_prev implies post.barriers[#[trigger] empty_bar_addr(
+            l,
+            place,
+            rl,
+            si,
+        )] == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
             lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, si, s_prev);
         }
         assert forall|si: nat, g: nat|
@@ -962,20 +1139,39 @@ pub proof fn lemma_mbar_arrive_empty_step(
         }
     }
     lemma_ring_active_tiles_mono(
-        s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, ta, pre, post,
+        s,
+        l,
+        inp,
+        place,
+        contexts[0],
+        mem,
+        rl,
+        num_iters,
+        k_col,
+        ta,
+        pre,
+        post,
     );
     assert(ring_slot_tracking(
-        l, place, rl, num_iters, k_col, ta, (rem_arrive - 1) as nat, col_end_vc, post,
+        l,
+        place,
+        rl,
+        num_iters,
+        k_col,
+        ta,
+        (rem_arrive - 1) as nat,
+        col_end_vc,
+        post,
     )) by {
         reveal(ring_slot_tracking);
         assert forall|si: nat, a: int|
             #![trigger post.smem_tma_sync.dom().contains(a), slot_a_addr(l, place, rl, si)]
             #![trigger post.smem_last_reads.dom().contains(a), slot_a_addr(l, place, rl, si)]
             si < stgs && (slot_a_addr(l, place, rl, si) <= a < slot_a_addr(l, place, rl, si) + (
-                rl.a_bytes as int
-            ) || slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si) + (
-                rl.b_bytes as int
-            )) && post.smem_last_reads.dom().contains(a) implies forall|r: nat| #[trigger]
+            rl.a_bytes as int) || slot_b_addr(l, place, rl, si) <= a < slot_b_addr(l, place, rl, si)
+                + (rl.b_bytes as int)) && post.smem_last_reads.dom().contains(a) implies forall|
+            r: nat,
+        | #[trigger]
             post.smem_last_reads[a].dom().contains(r) ==> (r as int) < n && if si == s_prev
                 && rem_arrive > 1 {
                 post.smem_last_reads[a][r] <= col_end_vc[r as int]
@@ -990,8 +1186,9 @@ pub proof fn lemma_mbar_arrive_empty_step(
             assert(pre.smem_last_reads.dom().contains(a));
             if si == s_prev && rem_arrive == 1 {
                 assert(slot_laps_done(k_col, stgs, s_prev) == lap_prev + 1);
-                assert forall|r: nat| #[trigger] post.smem_last_reads[a].dom().contains(r) implies
-                    post.smem_last_reads[a][r] <= post.barrier_phase_vclock[key][r as int] by {
+                assert forall|r: nat| #[trigger]
+                    post.smem_last_reads[a].dom().contains(r) implies post.smem_last_reads[a][r]
+                    <= post.barrier_phase_vclock[key][r as int] by {
                     assert(pre.smem_last_reads[a][r] <= col_end_vc[r as int]);
                     assert(col_end_vc[r as int] <= pre.vclock[t][r as int]);
                 }

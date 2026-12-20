@@ -10,8 +10,8 @@ use verikernel_model::launch::placement::Placement;
 use verikernel_model::launch::CoreLaunch;
 use verikernel_model::operational::ThreadContext;
 use verikernel_model::satisfaction::general::*;
-use verimath_model::opspec::OpSpec;
 use verimath_model::opspec::semantics::InputState;
+use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
 verus! {
@@ -50,8 +50,7 @@ pub proof fn lemma_pure_line_cta(
         ),
         wgmma_reg_hazard_free(pre.pending_wgmmas, t, lines[pre.threads[t].pc as int]->Inst_inst),
         (ec.acc_words.len() as int) * (env.num_threads as int) == (env.tile_m as int) * (
-            env.tile_n as int
-        ),
+        env.tile_n as int),
         ec.acc_ideals.len() == ec.acc_words.len(),
     ensures
         cta_step_single_thread(s, l, inp, place, lines, contexts, pre, post, t),
@@ -110,10 +109,9 @@ pub proof fn lemma_pure_line_cta(
             ) != Some(rid) ==> post.threads[t].r[rid as int] == pre.threads[t].r[rid as int],
         forall|rid: u32, half: int|
             inst_dst_r(lines[pre.threads[t].pc as int]->Inst_inst) != Some(rid)
-                ==> #[trigger] post.packed_regs[t].get((rid, half)) == pre.packed_regs[t].get((
-                rid,
-                half,
-            )),
+                ==> #[trigger] post.packed_regs[t].get((rid, half)) == pre.packed_regs[t].get(
+                (rid, half),
+            ),
         post.mma_ordinal == pre.mma_ordinal && post.wgmma_ordinal == pre.wgmma_ordinal,
         post.bar_epoch == pre.bar_epoch,
         post.block_branch_history == pre.block_branch_history && post.warp_branch_history

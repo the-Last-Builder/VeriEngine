@@ -873,7 +873,15 @@ pub proof fn lemma_online_epilogue(
             addition::lemma_add_points(err_at_online(t, seq_len, mv), rad);
             limits::lemma_point_order(err_at_online(t, seq_len, mv) + rad, f32_tol * mv);
             ring::lemma_mul_points(f32_tol, mv);
-            weighted_residual::lemma_normalized_bound(xs, 0, seq_len, nv, mv, qv, Cut::point(f32_tol));
+            weighted_residual::lemma_normalized_bound(
+                xs,
+                0,
+                seq_len,
+                nv,
+                mv,
+                qv,
+                Cut::point(f32_tol),
+            );
             if out_dtype is F32 {
                 lemma_point(real_dy(abs_tol));
                 limits::lemma_point_order(f32_tol, real_dy(abs_tol));

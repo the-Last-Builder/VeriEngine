@@ -49,23 +49,15 @@ proof fn lemma_pipeline_cta_service_exec(
         grid_geometry(s, l, inp),
         async_service_configured(l, inp, svc),
     ensures
-        cta_service_execution(
-            s,
-            p,
-            l,
-            inp,
-            grid_contexts(l, inp, base, choices),
-            mem,
-            svc,
-        ),
+        cta_service_execution(s, p, l, inp, grid_contexts(l, inp, base, choices), mem, svc),
 {
     let lines = kernel_lines(p);
     let contexts = grid_contexts(l, inp, base, choices);
     let ctas = grid_ctas(l, inp);
     let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
-    assert(ctas > 0 && block_threads(l) == plan.rl.num_threads as nat
-        && block_threads(l) % 32 == 0 && contexts.len() == grid_threads(l, inp) > 0) by {
+    assert(ctas > 0 && block_threads(l) == plan.rl.num_threads as nat && block_threads(l) % 32 == 0
+        && contexts.len() == grid_threads(l, inp) > 0) by {
         reveal(grid_geometry);
         reveal(PipelinePlan::geo_valid);
         reveal(RingLayout::valid);
@@ -82,7 +74,15 @@ proof fn lemma_pipeline_cta_service_exec(
     }
     assert forall|c: int, run: Seq<CtaState>|
         0 <= c < ctas && #[trigger] cta_prefix(
-            s, p, l, inp, svc, c, cta_members(l, contexts, c), mem, run,
+            s,
+            p,
+            l,
+            inp,
+            svc,
+            c,
+            cta_members(l, contexts, c),
+            mem,
+            run,
         ) implies {
         let place = (svc.placements)(c);
         let members = cta_members(l, contexts, c);
@@ -92,10 +92,30 @@ proof fn lemma_pipeline_cta_service_exec(
     } by {
         let _ = match plan.kind {
             PipelineKind::WgmmaSs { .. } => lemma_wgmma_cta_prefix_ok(
-                s, p, l, inp, base, mem, choices, svc, plan, c, run,
+                s,
+                p,
+                l,
+                inp,
+                base,
+                mem,
+                choices,
+                svc,
+                plan,
+                c,
+                run,
             ),
             PipelineKind::MmaSync { .. } => lemma_mma_cta_prefix_ok(
-                s, p, l, inp, base, mem, choices, svc, plan, c, run,
+                s,
+                p,
+                l,
+                inp,
+                base,
+                mem,
+                choices,
+                svc,
+                plan,
+                c,
+                run,
             ),
         };
     }
@@ -108,9 +128,7 @@ proof fn lemma_pipeline_cta_service_exec(
         &&& grid_event_data(traces)
         &&& cta_global_ideal_unique(cta_runs)
         &&& (forall|t: int|
-            0 <= t < traces.len() ==> accesses_allowed(
-                s, inp, contexts[t], #[trigger] traces[t],
-            ))
+            0 <= t < traces.len() ==> accesses_allowed(s, inp, contexts[t], #[trigger] traces[t]))
         &&& store_coverage(s, inp, contexts[0], grid_events(traces))
         &&& (forall|after: Map<int, int>| #[trigger]
             grid_completion(mem, after, traces) ==> {
@@ -144,14 +162,41 @@ proof fn lemma_pipeline_cta_service_exec(
             let run = cta_runs[c];
             let g = match plan.kind {
                 PipelineKind::WgmmaSs { .. } => lemma_wgmma_cta_prefix_ok(
-                    s, p, l, inp, base, mem, choices, svc, plan, c, run,
+                    s,
+                    p,
+                    l,
+                    inp,
+                    base,
+                    mem,
+                    choices,
+                    svc,
+                    plan,
+                    c,
+                    run,
                 ),
                 PipelineKind::MmaSync { .. } => lemma_mma_cta_prefix_ok(
-                    s, p, l, inp, base, mem, choices, svc, plan, c, run,
+                    s,
+                    p,
+                    l,
+                    inp,
+                    base,
+                    mem,
+                    choices,
+                    svc,
+                    plan,
+                    c,
+                    run,
                 ),
             };
             assert(pipe_events_ok(
-                s, l, inp, base, cta_members(l, contexts, c)[0], plan, run.last(), g,
+                s,
+                l,
+                inp,
+                base,
+                cta_members(l, contexts, c)[0],
+                plan,
+                run.last(),
+                g,
             ));
         }
         let ghosts = Seq::new(
@@ -170,9 +215,7 @@ proof fn lemma_pipeline_cta_service_exec(
                         &&& pipe_events_ok(s, l, inp, base, members[0], plan, run.last(), g)
                     },
         );
-        lemma_pipe_terminal_family(
-            s, p, l, inp, base, mem, choices, svc, plan, cta_runs, ghosts,
-        );
+        lemma_pipe_terminal_family(s, p, l, inp, base, mem, choices, svc, plan, cta_runs, ghosts);
     }
     reveal(cta_service_execution);
 }
@@ -269,7 +312,7 @@ proof fn lemma_pipeline_kernel_satisfies_spec(
 }
 
 /// Executable multi-stage contraction pipeline verifier.
-pub fn verify_contraction_pipeline(
+pub(crate) fn verify_contraction_pipeline(
     s: &OpSpec,
     p: &KernelProgram,
     l: &CoreLaunch,

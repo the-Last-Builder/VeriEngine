@@ -58,8 +58,8 @@ proof fn lemma_mma_sync_sym_agrees(
             acc_regs[acc_base + 2],
             acc_regs[acc_base + 3],
         ],
-        ec_post.stages == ec_pre.stages && ec_post.tile_k == ec_pre.tile_k
-            && ec_post.iter == ec_pre.iter && ec_post.k_limit == ec_pre.k_limit,
+        ec_post.stages == ec_pre.stages && ec_post.tile_k == ec_pre.tile_k && ec_post.iter
+            == ec_pre.iter && ec_post.k_limit == ec_pre.k_limit,
         ec_pre.acc_words.len() == acc_regs.len() && ec_pre.acc_ideals.len() == acc_regs.len()
             && ec_pre.acc_has_override.len() == acc_regs.len(),
         ec_post.acc_words.len() == acc_regs.len() && ec_post.acc_ideals.len() == acc_regs.len()
@@ -68,17 +68,17 @@ proof fn lemma_mma_sync_sym_agrees(
             0 <= ai < acc_regs.len() && !(acc_base <= ai < acc_base + 4) ==> ec_post.acc_words[ai]
                 == ec_pre.acc_words[ai] && ec_post.acc_ideals[ai] == ec_pre.acc_ideals[ai]
                 && ec_post.acc_has_override[ai] == ec_pre.acc_has_override[ai],
-        post_th.mem == pre_th.mem && post_th.r == pre_th.r && post_th.rd == pre_th.rd
-            && post_th.p == pre_th.p && post_th.h == pre_th.h
-            && post_th.f.len() == pre_th.f.len(),
+        post_th.mem == pre_th.mem && post_th.r == pre_th.r && post_th.rd == pre_th.rd && post_th.p
+            == pre_th.p && post_th.h == pre_th.h && post_th.f.len() == pre_th.f.len(),
         iv_post.words == iv_pre.words,
         forall|r: int|
-            0 <= r < post_th.f.len() && r != d_f4[0].id && r != d_f4[1].id && r != d_f4[2].id
-                && r != d_f4[3].id ==> post_th.f[r] == pre_th.f[r],
+            0 <= r < post_th.f.len() && r != d_f4[0].id && r != d_f4[1].id && r != d_f4[2].id && r
+                != d_f4[3].id ==> post_th.f[r] == pre_th.f[r],
         forall|ru: u32|
             ru != d_f4[0].id && ru != d_f4[1].id && ru != d_f4[2].id && ru != d_f4[3].id ==> (
             #[trigger] iv_post.regs.get(ru)) == iv_pre.regs.get(ru),
-        forall|j: int| #![trigger d_f4[j]]
+        forall|j: int|
+            #![trigger d_f4[j]]
             0 <= j < 4 ==> {
                 let ai = acc_base + j;
                 let rid = d_f4[j].id;
@@ -95,7 +95,13 @@ proof fn lemma_mma_sync_sym_agrees(
     reveal(SymRegFile::agrees);
     reveal(acc_regs_distinct);
     assert forall|k: int| 0 <= k < sym.r@.len() implies match eval_sym_u32(
-        s, l, inp, place, ctx, ec_post, #[trigger] sym.r@[k],
+        s,
+        l,
+        inp,
+        place,
+        ctx,
+        ec_post,
+        #[trigger] sym.r@[k],
     ) {
         Some(v) => 0 <= v < 4294967296 && post_th.r[k] == Some(v),
         None => true,
@@ -103,7 +109,12 @@ proof fn lemma_mma_sync_sym_agrees(
         let _ = sym.r@[k];
     }
     assert forall|k: int| 0 <= k < sym.rd@.len() implies match eval_sym_u64(
-        l, inp, place, ctx, ec_post, #[trigger] sym.rd@[k],
+        l,
+        inp,
+        place,
+        ctx,
+        ec_post,
+        #[trigger] sym.rd@[k],
     ) {
         Some(v) => 0 <= v < 18446744073709551616 && post_th.rd[k] == Some(v),
         None => true,
@@ -111,7 +122,9 @@ proof fn lemma_mma_sync_sym_agrees(
         let _ = sym.rd@[k];
     }
     assert forall|k: int| 0 <= k < sym.p@.len() implies match eval_sym_pred(
-        ctx, ec_post, #[trigger] sym.p@[k],
+        ctx,
+        ec_post,
+        #[trigger] sym.p@[k],
     ) {
         Some(b) => post_th.p[k] == Some(b),
         None => true,
@@ -119,13 +132,12 @@ proof fn lemma_mma_sync_sym_agrees(
         let _ = sym.p@[k];
     }
     assert forall|k: int| 0 <= k < sym.f@.len() implies match eval_sym_f32(
-        ec_post, #[trigger] sym.f@[k],
+        ec_post,
+        #[trigger] sym.f@[k],
     ) {
-        Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits)
-            && post_th.f[k] == Some(bits) && ideal_reg(post_th, iv_post, RegF32 { id: k as u32 })
-            == Some(cut) && (sym_f32_needs_override(ec_post, sym.f@[k]) ==> iv_post.regs.get(
-            k as u32,
-        ) == Some(cut)),
+        Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && post_th.f[k]
+            == Some(bits) && ideal_reg(post_th, iv_post, RegF32 { id: k as u32 }) == Some(cut) && (
+        sym_f32_needs_override(ec_post, sym.f@[k]) ==> iv_post.regs.get(k as u32) == Some(cut)),
         None => true,
     } by {
         match sym.f@[k] {
@@ -137,8 +149,8 @@ proof fn lemma_mma_sync_sym_agrees(
                     let j = aii - acc_base;
                     assert(d_f4[j].id as int == k);
                 } else {
-                    assert(k != d_f4[0].id && k != d_f4[1].id && k != d_f4[2].id
-                        && k != d_f4[3].id);
+                    assert(k != d_f4[0].id && k != d_f4[1].id && k != d_f4[2].id && k
+                        != d_f4[3].id);
                     let _ = sym.f@[k];
                 }
             },
@@ -181,10 +193,18 @@ proof fn lemma_mma_sync_acc_step_bounds(
             &&& (st.ks as nat) < k_steps as nat
             &&& t_iter * (k_steps as nat) <= stp_pre <= (t_iter + 1) * (k_steps as nat)
             &&& stp_pre == t_iter * (k_steps as nat) + panel_steps_before(
-                steps, steps.len() as int, st.pc as nat, mp as u32, np as u32,
+                steps,
+                steps.len() as int,
+                st.pc as nat,
+                mp as u32,
+                np as u32,
             )
             &&& stp_post == t_iter * (k_steps as nat) + panel_steps_before(
-                steps, steps.len() as int, post_pc, mp as u32, np as u32,
+                steps,
+                steps.len() as int,
+                post_pc,
+                mp as u32,
+                np as u32,
             )
             &&& (if acc_base <= ai < acc_base + 4 {
                 stp_post == stp_pre + 1
@@ -206,8 +226,8 @@ proof fn lemma_mma_sync_acc_step_bounds(
     let j = ai % 4;
     let mp = panel / (n_panels as int);
     let np = panel % (n_panels as int);
-    assert(0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j < 4
-        && 4 * (mp * (n_panels as int) + np) + j == ai) by {
+    assert(0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j < 4 && 4 * (mp * (
+    n_panels as int) + np) + j == ai) by {
         lemma_fundamental_div_mod(ai, 4);
         lemma_fundamental_div_mod(panel, n_panels as int);
         lemma_mod_bound(panel, n_panels as int);
@@ -223,9 +243,13 @@ proof fn lemma_mma_sync_acc_step_bounds(
         ;
     }
     if post_pc > steps.last().pc as nat {
-        assert forall|ks: int|
-            0 <= ks < k_steps as int implies #[trigger] has_panel_step_before(
-            steps, steps.len() as int, post_pc, mp as u32, np as u32, ks,
+        assert forall|ks: int| 0 <= ks < k_steps as int implies #[trigger] has_panel_step_before(
+            steps,
+            steps.len() as int,
+            post_pc,
+            mp as u32,
+            np as u32,
+            ks,
         ) by {
             assert(has_mma_step(steps, mp as u32, np as u32, ks as u32));
             reveal(has_mma_step);
@@ -236,14 +260,23 @@ proof fn lemma_mma_sync_acc_step_bounds(
             assert(steps[k].pc <= steps[steps.len() - 1].pc);
         }
         lemma_panel_steps_count_exact(
-            steps, k_steps, mp as u32, np as u32, k_steps as nat, post_pc, steps.len() as int,
+            steps,
+            k_steps,
+            mp as u32,
+            np as u32,
+            k_steps as nat,
+            post_pc,
+            steps.len() as int,
         );
         assert(t_iter * (k_steps as nat) + (k_steps as nat) == (t_iter + 1) * (k_steps as nat))
             by (nonlinear_arith);
     } else if acc_base <= ai < acc_base + 4 {
         assert(mp == st.mp as int && np == st.np as int) by {
             lemma_fundamental_div_mod_converse(
-                ai, 4, (st.mp as int) * (n_panels as int) + (st.np as int), ai - acc_base,
+                ai,
+                4,
+                (st.mp as int) * (n_panels as int) + (st.np as int),
+                ai - acc_base,
             );
             lemma_fundamental_div_mod_converse(
                 (st.mp as int) * (n_panels as int) + (st.np as int),
@@ -253,9 +286,13 @@ proof fn lemma_mma_sync_acc_step_bounds(
             );
         }
         assert((st.mp as int) as u32 == st.mp && (st.np as int) as u32 == st.np);
-        assert forall|ks: int|
-            0 <= ks < st.ks as int implies #[trigger] has_panel_step_before(
-            steps, steps.len() as int, st.pc as nat, st.mp, st.np, ks,
+        assert forall|ks: int| 0 <= ks < st.ks as int implies #[trigger] has_panel_step_before(
+            steps,
+            steps.len() as int,
+            st.pc as nat,
+            st.mp,
+            st.np,
+            ks,
         ) by {
             assert(has_mma_step(steps, (st.mp as int) as u32, (st.np as int) as u32, ks as u32));
             reveal(has_mma_step);
@@ -270,9 +307,8 @@ proof fn lemma_mma_sync_acc_step_bounds(
             assert(k < si && steps[k].pc < steps[si].pc);
         }
         assert forall|k: int|
-            0 <= k < steps.len() && (#[trigger] steps[k]).mp == st.mp && steps[k].np == st.np
-                && (steps[k].pc as nat) < st.pc as nat implies (steps[k].ks as nat) < st.ks as nat
-        by {
+            0 <= k < steps.len() && (#[trigger] steps[k]).mp == st.mp && steps[k].np == st.np && (
+            steps[k].pc as nat) < st.pc as nat implies (steps[k].ks as nat) < st.ks as nat by {
             reveal(mma_steps_sorted);
             reveal(mma_steps_ks_ordered);
             if k >= si {
@@ -280,7 +316,13 @@ proof fn lemma_mma_sync_acc_step_bounds(
             }
         }
         lemma_panel_steps_count_exact(
-            steps, k_steps, st.mp, st.np, st.ks as nat, st.pc as nat, steps.len() as int,
+            steps,
+            k_steps,
+            st.mp,
+            st.np,
+            st.ks as nat,
+            st.pc as nat,
+            steps.len() as int,
         );
         assert(stp_post <= (t_iter + 1) * (k_steps as nat)) by (nonlinear_arith)
             requires
@@ -338,18 +380,18 @@ proof fn lemma_mma_sync_post_ghost(
                     let th = #[trigger] post.threads[lane];
                     &&& th.pc == st.pc as nat + 1
                     &&& th.mem == pre.threads[lane].mem
-                    &&& th.r == pre.threads[lane].r && th.rd == pre.threads[lane].rd
-                        && th.p == pre.threads[lane].p && th.h == pre.threads[lane].h
+                    &&& th.r == pre.threads[lane].r && th.rd == pre.threads[lane].rd && th.p
+                        == pre.threads[lane].p && th.h == pre.threads[lane].h
                     &&& th.f.len() == pre.threads[lane].f.len()
                     &&& (forall|r: int|
-                        0 <= r < th.f.len() && r != d_f4[0].id && r != d_f4[1].id
-                            && r != d_f4[2].id && r != d_f4[3].id ==> th.f[r]
-                            == pre.threads[lane].f[r])
+                        0 <= r < th.f.len() && r != d_f4[0].id && r != d_f4[1].id && r != d_f4[2].id
+                            && r != d_f4[3].id ==> th.f[r] == pre.threads[lane].f[r])
                     &&& (forall|ru: u32|
                         ru != d_f4[0].id && ru != d_f4[1].id && ru != d_f4[2].id && ru != d_f4[3].id
                             ==> (#[trigger] post.ideal_regs[lane].get(ru))
                             == pre.ideal_regs[lane].get(ru))
-                    &&& (forall|j: int| #![trigger d_f4[j]]
+                    &&& (forall|j: int|
+                        #![trigger d_f4[j]]
                         0 <= j < 4 ==> {
                             let ai = acc_base + j;
                             let rid = d_f4[j].id;
@@ -359,13 +401,13 @@ proof fn lemma_mma_sync_post_ghost(
                         })
                 })
             &&& g2.phase == g.phase && g2.k_col == g.k_col && g2.col_end_vc == g.col_end_vc
-                && g2.t_iter == g.t_iter && g2.t_arrived == g.t_arrived
-                && g2.store_done == g.store_done && g2.store_ev_idx == g.store_ev_idx
+                && g2.t_iter == g.t_iter && g2.t_arrived == g.t_arrived && g2.store_done
+                == g.store_done && g2.store_ev_idx == g.store_ev_idx
             &&& g2.acc_words.len() == 32 && g2.acc_ideals.len() == 32 && g2.acc_steps.len() == 32
             &&& (forall|lane: int|
                 0 <= lane < 32 ==> g2.acc_words[lane].len() == plan.kind.num_acc()
-                    && g2.acc_ideals[lane].len() == plan.kind.num_acc()
-                    && g2.acc_steps[lane].len() == plan.kind.num_acc() && (forall|ai: int|
+                    && g2.acc_ideals[lane].len() == plan.kind.num_acc() && g2.acc_steps[lane].len()
+                    == plan.kind.num_acc() && (forall|ai: int|
                     0 <= ai < plan.kind.num_acc() ==> if acc_base <= ai < acc_base + 4 {
                         g2.acc_steps[lane][ai] == g.acc_steps[lane][ai] + 1
                     } else {
@@ -408,21 +450,26 @@ proof fn lemma_mma_sync_post_ghost(
         && st.pc < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_exit_pc
         && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
         && plan.store_sites@.len() == num_acc && plan.acc_regs@.len() == num_acc
-        && acc_regs_distinct(plan.acc_regs@)
-        && f_slots_exact_acc(plan.sym_at@[st.pc as int], plan.acc_regs@)
-        && sym_subsumes(plan.sym_at@[st.pc as int], plan.sym_at@[(st.pc + 1) as int])
-        && (st.mp as nat) < m_panels as nat && (st.np as nat) < n_panels as nat
-        && (st.ks as nat) < k_steps as nat && mma_steps_sorted(steps)
-        && mma_steps_ks_ordered(steps) && (forall|k: int|
-            0 <= k < steps.len() ==> ((#[trigger] steps[k]).ks as nat) < k_steps as nat)
-        && (forall|mp: int, np: int, ks: int|
-            0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= ks < k_steps as int
-                ==> #[trigger] has_mma_step(steps, mp as u32, np as u32, ks as u32)) && d_f4@ == seq![
-            plan.acc_regs@[acc_base],
-            plan.acc_regs@[acc_base + 1],
-            plan.acc_regs@[acc_base + 2],
-            plan.acc_regs@[acc_base + 3],
-        ]) by {
+        && acc_regs_distinct(plan.acc_regs@) && f_slots_exact_acc(
+        plan.sym_at@[st.pc as int],
+        plan.acc_regs@,
+    ) && sym_subsumes(plan.sym_at@[st.pc as int], plan.sym_at@[(st.pc + 1) as int]) && (
+    st.mp as nat) < m_panels as nat && (st.np as nat) < n_panels as nat && (st.ks as nat)
+        < k_steps as nat && mma_steps_sorted(steps) && mma_steps_ks_ordered(steps) && (forall|
+        k: int,
+    |
+        0 <= k < steps.len() ==> ((#[trigger] steps[k]).ks as nat) < k_steps as nat) && (forall|
+        mp: int,
+        np: int,
+        ks: int,
+    |
+        0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= ks < k_steps as int
+            ==> #[trigger] has_mma_step(steps, mp as u32, np as u32, ks as u32)) && d_f4@ == seq![
+        plan.acc_regs@[acc_base],
+        plan.acc_regs@[acc_base + 1],
+        plan.acc_regs@[acc_base + 2],
+        plan.acc_regs@[acc_base + 3],
+    ]) by {
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
         reveal(mma_compute_sites_ok);
@@ -441,12 +488,28 @@ proof fn lemma_mma_sync_post_ghost(
     ;
     reveal(pipe_ghost_ok);
     assert forall|lane: int| 0 <= lane < 32 implies pipe_ghost_thread_ok(
-        s, l, inp, place, lines, members, mem, plan, num_iters, post, #[trigger] post.threads[lane],
-        g2, lane,
+        s,
+        l,
+        inp,
+        place,
+        lines,
+        members,
+        mem,
+        plan,
+        num_iters,
+        post,
+        #[trigger] post.threads[lane],
+        g2,
+        lane,
     ) by {
         let _ = pre.threads[lane];
         assert forall|ai: int| 0 <= ai < num_acc implies #[trigger] acc_elem_ok(
-            plan, inp, members[0], g2, lane, ai,
+            plan,
+            inp,
+            members[0],
+            g2,
+            lane,
+            ai,
         ) by {
             if !(acc_base <= ai < acc_base + 4) {
                 let _ = g2.acc_words[lane];
@@ -479,12 +542,33 @@ proof fn lemma_mma_sync_post_ghost(
             assert(acc_elem_ok(plan, inp, members[0], g2, lane, ai));
         }
         lemma_mma_sync_sym_agrees(
-            s, l, inp, place, members[lane], ec_pre, ec_post, sym, plan.acc_regs@, d_f4, acc_base,
-            pre.threads[lane], post.threads[lane], iv_pre, iv_post,
+            s,
+            l,
+            inp,
+            place,
+            members[lane],
+            ec_pre,
+            ec_post,
+            sym,
+            plan.acc_regs@,
+            d_f4,
+            acc_base,
+            pre.threads[lane],
+            post.threads[lane],
+            iv_pre,
+            iv_post,
         );
         lemma_sym_subsumes_agrees(
-            sym, plan.sym_at@[(st.pc + 1) as int], s, l, inp, place, members[lane], ec_post,
-            post.threads[lane], iv_post,
+            sym,
+            plan.sym_at@[(st.pc + 1) as int],
+            s,
+            l,
+            inp,
+            place,
+            members[lane],
+            ec_post,
+            post.threads[lane],
+            iv_post,
         );
         assert forall|ai: int| 0 <= ai < num_acc implies {
             let stp = #[trigger] g2.acc_steps[lane][ai];
@@ -492,8 +576,7 @@ proof fn lemma_mma_sync_post_ghost(
                 stp == (g2.t_iter[lane] + 1) * (k_steps as nat)
             } else {
                 g2.t_iter[lane] * (k_steps as nat) <= stp <= (g2.t_iter[lane] + 1) * (
-                    k_steps as nat
-                )
+                k_steps as nat)
             }
         } by {
             let _ = g.acc_steps[lane][ai];
@@ -501,8 +584,8 @@ proof fn lemma_mma_sync_post_ghost(
             let j = ai % 4;
             let mp = panel / (n_panels as int);
             let np = panel % (n_panels as int);
-            assert(0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j < 4
-                && 4 * (mp * (n_panels as int) + np) + j == ai) by {
+            assert(0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j < 4 && 4 * (mp
+                * (n_panels as int) + np) + j == ai) by {
                 lemma_fundamental_div_mod(ai, 4);
                 lemma_fundamental_div_mod(panel, n_panels as int);
                 lemma_mod_bound(panel, n_panels as int);
@@ -521,8 +604,15 @@ proof fn lemma_mma_sync_post_ghost(
             assert(mma_acc_step_slot_ok(plan, pre, g, lane, mp, np, j));
             assert(mma_acc_step_slot_ok(plan, post, g2, lane, mp, np, j));
             lemma_mma_sync_acc_step_bounds(
-                steps, m_panels, n_panels, k_steps, si, g2.t_iter[lane], g.acc_steps[lane][ai],
-                g2.acc_steps[lane][ai], ai,
+                steps,
+                m_panels,
+                n_panels,
+                k_steps,
+                si,
+                g2.t_iter[lane],
+                g.acc_steps[lane][ai],
+                g2.acc_steps[lane][ai],
+                ai,
             );
         }
     }
@@ -566,7 +656,18 @@ proof fn lemma_mma_sync_post_common(
             let d_f4 = lines[st.pc as int]->Inst_inst->MmaSyncBf16M16N8K16_d_f4;
             &&& 0 <= si < steps.len()
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
             &&& (forall|lane: int|
@@ -577,18 +678,18 @@ proof fn lemma_mma_sync_post_common(
                     let th = #[trigger] post.threads[lane];
                     &&& th.pc == st.pc as nat + 1
                     &&& th.mem == pre.threads[lane].mem
-                    &&& th.r == pre.threads[lane].r && th.rd == pre.threads[lane].rd
-                        && th.p == pre.threads[lane].p && th.h == pre.threads[lane].h
+                    &&& th.r == pre.threads[lane].r && th.rd == pre.threads[lane].rd && th.p
+                        == pre.threads[lane].p && th.h == pre.threads[lane].h
                     &&& th.f.len() == pre.threads[lane].f.len()
                     &&& (forall|r: int|
-                        0 <= r < th.f.len() && r != d_f4[0].id && r != d_f4[1].id
-                            && r != d_f4[2].id && r != d_f4[3].id ==> th.f[r]
-                            == pre.threads[lane].f[r])
+                        0 <= r < th.f.len() && r != d_f4[0].id && r != d_f4[1].id && r != d_f4[2].id
+                            && r != d_f4[3].id ==> th.f[r] == pre.threads[lane].f[r])
                     &&& (forall|ru: u32|
                         ru != d_f4[0].id && ru != d_f4[1].id && ru != d_f4[2].id && ru != d_f4[3].id
                             ==> (#[trigger] post.ideal_regs[lane].get(ru))
                             == pre.ideal_regs[lane].get(ru))
-                    &&& (forall|j: int| #![trigger d_f4[j]]
+                    &&& (forall|j: int|
+                        #![trigger d_f4[j]]
                         0 <= j < 4 ==> {
                             let ai = acc_base + j;
                             let rid = d_f4[j].id;
@@ -597,17 +698,16 @@ proof fn lemma_mma_sync_post_common(
                             &&& acc_elem_ok(plan, inp, members[0], g2, lane, ai)
                         })
                 })
-            &&& g2.phase == g.phase && g2.k_col == g.k_col && g2.ta == g.ta
-                && g2.rem_arrive == g.rem_arrive && g2.col_end_vc == g.col_end_vc
-                && g2.t_iter == g.t_iter && g2.t_arrived == g.t_arrived
-                && g2.init_full == g.init_full && g2.init_empty == g.init_empty
-                && g2.init_fenced == g.init_fenced && g2.store_done == g.store_done
+            &&& g2.phase == g.phase && g2.k_col == g.k_col && g2.ta == g.ta && g2.rem_arrive
+                == g.rem_arrive && g2.col_end_vc == g.col_end_vc && g2.t_iter == g.t_iter
+                && g2.t_arrived == g.t_arrived && g2.init_full == g.init_full && g2.init_empty
+                == g.init_empty && g2.init_fenced == g.init_fenced && g2.store_done == g.store_done
                 && g2.store_ev_idx == g.store_ev_idx
             &&& g2.acc_words.len() == 32 && g2.acc_ideals.len() == 32 && g2.acc_steps.len() == 32
             &&& (forall|lane: int|
                 0 <= lane < 32 ==> g2.acc_words[lane].len() == plan.kind.num_acc()
-                    && g2.acc_ideals[lane].len() == plan.kind.num_acc()
-                    && g2.acc_steps[lane].len() == plan.kind.num_acc() && (forall|ai: int|
+                    && g2.acc_ideals[lane].len() == plan.kind.num_acc() && g2.acc_steps[lane].len()
+                    == plan.kind.num_acc() && (forall|ai: int|
                     0 <= ai < plan.kind.num_acc() ==> if acc_base <= ai < acc_base + 4 {
                         g2.acc_steps[lane][ai] == g.acc_steps[lane][ai] + 1
                     } else {
@@ -615,29 +715,26 @@ proof fn lemma_mma_sync_post_common(
                             == g.acc_ideals[lane][ai] && g2.acc_steps[lane][ai]
                             == g.acc_steps[lane][ai]
                     }))
-            &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-                && post.smem_last_write == pre.smem_last_write
-                && post.smem_last_reads == pre.smem_last_reads
-                && post.smem_tma_sync == pre.smem_tma_sync
-                && post.smem_unpublished_generic == pre.smem_unpublished_generic
-                && post.barriers == pre.barriers
-                && post.barrier_init_owner == pre.barrier_init_owner
-                && post.barrier_released == pre.barrier_released
-                && post.barrier_release_clock == pre.barrier_release_clock
-                && post.barrier_phase_vclock == pre.barrier_phase_vclock
-                && post.barrier_phase_tma == pre.barrier_phase_tma
-                && post.consumer_cursor == pre.consumer_cursor
-                && post.pending_loads == pre.pending_loads
-                && post.pending_stores == pre.pending_stores && post.bar_epoch == pre.bar_epoch
-                && post.block_branch_history == pre.block_branch_history
-                && post.warp_branch_history == pre.warp_branch_history
-                && post.wg_branch_history == pre.wg_branch_history && post.events == pre.events
-                && post.global_ideal == pre.global_ideal
+            &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.smem_last_write
+                == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
+                && post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+                == pre.smem_unpublished_generic && post.barriers == pre.barriers
+                && post.barrier_init_owner == pre.barrier_init_owner && post.barrier_released
+                == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock
+                && post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
+                == pre.barrier_phase_tma && post.consumer_cursor == pre.consumer_cursor
+                && post.pending_loads == pre.pending_loads && post.pending_stores
+                == pre.pending_stores && post.bar_epoch == pre.bar_epoch
+                && post.block_branch_history == pre.block_branch_history && post.warp_branch_history
+                == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history
+                && post.events == pre.events && post.global_ideal == pre.global_ideal
             &&& (forall|u: int, r: int|
                 0 <= u < 32 && 0 <= r < 32 ==> post.vclock[u][r] >= pre.vclock[u][r])
             &&& (forall|u: int, mb: int, ep: nat|
                 0 <= u < 32 && tma_has_acquired(pre.tma_acquired[u], mb, ep) ==> tma_has_acquired(
-                    post.tma_acquired[u], mb, ep,
+                    post.tma_acquired[u],
+                    mb,
+                    ep,
                 ))
             &&& mma_acc_steps_ok(plan, post, g2)
         }),
@@ -662,14 +759,13 @@ proof fn lemma_mma_sync_post_common(
     let st = steps[si];
     lemma_plan_rl_kind_valid(plan, s, p, l, lines);
     lemma_mma_sync_post_ghost(s, p, l, inp, base, mem, choices, svc, plan, c, pre, post, g, g2, si);
-    assert(plan.compute is Mma && plan.rl.valid(s, l, &plan.cs)
-        && plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc
-        && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc
-        && plan.wait_empty_pc + 1 < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc
-        && plan.wait_full_pc + 1 < loads[0].pc && col_advance_pc(plan) == loads[0].pc
-        && loads[0].pc < st.pc && st.pc < plan.arrive_empty_pc
-        && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc
-        && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
+    assert(plan.compute is Mma && plan.rl.valid(s, l, &plan.cs) && plan.barsync_pc
+        < plan.loop_hdr_pc && plan.loop_hdr_pc < plan.loop_br_pc && plan.loop_br_pc
+        < plan.prod_br_pc && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
+        < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc + 1
+        < loads[0].pc && col_advance_pc(plan) == loads[0].pc && loads[0].pc < st.pc && st.pc
+        < plan.arrive_empty_pc && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc
+        < plan.loop_exit_pc && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
         && plan.store_sites@.len() == plan.kind.num_acc()) by {
         reveal(PipelinePlan::geo_valid);
         reveal(PipelinePlan::sites_valid);
@@ -692,17 +788,53 @@ proof fn lemma_mma_sync_post_common(
         lemma_ring_bar_vis_preserve(l, place, plan.rl, pre, post);
         lemma_ring_full_bars_frame(l, place, plan.rl, num_iters, g.k_col, g.ta, pre, post);
         lemma_ring_empty_bars_frame(
-            l, place, plan.rl, num_iters, g.k_col, g.ta, g.rem_arrive, pre, post,
+            l,
+            place,
+            plan.rl,
+            num_iters,
+            g.k_col,
+            g.ta,
+            g.rem_arrive,
+            pre,
+            post,
         );
         lemma_ring_active_tiles_mono(
-            s, l, inp, place, members[0], mem, plan.rl, num_iters, g.k_col, g.ta, pre, post,
+            s,
+            l,
+            inp,
+            place,
+            members[0],
+            mem,
+            plan.rl,
+            num_iters,
+            g.k_col,
+            g.ta,
+            pre,
+            post,
         );
         lemma_ring_slot_tracking_frame(
-            l, place, plan.rl, num_iters, g.k_col, g.ta, g.rem_arrive, g.col_end_vc, pre, post,
+            l,
+            place,
+            plan.rl,
+            num_iters,
+            g.k_col,
+            g.ta,
+            g.rem_arrive,
+            g.col_end_vc,
+            pre,
+            post,
         );
         let _ = pre.threads[0];
         assert forall|lane: int| 0 <= lane < 32 implies pipe_phase1_thread_ok(
-            l, place, lines, plan, num_iters, post, #[trigger] post.threads[lane], g2, lane,
+            l,
+            place,
+            lines,
+            plan,
+            num_iters,
+            post,
+            #[trigger] post.threads[lane],
+            g2,
+            lane,
         ) by {
             let _ = pre.threads[lane];
             assert(post.threads[lane].pc == st.pc as nat + 1);
@@ -746,7 +878,11 @@ spec fn mma_sync_next_ghost(
                         if acc_base <= ai < acc_base + 4 {
                             let (row, col) = fragments::cd_coord(lane, ai - acc_base);
                             let dot = fragments::mma_dot(inst, r, f, row, col);
-                            resolve_bf16_dot(dot, arch, (svc.mma_choices)(c, 0, ord, row, col))->Some_0 as int
+                            resolve_bf16_dot(
+                                dot,
+                                arch,
+                                (svc.mma_choices)(c, 0, ord, row, col),
+                            )->Some_0 as int
                         } else {
                             g.acc_words[lane][ai]
                         },
@@ -818,7 +954,8 @@ proof fn lemma_mma_sync_post_acc_elems(
             let ord = pre.mma_ordinal[0];
             let k_prev = (g.k_col - 1) as nat;
             let step_idx = k_prev * (k_steps as nat) + (st.ks as nat);
-            &&& (m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
+            &&& (m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels
+                == 4)
             &&& (k_steps == 1 || k_steps == 2 || k_steps == 4)
             &&& 0 <= si < steps.len() && (st.pc as int) < lines.len()
             &&& (st.mp as nat) < m_panels as nat && (st.np as nat) < n_panels as nat
@@ -826,14 +963,17 @@ proof fn lemma_mma_sync_post_acc_elems(
             &&& g.phase == 1 && g.k_col > 0 && step_idx + 1 <= plan.err.steps_max as nat
             &&& plan.rl.lhs_buf == plan.cs.lhs_buf && plan.rl.rhs_buf == plan.cs.rhs_buf
             &&& (forall|lane: int, ai: int|
-                0 <= lane < 32 && acc_base <= ai < acc_base + 4 ==> (#[trigger]
-                g.acc_steps[lane][ai]) == step_idx)
-            &&& (forall|lane: int, j: int| #![trigger post.threads[lane], d_f4[j]]
+                0 <= lane < 32 && acc_base <= ai < acc_base + 4 ==> (
+                #[trigger] g.acc_steps[lane][ai]) == step_idx)
+            &&& (forall|lane: int, j: int|
+                #![trigger post.threads[lane], d_f4[j]]
                 0 <= lane < 32 && 0 <= j < 4 ==> {
                     let (row, col) = fragments::cd_coord(lane, j);
                     let dot = fragments::mma_dot(inst, r, f, row, col);
                     let word = resolve_bf16_dot(
-                        dot, l.target_arch, (svc.mma_choices)(c, 0, ord, row, col),
+                        dot,
+                        l.target_arch,
+                        (svc.mma_choices)(c, 0, ord, row, col),
                     )->Some_0;
                     let rid = d_f4[j].id;
                     &&& post.threads[lane].f[rid as int] == Some(word as int)
@@ -841,11 +981,14 @@ proof fn lemma_mma_sync_post_acc_elems(
                         warp_mma::ideal_dot(inst, w_ws, w_packed, row, col),
                     )
                 })
-            &&& (forall|row: int, col: int| #![trigger fragments::mma_dot(inst, r, f, row, col)]
+            &&& (forall|row: int, col: int|
+                #![trigger fragments::mma_dot(inst, r, f, row, col)]
                 0 <= row < 16 && 0 <= col < 8 ==> {
                     let dot = fragments::mma_dot(inst, r, f, row, col);
                     let res = resolve_bf16_dot(
-                        dot, l.target_arch, (svc.mma_choices)(c, 0, ord, row, col),
+                        dot,
+                        l.target_arch,
+                        (svc.mma_choices)(c, 0, ord, row, col),
                     );
                     let r_loc = 16 * (st.mp as int) + row;
                     let c_loc = 8 * (st.np as int) + col;
@@ -853,15 +996,19 @@ proof fn lemma_mma_sync_post_acc_elems(
                     let g_col = plan.rl.n_axis.eval(ctx0) * (plan.rl.tile_n as int) + c_loc;
                     let batch = cta_batch_prefix(plan.rl, ctx0);
                     let next_exact = contraction_exact_real(
-                        inp, plan.rl.lhs_buf as int, plan.rl.rhs_buf as int, batch, g_row, g_col,
+                        inp,
+                        plan.rl.lhs_buf as int,
+                        plan.rl.rhs_buf as int,
+                        batch,
+                        g_row,
+                        g_col,
                         16 * (step_idx + 1),
                     );
                     &&& res is Some
                     &&& Storage::F32.finite(res->Some_0 as int)
                     &&& abs(next_exact) <= ((step_idx + 1) as real) * real_dy(plan.err.block_mag)
-                    &&& abs(Storage::F32.decode(res->Some_0 as int) - next_exact) <= (
-                        (step_idx + 1) as real
-                    ) * real_dy(plan.err.eps_step)
+                    &&& abs(Storage::F32.decode(res->Some_0 as int) - next_exact) <= ((step_idx
+                        + 1) as real) * real_dy(plan.err.eps_step)
                     &&& warp_mma::ideal_dot(inst, w_ws, w_packed, row, col) == Cut::point(
                         next_exact,
                     )
@@ -874,19 +1021,25 @@ proof fn lemma_mma_sync_post_acc_elems(
             let acc_base = 4 * ((st.mp as int) * (n_panels as int) + (st.np as int));
             let d_f4 = lines[st.pc as int]->Inst_inst->MmaSyncBf16M16N8K16_d_f4;
             &&& g2 == mma_sync_next_ghost(
-                plan, l.target_arch, svc, c, pre, g, lines[st.pc as int]->Inst_inst, st,
+                plan,
+                l.target_arch,
+                svc,
+                c,
+                pre,
+                g,
+                lines[st.pc as int]->Inst_inst,
+                st,
             )
-            &&& g2.phase == g.phase && g2.k_col == g.k_col && g2.ta == g.ta
-                && g2.rem_arrive == g.rem_arrive && g2.col_end_vc == g.col_end_vc
-                && g2.t_iter == g.t_iter && g2.t_arrived == g.t_arrived
-                && g2.init_full == g.init_full && g2.init_empty == g.init_empty
-                && g2.init_fenced == g.init_fenced && g2.store_done == g.store_done
+            &&& g2.phase == g.phase && g2.k_col == g.k_col && g2.ta == g.ta && g2.rem_arrive
+                == g.rem_arrive && g2.col_end_vc == g.col_end_vc && g2.t_iter == g.t_iter
+                && g2.t_arrived == g.t_arrived && g2.init_full == g.init_full && g2.init_empty
+                == g.init_empty && g2.init_fenced == g.init_fenced && g2.store_done == g.store_done
                 && g2.store_ev_idx == g.store_ev_idx
             &&& g2.acc_words.len() == 32 && g2.acc_ideals.len() == 32 && g2.acc_steps.len() == 32
             &&& (forall|lane: int|
                 0 <= lane < 32 ==> g2.acc_words[lane].len() == plan.kind.num_acc()
-                    && g2.acc_ideals[lane].len() == plan.kind.num_acc()
-                    && g2.acc_steps[lane].len() == plan.kind.num_acc() && (forall|ai: int|
+                    && g2.acc_ideals[lane].len() == plan.kind.num_acc() && g2.acc_steps[lane].len()
+                    == plan.kind.num_acc() && (forall|ai: int|
                     0 <= ai < plan.kind.num_acc() ==> if acc_base <= ai < acc_base + 4 {
                         g2.acc_steps[lane][ai] == g.acc_steps[lane][ai] + 1
                     } else {
@@ -894,7 +1047,8 @@ proof fn lemma_mma_sync_post_acc_elems(
                             == g.acc_ideals[lane][ai] && g2.acc_steps[lane][ai]
                             == g.acc_steps[lane][ai]
                     }))
-            &&& (forall|lane: int, j: int| #![trigger post.threads[lane], d_f4[j]]
+            &&& (forall|lane: int, j: int|
+                #![trigger post.threads[lane], d_f4[j]]
                 0 <= lane < 32 && 0 <= j < 4 ==> {
                     let ai = acc_base + j;
                     let rid = d_f4[j].id;
@@ -937,7 +1091,8 @@ proof fn lemma_mma_sync_post_acc_elems(
             acc_base == 4 * ((st.mp as int) * (n_panels as int) + (st.np as int)),
             num_acc == 4 * (m_panels as int) * (n_panels as int),
     ;
-    assert forall|lane: int, j: int| #![trigger post.threads[lane], d_f4[j]]
+    assert forall|lane: int, j: int|
+        #![trigger post.threads[lane], d_f4[j]]
         0 <= lane < 32 && 0 <= j < 4 implies {
         let ai = acc_base + j;
         let rid = d_f4[j].id;
@@ -952,18 +1107,28 @@ proof fn lemma_mma_sync_post_acc_elems(
         let (row, col) = fragments::cd_coord(lane, j);
         assert(0 <= row < 16 && 0 <= col < 8);
         let dot = fragments::mma_dot(inst, r, f, row, col);
-        let word = resolve_bf16_dot(dot, l.target_arch, (svc.mma_choices)(c, 0, ord, row, col))->Some_0;
+        let word = resolve_bf16_dot(
+            dot,
+            l.target_arch,
+            (svc.mma_choices)(c, 0, ord, row, col),
+        )->Some_0;
         assert(g2.acc_words[lane][ai] == word as int && g2.acc_ideals[lane][ai]
             == warp_mma::ideal_dot(inst, w_ws, w_packed, row, col));
         assert(acc_local_coord(plan.kind, lane, ai as nat) == (
-            16 * (st.mp as int) + row, 8 * (st.np as int) + col,
+            16 * (st.mp as int) + row,
+            8 * (st.np as int) + col,
         )) by {
             lemma_fundamental_div_mod_converse(
-                ai, 4, (st.mp as int) * (n_panels as int) + (st.np as int), j,
+                ai,
+                4,
+                (st.mp as int) * (n_panels as int) + (st.np as int),
+                j,
             );
             lemma_fundamental_div_mod_converse(
-                (st.mp as int) * (n_panels as int) + (st.np as int), n_panels as int,
-                st.mp as int, st.np as int,
+                (st.mp as int) * (n_panels as int) + (st.np as int),
+                n_panels as int,
+                st.mp as int,
+                st.np as int,
             );
         }
     }
@@ -989,17 +1154,15 @@ proof fn lemma_mma_sync_post_extra(
     requires
         plan.kind is MmaSync && plan.compute is Mma,
         ({
-            let (m_panels, n_panels) = (
-                plan.kind->MmaSync_m_panels,
-                plan.kind->MmaSync_n_panels,
-            );
+            let (m_panels, n_panels) = (plan.kind->MmaSync_m_panels, plan.kind->MmaSync_n_panels);
             let loads = plan.compute->Mma_loads@;
             let steps = plan.compute->Mma_steps@;
             let st = steps[si];
             let acc_base = 4 * ((st.mp as int) * (n_panels as int) + (st.np as int));
-            &&& (m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels == 4)
-            &&& 0 <= si < steps.len() && (st.mp as nat) < m_panels as nat
-                && (st.np as nat) < n_panels as nat
+            &&& (m_panels == 1 || m_panels == 2) && (n_panels == 1 || n_panels == 2 || n_panels
+                == 4)
+            &&& 0 <= si < steps.len() && (st.mp as nat) < m_panels as nat && (st.np as nat)
+                < n_panels as nat
             &&& mma_steps_sorted(steps) && mma_loads_steps_disjoint(loads, steps)
             &&& loads.len() > 0 && loads[0].pc < st.pc
             &&& (st.pc as int) < lines.len() && st.pc < plan.loop_exit_pc
@@ -1009,16 +1172,18 @@ proof fn lemma_mma_sync_post_extra(
                 0 <= lane < 32 ==> (#[trigger] g.t_iter[lane]) == (g.k_col - 1) as nat)
             &&& cta_state_shapes(pre, 32) && cta_state_shapes(post, 32)
             &&& mma_extra_inv(s, l, inp, place, lines, ctx0, mem, plan, pre, g)
-            &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-                && post.packed_regs == pre.packed_regs && post.pending_wgmmas == pre.pending_wgmmas
+            &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal && post.packed_regs
+                == pre.packed_regs && post.pending_wgmmas == pre.pending_wgmmas
             &&& (forall|lane: int|
                 0 <= lane < 32 ==> (#[trigger] pre.threads[lane]).pc == st.pc as nat
-                    && post.threads[lane].pc == st.pc as nat + 1
-                    && post.threads[lane].r == pre.threads[lane].r)
+                    && post.threads[lane].pc == st.pc as nat + 1 && post.threads[lane].r
+                    == pre.threads[lane].r)
             &&& g2.phase == g.phase && g2.k_col == g.k_col && g2.t_iter == g.t_iter
             &&& g2.acc_steps.len() == 32
             &&& (forall|lane: int|
-                0 <= lane < 32 ==> g2.acc_steps[lane].len() == plan.kind.num_acc() && (forall|ai: int|
+                0 <= lane < 32 ==> g2.acc_steps[lane].len() == plan.kind.num_acc() && (forall|
+                    ai: int,
+                |
                     0 <= ai < plan.kind.num_acc() ==> if acc_base <= ai < acc_base + 4 {
                         g2.acc_steps[lane][ai] == g.acc_steps[lane][ai] + 1
                     } else {
@@ -1038,11 +1203,16 @@ proof fn lemma_mma_sync_post_extra(
     assert(mma_acc_steps_ok(plan, post, g2)) by {
         reveal(mma_acc_steps_ok);
         assert forall|lane: int, mp: int, np: int, j: int|
-            0 <= lane < 32 && 0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j < 4
-            implies #[trigger] mma_acc_step_slot_ok(plan, post, g2, lane, mp, np, j) by {
+            0 <= lane < 32 && 0 <= mp < m_panels as int && 0 <= np < n_panels as int && 0 <= j
+                < 4 implies #[trigger] mma_acc_step_slot_ok(plan, post, g2, lane, mp, np, j) by {
             assert(mma_acc_step_slot_ok(plan, pre, g, lane, mp, np, j));
             lemma_panel_steps_step_pc(
-                steps, steps.len() as int, st.pc as nat, mp as u32, np as u32, Some(si),
+                steps,
+                steps.len() as int,
+                st.pc as nat,
+                mp as u32,
+                np as u32,
+                Some(si),
             );
             let ai = 4 * (mp * (n_panels as int) + np) + j;
             assert(0 <= ai < num_acc) by (nonlinear_arith)
@@ -1059,14 +1229,22 @@ proof fn lemma_mma_sync_post_extra(
                     if acc_base <= ai < acc_base + 4 {
                         lemma_fundamental_div_mod_converse(ai, 4, mp * (n_panels as int) + np, j);
                         lemma_fundamental_div_mod_converse(
-                            ai, 4, (st.mp as int) * (n_panels as int) + (st.np as int), ai - acc_base,
+                            ai,
+                            4,
+                            (st.mp as int) * (n_panels as int) + (st.np as int),
+                            ai - acc_base,
                         );
                         lemma_fundamental_div_mod_converse(
-                            mp * (n_panels as int) + np, n_panels as int, mp, np,
+                            mp * (n_panels as int) + np,
+                            n_panels as int,
+                            mp,
+                            np,
                         );
                         lemma_fundamental_div_mod_converse(
-                            (st.mp as int) * (n_panels as int) + (st.np as int), n_panels as int,
-                            st.mp as int, st.np as int,
+                            (st.mp as int) * (n_panels as int) + (st.np as int),
+                            n_panels as int,
+                            st.mp as int,
+                            st.np as int,
                         );
                         assert(false);
                     }
@@ -1076,8 +1254,8 @@ proof fn lemma_mma_sync_post_extra(
     }
     assert(mma_lockstep_ok(plan, post, g2)) by {
         reveal(mma_lockstep_ok);
-        assert forall|u: int| 0 <= u < 32 implies g2.t_iter[u] == g2.t_iter[0] && (#[trigger]
-        post.threads[u]).pc == post.threads[0].pc by {
+        assert forall|u: int| 0 <= u < 32 implies g2.t_iter[u] == g2.t_iter[0] && (
+        #[trigger] post.threads[u]).pc == post.threads[0].pc by {
             let _ = g.t_iter[0];
             let _ = g.t_iter[u];
             let _ = pre.threads[0];
@@ -1092,15 +1270,28 @@ proof fn lemma_mma_sync_post_extra(
     assert(mma_regs_ok(inp, lines, ctx0, plan, post, g2)) by {
         reveal(mma_regs_ok);
         assert forall|lane: int, li2: int, j: int|
-            0 <= lane < 32 && 0 <= li2 < loads.len() && 0 <= j < 4 implies #[trigger]
-            mma_reg_slot_ok(inp, lines, ctx0, plan, post, g2, lane, li2, j) by {
+            0 <= lane < 32 && 0 <= li2 < loads.len() && 0 <= j
+                < 4 implies #[trigger] mma_reg_slot_ok(
+            inp,
+            lines,
+            ctx0,
+            plan,
+            post,
+            g2,
+            lane,
+            li2,
+            j,
+        ) by {
             assert(mma_reg_slot_ok(inp, lines, ctx0, plan, pre, g, lane, li2, j));
             let _ = pre.threads[lane];
             let _ = g.t_iter[lane];
             let ld2 = loads[li2];
             if g2.t_iter[lane] == (g2.k_col - 1) as nat && (loads[0].pc as nat)
                 < post.threads[lane].pc <= (steps.last().pc as nat) && mma_load_reg_live(
-                lines, ld2.pc, post.threads[lane].pc, ld2.dst_r4[j].id,
+                lines,
+                ld2.pc,
+                post.threads[lane].pc,
+                ld2.dst_r4[j].id,
             ) {
                 reveal(mma_loads_steps_disjoint);
                 assert(ld2.pc != st.pc);
@@ -1143,7 +1334,18 @@ pub proof fn lemma_mma_step_sync(
             let place = (svc.placements)(c);
             let num_iters = (plan.cs.k_dim.eval(inp) / (plan.rl.tile_k as int)) as nat;
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, pre, g,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                pre,
+                g,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, pre, g)
             &&& match &plan.compute {
@@ -1164,12 +1366,32 @@ pub proof fn lemma_mma_step_sync(
             &&& cta_step_warp(l, svc, c, place, lines, members, pre, post, 0, st.pc as nat)
             &&& (forall|p2: CtaState|
                 cta_state_shapes(p2, 32) && #[trigger] cta_step_warp(
-                    l, svc, c, place, lines, members, pre, p2, 0, st.pc as nat,
+                    l,
+                    svc,
+                    c,
+                    place,
+                    lines,
+                    members,
+                    pre,
+                    p2,
+                    0,
+                    st.pc as nat,
                 ) ==> p2 == post)
             &&& (forall|lane: int|
                 0 <= lane < 32 ==> (#[trigger] post.threads[lane]).pc == st.pc as nat + 1)
             &&& pipe_common_inv(
-                s, l, inp, base, place, lines, members, mem, plan, num_iters, post, g2,
+                s,
+                l,
+                inp,
+                base,
+                place,
+                lines,
+                members,
+                mem,
+                plan,
+                num_iters,
+                post,
+                g2,
             )
             &&& mma_extra_inv(s, l, inp, place, lines, members[0], mem, plan, post, g2)
             &&& g2.t_iter == g.t_iter
@@ -1201,10 +1423,9 @@ pub proof fn lemma_mma_step_sync(
     lemma_mma_sync_pre_state(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, si);
     lemma_mma_sync_pre_cells(s, p, l, inp, base, mem, choices, svc, plan, c, pre, g, si);
     assert(plan.compute is Mma && (st.pc as int) < lines.len() && mma_steps_sorted(steps)
-        && mma_loads_steps_disjoint(loads, steps) && loads.len() > 0 && loads[0].pc < st.pc
-        && st.pc < plan.loop_exit_pc && plan.rl.lhs_buf == plan.cs.lhs_buf
-        && plan.rl.rhs_buf == plan.cs.rhs_buf
-        && num_iters * (k_steps as nat) <= plan.err.steps_max as nat) by {
+        && mma_loads_steps_disjoint(loads, steps) && loads.len() > 0 && loads[0].pc < st.pc && st.pc
+        < plan.loop_exit_pc && plan.rl.lhs_buf == plan.cs.lhs_buf && plan.rl.rhs_buf
+        == plan.cs.rhs_buf && num_iters * (k_steps as nat) <= plan.err.steps_max as nat) by {
         reveal(PipelinePlan::geo_valid);
         reveal(binding);
         reveal(PipelinePlan::sites_valid);
@@ -1228,10 +1449,36 @@ pub proof fn lemma_mma_step_sync(
     ;
     let post = lemma_mma_sync_step_warp(l, svc, c, place, lines, members, pre, st.pc as nat);
     let g2 = lemma_mma_sync_post_acc_elems(
-        l, inp, lines, members[0], svc, plan, c, pre, post, g, si,
+        l,
+        inp,
+        lines,
+        members[0],
+        svc,
+        plan,
+        c,
+        pre,
+        post,
+        g,
+        si,
     );
     lemma_mma_sync_post_extra(s, l, inp, place, lines, members[0], mem, plan, pre, post, g, g2, si);
-    lemma_mma_sync_post_common(s, p, l, inp, base, mem, choices, svc, plan, c, pre, post, g, g2, si);
+    lemma_mma_sync_post_common(
+        s,
+        p,
+        l,
+        inp,
+        base,
+        mem,
+        choices,
+        svc,
+        plan,
+        c,
+        pre,
+        post,
+        g,
+        g2,
+        si,
+    );
     (post, g2)
 }
 
