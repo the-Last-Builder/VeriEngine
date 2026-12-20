@@ -19,7 +19,7 @@ use verikernel_model::launch::placement::Placement;
 use verikernel_model::launch::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
-use verikernel_model::satisfaction::kernel_lines;
+use verikernel_model::satisfaction::*;
 use verimath_model::analysis::{ring, Cut};
 use verimath_model::number::*;
 use verimath_model::opspec::expr::*;

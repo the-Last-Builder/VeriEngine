@@ -8,7 +8,7 @@ use crate::tiled::contraction_eval::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreLaunch, SwizzleKind};
 use verikernel_model::operational::*;
-use verikernel_model::satisfaction::general::inst_dst_r;
+use verikernel_model::satisfaction::general::*;
 use verimath_model::opspec::Storage;
 use vstd::prelude::*;
 

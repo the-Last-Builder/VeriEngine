@@ -10,9 +10,7 @@ use crate::tiled::contraction_eval::*;
 use crate::tiled::dot_error::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::placement;
-use verikernel_model::launch::{
-    spec_eval_dim_expr, CoreLaunch, CoreParamKind, DimExpr, SwizzleKind, TargetArch,
-};
+use verikernel_model::launch::*;
 use verikernel_model::operational::*;
 use verimath_check::numerics::*;
 use verimath_model::number::*;

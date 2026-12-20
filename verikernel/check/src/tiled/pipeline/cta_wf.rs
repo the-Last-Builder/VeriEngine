@@ -1,7 +1,7 @@
 //! Unconditional preservation of per-thread `spec_state_well_formed` and
 //! pending WGMMA result-word bounds across every `cta_step` transition.
-use crate::model_proofs::operational_state::lemma_initial_state_well_formed;
-use crate::model_proofs::operational_step::lemma_step_result_well_formed;
+use crate::model_proofs::operational_state::*;
+use crate::model_proofs::operational_step::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::placement::Placement;
 use verikernel_model::launch::*;
@@ -638,6 +638,56 @@ pub proof fn lemma_tma_service_step_frame(
         post.mma_ordinal == pre.mma_ordinal,
 {
     reveal(cta_step_tma_service);
+}
+
+/// Raw map-domain/value monotonicity of `tma_acq_join_range` (covers `epoch == 0`).
+pub proof fn lemma_tma_acq_join_dom_ge(
+    acq: Seq<Map<int, nat>>,
+    lo: int,
+    hi: int,
+    t: int,
+    mb: int,
+)
+    requires
+        0 <= lo <= t < hi <= acq.len(),
+        acq[t].dom().contains(mb),
+    ensures
+        tma_acq_join_range(acq, lo, hi).dom().contains(mb),
+        tma_acq_join_range(acq, lo, hi)[mb] >= acq[t][mb],
+    decreases hi - lo,
+{
+    if lo + 1 < hi {
+        if t < hi - 1 {
+            lemma_tma_acq_join_dom_ge(acq, lo, hi - 1, t, mb);
+        }
+    }
+}
+
+/// Elementwise monotonicity and length of `vclock_join_range` (pure model helper).
+pub proof fn lemma_vclock_join_ge_wf(
+    vc: Seq<Seq<nat>>,
+    lo: int,
+    hi: int,
+    n: nat,
+    t: int,
+    r: int,
+)
+    requires
+        0 <= lo <= t < hi <= vc.len(),
+        forall|k: int| lo <= k < hi ==> (#[trigger] vc[k]).len() == n,
+        0 <= r < n,
+    ensures
+        vclock_join_range(vc, lo, hi, n).len() == n,
+        vclock_join_range(vc, lo, hi, n)[r] >= vc[t][r],
+    decreases hi - lo,
+{
+    if lo + 1 < hi {
+        if t < hi - 1 {
+            lemma_vclock_join_ge_wf(vc, lo, hi - 1, n, t, r);
+        } else {
+            lemma_vclock_join_ge_wf(vc, lo, hi - 1, n, lo, r);
+        }
+    }
 }
 
 } // verus!
