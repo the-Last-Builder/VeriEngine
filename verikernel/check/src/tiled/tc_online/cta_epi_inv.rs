@@ -396,8 +396,7 @@ pub proof fn lemma_epi_local_init(ctx: TcCtaCtx, g0: TcCtaGhost)
     reveal(tc_epi_local_inv);
 }
 
-/// Only a loop exit can introduce a new normalization obligation. Threads already
-/// normalizing keep their register file even during service of another warp.
+/// Exited lanes retain their registers and rows while other warps finish.
 pub proof fn lemma_epi_local_frame(
     ctx: TcCtaCtx,
     pre: CtaState,
@@ -411,7 +410,10 @@ pub proof fn lemma_epi_local_frame(
         tc_cta_inv(ctx, post, g2),
         tc_epi_local_inv(ctx, pre, g),
         g2.epi == g.epi,
-        g2.row_scores == g.row_scores,
+        forall|t: int, oi: int|
+            0 <= t < ctx.n_threads() && post.threads[t].pc >= ctx.plan.pcs.loop_exit_pc as nat && 0
+                <= oi < ctx.geo().o_reg_count() ==> #[trigger] g2.row_scores[tc_o_row(ctx, t, oi)
+                - ctx.q_cta_row0()] == g.row_scores[tc_o_row(ctx, t, oi) - ctx.q_cta_row0()],
         !(g.q_phase is ReusedForO),
         !(g2.q_phase is ReusedForO),
         forall|t: int|
