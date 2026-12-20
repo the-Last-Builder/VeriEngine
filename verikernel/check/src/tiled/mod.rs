@@ -14,6 +14,7 @@ pub mod pipeline;
 pub mod pipeline_ring;
 pub mod prelude;
 pub mod tc_step;
+pub mod warpgroup;
 
 use crate::scalar::verdict::*;
 use verikernel_format::emit::lower_and_encode_ptx;
