@@ -79,7 +79,7 @@ pub fn check_graph_ordered_nd(nodes: &Vec<Expr>) -> (ok: bool)
     true
 }
 
-pub fn expr_get_nd<'a>(nodes: &'a Vec<Expr>, id: ValueId) -> (out: Option<&'a Expr>)
+pub fn expr_get_nd(nodes: &Vec<Expr>, id: ValueId) -> (out: Option<&Expr>)
     requires
         graph_ordered(nodes@),
     ensures
@@ -109,13 +109,13 @@ pub fn match_bin_nd(nodes: &Vec<Expr>, id: ValueId, op: BinaryOp) -> (out: Optio
 {
     match expr_get_nd(nodes, id) {
         Some(Expr::Binary { binary_op, lhs, rhs }) => {
-            let eq = match (binary_op, op) {
+            let eq = matches!(
+                (binary_op, op),
                 (BinaryOp::Add, BinaryOp::Add)
-                | (BinaryOp::Mul, BinaryOp::Mul)
-                | (BinaryOp::Div, BinaryOp::Div)
-                | (BinaryOp::FloorDiv, BinaryOp::FloorDiv) => true,
-                _ => false,
-            };
+                    | (BinaryOp::Mul, BinaryOp::Mul)
+                    | (BinaryOp::Div, BinaryOp::Div)
+                    | (BinaryOp::FloorDiv, BinaryOp::FloorDiv)
+            );
             if eq { Some((*lhs, *rhs)) } else { None }
         },
         _ => None,

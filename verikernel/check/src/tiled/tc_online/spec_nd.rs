@@ -19,26 +19,36 @@ use vstd::prelude::*;
 
 verus! {
 
-fn check_buffers_4d(s: &OpSpec) -> (out: Option<(u64, u32, u32, u32, u64, u32, u32, Storage)>)
+struct Buf4dGeo {
+    batch: u64,
+    heads: u32,
+    kv_heads: u32,
+    per_group: u32,
+    seq_len: u64,
+    feat_dim: u32,
+    out_buf: u32,
+    out_dtype: Storage,
+}
+
+fn check_buffers_4d(s: &OpSpec) -> (out: Option<Buf4dGeo>)
     ensures
         out is Some ==> {
-            let (batch, heads, kv_heads, per_group, seq_len, feat_dim, out_buf, out_dtype) =
-                out->Some_0;
+            let g = out->Some_0;
             &&& s.domain.buffers@.len() == 4
             &&& s.math.outputs@.len() == 1
-            &&& s.math.outputs@[0].target == out_buf
-            &&& (out_buf as int) < 4
-            &&& (out_dtype is Bf16 || out_dtype is F32)
-            &&& (feat_dim == 64 || feat_dim == 128)
-            &&& 0 < batch <= u32::MAX as u64 && 0 < seq_len <= 4096
-            &&& heads > 0 && kv_heads > 0 && per_group > 0
-            &&& heads as int == (kv_heads as int) * (per_group as int)
-            &&& s.domain.buffers@[out_buf as int].dtype == out_dtype
-            &&& s.domain.buffers@[out_buf as int].shape@ == seq![
-                Extent::Const { val: batch },
-                Extent::Const { val: heads as u64 },
-                Extent::Const { val: seq_len },
-                Extent::Const { val: feat_dim as u64 },
+            &&& s.math.outputs@[0].target == g.out_buf
+            &&& (g.out_buf as int) < 4
+            &&& (g.out_dtype is Bf16 || g.out_dtype is F32)
+            &&& (g.feat_dim == 64 || g.feat_dim == 128)
+            &&& 0 < g.batch <= u32::MAX as u64 && 0 < g.seq_len <= 4096
+            &&& g.heads > 0 && g.kv_heads > 0 && g.per_group > 0
+            &&& g.heads as int == (g.kv_heads as int) * (g.per_group as int)
+            &&& s.domain.buffers@[g.out_buf as int].dtype == g.out_dtype
+            &&& s.domain.buffers@[g.out_buf as int].shape@ == seq![
+                Extent::Const { val: g.batch },
+                Extent::Const { val: g.heads as u64 },
+                Extent::Const { val: g.seq_len },
+                Extent::Const { val: g.feat_dim as u64 },
             ]
         },
 {
@@ -99,7 +109,16 @@ fn check_buffers_4d(s: &OpSpec) -> (out: Option<(u64, u32, u32, u32, u64, u32, u
             Extent::Const { val: feat_dim as u64 },
         ]);
     }
-    Some((batch, heads, kv_heads, per_group, seq_len, feat_dim, out_buf, ob.dtype))
+    Some(Buf4dGeo {
+        batch,
+        heads,
+        kv_heads,
+        per_group,
+        seq_len,
+        feat_dim,
+        out_buf,
+        out_dtype: ob.dtype,
+    })
 }
 
 /// Extract and formally certify a 4D causal online rescaled-monoid `OpSpec`
@@ -108,7 +127,7 @@ pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
     ensures
         out is Some ==> out->Some_0.valid(s),
 {
-    if s.domain.constraints.len() != 0 || s.domain.scalars.len() != 0
+    if !s.domain.constraints.is_empty() || !s.domain.scalars.is_empty()
         || !matches!(s.numerics.mode, Mode::ExactAlgebraic) || !check_graph_ordered_nd(&s.math.nodes)
         || s.effects.access.len() != 4 || s.effects.null_slot_protected.len() != 4
         || s.numerics.output_tolerance.len() != 4
@@ -116,8 +135,16 @@ pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
         return None;
     }
     let dims_w = check_dims_witness(&s.domain.dims)?;
-    let (batch, heads, kv_heads, per_group, seq_len, feat_dim, out_buf, out_dtype) =
-        check_buffers_4d(s)?;
+    let Buf4dGeo {
+        batch,
+        heads,
+        kv_heads,
+        per_group,
+        seq_len,
+        feat_dim,
+        out_buf,
+        out_dtype,
+    } = check_buffers_4d(s)?;
     if !matches!(s.effects.access[out_buf as usize], Access::Out)
         || s.effects.null_slot_protected[out_buf as usize]
     {
