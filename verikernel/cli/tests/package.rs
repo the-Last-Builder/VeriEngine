@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
+mod tiled_sota;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
