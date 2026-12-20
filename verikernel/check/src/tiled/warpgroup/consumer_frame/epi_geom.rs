@@ -180,6 +180,7 @@ pub proof fn lemma_stmatrix_coord_bijection(
             let phys = gm.elem_phys(tile_row, col);
             &&& 0 <= p < 32 && 0 <= col8 < 8
             &&& 0 <= tile_row < gm.tile_m() && 0 <= col < gm.tile_n
+            &&& tile_row / 16 == 4 * cwg + warp && col / 16 == chunk
             &&& row_addr % 16 == 0
             &&& gm.epi_base <= row_addr && row_addr + 16 <= gm.epi_base + gm.epi_bytes()
             &&& row_addr + 2 * col8 == phys
@@ -392,6 +393,7 @@ pub proof fn lemma_epi_cell_owner(gm: WgEpiGeom, tile_row: int, col: int) -> (ow
             let (p, col8) = warp_mat::matrix_coord(false, lane, i, h);
             &&& 0 <= cwg < gm.cons_wgs && 0 <= warp < 4 && 0 <= chunk < gm.tile_n / 16
             &&& 0 <= lane < 32 && 0 <= i < 4 && 0 <= h < 2
+            &&& tile_row / 16 == 4 * cwg + warp && col / 16 == chunk && 0 <= p < 32 && 0 <= col8 < 8
             &&& wg::d_coord(32 * warp + lane, ai) == (tile_row - 64 * cwg, col)
             &&& gm.stmatrix_row(cwg, warp, chunk, p) + 2 * col8 == gm.elem_phys(tile_row, col)
             &&& gm.epi_base <= gm.elem_phys(tile_row, col)

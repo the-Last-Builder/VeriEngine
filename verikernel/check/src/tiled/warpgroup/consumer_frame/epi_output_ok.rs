@@ -90,6 +90,7 @@ pub proof fn lemma_wg_dot_output_ok(s: &OpSpec, inp: &InputState, a: WgOutAccArg
             &&& reference_finite_storable(a.cs.out_dtype, ref_v)
             &&& quantity::agrees(ref_v, Some(ideal_c))
             &&& if a.cs.out_dtype is Bf16 {
+                &&& Storage::Bf16.castable(Storage::F32.decode(a.f32_bits))
                 &&& (exists|b16: int| #[trigger] cvt_rn_bf16_f32(a.arch, a.f32_bits).allows(b16))
                 &&& (forall|b16: int| #[trigger]
                     cvt_rn_bf16_f32(a.arch, a.f32_bits).allows(b16) ==> Storage::Bf16.finite(b16)
@@ -155,10 +156,12 @@ pub proof fn lemma_wg_dot_output_ok(s: &OpSpec, inp: &InputState, a: WgOutAccArg
         assert(real_dy(p.bf16_cast_rel) >= 0real && real_dy(p.bf16_cast_abs) >= 0real)
             by (nonlinear_arith)
             requires
-                real_dy(p.bf16_cast_rel) == (p.bf16_cast_rel.m as real)
-                    * two(p.bf16_cast_rel.e as int),
-                real_dy(p.bf16_cast_abs) == (p.bf16_cast_abs.m as real)
-                    * two(p.bf16_cast_abs.e as int),
+                real_dy(p.bf16_cast_rel) == (p.bf16_cast_rel.m as real) * two(
+                    p.bf16_cast_rel.e as int,
+                ),
+                real_dy(p.bf16_cast_abs) == (p.bf16_cast_abs.m as real) * two(
+                    p.bf16_cast_abs.e as int,
+                ),
                 p.bf16_cast_rel.m >= 0 && p.bf16_cast_abs.m >= 0,
                 two(p.bf16_cast_rel.e as int) > 0real,
                 two(p.bf16_cast_abs.e as int) > 0real,
@@ -205,35 +208,57 @@ pub proof fn lemma_wg_dot_output_ok(s: &OpSpec, inp: &InputState, a: WgOutAccArg
 
 /// Bridges `abs(out_dtype.decode(bits) - raw) <= total_err` (from `wg_out_bytes_ok`)
 /// to `reference_finite_storable`, `quantity::agrees`, and `value_within` for `cta_family`.
-pub proof fn lemma_wg_out_err_to_spec(
-    s: &OpSpec,
-    inp: &InputState,
-    a: WgOutAccArgs,
-    bits: int,
-)
+pub proof fn lemma_wg_out_err_to_spec(s: &OpSpec, inp: &InputState, a: WgOutAccArgs, bits: int)
     requires
         a.cs.valid(s),
         input_valid(s, inp),
         a.cs.batch_dims@.len() == 0 && a.cs.epilogue is Identity,
         a.cs.out_dtype is F32 || a.cs.out_dtype is Bf16,
         0 <= a.row < a.cs.m_dim.eval(inp) && 0 <= a.col < a.cs.n_dim.eval(inp),
-        a.k_full == a.cs.k_dim.eval(inp) as nat && 16nat * a.steps == a.k_full && a.steps <= a.err.steps_max,
+        a.k_full == a.cs.k_dim.eval(inp) as nat && 16nat * a.steps == a.k_full && a.steps
+            <= a.err.steps_max,
         a.err.sound(
-            a.arch, a.cs.bound_lhs, a.cs.bound_rhs, a.cs.out_dtype,
-            a.cs.k_dim.max_val(), a.cs.abs_tol, false, CoreDy { m: 1, e: 0 },
+            a.arch,
+            a.cs.bound_lhs,
+            a.cs.bound_rhs,
+            a.cs.out_dtype,
+            a.cs.k_dim.max_val(),
+            a.cs.abs_tol,
+            false,
+            CoreDy { m: 1, e: 0 },
         ),
         a.cs.out_dtype.finite(bits),
         ({
-            let raw = contraction_exact_real(inp, a.cs.lhs_buf as int, a.cs.rhs_buf as int, Seq::empty(), a.row, a.col, a.k_full);
+            let raw = contraction_exact_real(
+                inp,
+                a.cs.lhs_buf as int,
+                a.cs.rhs_buf as int,
+                Seq::empty(),
+                a.row,
+                a.col,
+                a.k_full,
+            );
             &&& abs(raw) <= (a.steps as real) * real_dy(a.err.block_mag)
             &&& abs(a.cs.out_dtype.decode(bits) - raw) <= real_dy(a.err.total_err)
         }),
     ensures
         ({
             let pos = seq![a.row, a.col];
-            let raw = contraction_exact_real(inp, a.cs.lhs_buf as int, a.cs.rhs_buf as int, Seq::empty(), a.row, a.col, a.k_full);
+            let raw = contraction_exact_real(
+                inp,
+                a.cs.lhs_buf as int,
+                a.cs.rhs_buf as int,
+                Seq::empty(),
+                a.row,
+                a.col,
+                a.k_full,
+            );
             let ref_v = eval_expr(s, inp, pos, Seq::empty(), &s.math.outputs@[0].body);
-            let pol = TolerancePolicy::Bounded { abs_tol: a.cs.abs_tol, rel_tol: a.cs.rel_tol, scale: a.cs.scale };
+            let pol = TolerancePolicy::Bounded {
+                abs_tol: a.cs.abs_tol,
+                rel_tol: a.cs.rel_tol,
+                scale: a.cs.scale,
+            };
             &&& inside(buffer_shape(s, inp, a.cs.out_buf as int), pos)
             &&& reference_finite_storable(a.cs.out_dtype, ref_v)
             &&& quantity::agrees(ref_v, Some(Cut::point(raw)))
@@ -248,7 +273,15 @@ pub proof fn lemma_wg_out_err_to_spec(
     assert(inside(out_sh, pos));
     assert(pos.subrange(0, 0) =~= Seq::<int>::empty());
     let ev = out_expr_eval(s, &inp_v, pos);
-    let raw = contraction_exact_real(&inp_v, a.cs.lhs_buf as int, a.cs.rhs_buf as int, Seq::empty(), a.row, a.col, a.k_full);
+    let raw = contraction_exact_real(
+        &inp_v,
+        a.cs.lhs_buf as int,
+        a.cs.rhs_buf as int,
+        Seq::empty(),
+        a.row,
+        a.col,
+        a.k_full,
+    );
     assert(ev is Real && ev->Real_0.valid && ev->Real_0.mag >= 0real && ev->Real_0.x == raw);
     let bm = real_dy(a.err.block_mag);
     let es = real_dy(a.err.eps_step);
@@ -267,7 +300,9 @@ pub proof fn lemma_wg_out_err_to_spec(
         verimath_model::opspec::ToleranceScale::Magnitude => ev->Real_0.mag,
     };
     assert(real_dy(a.cs.rel_tol) * sc >= 0real) by (nonlinear_arith)
-        requires real_dy(a.cs.rel_tol) >= 0real && sc >= 0real;
+        requires
+            real_dy(a.cs.rel_tol) >= 0real && sc >= 0real,
+    ;
 }
 
 } // verus!

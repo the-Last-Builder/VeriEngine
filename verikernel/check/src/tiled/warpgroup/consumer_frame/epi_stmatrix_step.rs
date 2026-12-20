@@ -18,7 +18,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Unpacks one concrete `(lane, i, h)` cell from ANY `post` satisfying `cta_step_warp`.
-proof fn lemma_stmatrix_unpack_one_cell(
+pub(super) proof fn lemma_stmatrix_unpack_one_cell(
     sc: WgStMatStepCtx,
     pre: CtaState,
     post: CtaState,
@@ -144,12 +144,13 @@ proof fn lemma_stmatrix_unpack_frame(
             &&& post.consumer_cursor == pre.consumer_cursor
             &&& post.wgmma_seen_fence == pre.wgmma_seen_fence
             &&& post.wgmma_unfenced_f.len() == pre.wgmma_unfenced_f.len()
-            &&& (forall|wg: int| 0 <= wg < pre.wgmma_unfenced_f.len() && wg != 1 + sc.cwg
-                ==> post.wgmma_unfenced_f[wg] == pre.wgmma_unfenced_f[wg])
+            &&& (forall|wg: int|
+                0 <= wg < pre.wgmma_unfenced_f.len() && wg != 1 + sc.cwg
+                    ==> post.wgmma_unfenced_f[wg] == pre.wgmma_unfenced_f[wg])
             &&& post.next_wgmma_group == pre.next_wgmma_group
             &&& (forall|u: int|
-                0 <= u < n && !(leader <= u < leader + 32)
-                    ==> post.vclock[u] == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u])
+                0 <= u < n && !(leader <= u < leader + 32) ==> post.vclock[u] == pre.vclock[u]
+                    && post.tma_acquired[u] == pre.tma_acquired[u])
             &&& (forall|t: int|
                 0 <= t < n ==> (#[trigger] post.threads[t]) == (if leader <= t < leader + 32 {
                     spec_with_pc(pre.threads[t], sc.pc + 1)
@@ -164,6 +165,8 @@ proof fn lemma_stmatrix_unpack_frame(
                 0 <= u < n && #[trigger] pre.tma_acquired[u].dom().contains(mb)
                     ==> post.tma_acquired[u].dom().contains(mb) && post.tma_acquired[u][mb]
                     >= pre.tma_acquired[u][mb])
+            &&& (forall|a: int| #[trigger]
+                post.smem_last_reads.dom().contains(a) ==> pre.smem_last_reads.dom().contains(a))
             &&& (forall|a: int|
                 !fp.contains(a) && !fp.contains(a - 1) ==> post.smem.get(a) == pre.smem.get(a)
                     && post.smem_ideal.get(a) == pre.smem_ideal.get(a) && post.smem_last_write.get(
@@ -265,12 +268,13 @@ pub proof fn lemma_epi_stmatrix_unpack(
             &&& post.consumer_cursor == pre.consumer_cursor
             &&& post.wgmma_seen_fence == pre.wgmma_seen_fence
             &&& post.wgmma_unfenced_f.len() == pre.wgmma_unfenced_f.len()
-            &&& (forall|wg: int| 0 <= wg < pre.wgmma_unfenced_f.len() && wg != 1 + sc.cwg
-                ==> post.wgmma_unfenced_f[wg] == pre.wgmma_unfenced_f[wg])
+            &&& (forall|wg: int|
+                0 <= wg < pre.wgmma_unfenced_f.len() && wg != 1 + sc.cwg
+                    ==> post.wgmma_unfenced_f[wg] == pre.wgmma_unfenced_f[wg])
             &&& post.next_wgmma_group == pre.next_wgmma_group
             &&& (forall|u: int|
-                0 <= u < n && !(leader <= u < leader + 32)
-                    ==> post.vclock[u] == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u])
+                0 <= u < n && !(leader <= u < leader + 32) ==> post.vclock[u] == pre.vclock[u]
+                    && post.tma_acquired[u] == pre.tma_acquired[u])
             &&& (forall|t: int|
                 0 <= t < n ==> (#[trigger] post.threads[t]) == (if leader <= t < leader + 32 {
                     spec_with_pc(pre.threads[t], sc.pc + 1)
@@ -308,6 +312,8 @@ pub proof fn lemma_epi_stmatrix_unpack(
                     &&& post.smem_unpublished_generic.get(phys) == Some((leader + lane) as nat)
                     &&& post.smem_unpublished_generic.get(phys + 1) == Some((leader + lane) as nat)
                 })
+            &&& (forall|a: int| #[trigger]
+                post.smem_last_reads.dom().contains(a) ==> pre.smem_last_reads.dom().contains(a))
             &&& (forall|a: int|
                 !fp.contains(a) && !fp.contains(a - 1) ==> post.smem.get(a) == pre.smem.get(a)
                     && post.smem_ideal.get(a) == pre.smem_ideal.get(a) && post.smem_last_write.get(

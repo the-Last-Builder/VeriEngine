@@ -95,21 +95,30 @@ pub proof fn lemma_epi_cvt_bf16x2_step(
                     && post.packed_regs[u] == pre.packed_regs[u])
             &&& post.ideal_regs == pre.ideal_regs
             &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-            &&& post.smem_last_write == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
-            &&& post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic == pre.smem_unpublished_generic
+            &&& post.smem_last_write == pre.smem_last_write && post.smem_last_reads
+                == pre.smem_last_reads
+            &&& post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+                == pre.smem_unpublished_generic
             &&& post.barriers == pre.barriers && post.barrier_init_owner == pre.barrier_init_owner
-            &&& post.barrier_released == pre.barrier_released && post.barrier_release_clock == pre.barrier_release_clock
-            &&& post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma == pre.barrier_phase_tma
+            &&& post.barrier_released == pre.barrier_released && post.barrier_release_clock
+                == pre.barrier_release_clock
+            &&& post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
+                == pre.barrier_phase_tma
             &&& post.events == pre.events && post.global_ideal == pre.global_ideal
             &&& post.vclock == pre.vclock && post.tma_acquired == pre.tma_acquired
-            &&& post.consumer_cursor == pre.consumer_cursor && post.pending_loads == pre.pending_loads
-            &&& post.pending_stores == pre.pending_stores && post.pending_wgmmas == pre.pending_wgmmas
+            &&& post.consumer_cursor == pre.consumer_cursor && post.pending_loads
+                == pre.pending_loads
+            &&& post.pending_stores == pre.pending_stores && post.pending_wgmmas
+                == pre.pending_wgmmas
             &&& post.wg_reg_cap == pre.wg_reg_cap && post.next_bulk_group == pre.next_bulk_group
-            &&& post.bar_epoch == pre.bar_epoch && post.block_branch_history == pre.block_branch_history
-            &&& post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history
+            &&& post.bar_epoch == pre.bar_epoch && post.block_branch_history
+                == pre.block_branch_history
+            &&& post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+                == pre.wg_branch_history
             &&& post.wgmma_seen_fence == pre.wgmma_seen_fence
-            &&& (forall|wg: int| 0 <= wg < pre.wgmma_unfenced_f.len() && wg != t / 128
-                ==> post.wgmma_unfenced_f[wg] == pre.wgmma_unfenced_f[wg])
+            &&& (forall|wg: int|
+                0 <= wg < pre.wgmma_unfenced_f.len() && wg != t / 128 ==> post.wgmma_unfenced_f[wg]
+                    == pre.wgmma_unfenced_f[wg])
             &&& post.next_wgmma_group == pre.next_wgmma_group
         }),
 {
@@ -201,20 +210,27 @@ pub proof fn lemma_epi_fence_step(cc: WgCvtCtx, pre: CtaState, t: int) -> (res: 
             &&& (forall|u: int| 0 <= u < n && u != t ==> post.threads[u] == pre.threads[u])
             &&& post.ideal_regs == pre.ideal_regs && post.packed_regs == pre.packed_regs
             &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-            &&& post.smem_tma_sync == pre.smem_tma_sync && post.smem_last_reads == pre.smem_last_reads
+            &&& post.smem_tma_sync == pre.smem_tma_sync && post.smem_last_reads
+                == pre.smem_last_reads
             &&& post.barriers == pre.barriers && post.barrier_init_owner == pre.barrier_init_owner
+            &&& post.smem_unpublished_generic == spec_fence_next_unpub(pre, t)
+            &&& post.smem_last_write == spec_fence_next_last_write(pre, t, clk)
             &&& post.barrier_released == next_barrier_released(pre, t)
             &&& post.barrier_release_clock == next_barrier_release_clock(pre, t, clk)
-            &&& post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma == pre.barrier_phase_tma
+            &&& post.barrier_phase_vclock == pre.barrier_phase_vclock && post.barrier_phase_tma
+                == pre.barrier_phase_tma
             &&& post.events == pre.events && post.global_ideal == pre.global_ideal
             &&& post.tma_acquired == pre.tma_acquired && post.consumer_cursor == pre.consumer_cursor
             &&& post.pending_loads == pre.pending_loads && post.pending_stores == pre.pending_stores
             &&& post.pending_wgmmas == pre.pending_wgmmas && post.wg_reg_cap == pre.wg_reg_cap
             &&& post.next_bulk_group == pre.next_bulk_group && post.bar_epoch == pre.bar_epoch
             &&& post.block_branch_history == pre.block_branch_history
-            &&& post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history
-            &&& post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f == pre.wgmma_unfenced_f
-            &&& post.wgmma_unfenced_r == pre.wgmma_unfenced_r && post.next_wgmma_group == pre.next_wgmma_group
+            &&& post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+                == pre.wg_branch_history
+            &&& post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f
+                == pre.wgmma_unfenced_f
+            &&& post.wgmma_unfenced_r == pre.wgmma_unfenced_r && post.next_wgmma_group
+                == pre.next_wgmma_group
             &&& (forall|a: int| #[trigger]
                 post.smem_unpublished_generic.dom().contains(a) ==> {
                     &&& pre.smem_unpublished_generic.dom().contains(a)
@@ -294,7 +310,10 @@ pub proof fn lemma_epi_bulk_commit_or_wait(cc: WgCvtCtx, pre: CtaState, is_commi
         is_commit ==> {
             let gid = spec_thread_bulk_group(pre.next_bulk_group, 128nat);
             &&& post == (CtaState {
-                threads: pre.threads.update(128, spec_with_pc(pre.threads[128], pre.threads[128].pc + 1)),
+                threads: pre.threads.update(
+                    128,
+                    spec_with_pc(pre.threads[128], pre.threads[128].pc + 1),
+                ),
                 pending_stores: spec_bulk_commit_stores(pre.pending_stores, 128nat, gid),
                 next_bulk_group: pre.next_bulk_group.insert(128nat, gid + 1),
                 ..pre
@@ -303,7 +322,10 @@ pub proof fn lemma_epi_bulk_commit_or_wait(cc: WgCvtCtx, pre: CtaState, is_commi
             &&& post.next_bulk_group == pre.next_bulk_group.insert(128nat, gid + 1)
         },
         !is_commit ==> post == (CtaState {
-            threads: pre.threads.update(128, spec_with_pc(pre.threads[128], pre.threads[128].pc + 1)),
+            threads: pre.threads.update(
+                128,
+                spec_with_pc(pre.threads[128], pre.threads[128].pc + 1),
+            ),
             vclock: pre.vclock.update(128, vclock_tick(pre.vclock[128], 128)),
             ..pre
         }) && post.pending_stores == pre.pending_stores && post.next_bulk_group

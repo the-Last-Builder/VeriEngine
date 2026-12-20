@@ -173,14 +173,14 @@ pub proof fn lemma_wg_global_store_model(
                 == pre.tma_acquired && post.consumer_cursor == pre.consumer_cursor
                 && post.pending_loads == pre.pending_loads && post.pending_stores
                 == pre.pending_stores && post.pending_wgmmas == pre.pending_wgmmas
-                && post.wgmma_seen_fence == pre.wgmma_seen_fence
-                && (forall|wg: int| 0 <= wg < pre.wgmma_unfenced_f.len() && wg != a.t / 128
+                && post.wgmma_seen_fence == pre.wgmma_seen_fence && (forall|wg: int|
+                0 <= wg < pre.wgmma_unfenced_f.len() && wg != a.t / 128
                     ==> post.wgmma_unfenced_f[wg] == pre.wgmma_unfenced_f[wg])
-                && post.next_wgmma_group == pre.next_wgmma_group
-                && post.next_bulk_group == pre.next_bulk_group
-                && post.wg_reg_cap == pre.wg_reg_cap && post.bar_epoch == pre.bar_epoch && post.block_branch_history
-                == pre.block_branch_history && post.warp_branch_history == pre.warp_branch_history
-                && post.wg_branch_history == pre.wg_branch_history
+                && post.next_wgmma_group == pre.next_wgmma_group && post.next_bulk_group
+                == pre.next_bulk_group && post.wg_reg_cap == pre.wg_reg_cap && post.bar_epoch
+                == pre.bar_epoch && post.block_branch_history == pre.block_branch_history
+                && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+                == pre.wg_branch_history
             &&& ev.is_write && ev.addr == a.ga && ev.width == element::width(a.out_dtype)
             &&& valid_event_data(ev) && le_bytes_to_bits(ev.bytes) == stored_bits
             &&& match a.out_dtype {
@@ -295,7 +295,7 @@ pub proof fn lemma_wg_global_store_model(
 }
 
 /// Pure `wg::d_coord` consumer tile bijection: every `(cwg, lt, ai)` maps injectively
-/// into `[0..64*cons_wgs) × [0..tile_n)`, matching `OutAddr` offsets.
+/// into `[0..64*cons_wgs) x [0..tile_n)`, matching `OutAddr` offsets.
 pub proof fn lemma_wg_d_coord_injective(
     cons_wgs: int,
     tile_n: int,

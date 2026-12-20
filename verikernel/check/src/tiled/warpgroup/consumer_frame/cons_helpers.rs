@@ -5,8 +5,8 @@ use super::super::plan_valid::*;
 use super::super::slot_inv_base::*;
 use super::super::{WgCtx, WgEpiloguePlan, WgPlan};
 use verikernel_model::launch::CoreParamKind;
-use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::binding;
+use verikernel_model::satisfaction::general::*;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
@@ -28,9 +28,9 @@ pub proof fn lemma_wg_layout_dims(ctx: WgCtx, plan: WgPlan)
         plan.layout.trips() > 0,
 {
     assert(plan.layout.cons_wgs >= 1 && plan.layout.stages >= 2 && plan.layout.k_steps >= 1
-        && plan.layout.num_threads == (1 + plan.layout.cons_wgs) * 128
-        && plan.layout.k_val > 0 && plan.layout.tile_k == 16 * plan.layout.k_steps
-        && plan.layout.k_val % (plan.layout.tile_k as u64) == 0) by {
+        && plan.layout.num_threads == (1 + plan.layout.cons_wgs) * 128 && plan.layout.k_val > 0
+        && plan.layout.tile_k == 16 * plan.layout.k_steps && plan.layout.k_val % (
+    plan.layout.tile_k as u64) == 0) by {
         reveal(wg_plan_valid);
         reveal(wg_layout_valid);
     }
@@ -42,8 +42,8 @@ pub proof fn lemma_wg_layout_dims(ctx: WgCtx, plan: WgPlan)
             lay.k_val > 0,
             lay.tile_k >= 16,
             lay.k_val % (lay.tile_k as u64) == 0,
-            lay.k_val as int == (lay.tile_k as int) * (lay.k_val as int / (lay.tile_k as int))
-                + (lay.k_val as int % (lay.tile_k as int)),
+            lay.k_val as int == (lay.tile_k as int) * (lay.k_val as int / (lay.tile_k as int)) + (
+            lay.k_val as int % (lay.tile_k as int)),
             lay.trips() == (lay.k_val as nat) / (lay.tile_k as nat),
     ;
 }
@@ -67,7 +67,9 @@ pub proof fn lemma_wg_c_param_in_dom(ctx: WgCtx, plan: WgPlan, t: int)
         WgEpiloguePlan::TmaStoreS2g { c_map_id, c_param_id, .. } => {
             assert((c_param_id as int) < ctx.l.params@.len()
                 && ctx.l.params@[c_param_id as int].param_id == c_param_id
-                && ctx.l.params@[c_param_id as int].kind == (CoreParamKind::TensorMap { map_id: c_map_id })) by {
+                && ctx.l.params@[c_param_id as int].kind == (CoreParamKind::TensorMap {
+                map_id: c_map_id,
+            })) by {
                 reveal(wg_plan_valid);
                 reveal(wg_layout_valid);
             }
@@ -100,22 +102,33 @@ pub proof fn lemma_wg_ring_bar_bound(ctx: WgCtx, plan: WgPlan, si: nat, is_full:
     ensures
         ({
             let lay = plan.layout;
-            let rid = if is_full { lay.full_region } else { lay.empty_region };
+            let rid = if is_full {
+                lay.full_region
+            } else {
+                lay.empty_region
+            };
             let addr = if is_full {
                 lay.full_bar_addr(&ctx.l, ctx.place(), si)
             } else {
                 lay.empty_bar_addr(&ctx.l, ctx.place(), si)
             };
             &&& addr % 8 == 0
-            &&& verikernel_model::launch::placement::general_binding(&ctx.l, ctx.place(), rid) matches Some(r)
-                && r.base <= addr && addr + 8 <= r.base + r.bytes
+            &&& verikernel_model::launch::placement::general_binding(
+                &ctx.l,
+                ctx.place(),
+                rid,
+            ) matches Some(r) && r.base <= addr && addr + 8 <= r.base + r.bytes
         }),
 {
     lemma_wg_layout_dims(ctx, plan);
     lemma_wg_plan_env_valid(ctx, plan, 0, 0);
     let lay = plan.layout;
     let stgs = lay.stages as nat;
-    let rid = if is_full { lay.full_region } else { lay.empty_region };
+    let rid = if is_full {
+        lay.full_region
+    } else {
+        lay.empty_region
+    };
     assert(wg_shared_region_ok(&ctx.l, rid, true, 8, stgs * 8, 1048576)) by {
         reveal(wg_plan_valid);
         reveal(wg_layout_valid);
@@ -126,7 +139,10 @@ pub proof fn lemma_wg_ring_bar_bound(ctx: WgCtx, plan: WgPlan, si: nat, is_full:
     lemma_fundamental_div_mod(r.base as int, 8);
     let q = (r.base as int) / 8;
     assert(addr == (q + (si as int)) * 8) by (nonlinear_arith)
-        requires r.base as int == q * 8, addr == (r.base as int) + (si as int) * 8;
+        requires
+            r.base as int == q * 8,
+            addr == (r.base as int) + (si as int) * 8,
+    ;
     lemma_mod_multiples_basic(q + (si as int), 8);
 }
 
@@ -182,7 +198,8 @@ pub proof fn lemma_wg_filter_empty_implies_none(pending: Seq<PendingWgmma>, wg: 
         assert(!pred(last));
         assert(pending.filter(pred) == prev.filter(pred));
         lemma_wg_filter_empty_implies_none(prev, wg);
-        assert forall|i: int| 0 <= i < pending.len() implies (#[trigger] pending[i]).warpgroup != wg by {
+        assert forall|i: int| 0 <= i < pending.len() implies (#[trigger] pending[i]).warpgroup
+            != wg by {
             if i < prev.len() {
                 assert(prev[i] == pending[i]);
             }
@@ -237,22 +254,41 @@ pub proof fn lemma_wg_tiles_preserved(
         } by {
             assert(pre.smem.dom().contains(a) && post.smem.get(a) == pre.smem.get(a));
         }
-        assert forall|row: int, kk: int| 0 <= row < (lay.tile_m as int) && 0 <= kk < (lay.tile_k as int) implies {
-            let pos = seq![(ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int) + row, (k as int) * (lay.tile_k as int) + kk];
+        assert forall|row: int, kk: int|
+            0 <= row < (lay.tile_m as int) && 0 <= kk < (lay.tile_k as int) implies {
+            let pos = seq![
+                (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int) + row,
+                (k as int) * (lay.tile_k as int) + kk,
+            ];
             let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), lay.lhs_buf, pos);
-            let phys = #[trigger] tma_swizzle_addr(sa + (row * (lay.tile_k as int) + kk) * 2, lay.swizzle_a);
+            let phys = #[trigger] tma_swizzle_addr(
+                sa + (row * (lay.tile_k as int) + kk) * 2,
+                lay.swizzle_a,
+            );
             &&& sa <= phys && phys + 2 <= sa + (lay.a_bytes as int) && phys % 2 == 0
-            &&& post.smem.get(phys) == Some(ctx.mem[ga]) && post.smem.get(phys + 1) == Some(ctx.mem[ga + 1])
+            &&& post.smem.get(phys) == Some(ctx.mem[ga]) && post.smem.get(phys + 1) == Some(
+                ctx.mem[ga + 1],
+            )
             &&& smem_ideal_typed(verimath_model::opspec::Storage::Bf16, post.smem_ideal, phys)
-                == Some(verimath_model::analysis::Cut::point(verimath_model::opspec::Storage::Bf16.decode(
-                    verikernel_model::effects::element::load(verimath_model::opspec::Storage::Bf16, ctx.mem, ga)
-                )))
+                == Some(
+                verimath_model::analysis::Cut::point(
+                    verimath_model::opspec::Storage::Bf16.decode(
+                        verikernel_model::effects::element::load(
+                            verimath_model::opspec::Storage::Bf16,
+                            ctx.mem,
+                            ga,
+                        ),
+                    ),
+                ),
+            )
         } by {
             let phys = tma_swizzle_addr(sa + (row * (lay.tile_k as int) + kk) * 2, lay.swizzle_a);
             assert(sa <= phys && phys + 2 <= sa + (lay.a_bytes as int));
-            assert(post.smem.get(phys) == pre.smem.get(phys) && post.smem.get(phys + 1) == pre.smem.get(phys + 1));
-            assert(post.smem_ideal.get(phys) == pre.smem_ideal.get(phys)
-                && post.smem_ideal.get(phys + 1) == pre.smem_ideal.get(phys + 1));
+            assert(post.smem.get(phys) == pre.smem.get(phys) && post.smem.get(phys + 1)
+                == pre.smem.get(phys + 1));
+            assert(post.smem_ideal.get(phys) == pre.smem_ideal.get(phys) && post.smem_ideal.get(
+                phys + 1,
+            ) == pre.smem_ideal.get(phys + 1));
         }
     }
     if wg_tile_b_loaded(ctx, plan, k, pre) {
@@ -264,22 +300,41 @@ pub proof fn lemma_wg_tiles_preserved(
         } by {
             assert(pre.smem.dom().contains(a) && post.smem.get(a) == pre.smem.get(a));
         }
-        assert forall|col: int, kk: int| 0 <= col < (lay.tile_n as int) && 0 <= kk < (lay.tile_k as int) implies {
-            let pos = seq![(ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int) + col, (k as int) * (lay.tile_k as int) + kk];
+        assert forall|col: int, kk: int|
+            0 <= col < (lay.tile_n as int) && 0 <= kk < (lay.tile_k as int) implies {
+            let pos = seq![
+                (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int) + col,
+                (k as int) * (lay.tile_k as int) + kk,
+            ];
             let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), lay.rhs_buf, pos);
-            let phys = #[trigger] tma_swizzle_addr(sb + (col * (lay.tile_k as int) + kk) * 2, lay.swizzle_b);
+            let phys = #[trigger] tma_swizzle_addr(
+                sb + (col * (lay.tile_k as int) + kk) * 2,
+                lay.swizzle_b,
+            );
             &&& sb <= phys && phys + 2 <= sb + (lay.b_bytes as int) && phys % 2 == 0
-            &&& post.smem.get(phys) == Some(ctx.mem[ga]) && post.smem.get(phys + 1) == Some(ctx.mem[ga + 1])
+            &&& post.smem.get(phys) == Some(ctx.mem[ga]) && post.smem.get(phys + 1) == Some(
+                ctx.mem[ga + 1],
+            )
             &&& smem_ideal_typed(verimath_model::opspec::Storage::Bf16, post.smem_ideal, phys)
-                == Some(verimath_model::analysis::Cut::point(verimath_model::opspec::Storage::Bf16.decode(
-                    verikernel_model::effects::element::load(verimath_model::opspec::Storage::Bf16, ctx.mem, ga)
-                )))
+                == Some(
+                verimath_model::analysis::Cut::point(
+                    verimath_model::opspec::Storage::Bf16.decode(
+                        verikernel_model::effects::element::load(
+                            verimath_model::opspec::Storage::Bf16,
+                            ctx.mem,
+                            ga,
+                        ),
+                    ),
+                ),
+            )
         } by {
             let phys = tma_swizzle_addr(sb + (col * (lay.tile_k as int) + kk) * 2, lay.swizzle_b);
             assert(sb <= phys && phys + 2 <= sb + (lay.b_bytes as int));
-            assert(post.smem.get(phys) == pre.smem.get(phys) && post.smem.get(phys + 1) == pre.smem.get(phys + 1));
-            assert(post.smem_ideal.get(phys) == pre.smem_ideal.get(phys)
-                && post.smem_ideal.get(phys + 1) == pre.smem_ideal.get(phys + 1));
+            assert(post.smem.get(phys) == pre.smem.get(phys) && post.smem.get(phys + 1)
+                == pre.smem.get(phys + 1));
+            assert(post.smem_ideal.get(phys) == pre.smem_ideal.get(phys) && post.smem_ideal.get(
+                phys + 1,
+            ) == pre.smem_ideal.get(phys + 1));
         }
     }
 }
@@ -296,12 +351,29 @@ pub proof fn lemma_epi_pcs_after_exit(ctx: WgCtx, plan: WgPlan)
             super::super::WgEpiloguePlan::GlobalStore { stores } => forall|k: int|
                 0 <= k < stores@.len() ==> plan.pcs.cons_exit_label_pc < (#[trigger] stores@[k]).pc,
             super::super::WgEpiloguePlan::TmaStoreS2g {
-                stmatrix_sites, fence_pc, arr_pc, wait_pc, wait_bra_pc, s2g_pc, commit_pc, bulk_wait_pc, ..
+                stmatrix_sites,
+                fence_pc,
+                arr_pc,
+                wait_label_pc,
+                wait_pc,
+                wait_bra_pc,
+                leader_bra_pc,
+                s2g_pc,
+                commit_pc,
+                bulk_wait_pc,
+                skip_label_pc,
+                ..
             } => {
-                &&& (forall|ch: int| 0 <= ch < stmatrix_sites@.len()
-                    ==> plan.pcs.cons_exit_label_pc < (#[trigger] stmatrix_sites@[ch]).pc)
-                &&& plan.pcs.cons_exit_label_pc < fence_pc < arr_pc < wait_pc < wait_bra_pc
-                    < s2g_pc < commit_pc < bulk_wait_pc < plan.pcs.done_label_pc
+                &&& (forall|ch: int|
+                    0 <= ch < stmatrix_sites@.len() ==> plan.pcs.cons_exit_label_pc < (
+                    #[trigger] stmatrix_sites@[ch]).pc < fence_pc)
+                &&& fence_pc + 1 == arr_pc && arr_pc + 1 == wait_label_pc
+                &&& wait_label_pc + 1 == wait_pc && wait_pc + 1 == wait_bra_pc
+                &&& wait_bra_pc < leader_bra_pc && leader_bra_pc + 1 == s2g_pc
+                &&& s2g_pc + 1 == commit_pc && commit_pc + 1 == bulk_wait_pc
+                &&& bulk_wait_pc + 1 == skip_label_pc && skip_label_pc + 1 == plan.pcs.done_label_pc
+                &&& plan.pcs.cons_exit_label_pc < fence_pc < arr_pc < wait_pc < wait_bra_pc < s2g_pc
+                    < commit_pc < bulk_wait_pc < plan.pcs.done_label_pc
             },
         },
 {
@@ -309,6 +381,48 @@ pub proof fn lemma_epi_pcs_after_exit(ctx: WgCtx, plan: WgPlan)
     reveal(wg_plan_valid);
     reveal(wg_layout_valid);
     reveal(super::super::plan_cons_valid::wg_cons_epi_valid);
+}
+
+/// Relate a completed ring loop to the contraction length.
+pub proof fn lemma_complete_steps(ctx: WgCtx, plan: WgPlan)
+    requires
+        wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
+    ensures
+        16 * (plan.layout.trips() * plan.layout.k_steps as nat) == plan.layout.k_val as nat,
+{
+    let l = plan.layout;
+    reveal(wg_plan_valid);
+    reveal(wg_layout_valid);
+    lemma_fundamental_div_mod(l.k_val as int, l.tile_k as int);
+    assert(16 * (l.trips() * l.k_steps as nat) == l.k_val as nat) by (nonlinear_arith)
+        requires
+            l.tile_k == 16 * l.k_steps,
+            l.k_val == l.tile_k * l.trips(),
+    ;
+}
+
+pub proof fn lemma_member_target(ctx: WgCtx, t: int)
+    requires
+        ctx.wf(),
+        0 <= t < ctx.n_threads(),
+    ensures
+        ctx.members[t].target_arch == ctx.l.target_arch,
+{
+    reveal(WgCtx::wf);
+    let choices = choose|ch: spec_fn(nat, nat) -> int|
+        ctx.members == cta_members(
+            &ctx.l,
+            #[trigger] grid_contexts(&ctx.l, &ctx.inp, ctx.base, ch),
+            ctx.c,
+        );
+    let all = grid_contexts(&ctx.l, &ctx.inp, ctx.base, choices);
+    let b = block_threads(&ctx.l) as int;
+    let count = grid_ctas(&ctx.l, &ctx.inp) as int;
+    assert(all.len() == count * b);
+    vstd::arithmetic::mul::lemma_mul_inequality(0, ctx.c, b);
+    vstd::arithmetic::mul::lemma_mul_inequality(ctx.c + 1, count, b);
+    assert((ctx.c + 1) * b == ctx.c * b + b) by (nonlinear_arith);
+    assert(ctx.members[t] == all[ctx.c * b + t]);
 }
 
 } // verus!

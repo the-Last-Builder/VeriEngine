@@ -425,7 +425,7 @@ pub proof fn lemma_wg_tma_s2g_addrs_distinct(
     }
 }
 
-/// Pure 2D CTA grid coordinate ownership for `(row, col)` in `[0..m) × [0..n)`.
+/// Pure 2D CTA grid coordinate ownership for `(row, col)` in `[0..m) x [0..n)`.
 pub proof fn lemma_wg_2d_cta_grid_owner(
     m: int,
     n: int,
