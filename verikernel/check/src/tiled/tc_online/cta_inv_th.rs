@@ -24,6 +24,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Symbolic snapshot entering a straight-line prologue segment `[seg_lo .. seg_hi]`.
+#[verifier::opaque]
 pub open spec fn tc_prologue_sf_at(ctx: TcCtaCtx, pc: nat) -> Option<TcSymView> {
     let pm = &ctx.pm;
     let lines = ctx.lines();
@@ -167,11 +168,11 @@ pub open spec fn tc_th_persist_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t:
         &&& spec_current_r(th, regs.k_prod) == Ok(tc_k_prod(stages, bc, k_it) as int)
         &&& spec_current_r(th, regs.kv_j) == Ok((j_it * bc) as int)
     })
-    &&& (forall|oi: int| 0 <= oi < o_len ==> {
+    &&& (forall|oi: int| #![trigger gt.o_acc[oi]] 0 <= oi < o_len ==> {
         let row = tc_o_row(ctx, t, oi);
         let col = tc_o_col(ctx, t, oi);
         let rv = ctx.row_vecs(row, col, g.row_scores[row - q_cta]);
-        let acc = #[trigger] gt.o_acc[oi];
+        let acc = gt.o_acc[oi];
         let done_iters: int = if th.pc >= pcs.advance_pc as nat && th.pc < pcs.loop_exit_pc as nat {
             (gt.iter + 1) as int
         } else {
@@ -195,19 +196,102 @@ pub open spec fn tc_th_persist_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t:
     })
 }
 
-/// Loop-body stage invariants (`loop_hdr_pc <= pc < loop_exit_pc`).
-pub open spec fn tc_th_loop_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int) -> bool {
+/// Stage-1 dot-product clause of `tc_th_loop_ok`.
+pub open spec fn tc_th_loop_s1_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int) -> bool {
+    let th = st.threads[t];
+    let gt = g.th[t];
+    let geo = ctx.geo();
+    let pcs = ctx.plan.pcs;
+    let lp = &ctx.plan.lp;
+    let bc = geo.bc as nat;
+    let s_len = geo.s_reg_count() as int;
+    let s1_steps = (geo.feat_dim / 16) as nat;
+    let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
+    forall|si: int| #![trigger gt.s1_dots[si]] 0 <= si < s_len ==> {
+        let row = tc_o_row(ctx, t, si);
+        let j = (gt.iter * bc) as int + tc_s_col(ctx, t, si);
+        let ch = gt.s1_dots[si];
+        &&& s1_chain_valid(ctx.l.target_arch, geo.feat_dim, ch, s1_steps)
+        &&& (forall|d: int| 0 <= d < geo.feat_dim as int ==> ch.q[d] == ctx.q_half(row, d) && ch.k[d] == ctx.k_half(j, d))
+        &&& (th.pc <= pcs.scale_pc as nat ==>
+            spec_current_f(th, lp.s_regs@[si]) == Ok(ch.words[s1_steps as int] as int)
+            && ideal_reg(th, iv, lp.s_regs@[si]) == Some(verimath_model::analysis::Cut::point(ctx.row_dot(row, j))))
+    }
+}
+
+/// Scaled/masked Stage-1 score clause of `tc_th_loop_ok`.
+pub open spec fn tc_th_loop_scaled_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int) -> bool {
+    let th = st.threads[t];
+    let gt = g.th[t];
+    let geo = ctx.geo();
+    let pcs = ctx.plan.pcs;
+    let lp = &ctx.plan.lp;
+    let bc = geo.bc as nat;
+    let s_len = geo.s_reg_count() as int;
+    let q_cta = ctx.q_cta_row0();
+    forall|si: int| #![trigger gt.s_scaled[si]] 0 <= si < s_len ==> {
+        let row = tc_o_row(ctx, t, si);
+        let j = (gt.iter * bc) as int + tc_s_col(ctx, t, si);
+        &&& gt.s_scaled[si] == g.row_scores[row - q_cta][j]
+        &&& (th.pc < (pcs.rescale_pc + 8) as nat ==> spec_current_f(th, lp.s_regs@[si]) == Ok(if j <= row { gt.s_scaled[si] } else { TC_NEG_16 as int }))
+    }
+}
+
+/// Stage-2 packed weights and rescaled-O tile clause of `tc_th_loop_ok`.
+pub open spec fn tc_th_loop_s2_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int) -> bool {
     let th = st.threads[t];
     let gt = g.th[t];
     let geo = ctx.geo();
     let regs = &ctx.plan.regs;
     let pcs = ctx.plan.pcs;
     let lp = &ctx.plan.lp;
-    let stages = geo.stages as nat;
     let bc = geo.bc as nat;
-    let s_len = geo.s_reg_count() as int;
+    let n_pack = (geo.s_reg_count() as int) / 2;
     let o_len = geo.o_reg_count() as int;
     let q_cta = ctx.q_cta_row0();
+    let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
+    &&& (forall|r: int| #![trigger lp.lsc@[r]] 0 <= r < n_pack ==> {
+        let pr = lp.lsc@[r];
+        let lo = gt.p_bf16[2 * r];
+        let hi = gt.p_bf16[2 * r + 1];
+        let row = tc_o_row(ctx, t, 2 * r);
+        let j0 = (gt.iter * bc) as int + tc_s_col(ctx, t, 2 * r);
+        let j1 = (gt.iter * bc) as int + tc_s_col(ctx, t, 2 * r + 1);
+        let mi = if ((2 * r) % 4) < 2 { gt.o_tile[0].m_new_ideal } else { gt.o_tile[2].m_new_ideal };
+        &&& spec_current_r(th, pr) == Ok((lo as int) + 65536 * (hi as int))
+        &&& st.packed_regs[t].get((pr.id, 0int)) == Some(tc_weight_ideal(ctx, row, j0, mi))
+        &&& st.packed_regs[t].get((pr.id, 1int)) == Some(tc_weight_ideal(ctx, row, j1, mi))
+    })
+    &&& (forall|oi: int| #![trigger gt.o_tile[oi]] 0 <= oi < o_len ==> {
+        let row = tc_o_row(ctx, t, oi);
+        let col = tc_o_col(ctx, t, oi);
+        let rv = ctx.row_vecs(row, col, g.row_scores[row - q_cta]);
+        let tile = gt.o_tile[oi];
+        let m_r = if (oi % 4) < 2 { regs.m0 } else { regs.m1 };
+        let l_r = if (oi % 4) < 2 { regs.l0 } else { regs.l1 };
+        &&& tile.lo == (gt.iter * bc) as int && tile.hi == ((gt.iter + 1) * bc) as int
+        &&& tc_bf16_tile_valid(rv, gt.o_acc[oi], tile)
+        &&& spec_current_f(th, m_r) == Ok(tile.m_new)
+        &&& spec_current_f(th, l_r) == Ok(tile.mass_next)
+        &&& ideal_reg(th, iv, m_r) == Some(tile.m_new_ideal)
+        &&& ideal_reg(th, iv, l_r) == Some(rv.samples().fold(0, tile.hi, tile.m_new_ideal).mass)
+        &&& (th.pc == pcs.stage2_pc as nat ==>
+            spec_current_f(th, regs.o_regs@[oi]) == Ok(tile.num_rescaled)
+            && ideal_reg(th, iv, regs.o_regs@[oi]) == Some(rv.samples().fold(0, tile.lo, tile.m_new_ideal).numerator))
+        &&& (geo.backend == TcBackend::MmaSync && th.pc == pcs.arrive_ce_pc as nat ==>
+            spec_current_f(th, regs.o_regs@[oi]) == Ok(tile.num_words[tile.num_words.len() - 1] as int)
+            && ideal_reg(th, iv, regs.o_regs@[oi]) == Some(rv.samples().fold(0, tile.hi, tile.m_new_ideal).numerator))
+    })
+}
+
+/// Loop-body stage invariants (`loop_hdr_pc <= pc < loop_exit_pc`).
+pub open spec fn tc_th_loop_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int) -> bool {
+    let th = st.threads[t];
+    let gt = g.th[t];
+    let geo = ctx.geo();
+    let pcs = ctx.plan.pcs;
+    let lp = &ctx.plan.lp;
+    let stages = geo.stages as nat;
     &&& (th.pc > (pcs.loop_hdr_pc + 2) as nat ==> gt.iter < ctx.num_iters())
     &&& (th.pc == (pcs.loop_hdr_pc + 2) as nat ==> spec_current_p(th, lp.cond_pred) == Ok(gt.iter < ctx.num_iters()))
     &&& (t > 0 ==> !((pcs.loop_body_pc as nat) + 1 < th.pc && th.pc < (lp.pref_if_end as nat)))
@@ -231,64 +315,9 @@ pub open spec fn tc_th_loop_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: in
         spec_current_r(th, ck_r) == Ok(ctx.k_slot_addr(cs, 0))
     })
     &&& (th.pc >= (if geo.backend == TcBackend::Wgmma { pcs.arrive_ce_pc } else { pcs.scale_pc }) as nat
-        && th.pc < pcs.max_shfl0_pc as nat ==> {
-        let s1_steps = (geo.feat_dim / 16) as nat;
-        let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
-        forall|si: int| 0 <= si < s_len ==> {
-            let row = tc_o_row(ctx, t, si);
-            let j = (gt.iter * bc) as int + tc_s_col(ctx, t, si);
-            let ch = #[trigger] gt.s1_dots[si];
-            &&& s1_chain_valid(ctx.l.target_arch, geo.feat_dim, ch, s1_steps)
-            &&& (forall|d: int| 0 <= d < geo.feat_dim as int ==> ch.q[d] == ctx.q_half(row, d) && ch.k[d] == ctx.k_half(j, d))
-            &&& (th.pc <= pcs.scale_pc as nat ==>
-                spec_current_f(th, lp.s_regs@[si]) == Ok(ch.words[s1_steps as int] as int)
-                && ideal_reg(th, iv, lp.s_regs@[si]) == Some(verimath_model::analysis::Cut::point(ctx.row_dot(row, j))))
-        }
-    })
-    &&& (th.pc >= pcs.max_shfl0_pc as nat && th.pc < pcs.ex2_pc as nat ==> {
-        forall|si: int| 0 <= si < s_len ==> {
-            let row = tc_o_row(ctx, t, si);
-            let j = (gt.iter * bc) as int + tc_s_col(ctx, t, si);
-            &&& #[trigger] gt.s_scaled[si] == g.row_scores[row - q_cta][j]
-            &&& (th.pc < (pcs.rescale_pc + 8) as nat ==> spec_current_f(th, lp.s_regs@[si]) == Ok(if j <= row { gt.s_scaled[si] } else { TC_NEG_16 as int }))
-        }
-    })
-    &&& (th.pc >= pcs.stage2_pc as nat && th.pc < pcs.advance_pc as nat ==> {
-        let n_pack = s_len / 2;
-        let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
-        &&& (forall|r: int| 0 <= r < n_pack ==> {
-            let pr = #[trigger] lp.lsc@[r];
-            let lo = gt.p_bf16[2 * r];
-            let hi = gt.p_bf16[2 * r + 1];
-            let row = tc_o_row(ctx, t, 2 * r);
-            let j0 = (gt.iter * bc) as int + tc_s_col(ctx, t, 2 * r);
-            let j1 = (gt.iter * bc) as int + tc_s_col(ctx, t, 2 * r + 1);
-            let mi = if ((2 * r) % 4) < 2 { gt.o_tile[0].m_new_ideal } else { gt.o_tile[2].m_new_ideal };
-            &&& spec_current_r(th, pr) == Ok((lo as int) + 65536 * (hi as int))
-            &&& st.packed_regs[t].get((pr.id, 0int)) == Some(tc_weight_ideal(ctx, row, j0, mi))
-            &&& st.packed_regs[t].get((pr.id, 1int)) == Some(tc_weight_ideal(ctx, row, j1, mi))
-        })
-        &&& (forall|oi: int| 0 <= oi < o_len ==> {
-            let row = tc_o_row(ctx, t, oi);
-            let col = tc_o_col(ctx, t, oi);
-            let rv = ctx.row_vecs(row, col, g.row_scores[row - q_cta]);
-            let tile = #[trigger] gt.o_tile[oi];
-            let m_r = if (oi % 4) < 2 { regs.m0 } else { regs.m1 };
-            let l_r = if (oi % 4) < 2 { regs.l0 } else { regs.l1 };
-            &&& tile.lo == (gt.iter * bc) as int && tile.hi == ((gt.iter + 1) * bc) as int
-            &&& tc_bf16_tile_valid(rv, gt.o_acc[oi], tile)
-            &&& spec_current_f(th, m_r) == Ok(tile.m_new)
-            &&& spec_current_f(th, l_r) == Ok(tile.mass_next)
-            &&& ideal_reg(th, iv, m_r) == Some(tile.m_new_ideal)
-            &&& ideal_reg(th, iv, l_r) == Some(rv.samples().fold(0, tile.hi, tile.m_new_ideal).mass)
-            &&& (th.pc == pcs.stage2_pc as nat ==>
-                spec_current_f(th, regs.o_regs@[oi]) == Ok(tile.num_rescaled)
-                && ideal_reg(th, iv, regs.o_regs@[oi]) == Some(rv.samples().fold(0, tile.lo, tile.m_new_ideal).numerator))
-            &&& (geo.backend == TcBackend::MmaSync && th.pc == pcs.arrive_ce_pc as nat ==>
-                spec_current_f(th, regs.o_regs@[oi]) == Ok(tile.num_words[tile.num_words.len() - 1] as int)
-                && ideal_reg(th, iv, regs.o_regs@[oi]) == Some(rv.samples().fold(0, tile.hi, tile.m_new_ideal).numerator))
-        })
-    })
+        && th.pc < pcs.max_shfl0_pc as nat ==> tc_th_loop_s1_ok(ctx, st, g, t))
+    &&& (th.pc >= pcs.max_shfl0_pc as nat && th.pc < pcs.ex2_pc as nat ==> tc_th_loop_scaled_ok(ctx, st, g, t))
+    &&& (th.pc >= pcs.stage2_pc as nat && th.pc < pcs.advance_pc as nat ==> tc_th_loop_s2_ok(ctx, st, g, t))
 }
 
 /// Epilogue per-thread invariant (`loop_exit_pc <= pc <= ret_pc`).
@@ -305,10 +334,10 @@ pub open spec fn tc_th_epi_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int
     &&& (th.pc > pcs.epi_rcp_pc as nat ==> spec_current_rd(th, epi.desc_o_r) == Ok(ctx.members()[t].params_u64[geo.o_param_id] as int))
     &&& (th.pc >= (pcs.epi_rcp_pc + 2) as nat ==> spec_current_f(th, epi.inv0_r) is Ok)
     &&& (th.pc >= (pcs.epi_rcp_pc + 3) as nat ==> spec_current_f(th, epi.inv1_r) is Ok)
-    &&& (th.pc >= pcs.epi_bar0_pc as nat ==> forall|oi: int| 0 <= oi < o_len ==> {
+    &&& (th.pc >= pcs.epi_bar0_pc as nat ==> forall|oi: int| #![trigger gt.o_norm_f32[oi]] 0 <= oi < o_len ==> {
         let row = tc_o_row(ctx, t, oi);
         let col = tc_o_col(ctx, t, oi);
-        let q = #[trigger] gt.o_norm_f32[oi];
+        let q = gt.o_norm_f32[oi];
         let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
         &&& spec_current_f(th, regs.o_regs@[oi]) == Ok(q)
         &&& ideal_reg(th, iv, regs.o_regs@[oi]) == Some(tc_out_ideal(ctx, row, col))
@@ -355,6 +384,103 @@ pub open spec fn tc_cta_inv(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> bool 
     &&& tc_inv_pending(ctx, st, g)
     &&& tc_inv_events(ctx, st, g)
     &&& tc_inv_threads(ctx, st, g)
+}
+
+/// Opaque boundary for `tc_prologue_sf_at` on the barrier-init band `(init_if_pc ..= bar0_pc + 1]`.
+pub proof fn lemma_prologue_sf_at_init(ctx: TcCtaCtx)
+    requires
+        0 < ctx.pm.init_if_pc < ctx.pm.bar0_pc < ctx.pm.load_if_pc,
+        ctx.pm.bar0_pc + 1 <= ctx.lines().len(),
+    ensures
+        forall|pc: nat| (ctx.pm.init_if_pc as nat) < pc <= (ctx.pm.bar0_pc + 1) as nat && #[trigger] tc_prologue_sf_at(ctx, pc) is Some ==>
+            tc_prologue_sf_at(ctx, ctx.pm.init_if_pc as nat) is Some,
+        tc_prologue_sf_at(ctx, ctx.pm.init_if_pc as nat) is Some ==> ({
+            let sf1 = tc_prologue_sf_at(ctx, ctx.pm.init_if_pc as nat)->Some_0;
+            let sf1k0 = tc_sym_retain_persist(ctx.geo(), &ctx.plan.regs, sf1);
+            let sf1k = TcSymView {
+                rd: sf1k0.rd.update(ctx.pm.desc_q.id as int, sf1.rd[ctx.pm.desc_q.id as int]),
+                ..sf1k0
+            };
+            forall|pc: nat| (ctx.pm.init_if_pc as nat) < pc <= (ctx.pm.bar0_pc + 1) as nat ==>
+                #[trigger] tc_prologue_sf_at(ctx, pc) == Some(sf1k)
+        }),
+{
+    reveal(tc_prologue_sf_at);
+    if tc_prologue_sf_at(ctx, ctx.pm.init_if_pc as nat) is Some {
+        assert forall|pc: nat| (ctx.pm.init_if_pc as nat) < pc <= (ctx.pm.bar0_pc + 1) as nat implies
+            #[trigger] tc_prologue_sf_at(ctx, pc) == tc_prologue_sf_at(ctx, ctx.pm.bar0_pc as nat) by {
+            if pc == (ctx.pm.bar0_pc + 1) as nat {
+                let sf1 = tc_prologue_sf_at(ctx, ctx.pm.init_if_pc as nat)->Some_0;
+                let sf1k0 = tc_sym_retain_persist(ctx.geo(), &ctx.plan.regs, sf1);
+                let sf1k = TcSymView {
+                    rd: sf1k0.rd.update(ctx.pm.desc_q.id as int, sf1.rd[ctx.pm.desc_q.id as int]),
+                    ..sf1k0
+                };
+                assert(tc_sym_run_spec(ctx.geo(), ctx.lines(), (ctx.pm.bar0_pc + 1) as int, (ctx.pm.bar0_pc + 1) as int, sf1k) == Some(sf1k));
+            }
+        }
+    }
+}
+
+/// Opaque boundary for `tc_prologue_sf_at` on the load/wait band `(load_if_pc ..= q_wait_pc + 3]`.
+pub proof fn lemma_prologue_sf_at_load(ctx: TcCtaCtx)
+    requires
+        0 < ctx.pm.init_if_pc < ctx.pm.bar0_pc < ctx.pm.load_if_pc < ctx.pm.q_wait_pc,
+        ctx.pm.q_wait_pc + 3 <= ctx.pm.loop_hdr_pc < ctx.lines().len(),
+    ensures
+        forall|pc: nat| (ctx.pm.load_if_pc as nat) < pc <= (ctx.pm.q_wait_pc + 3) as nat && #[trigger] tc_prologue_sf_at(ctx, pc) is Some ==>
+            tc_prologue_sf_at(ctx, ctx.pm.load_if_pc as nat) is Some,
+        tc_prologue_sf_at(ctx, ctx.pm.load_if_pc as nat) is Some ==> ({
+            let sf2 = tc_prologue_sf_at(ctx, ctx.pm.load_if_pc as nat)->Some_0;
+            let sf2k = tc_sym_retain_persist(ctx.geo(), &ctx.plan.regs, sf2);
+            let sf2k_q = TcSymView {
+                rd: sf2k.rd.update(ctx.pm.desc_q.id as int, sf2.rd[ctx.pm.desc_q.id as int]),
+                ..sf2k
+            };
+            &&& (forall|pc: nat| (ctx.pm.load_if_pc as nat) < pc < (ctx.pm.q_wait_pc as nat) ==>
+                #[trigger] tc_prologue_sf_at(ctx, pc) == Some(sf2k_q))
+            &&& (forall|pc: nat| (ctx.pm.q_wait_pc as nat) <= pc <= (ctx.pm.q_wait_pc + 3) as nat ==>
+                #[trigger] tc_prologue_sf_at(ctx, pc) == Some(sf2k))
+        }),
+{
+    reveal(tc_prologue_sf_at);
+    if tc_prologue_sf_at(ctx, ctx.pm.load_if_pc as nat) is Some {
+        let sf2 = tc_prologue_sf_at(ctx, ctx.pm.load_if_pc as nat)->Some_0;
+        let sf2k = tc_sym_retain_persist(ctx.geo(), &ctx.plan.regs, sf2);
+        assert(tc_sym_run_spec(ctx.geo(), ctx.lines(), (ctx.pm.q_wait_pc + 3) as int, (ctx.pm.q_wait_pc + 3) as int, sf2k) == Some(sf2k));
+    }
+}
+
+/// Opaque boundary for `tc_prologue_sf_at` on the 3 straight-line symbolic prologue segments.
+pub proof fn lemma_prologue_sf_at_seg(ctx: TcCtaCtx, pc: int) -> (res: (int, int, TcSymView))
+    requires
+        0 < ctx.pm.init_if_pc < ctx.pm.bar0_pc < ctx.pm.load_if_pc < ctx.pm.q_wait_pc,
+        ctx.pm.q_wait_pc + 3 <= ctx.pm.loop_hdr_pc < ctx.lines().len(),
+        (0 <= pc < ctx.pm.init_if_pc as int)
+            || (ctx.pm.bar0_pc as int + 1 <= pc < ctx.pm.load_if_pc as int)
+            || (ctx.pm.q_wait_pc as int + 3 <= pc < ctx.pm.loop_hdr_pc as int),
+        tc_prologue_sf_at(ctx, pc as nat) is Some,
+    ensures
+        res.0 <= pc < res.1,
+        (res.0 == 0 && res.1 == ctx.pm.init_if_pc as int)
+            || (res.0 == ctx.pm.bar0_pc as int + 1 && res.1 == ctx.pm.load_if_pc as int)
+            || (res.0 == ctx.pm.q_wait_pc as int + 3 && res.1 == ctx.pm.loop_hdr_pc as int),
+        tc_prologue_sf_at(ctx, res.0 as nat) == Some(res.2),
+        tc_prologue_sf_at(ctx, pc as nat) == tc_sym_run_spec(ctx.geo(), ctx.lines(), res.0, pc, res.2),
+        tc_prologue_sf_at(ctx, (pc + 1) as nat) == tc_sym_run_spec(ctx.geo(), ctx.lines(), res.0, pc + 1, res.2),
+{
+    reveal(tc_prologue_sf_at);
+    let pm = &ctx.pm;
+    let (seg_lo, seg_hi) = if pc < pm.init_if_pc as int {
+        (0int, pm.init_if_pc as int)
+    } else if pc < pm.load_if_pc as int {
+        (pm.bar0_pc as int + 1, pm.load_if_pc as int)
+    } else {
+        (pm.q_wait_pc as int + 3, pm.loop_hdr_pc as int)
+    };
+    let sf_base = tc_prologue_sf_at(ctx, seg_lo as nat)->Some_0;
+    assert(tc_sym_run_spec(ctx.geo(), ctx.lines(), seg_lo, seg_lo, sf_base) == Some(sf_base));
+    (seg_lo, seg_hi, sf_base)
 }
 
 } // verus!

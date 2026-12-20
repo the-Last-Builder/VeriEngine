@@ -346,6 +346,12 @@ pub open spec fn tc_weight_ideal(ctx: TcCtaCtx, row: int, j: int, m_ideal: Cut) 
     }
 }
 
+/// Number of unarrived threads in a `Readable` slot arrival mask (named helper
+/// avoids duplicate anonymous closure identities across Z3 proofs).
+pub open spec fn tc_unarrived_count(arrived: Seq<bool>) -> nat {
+    arrived.filter(|b: bool| !b).len()
+}
+
 /// Exact normalized BF16 output requirement for cell `(i, d)` in `O` against `OpSpec`.
 pub open spec fn tc_out_bf16_ok(ctx: TcCtaCtx, i: int, d: int, b: u16) -> bool {
     let y = tc_out_ideal(ctx, i, d);

@@ -256,15 +256,17 @@ pub fn check_regs_disjoint(
 }
 
 /// Certify prologue temporary register disjointness against persistent registers.
-pub fn check_prologue_disjoint(geo: TcGeo, regs: &TcRegs, pm: &TcPrologueMeta) -> (ok: bool)
+pub fn check_prologue_disjoint(p: &KernelProgram, geo: TcGeo, regs: &TcRegs, pm: &TcPrologueMeta) -> (ok: bool)
     ensures
         ok ==> {
             let pr = persist_r_ids(regs);
-            &&& !pr.contains(pm.init_addr_r.id)
-            &&& (geo.n_wgs == 2 ==> !pr.contains(pm.q_row_r.id) && pm.q_row_r.id != pm.q_dst_r.id)
-            &&& ((geo.n_wgs == 2 || geo.d_halves == 2) ==> !pr.contains(pm.q_dst_r.id))
+            &&& !pr.contains(pm.init_addr_r.id) && pm.init_addr_r.id < p.reg_r_count
+            &&& (geo.n_wgs == 2 ==> !pr.contains(pm.q_row_r.id) && pm.q_row_r.id < p.reg_r_count && pm.q_row_r.id != pm.q_dst_r.id)
+            &&& ((geo.n_wgs == 2 || geo.d_halves == 2) ==> !pr.contains(pm.q_dst_r.id) && pm.q_dst_r.id < p.reg_r_count)
             &&& !pr.contains(pm.kv_ring_p_r.id) && !pr.contains(pm.pref_j_r.id) && !pr.contains(pm.pref_s_r.id)
             &&& !pr.contains(pm.pref_f_r.id) && !pr.contains(pm.pref_e_r.id) && !pr.contains(pm.pref_v_r.id)
+            &&& pm.kv_ring_p_r.id < p.reg_r_count && pm.pref_j_r.id < p.reg_r_count && pm.pref_s_r.id < p.reg_r_count
+            &&& pm.pref_f_r.id < p.reg_r_count && pm.pref_e_r.id < p.reg_r_count && pm.pref_v_r.id < p.reg_r_count
             &&& pm.kv_ring_p_r.id != pm.pref_j_r.id && pm.kv_ring_p_r.id != pm.pref_s_r.id
             &&& pm.kv_ring_p_r.id != pm.pref_f_r.id && pm.kv_ring_p_r.id != pm.pref_e_r.id
             &&& pm.kv_ring_p_r.id != pm.pref_v_r.id
@@ -272,39 +274,41 @@ pub fn check_prologue_disjoint(geo: TcGeo, regs: &TcRegs, pm: &TcPrologueMeta) -
             &&& pm.pref_j_r.id != pm.pref_e_r.id && pm.pref_j_r.id != pm.pref_v_r.id
             &&& pm.pref_f_r.id != pm.pref_e_r.id && pm.pref_f_r.id != pm.pref_v_r.id
             &&& (geo.stages >= 3 ==> {
-                &&& !pr.contains(pm.pref_k_r.id)
+                &&& !pr.contains(pm.pref_k_r.id) && pm.pref_k_r.id < p.reg_r_count
                 &&& pm.pref_k_r.id != pm.kv_ring_p_r.id && pm.pref_k_r.id != pm.pref_j_r.id
                 &&& pm.pref_k_r.id != pm.pref_f_r.id && pm.pref_k_r.id != pm.pref_v_r.id
             })
             &&& (geo.d_halves == 2 ==> {
-                &&& !pr.contains(pm.pref_h1_r.id)
+                &&& !pr.contains(pm.pref_h1_r.id) && pm.pref_h1_r.id < p.reg_r_count
                 &&& pm.pref_h1_r.id != pm.kv_ring_p_r.id && pm.pref_h1_r.id != pm.pref_j_r.id
                 &&& pm.pref_h1_r.id != pm.pref_f_r.id && pm.pref_h1_r.id != pm.pref_v_r.id
                 &&& (geo.stages >= 3 ==> pm.pref_h1_r.id != pm.pref_k_r.id)
             })
-            &&& pm.top_p.id != regs.is_leader.id
+            &&& pm.top_p.id != regs.is_leader.id && pm.top_p.id < p.reg_p_count
         },
 {
-    !check_in_persist_r(regs, pm.init_addr_r.id)
-        && (geo.n_wgs != 2 || (!check_in_persist_r(regs, pm.q_row_r.id) && pm.q_row_r.id != pm.q_dst_r.id))
-        && ((geo.n_wgs != 2 && geo.d_halves != 2) || !check_in_persist_r(regs, pm.q_dst_r.id))
+    !check_in_persist_r(regs, pm.init_addr_r.id) && pm.init_addr_r.id < p.reg_r_count
+        && (geo.n_wgs != 2 || (!check_in_persist_r(regs, pm.q_row_r.id) && pm.q_row_r.id < p.reg_r_count && pm.q_row_r.id != pm.q_dst_r.id))
+        && ((geo.n_wgs != 2 && geo.d_halves != 2) || (!check_in_persist_r(regs, pm.q_dst_r.id) && pm.q_dst_r.id < p.reg_r_count))
         && !check_in_persist_r(regs, pm.kv_ring_p_r.id) && !check_in_persist_r(regs, pm.pref_j_r.id)
         && !check_in_persist_r(regs, pm.pref_s_r.id) && !check_in_persist_r(regs, pm.pref_f_r.id)
         && !check_in_persist_r(regs, pm.pref_e_r.id) && !check_in_persist_r(regs, pm.pref_v_r.id)
+        && pm.kv_ring_p_r.id < p.reg_r_count && pm.pref_j_r.id < p.reg_r_count && pm.pref_s_r.id < p.reg_r_count
+        && pm.pref_f_r.id < p.reg_r_count && pm.pref_e_r.id < p.reg_r_count && pm.pref_v_r.id < p.reg_r_count
         && pm.kv_ring_p_r.id != pm.pref_j_r.id && pm.kv_ring_p_r.id != pm.pref_s_r.id
         && pm.kv_ring_p_r.id != pm.pref_f_r.id && pm.kv_ring_p_r.id != pm.pref_e_r.id
         && pm.kv_ring_p_r.id != pm.pref_v_r.id
         && pm.pref_j_r.id != pm.pref_s_r.id && pm.pref_j_r.id != pm.pref_f_r.id
         && pm.pref_j_r.id != pm.pref_e_r.id && pm.pref_j_r.id != pm.pref_v_r.id
         && pm.pref_f_r.id != pm.pref_e_r.id && pm.pref_f_r.id != pm.pref_v_r.id
-        && (geo.stages < 3 || (!check_in_persist_r(regs, pm.pref_k_r.id)
+        && (geo.stages < 3 || (!check_in_persist_r(regs, pm.pref_k_r.id) && pm.pref_k_r.id < p.reg_r_count
             && pm.pref_k_r.id != pm.kv_ring_p_r.id && pm.pref_k_r.id != pm.pref_j_r.id
             && pm.pref_k_r.id != pm.pref_f_r.id && pm.pref_k_r.id != pm.pref_v_r.id))
-        && (geo.d_halves != 2 || (!check_in_persist_r(regs, pm.pref_h1_r.id)
+        && (geo.d_halves != 2 || (!check_in_persist_r(regs, pm.pref_h1_r.id) && pm.pref_h1_r.id < p.reg_r_count
             && pm.pref_h1_r.id != pm.kv_ring_p_r.id && pm.pref_h1_r.id != pm.pref_j_r.id
             && pm.pref_h1_r.id != pm.pref_f_r.id && pm.pref_h1_r.id != pm.pref_v_r.id
             && (geo.stages < 3 || pm.pref_h1_r.id != pm.pref_k_r.id)))
-        && pm.top_p.id != regs.is_leader.id
+        && pm.top_p.id != regs.is_leader.id && pm.top_p.id < p.reg_p_count
 }
 
 } // verus!

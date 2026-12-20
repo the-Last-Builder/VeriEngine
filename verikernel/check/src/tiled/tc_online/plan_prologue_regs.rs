@@ -127,20 +127,20 @@ pub fn sym_f_ok(sf: &TcSymFile, r: RegF32, exp: TcSymF32) -> (b: bool)
 pub fn check_sf2_load_regs(geo: TcGeo, regs: &TcRegs, pm: &TcPrologueMeta, sf: &TcSymFile) -> (ok: bool)
     ensures
         ok ==> {
-            &&& (pm.desc_q.id as int) < sf.rd@.len()
-            &&& sf.rd@[pm.desc_q.id as int] == (TcSymU64::TensorMapParam { param_id: geo.q_param_id })
-            &&& sf.rd@[regs.desc_k.id as int] == (TcSymU64::TensorMapParam { param_id: geo.k_param_id })
-            &&& sf.rd@[regs.desc_v.id as int] == (TcSymU64::TensorMapParam { param_id: geo.v_param_id })
-            &&& sf.r@[regs.arena_base.id as int] == (TcSymU32::SmemOff { region: geo.arena_region, off: 0 })
-            &&& sf.r@[regs.full_base.id as int] == (TcSymU32::SmemOff { region: geo.full_region, off: 0 })
-            &&& sf.r@[regs.empty_base.id as int] == (TcSymU32::SmemOff { region: geo.empty_region, off: 0 })
-            &&& sf.r@[regs.d0.id as int] == (TcSymU32::Const { val: 0 })
-            &&& (geo.d_halves == 2 ==> regs.d64 is Some && sf.r@[regs.d64->Some_0.id as int] == (TcSymU32::Const { val: 64 }))
-            &&& sf.r@[regs.q_cta_row0.id as int] == TcSymU32::QCtaRow0
-            &&& sf.r@[regs.head.id as int] == TcSymU32::Head
-            &&& sf.r@[regs.batch.id as int] == TcSymU32::Batch
-            &&& sf.r@[regs.kv_head.id as int] == (if geo.g_shift == 0 { TcSymU32::Head } else { TcSymU32::KvHead })
-            &&& sf.r@[regs.kv_limit.id as int] == TcSymU32::KvLimit
+            let v = sf.view_sym();
+            &&& sym_rd_eq(v, pm.desc_q, TcSymU64::TensorMapParam { param_id: geo.q_param_id })
+            &&& sym_rd_eq(v, regs.desc_k, TcSymU64::TensorMapParam { param_id: geo.k_param_id })
+            &&& sym_rd_eq(v, regs.desc_v, TcSymU64::TensorMapParam { param_id: geo.v_param_id })
+            &&& sym_r_eq(v, regs.arena_base, TcSymU32::SmemOff { region: geo.arena_region, off: 0 })
+            &&& sym_r_eq(v, regs.full_base, TcSymU32::SmemOff { region: geo.full_region, off: 0 })
+            &&& sym_r_eq(v, regs.empty_base, TcSymU32::SmemOff { region: geo.empty_region, off: 0 })
+            &&& sym_r_eq(v, regs.d0, TcSymU32::Const { val: 0 })
+            &&& (geo.d_halves == 2 ==> regs.d64 is Some && sym_r_eq(v, regs.d64->Some_0, TcSymU32::Const { val: 64 }))
+            &&& sym_r_eq(v, regs.q_cta_row0, TcSymU32::QCtaRow0)
+            &&& sym_r_eq(v, regs.head, TcSymU32::Head)
+            &&& sym_r_eq(v, regs.batch, TcSymU32::Batch)
+            &&& sym_r_eq(v, regs.kv_head, if geo.g_shift == 0 { TcSymU32::Head } else { TcSymU32::KvHead })
+            &&& sym_r_eq(v, regs.kv_limit, TcSymU32::KvLimit)
         },
 {
     sym_rd_ok(sf, pm.desc_q, TcSymU64::TensorMapParam { param_id: geo.q_param_id })

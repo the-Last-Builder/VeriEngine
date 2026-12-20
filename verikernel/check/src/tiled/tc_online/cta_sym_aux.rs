@@ -118,6 +118,51 @@ pub proof fn lemma_sym_get_r(
     eval_tc_u32(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf.r[r.id as int])->Some_0
 }
 
+/// Read an agreed `u64` register without opening `tc_sym_agrees` in caller.
+pub proof fn lemma_sym_get_rd(
+    ctx: TcCtaCtx,
+    t: int,
+    sf: TcSymView,
+    th: ThreadState,
+    iregs: Map<u32, Cut>,
+    r: Reg64,
+) -> (v: int)
+    requires
+        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf, th, iregs),
+        (r.id as int) < sf.rd.len(),
+        eval_tc_u64(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf.rd[r.id as int]) is Some,
+    ensures
+        spec_current_rd(th, r) == Ok(v),
+        v == eval_tc_u64(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf.rd[r.id as int])->Some_0,
+        0 <= v <= u64::MAX as int,
+        sf.rd.len() == th.rd.len(),
+{
+    reveal(tc_sym_agrees);
+    assert(eval_tc_u64(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf.rd[r.id as int]) is Some);
+    eval_tc_u64(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf.rd[r.id as int])->Some_0
+}
+
+/// Read an agreed `Pred` (`IsLeader`) without opening `tc_sym_agrees` in caller.
+pub proof fn lemma_sym_get_leader(
+    ctx: TcCtaCtx,
+    t: int,
+    sf: TcSymView,
+    th: ThreadState,
+    iregs: Map<u32, Cut>,
+    p: Pred,
+)
+    requires
+        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf, th, iregs),
+        (p.id as int) < sf.p.len(),
+        sf.p[p.id as int] == TcSymPred::IsLeader,
+    ensures
+        spec_current_p(th, p) == Ok(ctx.members()[t].coords.tid_x == 0),
+        sf.p.len() == th.p.len(),
+{
+    reveal(tc_sym_agrees);
+    assert(sf.p[p.id as int] == TcSymPred::IsLeader);
+}
+
 /// Update one `u32` register in `tc_sym_agrees`.
 pub proof fn lemma_sym_upd_r(
     ctx: TcCtaCtx,

@@ -194,12 +194,17 @@ proof fn lemma_init_mem_bar_pending_events(ctx: TcCtaCtx, row_scores: Seq<Seq<in
         reveal(tc_inv_smem);
         if geo.backend == TcBackend::Wgmma {
             let spw = tc_vt_spw(geo);
+            assert(ctx.n_threads() / 32 == 4 * (geo.n_wgs as int));
             assert forall|d: int, j: int|
                 #![trigger tc_swz_half_addr(ctx.vt_base(), d, j)]
                 0 <= d < geo.feat_dim as int && 0 <= j < 64 implies {
                 let gw = (d / 16) / spw;
                 0 <= gw < (ctx.n_threads() / 32) as int && g0.vt.warps_done[gw] == 0
-            } by {}
+            } by {
+                assert(0 <= d / 16 < (geo.feat_dim as int) / 16);
+                if spw == 2 { assert(0 <= (d / 16) / 2 < 4); }
+                else { assert(spw == 1 && (d / 16) / 1 == d / 16); }
+            }
         }
     }
     assert(tc_inv_pending(ctx, st, g0)) by { reveal(tc_inv_pending); }
@@ -227,6 +232,7 @@ proof fn lemma_init_threads(ctx: TcCtaCtx, row_scores: Seq<Seq<int>>)
     let g0 = tc_initial_ghost(ctx, row_scores);
     reveal(tc_inv_threads);
     reveal(tc_sym_agrees);
+    reveal(tc_prologue_sf_at);
     assert forall|t: int| 0 <= t < ctx.n_threads() implies tc_th_prologue_ok(ctx, st, g0, t) by {
         assert(st.threads[t].pc == 0);
         assert(tc_prologue_sf_at(ctx, 0) is Some);

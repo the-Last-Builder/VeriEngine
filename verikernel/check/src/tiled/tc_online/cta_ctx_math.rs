@@ -11,6 +11,9 @@ use crate::model_proofs::hardware::scalar::*;
 use crate::tiled::contraction_eval::*;
 use crate::tiled::tc_step::*;
 use verikernel_model::hardware::tensor::*;
+use verikernel_model::launch::placement;
+use verikernel_model::launch::*;
+use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::*;
 use verimath_check::model_proofs::analysis::weighted::*;
@@ -371,6 +374,66 @@ pub proof fn lemma_tc_row_vecs_valid(ctx: TcCtaCtx, row_scores: Seq<Seq<int>>, r
         lemma_qkv_half_valid(ctx, i, j, d);
         let _ = lemma_widen_value(rv.v_halves[j] as int);
     }
+}
+
+/// Tiny projection: pairwise barrier-address disjointness and arena/barrier disjointness.
+pub proof fn lemma_bar_addrs_disjoint(ctx: TcCtaCtx)
+    requires ctx.wf(),
+    ensures
+        forall|si: nat| #![trigger ctx.full_bar_addr(si)] #![trigger ctx.empty_bar_addr(si)] si < ctx.geo().stages ==>
+            ctx.full_bar_addr(si) != ctx.q_bar_addr() && ctx.empty_bar_addr(si) != ctx.q_bar_addr(),
+        forall|si: nat, sj: nat| #![trigger ctx.full_bar_addr(si), ctx.empty_bar_addr(sj)]
+            si < ctx.geo().stages && sj < ctx.geo().stages ==> ctx.full_bar_addr(si) != ctx.empty_bar_addr(sj),
+        forall|si: nat, sj: nat| #![trigger ctx.full_bar_addr(si), ctx.full_bar_addr(sj)]
+            si < ctx.geo().stages && sj < ctx.geo().stages && si != sj ==> ctx.full_bar_addr(si) != ctx.full_bar_addr(sj),
+        forall|si: nat, sj: nat| #![trigger ctx.empty_bar_addr(si), ctx.empty_bar_addr(sj)]
+            si < ctx.geo().stages && sj < ctx.geo().stages && si != sj ==> ctx.empty_bar_addr(si) != ctx.empty_bar_addr(sj),
+        !spans_overlap(ctx.arena_base(), ctx.geo().arena_bytes as nat, ctx.q_bar_addr(), 8),
+        forall|si: nat| #![trigger ctx.full_bar_addr(si)] #![trigger ctx.empty_bar_addr(si)] si < ctx.geo().stages ==>
+            !spans_overlap(ctx.arena_base(), ctx.geo().arena_bytes as nat, ctx.full_bar_addr(si), 8)
+            && !spans_overlap(ctx.arena_base(), ctx.geo().arena_bytes as nat, ctx.empty_bar_addr(si), 8),
+{
+    let g = ctx.geo();
+    let pl = ctx.place();
+    assert(g.q_bar_region != g.full_region && g.q_bar_region != g.empty_region
+        && g.q_bar_region != g.arena_region && g.full_region != g.empty_region
+        && g.full_region != g.arena_region && g.empty_region != g.arena_region
+        && region_ok(&ctx.l, g.q_bar_region, 8, 8)
+        && region_ok(&ctx.l, g.full_region, (g.stages as nat) * 8, 8)
+        && region_ok(&ctx.l, g.empty_region, (g.stages as nat) * 8, 8)
+        && region_ok(&ctx.l, g.arena_region, g.arena_bytes as nat, 1024)
+        && g.stages >= 2 && (g.n_wgs == 1 || g.n_wgs == 2)
+        && (g.feat_dim == 64 || g.feat_dim == 128) && g.q_wg_bytes == 64 * g.feat_dim * 2
+        && g.q_bytes == g.n_wgs * g.q_wg_bytes && g.q_bytes <= g.arena_bytes
+        && placement::general_admissible(&ctx.l, pl)) by {
+        reveal(TcCtaCtx::wf); reveal(tc_plan_valid); reveal(TcGeo::valid); reveal(async_service_configured);
+    }
+    assert(g.arena_bytes >= 8192) by (nonlinear_arith)
+        requires g.n_wgs == 1 || g.n_wgs == 2, g.feat_dim == 64 || g.feat_dim == 128,
+            g.q_wg_bytes == 64 * g.feat_dim * 2, g.q_bytes == g.n_wgs * g.q_wg_bytes, g.q_bytes <= g.arena_bytes;
+    reveal(placement::general_shared);
+    let ds = ctx.l.shared_regions@;
+    let iq = choose|i: int| #[trigger] placement::names(ds, g.q_bar_region, i)
+        && placement::region_bytes(&ctx.l, ds[i]) >= 8;
+    let ifu = choose|i: int| #[trigger] placement::names(ds, g.full_region, i)
+        && placement::region_bytes(&ctx.l, ds[i]) >= (g.stages as nat) * 8;
+    let iem = choose|i: int| #[trigger] placement::names(ds, g.empty_region, i)
+        && placement::region_bytes(&ctx.l, ds[i]) >= (g.stages as nat) * 8;
+    let iar = choose|i: int| #[trigger] placement::names(ds, g.arena_region, i)
+        && placement::region_bytes(&ctx.l, ds[i]) >= g.arena_bytes as nat;
+    assert(iq != ifu && iq != iem && iq != iar && ifu != iem && ifu != iar && iem != iar);
+    lemma_unique_region_idx(&ctx.l, g.q_bar_region, iq);
+    lemma_unique_region_idx(&ctx.l, g.full_region, ifu);
+    lemma_unique_region_idx(&ctx.l, g.empty_region, iem);
+    lemma_unique_region_idx(&ctx.l, g.arena_region, iar);
+    let rq = placement::general_binding(&ctx.l, pl, g.q_bar_region)->Some_0;
+    let rfu = placement::general_binding(&ctx.l, pl, g.full_region)->Some_0;
+    let rem = placement::general_binding(&ctx.l, pl, g.empty_region)->Some_0;
+    let rar = placement::general_binding(&ctx.l, pl, g.arena_region)->Some_0;
+    let _ = (pl.offsets[iq], pl.offsets[ifu], pl.offsets[iem], pl.offsets[iar]);
+    assert(rar.base + rar.bytes <= rq.base || rq.base + rq.bytes <= rar.base);
+    assert(rar.base + rar.bytes <= rfu.base || rfu.base + rfu.bytes <= rar.base);
+    assert(rar.base + rar.bytes <= rem.base || rem.base + rem.bytes <= rar.base);
 }
 
 } // verus!

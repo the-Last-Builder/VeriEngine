@@ -38,6 +38,20 @@ pub struct TcPrologueMeta {
     pub loop_hdr_pc: usize,
 }
 
+/// Bounds-checked symbolic register equality helpers (eliminate out-of-bounds spec indexing).
+pub open spec fn sym_r_eq(sf: TcSymView, r: Reg32, exp: TcSymU32) -> bool {
+    (r.id as int) < sf.r.len() && sf.r[r.id as int] == exp
+}
+pub open spec fn sym_rd_eq(sf: TcSymView, r: Reg64, exp: TcSymU64) -> bool {
+    (r.id as int) < sf.rd.len() && sf.rd[r.id as int] == exp
+}
+pub open spec fn sym_p_eq(sf: TcSymView, p: Pred, exp: TcSymPred) -> bool {
+    (p.id as int) < sf.p.len() && sf.p[p.id as int] == exp
+}
+pub open spec fn sym_f_eq(sf: TcSymView, f: RegF32, exp: TcSymF32) -> bool {
+    (f.id as int) < sf.f.len() && sf.f[f.id as int] == exp
+}
+
 /// Symbolic snapshot after erasing top-level scratch `Reg32`/`Pred` overwritten
 /// inside leader-only `if_then(is_leader, ...)` blocks.
 #[verifier::opaque]
@@ -216,11 +230,13 @@ pub open spec fn tc_prologue_valid(
     let pref = (geo.stages as int) - 1;
     &&& 0 < pm.init_if_pc < pm.bar0_pc < pm.load_if_pc < pm.q_wait_pc
     &&& pm.q_wait_pc + 3 <= pm.loop_hdr_pc < lines.len()
-    &&& !pr.contains(pm.init_addr_r.id)
-    &&& (geo.n_wgs == 2 ==> !pr.contains(pm.q_row_r.id) && pm.q_row_r.id != pm.q_dst_r.id)
-    &&& ((geo.n_wgs == 2 || geo.d_halves == 2) ==> !pr.contains(pm.q_dst_r.id))
+    &&& !pr.contains(pm.init_addr_r.id) && pm.init_addr_r.id < p.reg_r_count
+    &&& (geo.n_wgs == 2 ==> !pr.contains(pm.q_row_r.id) && pm.q_row_r.id < p.reg_r_count && pm.q_row_r.id != pm.q_dst_r.id)
+    &&& ((geo.n_wgs == 2 || geo.d_halves == 2) ==> !pr.contains(pm.q_dst_r.id) && pm.q_dst_r.id < p.reg_r_count)
     &&& !pr.contains(pm.kv_ring_p_r.id) && !pr.contains(pm.pref_j_r.id) && !pr.contains(pm.pref_s_r.id)
     &&& !pr.contains(pm.pref_f_r.id) && !pr.contains(pm.pref_e_r.id) && !pr.contains(pm.pref_v_r.id)
+    &&& pm.kv_ring_p_r.id < p.reg_r_count && pm.pref_j_r.id < p.reg_r_count && pm.pref_s_r.id < p.reg_r_count
+    &&& pm.pref_f_r.id < p.reg_r_count && pm.pref_e_r.id < p.reg_r_count && pm.pref_v_r.id < p.reg_r_count
     &&& pm.kv_ring_p_r.id != pm.pref_j_r.id && pm.kv_ring_p_r.id != pm.pref_s_r.id
     &&& pm.kv_ring_p_r.id != pm.pref_f_r.id && pm.kv_ring_p_r.id != pm.pref_e_r.id
     &&& pm.kv_ring_p_r.id != pm.pref_v_r.id
@@ -228,17 +244,17 @@ pub open spec fn tc_prologue_valid(
     &&& pm.pref_j_r.id != pm.pref_e_r.id && pm.pref_j_r.id != pm.pref_v_r.id
     &&& pm.pref_f_r.id != pm.pref_e_r.id && pm.pref_f_r.id != pm.pref_v_r.id
     &&& (geo.stages >= 3 ==> {
-        &&& !pr.contains(pm.pref_k_r.id)
+        &&& !pr.contains(pm.pref_k_r.id) && pm.pref_k_r.id < p.reg_r_count
         &&& pm.pref_k_r.id != pm.kv_ring_p_r.id && pm.pref_k_r.id != pm.pref_j_r.id
         &&& pm.pref_k_r.id != pm.pref_f_r.id && pm.pref_k_r.id != pm.pref_v_r.id
     })
     &&& (geo.d_halves == 2 ==> {
-        &&& !pr.contains(pm.pref_h1_r.id)
+        &&& !pr.contains(pm.pref_h1_r.id) && pm.pref_h1_r.id < p.reg_r_count
         &&& pm.pref_h1_r.id != pm.kv_ring_p_r.id && pm.pref_h1_r.id != pm.pref_j_r.id
         &&& pm.pref_h1_r.id != pm.pref_f_r.id && pm.pref_h1_r.id != pm.pref_v_r.id
         &&& (geo.stages >= 3 ==> pm.pref_h1_r.id != pm.pref_k_r.id)
     })
-    &&& pm.top_p.id != regs.is_leader.id
+    &&& pm.top_p.id != regs.is_leader.id && pm.top_p.id < p.reg_p_count
     &&& match tc_sym_run_spec(geo, lines, 0, pm.init_if_pc as int, sf0) {
         Some(sf1) => {
             let sf1_kept0 = tc_sym_retain_persist(geo, regs, sf1);
@@ -246,13 +262,12 @@ pub open spec fn tc_prologue_valid(
                 rd: sf1_kept0.rd.update(pm.desc_q.id as int, sf1.rd[pm.desc_q.id as int]),
                 ..sf1_kept0
             };
-            &&& (pm.desc_q.id as int) < sf1.rd.len()
-            &&& sf1.rd[pm.desc_q.id as int] == (TcSymU64::TensorMapParam { param_id: geo.q_param_id })
-            &&& sf1.rd[regs.desc_k.id as int] == (TcSymU64::TensorMapParam { param_id: geo.k_param_id })
-            &&& sf1.rd[regs.desc_v.id as int] == (TcSymU64::TensorMapParam { param_id: geo.v_param_id })
-            &&& sf1.p[regs.is_leader.id as int] == TcSymPred::IsLeader
-            &&& sf1.r[regs.full_base.id as int] == (TcSymU32::SmemOff { region: geo.full_region, off: 0 })
-            &&& sf1.r[regs.empty_base.id as int] == (TcSymU32::SmemOff { region: geo.empty_region, off: 0 })
+            &&& sym_rd_eq(sf1, pm.desc_q, TcSymU64::TensorMapParam { param_id: geo.q_param_id })
+            &&& sym_rd_eq(sf1, regs.desc_k, TcSymU64::TensorMapParam { param_id: geo.k_param_id })
+            &&& sym_rd_eq(sf1, regs.desc_v, TcSymU64::TensorMapParam { param_id: geo.v_param_id })
+            &&& sym_p_eq(sf1, regs.is_leader, TcSymPred::IsLeader)
+            &&& sym_r_eq(sf1, regs.full_base, TcSymU32::SmemOff { region: geo.full_region, off: 0 })
+            &&& sym_r_eq(sf1, regs.empty_base, TcSymU32::SmemOff { region: geo.empty_region, off: 0 })
             &&& if_block_bounds(lines, pm.init_if_pc as int, (pm.bar0_pc - 1) as int, regs.is_leader)
             &&& lines[pm.init_if_pc as int + 1] == (FlatPtxLine::Inst {
                 inst: KernelInst::MbarrierInit {
@@ -275,19 +290,19 @@ pub open spec fn tc_prologue_valid(
             &&& match tc_sym_run_spec(geo, lines, (pm.bar0_pc + 1) as int, pm.load_if_pc as int, sf1_kept) {
                 Some(sf2) => {
                     let sf2_kept = tc_sym_retain_persist(geo, regs, sf2);
-                    &&& sf2.rd[pm.desc_q.id as int] == (TcSymU64::TensorMapParam { param_id: geo.q_param_id })
-                    &&& sf2.rd[regs.desc_k.id as int] == (TcSymU64::TensorMapParam { param_id: geo.k_param_id })
-                    &&& sf2.rd[regs.desc_v.id as int] == (TcSymU64::TensorMapParam { param_id: geo.v_param_id })
-                    &&& sf2.r[regs.arena_base.id as int] == (TcSymU32::SmemOff { region: geo.arena_region, off: 0 })
-                    &&& sf2.r[regs.full_base.id as int] == (TcSymU32::SmemOff { region: geo.full_region, off: 0 })
-                    &&& sf2.r[regs.empty_base.id as int] == (TcSymU32::SmemOff { region: geo.empty_region, off: 0 })
-                    &&& sf2.r[regs.d0.id as int] == (TcSymU32::Const { val: 0 })
-                    &&& (geo.d_halves == 2 ==> regs.d64 is Some && sf2.r[regs.d64->Some_0.id as int] == (TcSymU32::Const { val: 64 }))
-                    &&& sf2.r[regs.q_cta_row0.id as int] == TcSymU32::QCtaRow0
-                    &&& sf2.r[regs.head.id as int] == TcSymU32::Head
-                    &&& sf2.r[regs.batch.id as int] == TcSymU32::Batch
-                    &&& sf2.r[regs.kv_head.id as int] == (if geo.g_shift == 0 { TcSymU32::Head } else { TcSymU32::KvHead })
-                    &&& sf2.r[regs.kv_limit.id as int] == TcSymU32::KvLimit
+                    &&& sym_rd_eq(sf2, pm.desc_q, TcSymU64::TensorMapParam { param_id: geo.q_param_id })
+                    &&& sym_rd_eq(sf2, regs.desc_k, TcSymU64::TensorMapParam { param_id: geo.k_param_id })
+                    &&& sym_rd_eq(sf2, regs.desc_v, TcSymU64::TensorMapParam { param_id: geo.v_param_id })
+                    &&& sym_r_eq(sf2, regs.arena_base, TcSymU32::SmemOff { region: geo.arena_region, off: 0 })
+                    &&& sym_r_eq(sf2, regs.full_base, TcSymU32::SmemOff { region: geo.full_region, off: 0 })
+                    &&& sym_r_eq(sf2, regs.empty_base, TcSymU32::SmemOff { region: geo.empty_region, off: 0 })
+                    &&& sym_r_eq(sf2, regs.d0, TcSymU32::Const { val: 0 })
+                    &&& (geo.d_halves == 2 ==> regs.d64 is Some && sym_r_eq(sf2, regs.d64->Some_0, TcSymU32::Const { val: 64 }))
+                    &&& sym_r_eq(sf2, regs.q_cta_row0, TcSymU32::QCtaRow0)
+                    &&& sym_r_eq(sf2, regs.head, TcSymU32::Head)
+                    &&& sym_r_eq(sf2, regs.batch, TcSymU32::Batch)
+                    &&& sym_r_eq(sf2, regs.kv_head, if geo.g_shift == 0 { TcSymU32::Head } else { TcSymU32::KvHead })
+                    &&& sym_r_eq(sf2, regs.kv_limit, TcSymU32::KvLimit)
                     &&& if_block_bounds(lines, pm.load_if_pc as int, (pm.q_wait_pc - 1) as int, regs.is_leader)
                     &&& q_tma_loads_valid(lines, geo, regs, pm, pm.load_if_pc as int + 1, pm.q_load_end_pc as int)
                     &&& lines[pm.q_load_end_pc as int] == (FlatPtxLine::Inst {
@@ -336,55 +351,55 @@ pub open spec fn tc_prologue_valid(
 #[verifier::opaque]
 pub open spec fn tc_loop_entry_regs_ok(geo: TcGeo, regs: &TcRegs, sf: TcSymView) -> bool {
     let pref = (geo.stages - 1) as u32;
-    &&& sf.r[regs.head.id as int] == TcSymU32::Head
-    &&& sf.r[regs.batch.id as int] == TcSymU32::Batch
-    &&& sf.r[regs.kv_head.id as int] == (if geo.g_shift == 0 { TcSymU32::Head } else { TcSymU32::KvHead })
-    &&& sf.r[regs.q_cta_row0.id as int] == TcSymU32::QCtaRow0
-    &&& sf.r[regs.kv_limit.id as int] == TcSymU32::KvLimit
-    &&& sf.r[regs.q_wg_row0.id as int] == (if geo.n_wgs == 1 { TcSymU32::QCtaRow0 } else { TcSymU32::QWgRow0 })
-    &&& sf.r[regs.arena_base.id as int] == (TcSymU32::SmemOff { region: geo.arena_region, off: 0 })
-    &&& sf.r[regs.full_base.id as int] == (TcSymU32::SmemOff { region: geo.full_region, off: 0 })
-    &&& sf.r[regs.empty_base.id as int] == (TcSymU32::SmemOff { region: geo.empty_region, off: 0 })
-    &&& sf.r[regs.q_wg_smem.id as int] == (if geo.n_wgs == 1 {
+    &&& sym_r_eq(sf, regs.head, TcSymU32::Head)
+    &&& sym_r_eq(sf, regs.batch, TcSymU32::Batch)
+    &&& sym_r_eq(sf, regs.kv_head, if geo.g_shift == 0 { TcSymU32::Head } else { TcSymU32::KvHead })
+    &&& sym_r_eq(sf, regs.q_cta_row0, TcSymU32::QCtaRow0)
+    &&& sym_r_eq(sf, regs.kv_limit, TcSymU32::KvLimit)
+    &&& sym_r_eq(sf, regs.q_wg_row0, if geo.n_wgs == 1 { TcSymU32::QCtaRow0 } else { TcSymU32::QWgRow0 })
+    &&& sym_r_eq(sf, regs.arena_base, TcSymU32::SmemOff { region: geo.arena_region, off: 0 })
+    &&& sym_r_eq(sf, regs.full_base, TcSymU32::SmemOff { region: geo.full_region, off: 0 })
+    &&& sym_r_eq(sf, regs.empty_base, TcSymU32::SmemOff { region: geo.empty_region, off: 0 })
+    &&& sym_r_eq(sf, regs.q_wg_smem, if geo.n_wgs == 1 {
         TcSymU32::SmemOff { region: geo.arena_region, off: 0 }
     } else {
         TcSymU32::QWgSmemOff { off: 0 }
     })
-    &&& sf.r[regs.d0.id as int] == (TcSymU32::Const { val: 0 })
-    &&& (geo.d_halves == 2 ==> regs.d64 is Some && sf.r[regs.d64->Some_0.id as int] == (TcSymU32::Const { val: 64 }))
-    &&& sf.r[regs.row0_glob.id as int] == TcSymU32::Row0Glob
-    &&& sf.r[regs.pair.id as int] == TcSymU32::Pair
-    &&& sf.r[regs.lane_lo16.id as int] == TcSymU32::LaneLo16
-    &&& sf.r[regs.col_lane.id as int] == TcSymU32::ColLane
+    &&& sym_r_eq(sf, regs.d0, TcSymU32::Const { val: 0 })
+    &&& (geo.d_halves == 2 ==> regs.d64 is Some && sym_r_eq(sf, regs.d64->Some_0, TcSymU32::Const { val: 64 }))
+    &&& sym_r_eq(sf, regs.row0_glob, TcSymU32::Row0Glob)
+    &&& sym_r_eq(sf, regs.pair, TcSymU32::Pair)
+    &&& sym_r_eq(sf, regs.lane_lo16, TcSymU32::LaneLo16)
+    &&& sym_r_eq(sf, regs.col_lane, TcSymU32::ColLane)
     &&& (match geo.backend {
         TcBackend::Wgmma => {
-            &&& regs.warp is Some && sf.r[regs.warp->Some_0.id as int] == TcSymU32::Warp
-            &&& regs.gwarp is Some && sf.r[regs.gwarp->Some_0.id as int] == (if geo.n_wgs == 1 { TcSymU32::Warp } else { TcSymU32::Gwarp })
-            &&& regs.dst_row_lane is Some && sf.r[regs.dst_row_lane->Some_0.id as int] == TcSymU32::DstRowLane
-            &&& regs.dst_col_lane is Some && sf.r[regs.dst_col_lane->Some_0.id as int] == TcSymU32::DstColLane
-            &&& regs.dq0 is Some && sf.rd[regs.dq0->Some_0.id as int] == (TcSymU64::WgmmaDescQWg { off: 0 })
-            &&& (geo.d_halves == 2 ==> regs.dq1 is Some && sf.rd[regs.dq1->Some_0.id as int] == (TcSymU64::WgmmaDescQWg { off: 8192 }))
-            &&& regs.dvt0 is Some && sf.rd[regs.dvt0->Some_0.id as int] == (TcSymU64::WgmmaDescArena { off: geo.vt_off })
+            &&& regs.warp is Some && sym_r_eq(sf, regs.warp->Some_0, TcSymU32::Warp)
+            &&& regs.gwarp is Some && sym_r_eq(sf, regs.gwarp->Some_0, if geo.n_wgs == 1 { TcSymU32::Warp } else { TcSymU32::Gwarp })
+            &&& regs.dst_row_lane is Some && sym_r_eq(sf, regs.dst_row_lane->Some_0, TcSymU32::DstRowLane)
+            &&& regs.dst_col_lane is Some && sym_r_eq(sf, regs.dst_col_lane->Some_0, TcSymU32::DstColLane)
+            &&& regs.dq0 is Some && sym_rd_eq(sf, regs.dq0->Some_0, TcSymU64::WgmmaDescQWg { off: 0 })
+            &&& (geo.d_halves == 2 ==> regs.dq1 is Some && sym_rd_eq(sf, regs.dq1->Some_0, TcSymU64::WgmmaDescQWg { off: 8192 }))
+            &&& regs.dvt0 is Some && sym_rd_eq(sf, regs.dvt0->Some_0, TcSymU64::WgmmaDescArena { off: geo.vt_off })
         },
         TcBackend::MmaSync => {
-            &&& regs.row1_glob is Some && sf.r[regs.row1_glob->Some_0.id as int] == TcSymU32::Row1Glob
-            &&& regs.warp_row is Some && sf.r[regs.warp_row->Some_0.id as int] == TcSymU32::WarpRow
+            &&& regs.row1_glob is Some && sym_r_eq(sf, regs.row1_glob->Some_0, TcSymU32::Row1Glob)
+            &&& regs.warp_row is Some && sym_r_eq(sf, regs.warp_row->Some_0, TcSymU32::WarpRow)
         },
     })
-    &&& sf.rd[regs.desc_k.id as int] == (TcSymU64::TensorMapParam { param_id: geo.k_param_id })
-    &&& sf.rd[regs.desc_v.id as int] == (TcSymU64::TensorMapParam { param_id: geo.v_param_id })
-    &&& sf.p[regs.is_leader.id as int] == TcSymPred::IsLeader
-    &&& sf.r[regs.kv_j.id as int] == (TcSymU32::Const { val: 0 })
-    &&& sf.r[regs.c_slot.id as int] == (TcSymU32::Const { val: 0 })
-    &&& sf.r[regs.c_par.id as int] == (TcSymU32::Const { val: 0 })
-    &&& sf.r[regs.p_slot.id as int] == (TcSymU32::Const { val: pref })
-    &&& sf.r[regs.p_par.id as int] == (TcSymU32::Const { val: 1 })
-    &&& sf.r[regs.k_prod.id as int] == (TcSymU32::Const { val: (pref * geo.bc) as u32 })
-    &&& sf.f[regs.m0.id as int] == (TcSymF32::ConstBits { bits: 0xc180_0000 })
-    &&& sf.f[regs.m1.id as int] == (TcSymF32::ConstBits { bits: 0xc180_0000 })
-    &&& sf.f[regs.l0.id as int] == (TcSymF32::ConstBits { bits: 0 })
-    &&& sf.f[regs.l1.id as int] == (TcSymF32::ConstBits { bits: 0 })
-    &&& (forall|i: int| 0 <= i < regs.o_regs@.len() ==> sf.f[(#[trigger] regs.o_regs@[i]).id as int] == (TcSymF32::ConstBits { bits: 0 }))
+    &&& sym_rd_eq(sf, regs.desc_k, TcSymU64::TensorMapParam { param_id: geo.k_param_id })
+    &&& sym_rd_eq(sf, regs.desc_v, TcSymU64::TensorMapParam { param_id: geo.v_param_id })
+    &&& sym_p_eq(sf, regs.is_leader, TcSymPred::IsLeader)
+    &&& sym_r_eq(sf, regs.kv_j, TcSymU32::Const { val: 0 })
+    &&& sym_r_eq(sf, regs.c_slot, TcSymU32::Const { val: 0 })
+    &&& sym_r_eq(sf, regs.c_par, TcSymU32::Const { val: 0 })
+    &&& sym_r_eq(sf, regs.p_slot, TcSymU32::Const { val: pref })
+    &&& sym_r_eq(sf, regs.p_par, TcSymU32::Const { val: 1 })
+    &&& sym_r_eq(sf, regs.k_prod, TcSymU32::Const { val: (pref * geo.bc) as u32 })
+    &&& sym_f_eq(sf, regs.m0, TcSymF32::ConstBits { bits: 0xc180_0000 })
+    &&& sym_f_eq(sf, regs.m1, TcSymF32::ConstBits { bits: 0xc180_0000 })
+    &&& sym_f_eq(sf, regs.l0, TcSymF32::ConstBits { bits: 0 })
+    &&& sym_f_eq(sf, regs.l1, TcSymF32::ConstBits { bits: 0 })
+    &&& (forall|i: int| 0 <= i < regs.o_regs@.len() ==> sym_f_eq(sf, #[trigger] regs.o_regs@[i], TcSymF32::ConstBits { bits: 0 }))
 }
 
 } // verus!

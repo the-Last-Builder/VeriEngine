@@ -253,7 +253,7 @@ pub fn verify_tc_prologue(
     if !(0 < pm.init_if_pc && pm.init_if_pc < pm.bar0_pc && pm.bar0_pc < pm.load_if_pc
         && pm.load_if_pc < pm.q_wait_pc && pm.loop_hdr_pc < lines.len()
         && pm.q_wait_pc <= pm.loop_hdr_pc && pm.loop_hdr_pc - pm.q_wait_pc >= 3)
-        || !check_prologue_disjoint(geo, regs, pm)
+        || !check_prologue_disjoint(p, geo, regs, pm)
     {
         return false;
     }

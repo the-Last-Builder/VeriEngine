@@ -5,6 +5,7 @@ use super::plan_prologue::*;
 use super::plan_types::*;
 use super::spec_nd_types::*;
 use super::types::*;
+pub use super::cta_ctx_math::lemma_bar_addrs_disjoint;
 use crate::tiled::ctx::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::placement::{self, Placement};
@@ -173,8 +174,8 @@ pub proof fn lemma_cta_ctx_coords(ctx: TcCtaCtx)
         ctx.kv_limit() % (ctx.geo().bc as int) == 0,
         1 <= ctx.num_iters() <= ctx.geo().max_kv_iters(),
         ctx.members().len() == ctx.n_threads(),
-        forall|t: int| 0 <= t < ctx.n_threads() ==> {
-            let m = #[trigger] ctx.members()[t];
+        forall|t: int| #![trigger ctx.members()[t]] 0 <= t < ctx.n_threads() ==> {
+            let m = ctx.members()[t];
             let tc = m.coords;
             &&& m.params_u64 == ctx.base.params_u64
             &&& tc.tid_x as int == t && tc.tid_y == 0 && tc.tid_z == 0
@@ -222,8 +223,8 @@ pub proof fn lemma_cta_ctx_coords(ctx: TcCtaCtx)
     assert(ctx.members()[0] == ctx.grid_ctxs()[gt0]);
     assert(ctx.members()[0].coords == thread_coords(&ctx.l, &ctx.inp, gt0 as nat));
     assert(ctx.cta_x() == ctx.c % gx && ctx.cta_y() == (ctx.c / gx) % gy && ctx.cta_z() == cz);
-    assert forall|t: int| 0 <= t < ctx.n_threads() implies {
-        let m = #[trigger] ctx.members()[t];
+    assert forall|t: int| #![trigger ctx.members()[t]] 0 <= t < ctx.n_threads() implies {
+        let m = ctx.members()[t];
         let tc = m.coords;
         &&& m.params_u64 == ctx.base.params_u64
         &&& tc.tid_x as int == t && tc.tid_y == 0 && tc.tid_z == 0
@@ -268,6 +269,7 @@ pub proof fn lemma_cta_ctx_coords(ctx: TcCtaCtx)
             g.seq_len as int == (g.br as int) * ctx.q_blocks() + (g.seq_len as int) % (g.br as int),
             (g.seq_len as int) % (g.br as int) == 0;
     assert(qb * (g.br as int) == g.seq_len as int);
+    assert((g.br == 64 && g.bc == 64) || (g.br == 128 && g.bc == 64) || (g.br == 64 && g.bc == 32));
     let fac = (g.br / g.bc) as int;
     assert(fac * (g.bc as int) == g.br as int && (fac == 1 || fac == 2));
     assert(ctx.kv_limit() == ((ctx.cta_q_tile() + 1) * fac) * (g.bc as int)) by (nonlinear_arith)
@@ -304,8 +306,8 @@ pub proof fn lemma_cta_regions_valid(ctx: TcCtaCtx)
         placement::general_binding(&ctx.l, ctx.place(), ctx.geo().arena_region) is Some,
         ctx.q_bar_addr() % 8 == 0 && ctx.full_bar_addr(0) % 8 == 0 && ctx.empty_bar_addr(0) % 8 == 0,
         ctx.arena_base() % 1024 == 0 && ctx.arena_base() % 16 == 0,
-        forall|si: nat| si < ctx.geo().stages ==> {
-            let f = #[trigger] ctx.full_bar_addr(si);
+        forall|si: nat| #![trigger ctx.full_bar_addr(si)] #![trigger ctx.empty_bar_addr(si)] si < ctx.geo().stages ==> {
+            let f = ctx.full_bar_addr(si);
             let e = ctx.empty_bar_addr(si);
             &&& f != ctx.q_bar_addr() && e != ctx.q_bar_addr() && f != e
             &&& smem_span_bound(&ctx.l, ctx.place(), f, 8)
@@ -321,8 +323,8 @@ pub proof fn lemma_cta_regions_valid(ctx: TcCtaCtx)
         ctx.geo().q_bytes == ctx.geo().n_wgs * ctx.geo().q_wg_bytes && ctx.geo().q_bytes <= ctx.geo().arena_bytes,
         ctx.geo().g_shift < 31 && (ctx.geo().per_group as int) == pow2(ctx.geo().g_shift as nat),
         ctx.q_blocks() * (ctx.geo().br as int) == ctx.geo().seq_len as int,
-        forall|t: int| 0 <= t < ctx.n_threads() ==> {
-            let pm = (#[trigger] ctx.members()[t]).params_u64;
+        forall|t: int| #![trigger ctx.members()[t]] 0 <= t < ctx.n_threads() ==> {
+            let pm = ctx.members()[t].params_u64;
             pm.dom().contains(ctx.geo().q_param_id) && pm.dom().contains(ctx.geo().k_param_id)
                 && pm.dom().contains(ctx.geo().v_param_id) && pm.dom().contains(ctx.geo().o_param_id)
         },
@@ -379,26 +381,10 @@ pub proof fn lemma_cta_regions_valid(ctx: TcCtaCtx)
         && placement::region_bytes(&ctx.l, ds[i]) >= g.arena_bytes as nat
         && ds[i].align_bytes >= 1024 && ds[i].align_bytes % 1024 == 0;
     assert(iq != ifu && iq != iem && iq != iar && ifu != iem && ifu != iar && iem != iar);
-    assert((choose|i: int| placement::names(ds, g.q_bar_region, i)) == iq) by {
-        let j = choose|i: int| placement::names(ds, g.q_bar_region, i);
-        if j < iq { assert(ds[j].region_id != ds[iq].region_id); }
-        if iq < j { assert(ds[iq].region_id != ds[j].region_id); }
-    }
-    assert((choose|i: int| placement::names(ds, g.full_region, i)) == ifu) by {
-        let j = choose|i: int| placement::names(ds, g.full_region, i);
-        if j < ifu { assert(ds[j].region_id != ds[ifu].region_id); }
-        if ifu < j { assert(ds[ifu].region_id != ds[j].region_id); }
-    }
-    assert((choose|i: int| placement::names(ds, g.empty_region, i)) == iem) by {
-        let j = choose|i: int| placement::names(ds, g.empty_region, i);
-        if j < iem { assert(ds[j].region_id != ds[iem].region_id); }
-        if iem < j { assert(ds[iem].region_id != ds[j].region_id); }
-    }
-    assert((choose|i: int| placement::names(ds, g.arena_region, i)) == iar) by {
-        let j = choose|i: int| placement::names(ds, g.arena_region, i);
-        if j < iar { assert(ds[j].region_id != ds[iar].region_id); }
-        if iar < j { assert(ds[iar].region_id != ds[j].region_id); }
-    }
+    lemma_unique_region_idx(&ctx.l, g.q_bar_region, iq);
+    lemma_unique_region_idx(&ctx.l, g.full_region, ifu);
+    lemma_unique_region_idx(&ctx.l, g.empty_region, iem);
+    lemma_unique_region_idx(&ctx.l, g.arena_region, iar);
     let rq = placement::general_binding(&ctx.l, pl, g.q_bar_region)->Some_0;
     let rfu = placement::general_binding(&ctx.l, pl, g.full_region)->Some_0;
     let rem = placement::general_binding(&ctx.l, pl, g.empty_region)->Some_0;
@@ -441,6 +427,20 @@ pub proof fn lemma_cta_regions_valid(ctx: TcCtaCtx)
         lemma_mod_multiples_vanish(((rfu.base as int) / af) * (af / 8), 0, 8);
         lemma_mod_multiples_vanish(((rem.base as int) / ae) * (ae / 8), 0, 8);
     }
+}
+
+/// Uniqueness of `choose|i| placement::names(l.shared_regions@, id, i)`.
+pub(super) proof fn lemma_unique_region_idx(l: &CoreLaunch, id: u32, idx: int)
+    requires
+        placement::names(l.shared_regions@, id, idx),
+        forall|i: int, j: int| #![auto] 0 <= i < j < l.shared_regions@.len() ==> l.shared_regions@[i].region_id != l.shared_regions@[j].region_id,
+    ensures
+        (choose|i: int| placement::names(l.shared_regions@, id, i)) == idx,
+{
+    let ds = l.shared_regions@;
+    let j = choose|i: int| placement::names(ds, id, i);
+    if j < idx { assert(ds[j].region_id != ds[idx].region_id); }
+    if idx < j { assert(ds[idx].region_id != ds[j].region_id); }
 }
 
 } // verus!
