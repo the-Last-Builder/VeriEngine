@@ -4,8 +4,8 @@
 use super::cta_ctx::*;
 use super::cta_inv::*;
 use super::cta_inv_base::*;
-pub use super::cta_inv_frame_smem::lemma_tc_smem_cong;
-pub use super::cta_inv_frame_th::lemma_tc_th_unchanged_ok;
+pub use super::cta_inv_frame_smem::*;
+pub use super::cta_inv_frame_th::*;
 use super::plan_types::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;

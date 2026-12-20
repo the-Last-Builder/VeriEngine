@@ -5,7 +5,7 @@ use super::plan_prologue::*;
 use super::plan_types::*;
 use super::spec_nd_types::*;
 use super::types::*;
-pub use super::cta_ctx_math::lemma_bar_addrs_disjoint;
+pub use super::cta_ctx_math::*;
 use crate::tiled::ctx::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::placement::{self, Placement};
