@@ -181,6 +181,8 @@ fn warpgroup_sota_kernels_ptxas_sm90a_zero_spill_and_pc_skeleton() {
         let program = read_program(p_frame).expect("decode program frame");
         let lowered = lower_ptx(&launch, &program).expect("lower warpgroup PTX");
 
+        // 1-shot warmup so cold allocator/cache does not skew the first preset.
+        let _ = verify(s_frame, p_frame, l_frame, None);
         let t0 = Instant::now();
         let rep_hinted = sub.with_hints(|h| verify(s_frame, p_frame, l_frame, Some(h)));
         let hinted_us = t0.elapsed().as_micros();
@@ -343,6 +345,7 @@ fn warpgroup_hints_roundtrip_and_erasure_bit_identical() {
         // Strong Hint Erasure across absent, valid, wrong-lag (N4), and stale/foreign hints:
         // all 4 regimes MUST return Verdict::Pass with bit-identical emitted PTX bytes.
         let (s, p, l) = plain.frames();
+        let _ = verify(s, p, l, None);
         let t_none = Instant::now();
         let v_none = verify(s, p, l, None);
         let us_none = t_none.elapsed().as_micros();

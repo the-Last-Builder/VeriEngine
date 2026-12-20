@@ -1,6 +1,6 @@
 //! Async TMA G2S `wg_slots_inv` preservation via single-slot `wg_slot_clause`
 //! lemmas (`lemma_tma_service_slot_self`, `lemma_tma_service_slot_other`, and
-//! `lemma_tma_service_slots`) — zero `reveal(wg_slots_inv)` mixed with transitions!
+//! `lemma_tma_service_slots`) -- zero `reveal(wg_slots_inv)` mixed with transitions!
 use super::super::slot_inv_base::*;
 use super::super::slot_inv_ring::*;
 use super::super::{WgCtx, WgPlan};

@@ -1,6 +1,6 @@
 //! CTA-wide prologue `BarSync` transition (`lemma_prologue_bar_sync_step_impl`):
 //! flips `g.bar_done: false -> true`, establishes `barrier_visible_to` across all
-//! CTA threads and barriers, and initializes post-`BarSync` clauses 3–6.
+//! CTA threads and barriers, and initializes post-`BarSync` clauses 3-6.
 use super::super::plan_geo::*;
 use super::super::plan_valid::*;
 use super::super::slot_inv_base::*;

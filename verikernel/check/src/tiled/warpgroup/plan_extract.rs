@@ -39,43 +39,97 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Inspect advisory `advice::Plan` and populate deterministic `WgExtractStats`.
-fn inspect_hints(p: &KernelProgram, advice_plan: &advice::Plan) -> WgExtractStats {
+/// Inspect advisory `advice::Plan` with direct `O(1)` `p.body` lookup on the hinted
+/// warpgroup `KernelStmt::If` split, counting strictly executed loop iterations.
+fn inspect_hints(p: &KernelProgram, advice_plan: &advice::Plan) -> (WgExtractStats, Option<u32>) {
     let mut st = WgExtractStats::empty();
-    st.stmt_scans = p.body.len() as u64;
     if advice_plan.issue.is_some() {
-        return st;
+        return (st, None);
     }
+    let mut split_stmt: Option<u32> = None;
     let mut i: usize = 0;
     while i < advice_plan.reads_from.len()
         invariant
             0 <= i <= advice_plan.reads_from@.len(),
         decreases advice_plan.reads_from@.len() - i,
     {
+        st.stmt_scans = st.stmt_scans.saturating_add(1);
         let rf = advice_plan.reads_from[i];
-        if rf.generation_stride == 1 && rf.generation_offset == 0 {
-            st.used_hint_reads_from = true;
-            st.used_hint_split = true;
+        if rf.generation_stride == 1 && rf.generation_offset == 0 && rf.producer_statement
+            == rf.consumer_statement && (rf.producer_statement as usize) < p.body.len() {
+            match &p.body[rf.producer_statement as usize] {
+                KernelStmt::If { then_body, else_body, .. } if !then_body.is_empty()
+                    && !else_body.is_empty() => {
+                    st.used_hint_reads_from = true;
+                    st.used_hint_split = true;
+                    split_stmt = Some(rf.producer_statement);
+                },
+                _ => {},
+            }
         }
         i += 1;
     }
+    let mut cons_iv_hint: Option<u32> = None;
     let mut j: usize = 0;
     while j < advice_plan.scoped.len()
         invariant
             0 <= j <= advice_plan.scoped@.len(),
         decreases advice_plan.scoped@.len() - j,
     {
+        st.stmt_scans = st.stmt_scans.saturating_add(1);
         let sc = advice_plan.scoped[j];
-        if matches!(sc.scope, HintScope::TopLevel)
-            && matches!(sc.slice, TargetSlice::RecurrencePrefix { .. }) {
-            st.used_hint_scoped = true;
+        if Some(sc.statement) == split_stmt && matches!(sc.scope, HintScope::TopLevel) {
+            if let TargetSlice::RecurrencePrefix { iv } = sc.slice {
+                st.used_hint_scoped = true;
+                cons_iv_hint = Some(iv.id);
+            }
         }
         j += 1;
     }
-    if !advice_plan.tracks.is_empty() {
-        st.used_hint_track = true;
+    let mut k: usize = 0;
+    while k < advice_plan.tracks.len()
+        invariant
+            0 <= k <= advice_plan.tracks@.len(),
+        decreases advice_plan.tracks@.len() - k,
+    {
+        st.stmt_scans = st.stmt_scans.saturating_add(1);
+        if Some(advice_plan.tracks[k].loop_statement) == split_stmt {
+            st.used_hint_track = true;
+        }
+        k += 1;
     }
-    st
+    let complete = st.used_hint_split && st.used_hint_reads_from && st.used_hint_scoped
+        && st.used_hint_track;
+    (
+        st,
+        if complete {
+            cons_iv_hint
+        } else {
+            None
+        },
+    )
+}
+
+/// Unguided linear scan over `p.body` locating the two-arm warpgroup `KernelStmt::If`
+/// split when advisory hints are absent or rejected, counting each iteration executed.
+fn find_unhinted_split_stmt(p: &KernelProgram, scans: &mut u64) -> Option<usize> {
+    let mut idx: usize = 0;
+    while idx < p.body.len()
+        invariant
+            0 <= idx <= p.body@.len(),
+        decreases p.body@.len() - idx,
+    {
+        *scans = scans.saturating_add(1);
+        match &p.body[idx] {
+            KernelStmt::If { then_body, else_body, .. } if !then_body.is_empty()
+                && !else_body.is_empty() => {
+                return Some(idx);
+            },
+            _ => {},
+        }
+        idx += 1;
+    }
+    None
 }
 
 /// Extract and validate a `WgPlan` from `(s, p, l, ast, advice_plan)`.
@@ -94,7 +148,7 @@ pub(crate) fn extract_warpgroup_plan(
     ensures
         res.0 is Some ==> wg_plan_valid(s, p, l, res.0->Some_0),
 {
-    let mut stats = inspect_hints(p, advice_plan);
+    let (mut stats, cons_iv_hint) = inspect_hints(p, advice_plan);
     let hints_complete = stats.used_hint_split && stats.used_hint_reads_from
         && stats.used_hint_scoped && stats.used_hint_track;
     if !hints_complete {
@@ -102,13 +156,15 @@ pub(crate) fn extract_warpgroup_plan(
             return (None, stats);
         }
         stats.fallback_scans = 1;
-        stats.stmt_scans = stats.stmt_scans.saturating_add(ast.lines.len() as u64);
+        if find_unhinted_split_stmt(p, &mut stats.stmt_scans).is_none() {
+            return (None, stats);
+        }
     }
     let cs = match match_contraction_spec(s) {
         Some(v) => v,
         None => return (None, stats),
     };
-    let skel = match prescan_skeleton(p, l, &cs, &ast.lines) {
+    let skel = match prescan_skeleton(p, l, &cs, &ast.lines, cons_iv_hint, &mut stats.stmt_scans) {
         Some(v) => v,
         None => return (None, stats),
     };

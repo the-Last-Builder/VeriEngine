@@ -26,7 +26,7 @@ use vstd::set_lib::*;
 verus! {
 
 /// Isolated barrier phase-completion admissibility for `pre.pending_loads[idx]`
-/// (takes ONLY `wg_slots_inv` and scalar facts — zero `wg_cta_inv` or `wg_plan_valid`).
+/// (takes ONLY `wg_slots_inv` and scalar facts -- zero `wg_cta_inv` or `wg_plan_valid`).
 proof fn lemma_g2s_complete_phase_ok(
     ctx: WgCtx,
     plan: WgPlan,

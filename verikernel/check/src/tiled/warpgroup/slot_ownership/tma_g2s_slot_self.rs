@@ -1,5 +1,5 @@
 //! Async TMA G2S `pending_loads` and single-slot (`wg_slot_clause`) projectors and
-//! self-slot (`s0 == si`) preservation — zero `reveal(wg_slots_inv)` mixed with
+//! self-slot (`s0 == si`) preservation -- zero `reveal(wg_slots_inv)` mixed with
 //! `pending_loads` or disjointness quantifiers (`<= 6` args/fn).
 use super::super::plan_geo::*;
 use super::super::plan_valid::*;

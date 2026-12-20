@@ -191,13 +191,36 @@ fn find_extern_region(l: &CoreLaunch) -> Option<u32> {
     None
 }
 
-fn find_loop_carries(lines: &Vec<FlatPtxLine>, lo: usize, hi: usize, tile_k: u32) -> Option<
-    (u32, u32, u32),
-> {
+fn prescan_find_label(lines: &Vec<FlatPtxLine>, target: u32, scans: &mut u64) -> Option<usize> {
+    let mut pc: usize = 0;
+    while pc < lines.len()
+        invariant
+            0 <= pc <= lines@.len(),
+        decreases lines@.len() - pc,
+    {
+        *scans = scans.saturating_add(1);
+        if let FlatPtxLine::Label { id } = lines[pc] {
+            if id == target {
+                return Some(pc);
+            }
+        }
+        pc += 1;
+    }
+    None
+}
+
+fn find_loop_carries(
+    lines: &Vec<FlatPtxLine>,
+    lo: usize,
+    hi: usize,
+    tile_k: u32,
+    iv_hint: Option<u32>,
+    scans: &mut u64,
+) -> Option<(u32, u32, u32)> {
     if lo >= hi || hi > lines.len() {
         return None;
     }
-    let mut iv_r: Option<u32> = None;
+    let mut iv_r: Option<u32> = iv_hint;
     let mut slot_r: Option<u32> = None;
     let mut par_r: Option<u32> = None;
     let mut pc = lo;
@@ -206,10 +229,14 @@ fn find_loop_carries(lines: &Vec<FlatPtxLine>, lo: usize, hi: usize, tile_k: u32
             lo <= pc <= hi <= lines@.len(),
         decreases hi - pc,
     {
+        *scans = scans.saturating_add(1);
         if let FlatPtxLine::Inst { inst } = &lines[pc] {
             match inst {
-                KernelInst::AddU32 { dst_r, lhs_r, rhs_u32: U32Operand::Imm { val } } if dst_r.id
-                    == lhs_r.id && *val == tile_k => {
+                KernelInst::AddU32 {
+                    dst_r,
+                    lhs_r,
+                    rhs_u32: U32Operand::Imm { val },
+                } if iv_r.is_none() && dst_r.id == lhs_r.id && *val == tile_k => {
                     iv_r = Some(dst_r.id);
                 },
                 KernelInst::SelpU32 { dst_r, a_u32: U32Operand::Imm { val: 0 }, .. } => {
@@ -226,6 +253,9 @@ fn find_loop_carries(lines: &Vec<FlatPtxLine>, lo: usize, hi: usize, tile_k: u32
                 _ => {},
             }
         }
+        if iv_r.is_some() && slot_r.is_some() && par_r.is_some() {
+            break;
+        }
         pc += 1;
     }
     Some((iv_r?, slot_r?, par_r?))
@@ -237,6 +267,8 @@ pub(super) fn prescan_skeleton(
     l: &CoreLaunch,
     cs: &ContractionSpec,
     lines: &Vec<FlatPtxLine>,
+    cons_iv_hint: Option<u32>,
+    scans: &mut u64,
 ) -> Option<RawWgSkeleton> {
     if lines.len() < 32 || p.reg_r_count == 0 || p.reg_r_count > 4096 || p.reg_p_count == 0 {
         return None;
@@ -300,6 +332,7 @@ pub(super) fn prescan_skeleton(
             reg_reg@.len() == nr,
         decreases lines@.len() - pc,
     {
+        *scans = scans.saturating_add(1);
         match &lines[pc] {
             FlatPtxLine::BranchIf { .. } => {
                 if bar_sync_pc.is_none() && init_bra_pc.is_none() {
@@ -441,13 +474,27 @@ pub(super) fn prescan_skeleton(
     let cons_wait = cons_wait_pc?;
     let cons_commit = cons_commit_pc?;
     let cons_back = cons_back_bra_pc?;
-    let prod_hdr = exec_find_label(lines, prod_hdr_lbl?)?;
-    let cons_hdr = exec_find_label(lines, cons_hdr_lbl?)?;
+    let prod_hdr = prescan_find_label(lines, prod_hdr_lbl?, scans)?;
+    let cons_hdr = prescan_find_label(lines, cons_hdr_lbl?, scans)?;
     if prod_wait == 0 || cons_wait == 0 || lines.len() < 4 {
         return None;
     }
-    let prod_carries = find_loop_carries(lines, prod_tma_a.checked_add(3)?, prod_back, tile_k)?;
-    let cons_carries = find_loop_carries(lines, cons_commit.checked_add(3)?, cons_back, tile_k)?;
+    let prod_carries = find_loop_carries(
+        lines,
+        prod_tma_a.checked_add(3)?,
+        prod_back,
+        tile_k,
+        None,
+        scans,
+    )?;
+    let cons_carries = find_loop_carries(
+        lines,
+        cons_commit.checked_add(3)?,
+        cons_back,
+        tile_k,
+        cons_iv_hint,
+        scans,
+    )?;
 
     let epi_tma = match (c_map_opt, epi_bar_info, epi_fence_pc, epi_leader_bra_pc) {
         (

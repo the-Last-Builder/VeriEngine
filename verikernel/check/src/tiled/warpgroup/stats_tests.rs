@@ -35,6 +35,9 @@ mod tests {
         abs_tol_m: i128,
         out_dtype: Storage,
         tma_epi: bool,
+        exp_valid_scans: u64,
+        exp_none_scans: u64,
+        exp_n4_scans: u64,
     }
 
     fn align_up(x: u32, a: u32) -> u32 {
@@ -1499,6 +1502,9 @@ mod tests {
                 abs_tol_m: 4,
                 out_dtype: Storage::F32,
                 tma_epi: false,
+                exp_valid_scans: 459,
+                exp_none_scans: 470,
+                exp_n4_scans: 473,
             },
             Preset {
                 label: "wg256_global_bf16_2stage",
@@ -1513,6 +1519,9 @@ mod tests {
                 abs_tol_m: 4,
                 out_dtype: Storage::Bf16,
                 tma_epi: false,
+                exp_valid_scans: 459,
+                exp_none_scans: 470,
+                exp_n4_scans: 473,
             },
             Preset {
                 label: "wg384_global_3stage",
@@ -1527,6 +1536,9 @@ mod tests {
                 abs_tol_m: 6,
                 out_dtype: Storage::F32,
                 tma_epi: false,
+                exp_valid_scans: 480,
+                exp_none_scans: 491,
+                exp_n4_scans: 494,
             },
             Preset {
                 label: "wg256_tma_epilogue_2stage",
@@ -1541,6 +1553,9 @@ mod tests {
                 abs_tol_m: 4,
                 out_dtype: Storage::Bf16,
                 tma_epi: true,
+                exp_valid_scans: 345,
+                exp_none_scans: 356,
+                exp_n4_scans: 359,
             },
             Preset {
                 label: "wg384_tma_epilogue_3stage",
@@ -1555,6 +1570,9 @@ mod tests {
                 abs_tol_m: 6,
                 out_dtype: Storage::Bf16,
                 tma_epi: true,
+                exp_valid_scans: 367,
+                exp_none_scans: 378,
+                exp_n4_scans: 381,
             },
         ];
         for pr in presets {
@@ -1626,11 +1644,22 @@ mod tests {
                 tracks: &tracks,
             };
 
+            let rf_wrong_stmt = [ReadsFrom {
+                consumer_statement: 0,
+                producer_statement: 0,
+                ..rf_good[0]
+            }];
+            let h_wrong_stmt = Hints {
+                reads_from: &rf_wrong_stmt,
+                ..h_valid
+            };
             let p_valid = advice::plan(s_tag, p_tag, l_tag, Some(&h_valid), &f.spec, &f.prog);
             let p_none = advice::plan(s_tag, p_tag, l_tag, None, &f.spec, &f.prog);
             let p_n4 = advice::plan(s_tag, p_tag, l_tag, Some(&h_bad), &f.spec, &f.prog);
             let p_for = advice::plan(s_tag, p_tag, l_tag, Some(&h_foreign), &f.spec, &f.prog);
+            let p_wrong = advice::plan(s_tag, p_tag, l_tag, Some(&h_wrong_stmt), &f.spec, &f.prog);
             let (body_n, flat_n) = (f.prog.body.len() as u64, ast.lines.len() as u64);
+            assert!(pr.exp_valid_scans > flat_n);
 
             let (ok_vg, st_vg) = verify_warpgroup_pipeline_with_stats(
                 &f.spec, &f.prog, &f.launch, &ast, &p_valid, true,
@@ -1643,30 +1672,58 @@ mod tests {
                     used_hint_reads_from: true,
                     used_hint_scoped: true,
                     used_hint_track: true,
-                    stmt_scans: body_n,
-                    fallback_scans: 0
-                }
+                    stmt_scans: pr.exp_valid_scans,
+                    fallback_scans: 0,
+                },
+                "{}: exact valid loop-iteration count mismatch",
+                pr.label
             );
-            for (name, plan) in [("none", &p_none), ("N4", &p_n4), ("foreign", &p_for)] {
+            for (name, plan, exp_g) in [
+                ("none", &p_none, 0u64),
+                ("N4", &p_n4, 3u64),
+                ("foreign", &p_for, 0u64),
+                ("wrong_stmt", &p_wrong, 0u64),
+            ] {
                 let (ok_g, st_g) = verify_warpgroup_pipeline_with_stats(
                     &f.spec, &f.prog, &f.launch, &ast, plan, true,
                 );
                 assert!(!ok_g, "{}: {name} guided_only must not pass", pr.label);
                 assert_eq!(st_g.fallback_scans, 0);
+                assert_eq!(
+                    st_g.stmt_scans, exp_g,
+                    "{}: {name} guided_only scan count",
+                    pr.label
+                );
             }
 
             let (ok_vf, st_vf) = verify_warpgroup_pipeline_with_stats(
                 &f.spec, &f.prog, &f.launch, &ast, &p_valid, false,
             );
             assert!(ok_vf && st_vf == st_vg);
-            for (name, plan) in [("none", &p_none), ("N4", &p_n4), ("foreign", &p_for)] {
+            for (name, plan, exp_f) in [
+                ("none", &p_none, pr.exp_none_scans),
+                ("N4", &p_n4, pr.exp_n4_scans),
+                ("foreign", &p_for, pr.exp_none_scans),
+                ("wrong_stmt", &p_wrong, pr.exp_none_scans),
+            ] {
                 let (ok_f, st_f) = verify_warpgroup_pipeline_with_stats(
                     &f.spec, &f.prog, &f.launch, &ast, plan, false,
                 );
                 assert!(ok_f, "{}: {name} fallback must pass", pr.label);
                 assert_eq!(st_f.fallback_scans, 1);
-                assert_eq!(st_f.stmt_scans, body_n + flat_n);
-                assert!(st_f.stmt_scans >= 16 * st_vf.stmt_scans);
+                assert_eq!(
+                    st_f.stmt_scans, exp_f,
+                    "{}: {name} fallback scan count",
+                    pr.label
+                );
+                assert!(
+                    st_f.stmt_scans > st_vf.stmt_scans
+                        && st_f.stmt_scans - st_vf.stmt_scans >= body_n - 3,
+                    "{}: {name} expected real fallback scan overhead (fallback={} vs guided={})",
+                    pr.label,
+                    st_f.stmt_scans,
+                    st_vf.stmt_scans
+                );
             }
         }
     }
