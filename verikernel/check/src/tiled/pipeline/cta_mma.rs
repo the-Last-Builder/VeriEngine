@@ -744,20 +744,51 @@ proof fn lemma_mma_safe(ctx: PipelineStepCtx, st: CtaState, g: PipeGhost)
     } by {
         assert(false);
     }
-    assert(members.len() > 0 ==> {
+    lemma_mma_safe_barsync(ctx, st, g);
+}
+
+/// Isolated `BarSync` safety conjunct for `lemma_mma_safe` (avoids outer quantifier flakiness).
+proof fn lemma_mma_safe_barsync(ctx: PipelineStepCtx, st: CtaState, g: PipeGhost)
+    requires
+        ctx.valid_env(),
+        ctx.plan.kind is MmaSync,
+        ctx.common_inv(st, g),
+        ctx.members().len() == 32,
+    ensures
+        ({
+            let lines = ctx.lines();
+            let members = ctx.members();
+            members.len() > 0 ==> {
+                let pc = st.threads[0].pc;
+                (pc < lines.len() && lines[pc as int] == (FlatPtxLine::Inst {
+                    inst: KernelInst::BarSync,
+                }) && (forall|t: int|
+                    0 <= t < members.len() ==> (#[trigger] st.threads[t]).pc == pc)) ==> forall|
+                    t: int,
+                |
+                    0 <= t < members.len() ==> (#[trigger] st.bar_epoch[t]) == st.bar_epoch[0]
+                        && st.block_branch_history[t] == st.block_branch_history[0]
+            }
+        }),
+{
+    lemma_pipeline_ctx_elim(ctx);
+    reveal(pipe_ghost_ok);
+    reveal(PipelinePlan::geo_valid);
+    reveal(PipelinePlan::sites_valid);
+    reveal(PipelinePlan::compute_valid);
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let plan = &ctx.plan;
+    let lines = ctx.lines();
+    let members = ctx.members();
+    assert(members.len() == plan.rl.num_threads as nat);
+    if members.len() > 0 {
         let pc = st.threads[0].pc;
-        (pc < lines.len() && lines[pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
-            && (forall|t: int| 0 <= t < members.len() ==> (#[trigger] st.threads[t]).pc == pc))
-            ==> forall|t: int|
-            0 <= t < members.len() ==> (#[trigger] st.bar_epoch[t]) == st.bar_epoch[0]
-                && st.block_branch_history[t] == st.block_branch_history[0]
-    }) by {
-        let pc0 = st.threads[0].pc;
-        if pc0 < lines.len() && lines[pc0 as int] == (FlatPtxLine::Inst {
-            inst: KernelInst::BarSync,
-        }) && (forall|t: int| 0 <= t < members.len() ==> (#[trigger] st.threads[t]).pc == pc0) {
-            lemma_mma_classify_pc(plan, s, p, l, pc0);
-            assert(pc0 == plan.barsync_pc as nat);
+        if pc < lines.len() && lines[pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
+            && (forall|t: int| 0 <= t < members.len() ==> (#[trigger] st.threads[t]).pc == pc) {
+            lemma_mma_classify_pc(plan, s, p, l, pc);
+            assert(pc == plan.barsync_pc as nat);
             assert(g.phase == 0) by {
                 if g.phase == 1 {
                     reveal(pipe_phase1_ok);
@@ -769,6 +800,7 @@ proof fn lemma_mma_safe(ctx: PipelineStepCtx, st: CtaState, g: PipeGhost)
                 == st.bar_epoch[0] && st.block_branch_history[t] == st.block_branch_history[0] by {
                 let _ = st.threads[t];
                 let _ = st.threads[0];
+                assert(st.block_branch_history[t] =~= st.block_branch_history[0]);
             }
         }
     }

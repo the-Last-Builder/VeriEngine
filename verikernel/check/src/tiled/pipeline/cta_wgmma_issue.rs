@@ -212,6 +212,101 @@ proof fn lemma_dot16_exact_step(
     let _ = lemma_tc_ktile_slice_sum(dot, n, prev, terms);
 }
 
+/// Isolated SMEM-byte readability helper for one 16-byte WGMMA row (zero `inside`/`sh` noise).
+proof fn lemma_wgmma_tile_row_readable(
+    l: &CoreLaunch,
+    place: Placement,
+    rl: RingLayout,
+    k_col: nat,
+    is_a: bool,
+    pre: CtaState,
+    vc_wg: Seq<nat>,
+    acq_wg: Map<int, nat>,
+    a0: int,
+)
+    requires
+        rl.stages >= 2,
+        ({
+            let s_cur = k_col % (rl.stages as nat);
+            let lap_cur = k_col / (rl.stages as nat);
+            let tile_base = if is_a {
+                slot_a_addr(l, place, rl, s_cur)
+            } else {
+                slot_b_addr(l, place, rl, s_cur)
+            };
+            let tile_bytes = if is_a {
+                rl.a_bytes as int
+            } else {
+                rl.b_bytes as int
+            };
+            let mb = full_bar_addr(l, place, rl, s_cur);
+            &&& tile_base <= a0 && a0 + 16 <= tile_base + tile_bytes
+            &&& tma_has_acquired(acq_wg, mb, lap_cur)
+            &&& forall|a: int|
+                tile_base <= a < tile_base + tile_bytes ==> {
+                    &&& #[trigger] pre.smem.dom().contains(a)
+                    &&& !pre.smem_unpublished_generic.dom().contains(a)
+                    &&& !pre.smem_last_write.dom().contains(a)
+                    &&& pre.smem_tma_sync.get(a) == Some((mb, lap_cur))
+                }
+        }),
+    ensures
+        forall|a: int|
+            a0 <= a < a0 + 16 ==> #[trigger] smem_byte_readable(vc_wg, acq_wg, pre, a, true),
+{
+    let s_cur = k_col % (rl.stages as nat);
+    let lap_cur = k_col / (rl.stages as nat);
+    let tile_base = if is_a {
+        slot_a_addr(l, place, rl, s_cur)
+    } else {
+        slot_b_addr(l, place, rl, s_cur)
+    };
+    let tile_bytes = if is_a {
+        rl.a_bytes as int
+    } else {
+        rl.b_bytes as int
+    };
+    let mb = full_bar_addr(l, place, rl, s_cur);
+    assert forall|a: int| a0 <= a < a0 + 16 implies #[trigger] smem_byte_readable(
+        vc_wg,
+        acq_wg,
+        pre,
+        a,
+        true,
+    ) by {
+        assert(tile_base <= a < tile_base + tile_bytes);
+        assert(pre.smem.dom().contains(a));
+        assert(!pre.smem_last_write.dom().contains(a));
+        assert(!pre.smem_unpublished_generic.dom().contains(a));
+        assert(pre.smem_tma_sync.get(a) == Some((mb, lap_cur)));
+    }
+}
+
+/// Isolated 2-byte BF16 SMEM-to-halfword extraction (zero `inside`/`sh`/`tile_*` noise).
+proof fn lemma_wgmma_tile_half_bits(
+    mem: Map<int, int>,
+    pre: CtaState,
+    ga: int,
+    half: int,
+    bits: int,
+)
+    requires
+        spec_mem_well_formed(mem),
+        spec_bytes_initialized(mem, ga, 2),
+        element::load(Storage::Bf16, mem, ga) == bits,
+        0 <= half && half % 2 == 0 && half + 2 <= 4294967296,
+        pre.smem.dom().contains(half) && pre.smem.dom().contains(half + 1),
+        pre.smem[half] == mem[ga] && pre.smem[half + 1] == mem[ga + 1],
+    ensures
+        smem_halves(pre.smem).dom().contains(half),
+        smem_halves(pre.smem)[half] as int == bits,
+{
+    reveal_with_fuel(spec_bytes_initialized, 3);
+    assert(mem.dom().contains(ga) && 0 <= mem[ga] < 256 && mem.dom().contains(ga + 1) && 0 <= mem[ga
+        + 1] < 256);
+    assert(element::load(Storage::Bf16, mem, ga) == mem[ga] + 256 * mem[ga + 1]);
+}
+
 /// Single-`(line, k)` helper for `lemma_wgmma_tile_elems_ok` (isolates `tile_*_loaded` &
 /// `lemma_general_wgmma_row_swizzled` from `general_wgmma_tile_readable`).
 proof fn lemma_wgmma_tile_one_coord(
@@ -451,31 +546,17 @@ proof fn lemma_wgmma_tile_one_coord(
         }
     }
     let ga = cell_address(s, inp, ctx0, buf_id as u32, pos);
-    reveal_with_fuel(spec_bytes_initialized, 3);
-    assert(spec_bytes_initialized(mem, ga, 2));
-    assert(mem.dom().contains(ga) && 0 <= mem[ga] < 256 && mem.dom().contains(ga + 1) && 0 <= mem[ga
-        + 1] < 256);
-    assert(element::load(Storage::Bf16, mem, ga) == mem[ga] + 256 * mem[ga + 1]);
+    let bits = old_bits(inp, buf_id, pos);
     assert(pre.smem.dom().contains(half) && pre.smem.dom().contains(half + 1));
     assert(0 <= half && half % 2 == 0 && half + 2 <= 4294967296);
-    assert(halves.dom().contains(half) && halves[half] as int == old_bits(inp, buf_id, pos));
+    lemma_wgmma_tile_half_bits(mem, pre, ga, half, bits);
     assert(smem_ideal_typed(Storage::Bf16, pre.smem_ideal, half) == Some(
-        Cut::point(Storage::Bf16.decode(old_bits(inp, buf_id, pos))),
+        Cut::point(Storage::Bf16.decode(bits)),
     ));
-    assert forall|a: int| a0 <= a < a0 + 16 implies #[trigger] smem_byte_readable(
-        vc_wg,
-        acq_wg,
-        pre,
-        a,
-        true,
-    ) by {
-        assert(tile_base <= a < tile_base + tile_bytes);
-        assert(pre.smem.dom().contains(a));
-        assert(!pre.smem_last_write.dom().contains(a));
-        assert(!pre.smem_unpublished_generic.dom().contains(a));
-        assert(pre.smem_tma_sync.get(a) == Some((full_bar_addr(l, place, rl, s_cur), lap_cur)));
+    lemma_wgmma_tile_row_readable(l, place, rl, g.k_col, is_a, pre, vc_wg, acq_wg, a0);
+    assert(wgmma_half_elem_ok(l, inp, place, ctx0, plan, pre, g, ks, w, is_a, line, k)) by {
+        reveal(wgmma_half_elem_ok);
     }
-    reveal(wgmma_half_elem_ok);
 }
 
 /// Isolated per-`(line, k)` readability + `wgmma_half_elem_ok` proof (zero `plan.valid`/`binding`).
@@ -2732,9 +2813,72 @@ pub proof fn lemma_wgmma_step_issue_exists(
         desc_b,
         n_dim,
     };
+    lemma_wgmma_no_setmaxnreg(pc, pre, n_dim);
     let post = lemma_wgmma_issue_pack(desc, pre);
     lemma_wgmma_step_issue_post(pc, pre, post, g, ks);
     post
+}
+
+/// Static proof that a verified `WgmmaSs` `PipelinePlan` contains no `SetMaxNReg` sites,
+/// satisfying `spec_wgmma_reg_cap_ok` without modifying any CTA state frame invariants.
+proof fn lemma_wgmma_no_setmaxnreg(pc: PipelineStepCtx, pre: CtaState, n_dim: u32)
+    requires
+        pc.valid_env(),
+        pc.plan.kind is WgmmaSs,
+    ensures
+        spec_wgmma_reg_cap_ok(&pc.vc.l, pc.lines(), pre.wg_reg_cap, 0, n_dim as int),
+{
+    lemma_pipeline_ctx_elim(pc);
+    let plan = &pc.plan;
+    let l = &pc.vc.l;
+    let lines = pc.lines();
+    reveal(PipelinePlan::sites_valid);
+    reveal(PipelinePlan::compute_valid);
+    reveal(PipelinePlan::pure_lines_valid);
+    reveal(has_setmaxnreg_site);
+    reveal(spec_wgmma_reg_cap_ok);
+    assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
+        FlatPtxLine::Inst { inst: KernelInst::SetMaxNReg { .. } } => false,
+        _ => true,
+    } by {
+        let pcu = i as usize;
+        if plan.is_pure_pc(pcu) {
+            let _ = lemma_pure_line_at_elim(
+                l,
+                plan.env,
+                lines[i],
+                plan.sym_at@[i],
+                plan.next_sym_after(pcu),
+                i >= plan.loop_exit_pc as int,
+            );
+        } else if i == plan.prod_sites[0].pc as int {
+            let _ = plan.prod_sites[0];
+        } else if i == plan.prod_sites[1].pc as int {
+            let _ = plan.prod_sites[1];
+        } else if i == plan.prod_sites[2].pc as int {
+            let _ = plan.prod_sites[2];
+        } else if exists|k: int|
+            0 <= k < plan.init_sites@.len() && (#[trigger] plan.init_sites@[k]).pc == pcu {
+            let k = choose|k: int| 0 <= k < plan.init_sites@.len() && plan.init_sites@[k].pc == pcu;
+            let _ = plan.init_sites@[k];
+        } else if exists|k: int|
+            0 <= k < plan.store_sites@.len() && (#[trigger] plan.store_sites@[k]).pc == pcu {
+            let k = choose|k: int|
+                0 <= k < plan.store_sites@.len() && plan.store_sites@[k].pc == pcu;
+            let _ = plan.store_sites@[k];
+        } else if is_compute_pc(&plan.compute, pcu) {
+            match &plan.compute {
+                ComputeSites::Wgmma { step_pcs, .. } => {
+                    if exists|ks: int|
+                        0 <= ks < step_pcs@.len() && (#[trigger] step_pcs@[ks]) == pcu {
+                        let ks = choose|ks: int| 0 <= ks < step_pcs@.len() && step_pcs@[ks] == pcu;
+                        let _ = step_pcs@[ks];
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
 }
 
 } // verus!

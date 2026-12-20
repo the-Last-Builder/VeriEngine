@@ -2,7 +2,8 @@
 //! architectural alignment across `warpgroup_specialize` producer/consumer partitions.
 use crate::profile::hw_profile;
 use verikernel_model::hardware::*;
-use verikernel_model::ir::{KernelInst, KernelProgram, KernelStmt};
+use verikernel_model::ir::{FlatPtxLine, KernelInst, KernelProgram, KernelStmt};
+use verikernel_model::launch::placement::Placement;
 use verikernel_model::launch::{CoreLaunch, TargetArch};
 use verikernel_model::satisfaction::general::*;
 use vstd::prelude::*;
@@ -136,8 +137,7 @@ pub open spec fn spec_setmaxnreg_pair_valid(
     &&& async_tma_opcode(inc_inst)
 }
 
-/// Multiple-of-8 alignment on `base`, `dec`, and `inc` is preserved by both
-/// `base - dec` and `base + inc`.
+/// Multiple-of-8 alignment on `base`, `dec`, and `inc` is preserved by both `base - dec` and `base + inc`.
 pub proof fn lemma_aligned_split_preserves_mod8(base: int, dec: int, inc: int)
     requires
         base % 8 == 0,
@@ -147,26 +147,15 @@ pub proof fn lemma_aligned_split_preserves_mod8(base: int, dec: int, inc: int)
         (base - dec) % 8 == 0,
         (base + inc) % 8 == 0,
 {
-    let kb = base / 8;
-    let kd = dec / 8;
-    let ki = inc / 8;
-    assert(base == 8 * kb);
-    assert(dec == 8 * kd);
-    assert(inc == 8 * ki);
-    assert(base - dec == 8 * (kb - kd)) by (nonlinear_arith)
+    assert((base - dec) % 8 == 0 && (base + inc) % 8 == 0) by (nonlinear_arith)
         requires
-            base == 8 * kb,
-            dec == 8 * kd,
-    ;
-    assert(base + inc == 8 * (kb + ki)) by (nonlinear_arith)
-        requires
-            base == 8 * kb,
-            inc == 8 * ki,
+            base == 8 * (base / 8),
+            dec == 8 * (dec / 8),
+            inc == 8 * (inc / 8),
     ;
 }
 
-/// Exact register-file conservation theorem: whenever total consumer acquisition
-/// does not exceed total producer release (`consumer_wgs * inc <= producer_wgs * dec`),
+/// Exact register-file conservation: `consumer_wgs * inc <= producer_wgs * dec` implies
 /// post-reallocation CTA register consumption never exceeds the initial launch budget.
 pub proof fn lemma_net_neutral_reallocation_conserves_budget(s: WarpgroupRegSplit)
     requires
@@ -175,14 +164,15 @@ pub proof fn lemma_net_neutral_reallocation_conserves_budget(s: WarpgroupRegSpli
     ensures
         spec_split_total_cta_regs(s) <= spec_split_initial_cta_regs(s),
 {
-    let pw = s.producer_wgs as int;
-    let cw = s.consumer_wgs as int;
-    let b = s.base_regs as int;
-    let d = s.dec_regs as int;
-    let i = s.inc_regs as int;
-    assert((pw * 128) * (b - d) + (cw * 128) * (b + i) == ((pw + cw) * 128) * b + 128 * (cw * i - pw
-        * d)) by (nonlinear_arith);
-    assert(128 * (cw * i - pw * d) <= 0) by (nonlinear_arith)
+    let (pw, cw, b, d, i) = (
+        s.producer_wgs as int,
+        s.consumer_wgs as int,
+        s.base_regs as int,
+        s.dec_regs as int,
+        s.inc_regs as int,
+    );
+    assert((pw * 128) * (b - d) + (cw * 128) * (b + i) <= ((pw + cw) * 128) * b)
+        by (nonlinear_arith)
         requires
             cw * i <= pw * d,
     ;
@@ -200,17 +190,16 @@ pub proof fn lemma_overallocated_split_violates_cta_budget(s: WarpgroupRegSplit)
         spec_split_total_cta_regs(s) > (spec_cta_reg_budget(s.target_arch) as int),
         !spec_warpgroup_reg_split_valid(s),
 {
-    let pw = s.producer_wgs as int;
-    let cw = s.consumer_wgs as int;
-    let pr = (s.base_regs as int) - (s.dec_regs as int);
-    let cr = (s.base_regs as int) + (s.inc_regs as int);
+    let (pw, cw) = (s.producer_wgs as int, s.consumer_wgs as int);
+    let (pr, cr) = (
+        (s.base_regs as int) - (s.dec_regs as int),
+        (s.base_regs as int) + (s.inc_regs as int),
+    );
     let budget = spec_cta_reg_budget(s.target_arch) as int;
-    let cap_wgs = budget / 128;
-    assert(budget == 128 * cap_wgs);
-    assert((pw * 128) * pr + (cw * 128) * cr == 128 * (pw * pr + cw * cr)) by (nonlinear_arith);
-    assert(128 * (pw * pr + cw * cr) > 128 * cap_wgs) by (nonlinear_arith)
+    assert((pw * 128) * pr + (cw * 128) * cr > budget) by (nonlinear_arith)
         requires
-            pw * pr + cw * cr > cap_wgs,
+            budget == 128 * (budget / 128),
+            pw * pr + cw * cr > budget / 128,
     ;
 }
 
@@ -241,6 +230,258 @@ pub proof fn lemma_setmaxnreg_pair_satisfies_model_bounds(
 {
 }
 
+/// Sequential reallocation register-cap map produced by producer warpgroups `0..dec_done`
+/// executing `setmaxnreg.dec(base - dec)` followed by consumer warpgroups
+/// `producer_wgs..producer_wgs + inc_done` executing `setmaxnreg.inc(base + inc)`.
+pub open spec fn spec_reallocation_cap(s: WarpgroupRegSplit, dec_done: nat, inc_done: nat) -> Map<
+    nat,
+    nat,
+>
+    decreases dec_done + inc_done,
+{
+    let pw = s.producer_wgs as nat;
+    let base = s.base_regs as nat;
+    if inc_done > 0 {
+        spec_reallocation_cap(s, dec_done, (inc_done - 1) as nat).insert(
+            pw + (inc_done - 1) as nat,
+            base + (s.inc_regs as nat),
+        )
+    } else if dec_done > 0 {
+        spec_reallocation_cap(s, (dec_done - 1) as nat, 0).insert(
+            (dec_done - 1) as nat,
+            (base - (s.dec_regs as nat)) as nat,
+        )
+    } else {
+        Map::empty()
+    }
+}
+
+proof fn lemma_cta_wg_reg_sum_ext(c1: Map<nat, nat>, c2: Map<nat, nat>, n_wgs: nat, base: nat)
+    requires
+        forall|k: nat| k < n_wgs ==> spec_wg_regs(c1, k, base) == spec_wg_regs(c2, k, base),
+    ensures
+        spec_cta_wg_reg_sum(c1, n_wgs, base) == spec_cta_wg_reg_sum(c2, n_wgs, base),
+    decreases n_wgs,
+{
+    reveal(spec_cta_wg_reg_sum);
+    if n_wgs > 0 {
+        lemma_cta_wg_reg_sum_ext(c1, c2, (n_wgs - 1) as nat, base);
+    }
+}
+
+proof fn lemma_cta_wg_reg_sum_insert(cap: Map<nat, nat>, n_wgs: nat, base: nat, g: nat, r: nat)
+    requires
+        g < n_wgs,
+    ensures
+        spec_cta_wg_reg_sum(cap.insert(g, r), n_wgs, base) + 128 * spec_wg_regs(cap, g, base)
+            == spec_cta_wg_reg_sum(cap, n_wgs, base) + 128 * r,
+    decreases n_wgs,
+{
+    reveal(spec_cta_wg_reg_sum);
+    reveal(spec_wg_regs);
+    let prev = (n_wgs - 1) as nat;
+    if g == prev {
+        lemma_cta_wg_reg_sum_ext(cap.insert(g, r), cap, prev, base);
+    } else {
+        lemma_cta_wg_reg_sum_insert(cap, prev, base, g, r);
+    }
+}
+
+proof fn lemma_cta_wg_reg_sum_ge_base(cap: Map<nat, nat>, n_wgs: nat, base: nat)
+    requires
+        forall|k: nat| k < n_wgs ==> spec_wg_regs(cap, k, base) >= base,
+    ensures
+        spec_cta_wg_reg_sum(cap, n_wgs, base) >= n_wgs * 128 * base,
+        (forall|k: nat| k < n_wgs ==> spec_wg_regs(cap, k, base) == base) ==> spec_cta_wg_reg_sum(
+            cap,
+            n_wgs,
+            base,
+        ) == n_wgs * 128 * base,
+    decreases n_wgs,
+{
+    reveal_with_fuel(spec_cta_wg_reg_sum, 2);
+    if n_wgs > 0 {
+        let prev = (n_wgs - 1) as nat;
+        lemma_cta_wg_reg_sum_ge_base(cap, prev, base);
+        assert(spec_wg_regs(cap, prev, base) >= base);
+        if forall|k: nat| k < n_wgs ==> spec_wg_regs(cap, k, base) == base {
+            assert(spec_wg_regs(cap, prev, base) == base);
+            assert(forall|k: nat| k < prev ==> spec_wg_regs(cap, k, base) == base);
+        }
+        assert(n_wgs * 128 * base == 128 * base + prev * 128 * base) by (nonlinear_arith)
+            requires
+                n_wgs == prev + 1,
+        ;
+    } else {
+        assert(0nat * 128 * base == 0nat) by (nonlinear_arith);
+    }
+}
+
+proof fn lemma_reallocation_cap_dom(s: WarpgroupRegSplit, dec_done: nat, inc_done: nat, g: nat)
+    requires
+        dec_done <= s.producer_wgs as nat,
+    ensures
+        spec_reallocation_cap(s, dec_done, inc_done).dom().contains(g) <==> (g < dec_done || ((
+        s.producer_wgs as nat) <= g && g < (s.producer_wgs as nat) + inc_done)),
+    decreases dec_done + inc_done,
+{
+    if inc_done > 0 {
+        lemma_reallocation_cap_dom(s, dec_done, (inc_done - 1) as nat, g);
+    } else if dec_done > 0 {
+        lemma_reallocation_cap_dom(s, (dec_done - 1) as nat, 0, g);
+    }
+}
+
+/// Bridge theorem (a): under any valid net-neutral `WarpgroupRegSplit` (`consumer_wgs * inc
+/// <= producer_wgs * dec`), every step of the producer-decrease -> consumer-increase
+/// reallocation sequence satisfies exact CTA pool accounting and both dynamic
+/// `cta_step_warpgroup` pool bounds (`spec_cta_wg_reg_sum <= min(n_wgs * 128 * base, max_regs_per_cta)`).
+pub proof fn lemma_valid_reg_split_conserves_cta_step_pool(
+    s: WarpgroupRegSplit,
+    dec_done: nat,
+    inc_done: nat,
+)
+    requires
+        spec_warpgroup_reg_split_valid(s),
+        (s.consumer_wgs as nat) * (s.inc_regs as nat) <= (s.producer_wgs as nat) * (
+        s.dec_regs as nat),
+        dec_done <= s.producer_wgs as nat,
+        inc_done <= s.consumer_wgs as nat,
+        inc_done > 0 ==> dec_done == s.producer_wgs as nat,
+    ensures
+        ({
+            let n_wgs = (s.producer_wgs as nat) + (s.consumer_wgs as nat);
+            let base = s.base_regs as nat;
+            let cap = spec_reallocation_cap(s, dec_done, inc_done);
+            let sum = spec_cta_wg_reg_sum(cap, n_wgs, base);
+            &&& sum + 128 * dec_done * (s.dec_regs as nat) == n_wgs * 128 * base + 128 * inc_done
+                * (s.inc_regs as nat)
+            &&& sum <= n_wgs * 128 * base
+            &&& sum <= spec_cta_reg_budget(s.target_arch)
+            &&& (dec_done == s.producer_wgs as nat && inc_done == s.consumer_wgs as nat ==> sum
+                == spec_split_total_cta_regs(s) as nat)
+        }),
+    decreases dec_done + inc_done,
+{
+    let n_wgs = (s.producer_wgs as nat) + (s.consumer_wgs as nat);
+    let base = s.base_regs as nat;
+    let pw = s.producer_wgs as nat;
+    let cw = s.consumer_wgs as nat;
+    let d = s.dec_regs as nat;
+    let i = s.inc_regs as nat;
+    if inc_done > 0 {
+        let p_inc = (inc_done - 1) as nat;
+        let g = pw + p_inc;
+        lemma_valid_reg_split_conserves_cta_step_pool(s, dec_done, p_inc);
+        lemma_reallocation_cap_dom(s, dec_done, p_inc, g);
+        let prev_cap = spec_reallocation_cap(s, dec_done, p_inc);
+        assert(!prev_cap.dom().contains(g));
+        reveal(spec_wg_regs);
+        lemma_cta_wg_reg_sum_insert(prev_cap, n_wgs, base, g, base + i);
+        assert(128 * inc_done * i == 128 * p_inc * i + 128 * i) by (nonlinear_arith)
+            requires
+                inc_done == p_inc + 1,
+        ;
+        assert(128 * (base + i) == 128 * base + 128 * i) by (nonlinear_arith);
+    } else if dec_done > 0 {
+        let p_dec = (dec_done - 1) as nat;
+        lemma_valid_reg_split_conserves_cta_step_pool(s, p_dec, 0);
+        lemma_reallocation_cap_dom(s, p_dec, 0, p_dec);
+        let prev_cap = spec_reallocation_cap(s, p_dec, 0);
+        assert(!prev_cap.dom().contains(p_dec));
+        reveal(spec_wg_regs);
+        lemma_cta_wg_reg_sum_insert(prev_cap, n_wgs, base, p_dec, (base - d) as nat);
+        assert(128 * dec_done * d == 128 * p_dec * d + 128 * d) by (nonlinear_arith)
+            requires
+                dec_done == p_dec + 1,
+        ;
+        assert(128 * ((base - d) as nat) + 128 * d == 128 * base) by (nonlinear_arith)
+            requires
+                d < base,
+        ;
+    } else {
+        reveal(spec_wg_regs);
+        assert(forall|k: nat| k < n_wgs ==> spec_wg_regs(Map::empty(), k, base) == base);
+        lemma_cta_wg_reg_sum_ge_base(Map::empty(), n_wgs, base);
+        assert(128 * 0nat * d == 0nat && 128 * 0nat * i == 0nat) by (nonlinear_arith);
+    }
+    assert(n_wgs * 128 * base == ((pw + cw) * 128) * base) by (nonlinear_arith)
+        requires
+            n_wgs == pw + cw,
+    ;
+    assert(128 * inc_done * i <= 128 * dec_done * d) by (nonlinear_arith)
+        requires
+            cw * i <= pw * d,
+            inc_done <= cw,
+            inc_done > 0 ==> dec_done == pw,
+    ;
+    if dec_done == pw && inc_done == cw {
+        assert((pw * 128) * ((base - d) as nat) + (cw * 128) * (base + i) + 128 * pw * d == n_wgs
+            * 128 * base + 128 * cw * i) by (nonlinear_arith)
+            requires
+                n_wgs == pw + cw,
+                d < base,
+        ;
+    }
+}
+
+/// Bridge theorem (b) -- formal deadlock witness: executing `SetMaxNReg { regs, is_inc: true }`
+/// with `regs > base` when no warpgroup has decreased below `base` violates CTA register pool
+/// conservation (`spec_cta_wg_reg_sum > n_wgs * 128 * base`) and is strictly blocked in the
+/// declarative TCB (`!cta_step_warpgroup`).
+pub proof fn lemma_unreleased_inc_blocks_cta_step_warpgroup(
+    l: &CoreLaunch,
+    svc: AsyncService,
+    c: int,
+    place: Placement,
+    lines: Seq<FlatPtxLine>,
+    pre: CtaState,
+    post: CtaState,
+    g: nat,
+    pc: nat,
+    regs: u32,
+    base: u32,
+)
+    requires
+        l.maxnreg == Some(base),
+        pre.threads.len() % 128 == 0,
+        g < pre.threads.len() / 128,
+        pc < lines.len(),
+        lines[pc as int] == (FlatPtxLine::Inst {
+            inst: KernelInst::SetMaxNReg { regs, is_inc: true },
+        }),
+        regs > base,
+        forall|k: nat|
+            k < pre.threads.len() / 128 ==> spec_wg_regs(pre.wg_reg_cap, k, base as nat) >= (
+            base as nat),
+    ensures
+        spec_cta_wg_reg_sum(
+            pre.wg_reg_cap.insert(g, regs as nat),
+            (pre.threads.len() / 128) as nat,
+            base as nat,
+        ) > ((pre.threads.len() / 128) as nat) * 128 * (base as nat),
+        !cta_step_warpgroup(l, svc, c, place, lines, pre, post, g as int, pc),
+{
+    let n_wgs = (pre.threads.len() / 128) as nat;
+    let cap_rest = pre.wg_reg_cap.insert(g, base as nat);
+    reveal(spec_wg_regs);
+    lemma_cta_wg_reg_sum_insert(pre.wg_reg_cap, n_wgs, base as nat, g, regs as nat);
+    lemma_cta_wg_reg_sum_insert(pre.wg_reg_cap, n_wgs, base as nat, g, base as nat);
+    assert forall|k: nat| k < n_wgs implies spec_wg_regs(cap_rest, k, base as nat) >= (
+    base as nat) by {
+        if k != g {
+            assert(spec_wg_regs(pre.wg_reg_cap, k, base as nat) >= (base as nat));
+        }
+    };
+    lemma_cta_wg_reg_sum_ge_base(cap_rest, n_wgs, base as nat);
+    assert(128 * (regs as nat) > 128 * (base as nat)) by (nonlinear_arith)
+        requires
+            regs > base,
+    ;
+    reveal(cta_step_warpgroup);
+    reveal(spec_setmaxnreg_pre_ok);
+}
+
 /// Verified executable checker for `setmaxnreg` CTA register-budget conservation
 /// and multiple-of-8 architectural alignment across `warpgroup_specialize`.
 pub fn check_warpgroup_reg_split(s: &WarpgroupRegSplit) -> (res: Result<
@@ -267,17 +508,7 @@ pub fn check_warpgroup_reg_split(s: &WarpgroupRegSplit) -> (res: Result<
         return Err(RegBudgetError::EmptyPartition);
     }
     let total_wgs: u64 = (s.producer_wgs as u64) + (s.consumer_wgs as u64);
-    let total_threads: u64 = match total_wgs.checked_mul(WARPGROUP_THREADS as u64) {
-        Some(t) => t,
-        None => {
-            return Err(
-                RegBudgetError::BlockThreadsExceeded {
-                    total_threads: u64::MAX,
-                    max_threads: hw.caps.max_threads_per_cta,
-                },
-            );
-        },
-    };
+    let total_threads: u64 = total_wgs * (WARPGROUP_THREADS as u64);
     if total_threads > (hw.caps.max_threads_per_cta as u64) {
         return Err(
             RegBudgetError::BlockThreadsExceeded {
@@ -426,27 +657,18 @@ pub fn check_warpgroup_reg_split_with_insts(
     let bx: u64 = launch.block[0] as u64;
     let by: u64 = launch.block[1] as u64;
     let bz: u64 = launch.block[2] as u64;
-    let bxy: u64 = match bx.checked_mul(by) {
-        Some(v) => v,
-        None => {
-            proof {
-                assert((bx as int) * (by as int) * (bz as int) > (u64::MAX as int))
-                    by (nonlinear_arith)
-                    requires
-                        (bx as int) * (by as int) > (u64::MAX as int),
-                        (bz as int) >= 1,
-                ;
-            }
-            return Err(
-                RegBudgetError::BlockShapeMismatch { launch_threads: u64::MAX, split_threads },
-            );
-        },
-    };
+    proof {
+        assert((bx as int) * (by as int) <= (u64::MAX as int)) by (nonlinear_arith)
+            requires
+                0 <= (bx as int) <= (u32::MAX as int),
+                0 <= (by as int) <= (u32::MAX as int),
+        ;
+    }
+    let bxy: u64 = bx * by;
     let launch_threads: u64 = match bxy.checked_mul(bz) {
         Some(v) => v,
         None => {
             proof {
-                assert((bx as int) * (by as int) == (bxy as int));
                 assert((bx as int) * (by as int) * (bz as int) > (u64::MAX as int))
                     by (nonlinear_arith)
                     requires
@@ -609,17 +831,13 @@ mod tests {
     use verikernel_model::ir::Pred;
     use verikernel_model::launch::DimExpr;
 
-    fn test_launch(arch: TargetArch, block_x: u32) -> CoreLaunch {
+    fn test_launch(arch: TargetArch, block_x: u32, maxnreg: Option<u32>) -> CoreLaunch {
         CoreLaunch {
             entry_name: b"specialized_cta".to_vec(),
             target_arch: arch,
-            grid: [
-                DimExpr::Const { val: 1 },
-                DimExpr::Const { val: 1 },
-                DimExpr::Const { val: 1 },
-            ],
+            grid: [DimExpr::Const { val: 1 }; 3],
             block: [block_x, 1, 1],
-            maxnreg: None,
+            maxnreg,
             static_smem_bytes: 0,
             dynamic_smem_bytes: 0,
             max_smem_limit: 0,
@@ -630,6 +848,14 @@ mod tests {
     }
 
     fn specialized_program(prod_regs: u32, cons_regs: u32) -> KernelProgram {
+        let dec = KernelInst::SetMaxNReg {
+            regs: prod_regs,
+            is_inc: false,
+        };
+        let inc = KernelInst::SetMaxNReg {
+            regs: cons_regs,
+            is_inc: true,
+        };
         KernelProgram {
             reg_p_count: 2,
             reg_h_count: 0,
@@ -641,250 +867,131 @@ mod tests {
                 cond: Pred { id: 0 },
                 then_body: vec![KernelStmt::Inst {
                     site_id: 2,
-                    inst: KernelInst::SetMaxNReg {
-                        regs: prod_regs,
-                        is_inc: false,
-                    },
+                    inst: dec,
                 }],
                 else_body: vec![KernelStmt::Inst {
                     site_id: 3,
-                    inst: KernelInst::SetMaxNReg {
-                        regs: cons_regs,
-                        is_inc: true,
-                    },
+                    inst: inc,
                 }],
             }],
         }
     }
 
+    fn make_split(a: TargetArch, pw: u32, cw: u32, b: u32, d: u32, i: u32) -> WarpgroupRegSplit {
+        WarpgroupRegSplit {
+            target_arch: a,
+            producer_wgs: pw,
+            consumer_wgs: cw,
+            base_regs: b,
+            dec_regs: d,
+            inc_regs: i,
+        }
+    }
+
     #[test]
     fn valid_hopper_and_blackwell_warpgroup_register_splits() {
-        // 3 warpgroups (384 threads): 1 producer @ 40 regs + 2 consumers @ 232 regs = 64,512 <= 65,536.
         for arch in [TargetArch::Sm90a, TargetArch::Sm120a] {
-            let split = WarpgroupRegSplit {
-                target_arch: arch,
-                producer_wgs: 1,
-                consumer_wgs: 2,
-                base_regs: 168,
-                dec_regs: 128,
-                inc_regs: 64,
-            };
-            let checked = check_warpgroup_reg_split(&split).expect("valid 3-WG split");
-            assert_eq!(checked.producer_regs, 40);
-            assert_eq!(checked.consumer_regs, 232);
-            assert_eq!(checked.initial_cta_regs, 64_512);
-            assert_eq!(checked.total_cta_regs, 64_512);
-            assert_eq!(checked.cta_budget, 65_536);
-
-            let launch = test_launch(arch, 384);
-            let prog = specialized_program(40, 232);
-            let prog_checked = check_specialized_program_reg_budget(&launch, &prog, 1, 2, 168)
-                .expect("specialized program budget valid");
-            assert_eq!(prog_checked, checked);
-
-            let mut maxnreg_launch = test_launch(arch, 384);
-            maxnreg_launch.maxnreg = Some(168);
+            let checked = check_warpgroup_reg_split(&make_split(arch, 1, 2, 168, 128, 64))
+                .expect("valid 3-WG split");
             assert_eq!(
-                check_specialized_program_reg_budget(&maxnreg_launch, &prog, 1, 2, 168),
-                Ok(checked)
+                checked,
+                CheckedRegSplit {
+                    producer_regs: 40,
+                    consumer_regs: 232,
+                    initial_cta_regs: 64_512,
+                    total_cta_regs: 64_512,
+                    cta_budget: 65_536,
+                }
             );
+            let prog = specialized_program(40, 232);
+            for maxnreg in [None, Some(168)] {
+                let launch = test_launch(arch, 384, maxnreg);
+                assert_eq!(
+                    check_specialized_program_reg_budget(&launch, &prog, 1, 2, 168),
+                    Ok(checked)
+                );
+            }
         }
-
-        // Exact CTA ceiling: 4 warpgroups (512 threads): 1 producer @ 32 + 3 consumers @ 160 = 65,536.
-        let exact_ceiling = WarpgroupRegSplit {
-            target_arch: TargetArch::Sm90a,
-            producer_wgs: 1,
-            consumer_wgs: 3,
-            base_regs: 128,
-            dec_regs: 96,
-            inc_regs: 32,
-        };
-        let ceiling_ok = check_warpgroup_reg_split(&exact_ceiling).expect("exact 65,536 ceiling");
-        assert_eq!(ceiling_ok.total_cta_regs, 65_536);
-
-        // 2 warpgroups (256 threads): 1 producer @ 40 + 1 consumer @ 256 = 37,888 <= 65,536.
-        let two_wg = WarpgroupRegSplit {
-            target_arch: TargetArch::Sm120a,
-            producer_wgs: 1,
-            consumer_wgs: 1,
-            base_regs: 168,
-            dec_regs: 128,
-            inc_regs: 88,
-        };
-        let two_ok = check_warpgroup_reg_split(&two_wg).expect("2-WG split");
-        assert_eq!(two_ok.producer_regs, 40);
-        assert_eq!(two_ok.consumer_regs, 256);
+        assert_eq!(
+            check_warpgroup_reg_split(&make_split(TargetArch::Sm90a, 1, 3, 128, 96, 32))
+                .expect("exact 65,536 ceiling")
+                .total_cta_regs,
+            65_536
+        );
+        let two_ok = check_warpgroup_reg_split(&make_split(TargetArch::Sm120a, 1, 1, 168, 128, 88))
+            .expect("2-WG split");
+        assert_eq!((two_ok.producer_regs, two_ok.consumer_regs), (40, 256));
     }
 
     #[test]
     fn rejects_unsupported_targets_imbalanced_budgets_and_unaligned_splits() {
-        // Non-accelerated architectures reject setmaxnreg.
-        for arch in [TargetArch::Sm90, TargetArch::Sm120] {
-            let split = WarpgroupRegSplit {
-                target_arch: arch,
-                producer_wgs: 1,
-                consumer_wgs: 2,
-                base_regs: 168,
-                dec_regs: 128,
-                inc_regs: 64,
-            };
+        use RegBudgetError::*;
+        use TargetArch::*;
+        let chk = |a, pw, cw, b, d, i, e| {
             assert_eq!(
-                check_warpgroup_reg_split(&split),
-                Err(RegBudgetError::UnsupportedTarget { arch })
+                check_warpgroup_reg_split(&make_split(a, pw, cw, b, d, i)),
+                Err(e)
             );
-        }
-
-        // Imbalanced split exceeding 65,536 CTA budget: 1*40 + 2*240 = 520 * 128 = 66,560 > 65,536.
-        let imbalanced = WarpgroupRegSplit {
-            target_arch: TargetArch::Sm90a,
-            producer_wgs: 1,
-            consumer_wgs: 2,
-            base_regs: 168,
-            dec_regs: 128,
-            inc_regs: 72,
         };
-        assert_eq!(
-            check_warpgroup_reg_split(&imbalanced),
-            Err(RegBudgetError::CtaBudgetExceeded {
-                total_regs: 66_560,
-                cta_limit: 65_536,
-            })
-        );
-
-        // Unaligned base (not multiple of 8).
-        let bad_base = WarpgroupRegSplit {
-            target_arch: TargetArch::Sm90a,
-            producer_wgs: 1,
-            consumer_wgs: 2,
-            base_regs: 170,
-            dec_regs: 128,
-            inc_regs: 64,
+        chk(Sm90, 1, 2, 168, 128, 64, UnsupportedTarget { arch: Sm90 });
+        chk(Sm120, 1, 2, 168, 128, 64, UnsupportedTarget { arch: Sm120 });
+        let over = CtaBudgetExceeded {
+            total_regs: 66_560,
+            cta_limit: 65_536,
         };
-        assert_eq!(
-            check_warpgroup_reg_split(&bad_base),
-            Err(RegBudgetError::UnalignedBase { base_regs: 170 })
-        );
-
-        // Unaligned delta (not multiple of 8).
-        let bad_delta = WarpgroupRegSplit {
-            target_arch: TargetArch::Sm120a,
-            producer_wgs: 1,
-            consumer_wgs: 2,
-            base_regs: 168,
-            dec_regs: 124,
-            inc_regs: 64,
-        };
-        assert_eq!(
-            check_warpgroup_reg_split(&bad_delta),
-            Err(RegBudgetError::UnalignedDelta {
+        chk(Sm90a, 1, 2, 168, 128, 72, over);
+        chk(Sm90a, 1, 2, 170, 128, 64, UnalignedBase { base_regs: 170 });
+        chk(
+            Sm120a,
+            1,
+            2,
+            168,
+            124,
+            64,
+            UnalignedDelta {
                 dec_regs: 124,
                 inc_regs: 64,
-            })
+            },
         );
-
-        // Producer target below architectural minimum (16 < 24).
-        let below_min = WarpgroupRegSplit {
-            target_arch: TargetArch::Sm90a,
-            producer_wgs: 1,
-            consumer_wgs: 1,
-            base_regs: 128,
-            dec_regs: 112,
-            inc_regs: 32,
-        };
-        assert_eq!(
-            check_warpgroup_reg_split(&below_min),
-            Err(RegBudgetError::TargetOutOfRange { regs: 16 })
-        );
-
-        // Consumer target above architectural maximum (264 > 256).
-        let above_max = WarpgroupRegSplit {
-            target_arch: TargetArch::Sm90a,
-            producer_wgs: 1,
-            consumer_wgs: 1,
-            base_regs: 168,
-            dec_regs: 128,
-            inc_regs: 96,
-        };
-        assert_eq!(
-            check_warpgroup_reg_split(&above_max),
-            Err(RegBudgetError::TargetOutOfRange { regs: 264 })
-        );
-
-        // Producer underflow (dec >= base).
-        let underflow = WarpgroupRegSplit {
-            target_arch: TargetArch::Sm90a,
-            producer_wgs: 1,
-            consumer_wgs: 1,
-            base_regs: 64,
-            dec_regs: 64,
-            inc_regs: 32,
-        };
-        assert_eq!(
-            check_warpgroup_reg_split(&underflow),
-            Err(RegBudgetError::ProducerUnderflow {
+        chk(Sm90a, 1, 1, 128, 112, 32, TargetOutOfRange { regs: 16 });
+        chk(Sm90a, 1, 1, 168, 128, 96, TargetOutOfRange { regs: 264 });
+        chk(
+            Sm90a,
+            1,
+            1,
+            64,
+            64,
+            32,
+            ProducerUnderflow {
                 base_regs: 64,
                 dec_regs: 64,
-            })
+            },
         );
+        chk(Sm90a, 0, 2, 128, 64, 32, EmptyPartition);
+        let too_many = BlockThreadsExceeded {
+            total_threads: 1152,
+            max_threads: 1024,
+        };
+        chk(Sm90a, 1, 8, 48, 24, 0, too_many);
 
-        // Empty partition or > 1024 CTA threads.
-        assert_eq!(
-            check_warpgroup_reg_split(&WarpgroupRegSplit {
-                target_arch: TargetArch::Sm90a,
-                producer_wgs: 0,
-                consumer_wgs: 2,
-                base_regs: 128,
-                dec_regs: 64,
-                inc_regs: 32,
-            }),
-            Err(RegBudgetError::EmptyPartition)
-        );
-        assert_eq!(
-            check_warpgroup_reg_split(&WarpgroupRegSplit {
-                target_arch: TargetArch::Sm90a,
-                producer_wgs: 1,
-                consumer_wgs: 8,
-                base_regs: 48,
-                dec_regs: 24,
-                inc_regs: 0,
-            }),
-            Err(RegBudgetError::BlockThreadsExceeded {
-                total_threads: 1152,
-                max_threads: 1024,
-            })
-        );
-
-        // Program with imbalanced consumer target (240 instead of 232) must fail.
-        let launch = test_launch(TargetArch::Sm90a, 384);
-        let bad_prog = specialized_program(40, 240);
-        assert_eq!(
-            check_specialized_program_reg_budget(&launch, &bad_prog, 1, 2, 168),
-            Err(RegBudgetError::CtaBudgetExceeded {
-                total_regs: 66_560,
-                cta_limit: 65_536,
-            })
-        );
-
-        // Block thread mismatch between CoreLaunch (256) and 3-WG split (384) must fail.
-        let wrong_launch = test_launch(TargetArch::Sm90a, 256);
-        let good_prog = specialized_program(40, 232);
-        assert_eq!(
-            check_specialized_program_reg_budget(&wrong_launch, &good_prog, 1, 2, 168),
-            Err(RegBudgetError::BlockShapeMismatch {
-                launch_threads: 256,
-                split_threads: 384,
-            })
-        );
-
-        // Mismatched launch.maxnreg (Some(128) vs base_regs 168) must fail.
-        let mut wrong_maxnreg = test_launch(TargetArch::Sm90a, 384);
-        wrong_maxnreg.maxnreg = Some(128);
-        assert_eq!(
-            check_specialized_program_reg_budget(&wrong_maxnreg, &good_prog, 1, 2, 168),
-            Err(RegBudgetError::MaxNRegMismatch {
-                launch_maxnreg: 128,
-                base_regs: 168,
-            })
-        );
+        let chk_prog = |bx, mr, cons, e| {
+            let launch = test_launch(Sm90a, bx, mr);
+            let prog = specialized_program(40, cons);
+            assert_eq!(
+                check_specialized_program_reg_budget(&launch, &prog, 1, 2, 168),
+                Err(e)
+            );
+        };
+        chk_prog(384, None, 240, over);
+        let bad_blk = BlockShapeMismatch {
+            launch_threads: 256,
+            split_threads: 384,
+        };
+        chk_prog(256, None, 232, bad_blk);
+        let bad_mr = MaxNRegMismatch {
+            launch_maxnreg: 128,
+            base_regs: 168,
+        };
+        chk_prog(384, Some(128), 232, bad_mr);
     }
 }

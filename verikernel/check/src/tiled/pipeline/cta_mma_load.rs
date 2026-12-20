@@ -728,8 +728,11 @@ proof fn lemma_mma_load_post_common(
     let w_ws = mma_warp0_ws(pre);
     let r = warp_mat::rows(w_ws, ld.addr_r);
     let vc_w = vclock_join_range(pre.vclock, 0, 32, 32);
+    lemma_vclock_join_ge(pre.vclock, 0, 32, 32, 0, 0);
     let clk_w = vc_w[0] + 1;
     let vc_after = vc_w.update(0, clk_w);
+    assert(plan.rl.num_threads == 32 && vc_w.len() == 32 && vc_after.len() == 32 && vc_after[0]
+        == clk_w);
     let acq_w = tma_acq_join_range(pre.tma_acquired, 0, 32);
     assert(forall|u: int, v: int|
         0 <= u < 32 && 0 <= v < 32 ==> vc_after[v] >= pre.vclock[u][v] && post.vclock[u] == vc_after

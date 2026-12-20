@@ -911,77 +911,145 @@ proof fn lemma_cta_family_effects(
     let out_sh = buffer_shape(s, inp, out_buf as int);
     let obs = observation(s, inp, contexts[0], after, traces, Storage::F32);
     reveal(binding);
-    assert(effects_satisfied(s, inp, &obs)) by {
-        assert forall|bi: u32, pos: Shape|
-            #![trigger (obs.writes)(bi, pos)]
-            {
-                let w = (obs.writes)(bi, pos);
-                if (bi as int) < s.domain.buffers@.len() {
-                    let sh = buffer_shape(s, inp, bi as int);
-                    if inside(sh, pos) {
-                        match access_at(s, bi as int) {
-                            Some(Access::In) => w == 0nat && (obs.bits)(bi, pos) == old_bits(
-                                inp,
-                                bi as int,
-                                pos,
-                            ),
-                            Some(Access::Out) => if null_slot_protected_at(s, bi as int)
-                                && pos.len() > 0 && pos[0] == 0 {
-                                w == 0nat
-                            } else {
-                                w == 1nat
-                            },
-                            Some(Access::InOut) => if null_slot_protected_at(s, bi as int)
-                                && pos.len() > 0 && pos[0] == 0 {
-                                w == 0nat && (obs.bits)(bi, pos) == old_bits(inp, bi as int, pos)
-                            } else {
-                                w == 1nat
-                            },
-                            None => false,
-                        }
-                    } else {
-                        w == 0nat
+    assert forall|bi: u32, pos: Shape|
+        #![trigger (obs.writes)(bi, pos)]
+        {
+            let w = (obs.writes)(bi, pos);
+            if (bi as int) < s.domain.buffers@.len() {
+                let sh = buffer_shape(s, inp, bi as int);
+                if inside(sh, pos) {
+                    match access_at(s, bi as int) {
+                        Some(Access::In) => w == 0nat && (obs.bits)(bi, pos) == old_bits(
+                            inp,
+                            bi as int,
+                            pos,
+                        ),
+                        Some(Access::Out) => if null_slot_protected_at(s, bi as int) && pos.len()
+                            > 0 && pos[0] == 0 {
+                            w == 0nat
+                        } else {
+                            w == 1nat
+                        },
+                        Some(Access::InOut) => if null_slot_protected_at(s, bi as int) && pos.len()
+                            > 0 && pos[0] == 0 {
+                            w == 0nat && (obs.bits)(bi, pos) == old_bits(inp, bi as int, pos)
+                        } else {
+                            w == 1nat
+                        },
+                        None => false,
                     }
                 } else {
                     w == 0nat
                 }
-            } by {
-            assert(!null_slot_protected_at(s, out_buf as int));
-            let ws = write_indices(s, inp, contexts[0], flat, bi, pos);
-            if (bi as int) < s.domain.buffers@.len() && inside(buffer_shape(s, inp, bi as int), pos)
-                && bi == out_buf {
-                let (c, lt, i) = owner_of(pos);
-                let t = c * b + lt;
-                assert(0 <= t < traces.len()) by (nonlinear_arith)
-                    requires
-                        0 <= c < cta_runs.len() && 0 <= lt < b && traces.len() == cta_runs.len()
-                            * b,
-                        t == c * b + lt,
-                ;
-                lemma_fundamental_div_mod_converse(t, b, c, lt);
-                let k0 = grid_index(traces, t, i);
-                lemma_grid_index(traces, t, i);
-                assert(ws.contains(k0));
-                assert forall|k: int| ws.contains(k) implies k == k0 by {
-                    if k != k0 {
-                        assert(flat[k].is_write && flat[k0].is_write);
-                        assert(flat[k].addr == flat[k0].addr);
-                        if k < k0 {
-                            assert(false);
-                        } else {
-                            assert(false);
-                        }
+            } else {
+                w == 0nat
+            }
+        } by {
+        assert(!null_slot_protected_at(s, out_buf as int));
+        let ws = write_indices(s, inp, contexts[0], flat, bi, pos);
+        if (bi as int) < s.domain.buffers@.len() && inside(buffer_shape(s, inp, bi as int), pos)
+            && bi == out_buf {
+            let (c, lt, i) = owner_of(pos);
+            let t = c * b + lt;
+            assert(0 <= t < traces.len()) by (nonlinear_arith)
+                requires
+                    0 <= c < cta_runs.len() && 0 <= lt < b && traces.len() == cta_runs.len() * b,
+                    t == c * b + lt,
+            ;
+            lemma_fundamental_div_mod_converse(t, b, c, lt);
+            let k0 = grid_index(traces, t, i);
+            lemma_grid_index(traces, t, i);
+            assert(ws.contains(k0));
+            assert forall|k: int| ws.contains(k) implies k == k0 by {
+                if k != k0 {
+                    assert(flat[k].is_write && flat[k0].is_write);
+                    assert(flat[k].addr == flat[k0].addr);
+                    if k < k0 {
+                        assert(false);
+                    } else {
+                        assert(false);
                     }
                 }
-                assert(ws =~= set![k0]);
-                assert(ws.len() == 1nat);
-            } else {
-                assert forall|k: int| !ws.contains(k) by {
-                    if ws.contains(k) {
-                        assert(event_at(s, inp, contexts[0], flat[k], bi, pos));
-                        assert(cell(s, inp, bi, pos));
-                        lemma_grid_origin(traces, k);
-                        let (t, i) = grid_origin(traces, k);
+            }
+            assert(ws =~= set![k0]);
+            assert(ws.len() == 1nat);
+            assert((obs.writes)(bi, pos) == 1nat);
+        } else {
+            assert forall|k: int| !ws.contains(k) by {
+                if ws.contains(k) {
+                    assert(event_at(s, inp, contexts[0], flat[k], bi, pos));
+                    assert(cell(s, inp, bi, pos));
+                    lemma_grid_origin(traces, k);
+                    let (t, i) = grid_origin(traces, k);
+                    let c = t / b;
+                    let lt = t % b;
+                    assert(0 <= c < cta_runs.len() && 0 <= lt < b) by (nonlinear_arith)
+                        requires
+                            0 <= t < cta_runs.len() * b && b > 0,
+                            c == t / b && lt == t % b,
+                    ;
+                    let p_w = choose|pos2: Shape|
+                        inside(out_sh, pos2) && owner_of(pos2) == (c, lt, i) && event_at(
+                            s,
+                            inp,
+                            base,
+                            flat[k],
+                            out_buf,
+                            pos2,
+                        );
+                    lemma_binding_cells_disjoint(s, l, inp, base, mem, bi, pos, out_buf, p_w);
+                    let a_bi = cell_address(s, inp, base, bi, pos);
+                    let a_out = cell_address(s, inp, base, out_buf, p_w);
+                    assert(a_bi == a_out && flat[k].addr == a_bi);
+                    assert(element::width(buffer_dtype_at(s, bi as int)) > 0 && element::width(
+                        buffer_dtype_at(s, out_buf as int),
+                    ) > 0) by {
+                        reveal(parameters_valid);
+                        let _p_bi = l.params@[bi as int];
+                        let _p_out = l.params@[out_buf as int];
+                        assert(element::supported(s.domain.buffers@[bi as int].dtype));
+                        assert(element::supported(s.domain.buffers@[out_buf as int].dtype));
+                    }
+                    assert(false);
+                }
+            }
+            assert(ws =~= Set::<int>::empty());
+            assert(ws.len() == 0nat);
+            assert((obs.writes)(bi, pos) == 0nat);
+            if (bi as int) < s.domain.buffers@.len() && inside(
+                buffer_shape(s, inp, bi as int),
+                pos,
+            ) {
+                assert(bi != out_buf);
+                assert(cell(s, inp, bi, pos));
+                assert(readable_buffer(s, bi as int));
+                let ga = cell_address(s, inp, base, bi, pos);
+                let d_bi = buffer_dtype_at(s, bi as int);
+                let wd = element::width(d_bi);
+                assert(d_bi is Bf16 || d_bi is F32) by {
+                    reveal(parameters_valid);
+                    let _p_bi = l.params@[bi as int];
+                    assert(element::supported(s.domain.buffers@[bi as int].dtype));
+                }
+                assert(spec_bytes_initialized(mem, ga, wd));
+                reveal_with_fuel(spec_bytes_initialized, 5);
+                if d_bi is Bf16 {
+                    assert(wd == 2 && spec_bytes_initialized(mem, ga, 2));
+                    assert(mem.dom().contains(ga) && mem.dom().contains(ga + 1));
+                } else {
+                    assert(wd == 4 && spec_bytes_initialized(mem, ga, 4));
+                    assert(mem.dom().contains(ga) && mem.dom().contains(ga + 1)
+                        && mem.dom().contains(ga + 2) && mem.dom().contains(ga + 3));
+                }
+                assert forall|a: int|
+                    ga <= a < ga + wd && #[trigger] mem.dom().contains(
+                        a,
+                    ) implies after.dom().contains(a) && after[a] == mem[a] by {
+                    assert(grid_byte_effect(mem, after, traces, a));
+                    if exists|t: int| thread_writes_byte(traces, t, a) {
+                        let t = choose|t: int| thread_writes_byte(traces, t, a);
+                        let i = choose|i: int|
+                            0 <= i < traces[t].len() && writes_byte(traces[t][i], a);
                         let c = t / b;
                         let lt = t % b;
                         assert(0 <= c < cta_runs.len() && 0 <= lt < b) by (nonlinear_arith)
@@ -994,107 +1062,29 @@ proof fn lemma_cta_family_effects(
                                 s,
                                 inp,
                                 base,
-                                flat[k],
+                                traces[t][i],
                                 out_buf,
                                 pos2,
                             );
                         lemma_binding_cells_disjoint(s, l, inp, base, mem, bi, pos, out_buf, p_w);
-                        let a_bi = cell_address(s, inp, base, bi, pos);
-                        let a_out = cell_address(s, inp, base, out_buf, p_w);
-                        assert(a_bi == a_out && flat[k].addr == a_bi);
-                        assert(element::width(buffer_dtype_at(s, bi as int)) > 0 && element::width(
-                            buffer_dtype_at(s, out_buf as int),
-                        ) > 0) by {
-                            reveal(parameters_valid);
-                            let _p_bi = l.params@[bi as int];
-                            let _p_out = l.params@[out_buf as int];
-                            assert(element::supported(s.domain.buffers@[bi as int].dtype));
-                            assert(element::supported(s.domain.buffers@[out_buf as int].dtype));
-                        }
                         assert(false);
                     }
                 }
-                assert(ws =~= Set::<int>::empty());
-                assert(ws.len() == 0nat);
-                if (bi as int) < s.domain.buffers@.len() && inside(
-                    buffer_shape(s, inp, bi as int),
-                    pos,
-                ) {
-                    assert(bi != out_buf);
-                    assert(cell(s, inp, bi, pos));
-                    assert(readable_buffer(s, bi as int));
-                    let ga = cell_address(s, inp, base, bi, pos);
-                    let d_bi = buffer_dtype_at(s, bi as int);
-                    let wd = element::width(d_bi);
-                    assert(d_bi is Bf16 || d_bi is F32) by {
-                        reveal(parameters_valid);
-                        let _p_bi = l.params@[bi as int];
-                        assert(element::supported(s.domain.buffers@[bi as int].dtype));
-                    }
-                    assert(spec_bytes_initialized(mem, ga, wd));
-                    reveal_with_fuel(spec_bytes_initialized, 5);
+                assert(element::load(d_bi, after, ga) == element::load(d_bi, mem, ga)) by {
                     if d_bi is Bf16 {
-                        assert(wd == 2 && spec_bytes_initialized(mem, ga, 2));
-                        assert(mem.dom().contains(ga) && mem.dom().contains(ga + 1));
+                        assert(ga <= ga < ga + wd && ga <= ga + 1 < ga + wd);
+                        assert(after.dom().contains(ga) && after[ga] == mem[ga]);
+                        assert(after.dom().contains(ga + 1) && after[ga + 1] == mem[ga + 1]);
                     } else {
-                        assert(wd == 4 && spec_bytes_initialized(mem, ga, 4));
-                        assert(mem.dom().contains(ga) && mem.dom().contains(ga + 1)
-                            && mem.dom().contains(ga + 2) && mem.dom().contains(ga + 3));
-                    }
-                    assert forall|a: int|
-                        ga <= a < ga + wd && #[trigger] mem.dom().contains(
-                            a,
-                        ) implies after.dom().contains(a) && after[a] == mem[a] by {
-                        assert(grid_byte_effect(mem, after, traces, a));
-                        if exists|t: int| thread_writes_byte(traces, t, a) {
-                            let t = choose|t: int| thread_writes_byte(traces, t, a);
-                            let i = choose|i: int|
-                                0 <= i < traces[t].len() && writes_byte(traces[t][i], a);
-                            let c = t / b;
-                            let lt = t % b;
-                            assert(0 <= c < cta_runs.len() && 0 <= lt < b) by (nonlinear_arith)
-                                requires
-                                    0 <= t < cta_runs.len() * b && b > 0,
-                                    c == t / b && lt == t % b,
-                            ;
-                            let p_w = choose|pos2: Shape|
-                                inside(out_sh, pos2) && owner_of(pos2) == (c, lt, i) && event_at(
-                                    s,
-                                    inp,
-                                    base,
-                                    traces[t][i],
-                                    out_buf,
-                                    pos2,
-                                );
-                            lemma_binding_cells_disjoint(
-                                s,
-                                l,
-                                inp,
-                                base,
-                                mem,
-                                bi,
-                                pos,
-                                out_buf,
-                                p_w,
-                            );
-                            assert(false);
-                        }
-                    }
-                    assert(element::load(d_bi, after, ga) == element::load(d_bi, mem, ga)) by {
-                        if d_bi is Bf16 {
-                            assert(ga <= ga < ga + wd && ga <= ga + 1 < ga + wd);
-                            assert(after.dom().contains(ga) && after[ga] == mem[ga]);
-                            assert(after.dom().contains(ga + 1) && after[ga + 1] == mem[ga + 1]);
-                        } else {
-                            assert(ga <= ga < ga + wd && ga <= ga + 1 < ga + wd && ga <= ga + 2 < ga
-                                + wd && ga <= ga + 3 < ga + wd);
-                            assert(after.dom().contains(ga) && after[ga] == mem[ga]);
-                            assert(after.dom().contains(ga + 1) && after[ga + 1] == mem[ga + 1]);
-                            assert(after.dom().contains(ga + 2) && after[ga + 2] == mem[ga + 2]);
-                            assert(after.dom().contains(ga + 3) && after[ga + 3] == mem[ga + 3]);
-                        }
+                        assert(ga <= ga < ga + wd && ga <= ga + 1 < ga + wd && ga <= ga + 2 < ga
+                            + wd && ga <= ga + 3 < ga + wd);
+                        assert(after.dom().contains(ga) && after[ga] == mem[ga]);
+                        assert(after.dom().contains(ga + 1) && after[ga + 1] == mem[ga + 1]);
+                        assert(after.dom().contains(ga + 2) && after[ga + 2] == mem[ga + 2]);
+                        assert(after.dom().contains(ga + 3) && after[ga + 3] == mem[ga + 3]);
                     }
                 }
+                assert((obs.bits)(bi, pos) == old_bits(inp, bi as int, pos));
             }
         }
     }

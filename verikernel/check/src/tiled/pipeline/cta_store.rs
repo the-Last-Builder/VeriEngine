@@ -1145,6 +1145,7 @@ proof fn lemma_store_step_exec(
             let members = pctx.members();
             &&& 0 <= t < members.len()
             &&& cta_state_shapes(pre, members.len())
+            &&& pre.pending_stores.len() == 0
             &&& pre.threads[t].pc < lines.len()
             &&& (out_dtype is F32 || out_dtype is Bf16)
             &&& members[t].target_arch == l.target_arch
@@ -2231,6 +2232,9 @@ pub proof fn lemma_pipe_step_store(
         f_cut,
     );
     lemma_store_value_ok(s, l, inp, members[0], plan, g, t, st.acc_idx, num_iters, f_bits, f_cut);
+    assert(pre.pending_stores.len() == 0) by {
+        reveal(pipe_ghost_ok);
+    };
     let (post, ev, stored_bits) = lemma_store_step_exec(
         pctx,
         pre,

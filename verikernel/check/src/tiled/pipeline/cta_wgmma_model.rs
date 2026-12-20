@@ -987,6 +987,7 @@ pub proof fn lemma_wgmma_issue_pack(d: WgmmaIssueDesc, pre: CtaState) -> (post: 
         d.l.target_arch.spec_supports_wgmma(),
         spec_wgmma_bf16_width(d.n_dim as int),
         d.d_regs.len() == (d.n_dim as int) / 2,
+        spec_wgmma_reg_cap_ok(&d.l, d.lines, pre.wg_reg_cap, 0, d.n_dim as int),
         pre.wgmma_seen_fence[0],
         pre.wgmma_unfenced_f[0] == Set::<u32>::empty(),
         forall|i: int, j: int|

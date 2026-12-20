@@ -1033,20 +1033,45 @@ pub(crate) fn check_program_valid(
     }
     let words: u64 = (p.reg_p_count as u64) + (p.reg_h_count as u64) + (p.reg_r_count as u64) + 2
         * (p.reg_rd_count as u64) + (p.reg_f_count as u64);
-    if words > caps.max_regs_per_thread as u64 || words > caps.max_regs_per_cta as u64 {
-        return false;
-    }
-    if let Some(limit) = l.maxnreg {
-        if limit < 24 || limit > caps.max_regs_per_thread || limit % 8 != 0 || words
-            > limit as u64 {
+    let has_smnr = has_async && scan_has_setmaxnreg(&module.lines);
+    if has_smnr {
+        if words > 512 || bthreads % 128 != 0 {
             return false;
         }
-    }
-    let Some(cta_regs) = words.checked_mul(bthreads) else {
-        return false;
-    };
-    if cta_regs > caps.max_regs_per_cta as u64 {
-        return false;
+        let Some(limit) = l.maxnreg else {
+            return false;
+        };
+        if limit < 24 || limit > caps.max_regs_per_thread || limit % 8 != 0 {
+            return false;
+        }
+        let Some(base_cta_regs) = bthreads.checked_mul(limit as u64) else {
+            return false;
+        };
+        if base_cta_regs > caps.max_regs_per_cta as u64 {
+            return false;
+        }
+        proof {
+            reveal(general::spec_setmaxnreg_block_budget);
+            reveal(general::spec_setmaxnreg_program_valid);
+            assert((limit as nat) * (bthreads as nat) == (bthreads as nat) * (limit as nat))
+                by (nonlinear_arith);
+        }
+    } else {
+        if words > caps.max_regs_per_thread as u64 || words > caps.max_regs_per_cta as u64 {
+            return false;
+        }
+        if let Some(limit) = l.maxnreg {
+            if limit < 24 || limit > caps.max_regs_per_thread || limit % 8 != 0 || words
+                > limit as u64 {
+                return false;
+            }
+        }
+        let Some(cta_regs) = words.checked_mul(bthreads) else {
+            return false;
+        };
+        if cta_regs > caps.max_regs_per_cta as u64 {
+            return false;
+        }
     }
     if !check_loop_registers_rec(p.body.as_slice(), p) {
         return false;
@@ -1713,6 +1738,7 @@ proof fn lemma_general_input_mem(
         let idx = offset(sh, p);
         lemma_offset_bounds_and_coord(sh, p);
         let a = general::cell_address(s, inp, ctx, b, p);
+        assert(idx * w == w * idx) by (nonlinear_arith);
         assert(a == base_a + idx * w);
         let word = old_bits(inp, b as int, p);
         assert(word == ((inp.tensors)(b).at)(p));
@@ -2092,6 +2118,33 @@ pub(crate) fn check_binding_realizable(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
         }
     }
     true
+}
+
+fn scan_has_setmaxnreg(lines: &Vec<FlatPtxLine>) -> (has_smnr: bool)
+    ensures
+        has_smnr == general::has_setmaxnreg_site(lines@),
+{
+    let mut has_smnr = false;
+    let mut i: usize = 0;
+    while i < lines.len()
+        invariant
+            i <= lines@.len(),
+            has_smnr == exists|k: int|
+                0 <= k < i && match #[trigger] lines@[k] {
+                    FlatPtxLine::Inst { inst: KernelInst::SetMaxNReg { .. } } => true,
+                    _ => false,
+                },
+        decreases lines.len() - i,
+    {
+        if matches!(&lines[i], FlatPtxLine::Inst { inst: KernelInst::SetMaxNReg { .. } }) {
+            has_smnr = true;
+        }
+        i += 1;
+    }
+    proof {
+        reveal(general::has_setmaxnreg_site);
+    }
+    has_smnr
 }
 
 } // verus!

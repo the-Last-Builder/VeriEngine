@@ -79,9 +79,12 @@ pub open spec fn grid_geometry(s: &OpSpec, l: &CoreLaunch, inp: &InputState) -> 
 }
 
 pub open spec fn block_register_budget(p: &KernelProgram, l: &CoreLaunch) -> bool {
-    virtual_register_words(p) * block_threads(l) <= spec_hw_profile(
-        l.target_arch,
-    ).caps.max_regs_per_cta as nat
+    let hw = spec_hw_profile(l.target_arch);
+    if has_setmaxnreg(kernel_lines(p)) {
+        spec_setmaxnreg_block_budget(l, hw)
+    } else {
+        virtual_register_words(p) * block_threads(l) <= hw.caps.max_regs_per_cta as nat
+    }
 }
 
 /// Hardware thread coordinates for linear index `t` on a 1D-3D symbolic launch.
@@ -464,10 +467,14 @@ pub open spec fn program_valid(p: &KernelProgram, l: &CoreLaunch) -> bool {
     let words = virtual_register_words(p);
     &&& spec_program_regs_and_arch_valid(p, l, hw)
     &&& (needs_cta(lines) || has_tma_or_mbar_site(lines)) ==> block_threads(l) % 32 == 0
-    &&& words <= hw.caps.max_regs_per_thread && words <= hw.caps.max_regs_per_cta
-    &&& match l.maxnreg {
-        Some(limit) => words <= limit,
-        None => true,
+    &&& if has_setmaxnreg(lines) {
+        spec_setmaxnreg_program_valid(p, l, hw)
+    } else {
+        &&& words <= hw.caps.max_regs_per_thread && words <= hw.caps.max_regs_per_cta
+        &&& match l.maxnreg {
+            Some(limit) => words <= limit,
+            None => true,
+        }
     }
     &&& loop_registers_valid(p.body@, p)
     &&& 1 + spec_label_need(p.body@) <= u32::MAX as nat
@@ -1230,28 +1237,39 @@ pub open spec fn wgmma_reg_hazard_free(
         }
 }
 
-pub open spec fn bulk_group_read_done(stores: Seq<PendingTmaStore>, gid: nat) -> bool {
+pub open spec fn bulk_group_read_done(stores: Seq<PendingTmaStore>, issuer: nat, gid: nat) -> bool {
     forall|i: int|
-        0 <= i < stores.len() && (#[trigger] stores[i]).group_id == Some(gid)
-            ==> stores[i].smem_read_done
+        0 <= i < stores.len() && (#[trigger] stores[i]).issuer == issuer && stores[i].group_id
+            == Some(gid) ==> stores[i].smem_read_done
 }
 
-pub open spec fn bulk_group_retired(stores: Seq<PendingTmaStore>, gid: nat) -> bool {
-    forall|i: int| 0 <= i < stores.len() ==> (#[trigger] stores[i]).group_id != Some(gid)
+pub open spec fn bulk_group_retired(stores: Seq<PendingTmaStore>, issuer: nat, gid: nat) -> bool {
+    forall|i: int|
+        0 <= i < stores.len() && (#[trigger] stores[i]).issuer == issuer ==> stores[i].group_id
+            != Some(gid)
 }
 
 pub open spec fn bulk_wait_ready(
     stores: Seq<PendingTmaStore>,
+    issuer: nat,
     next_group: nat,
     max_pending: u32,
     read_only: bool,
 ) -> bool {
     if read_only {
         forall|gid: nat|
-            gid + (max_pending as nat) < next_group ==> #[trigger] bulk_group_read_done(stores, gid)
+            gid + (max_pending as nat) < next_group ==> #[trigger] bulk_group_read_done(
+                stores,
+                issuer,
+                gid,
+            )
     } else {
         forall|gid: nat|
-            gid + (max_pending as nat) < next_group ==> #[trigger] bulk_group_retired(stores, gid)
+            gid + (max_pending as nat) < next_group ==> #[trigger] bulk_group_retired(
+                stores,
+                issuer,
+                gid,
+            )
     }
 }
 
@@ -1543,7 +1561,7 @@ pub ghost struct CtaState {
     pub tma_acquired: Seq<Map<int, nat>>,
     pub pending_loads: Seq<PendingTmaLoad>,
     pub pending_stores: Seq<PendingTmaStore>,
-    pub next_bulk_group: nat,
+    pub next_bulk_group: Map<nat, nat>,
     pub pending_wgmmas: Seq<PendingWgmma>,
     pub next_wgmma_group: Seq<nat>,
     pub wgmma_seen_fence: Seq<bool>,
@@ -1556,6 +1574,7 @@ pub ghost struct CtaState {
     pub warp_branch_history: Seq<Seq<(nat, bool)>>,
     pub wg_branch_history: Seq<Seq<(nat, bool)>>,
     pub global_ideal: Map<int, Cut>,
+    pub wg_reg_cap: Map<nat, nat>,
 }
 
 pub open spec fn cta_state_shapes(st: CtaState, n: nat) -> bool {
@@ -1615,7 +1634,7 @@ pub open spec fn cta_initial(p: &KernelProgram, mem: Map<int, int>, n_threads: n
         tma_acquired: Seq::new(n_threads, |_: int| Map::empty()),
         pending_loads: Seq::empty(),
         pending_stores: Seq::empty(),
-        next_bulk_group: 0,
+        next_bulk_group: Map::empty(),
         pending_wgmmas: Seq::empty(),
         next_wgmma_group: Seq::new(n_threads / 128, |_: int| 0nat),
         wgmma_seen_fence: Seq::new(n_threads / 128, |_: int| false),
@@ -1628,6 +1647,7 @@ pub open spec fn cta_initial(p: &KernelProgram, mem: Map<int, int>, n_threads: n
         warp_branch_history: Seq::new(n_threads, |_: int| Seq::empty()),
         wg_branch_history: Seq::new(n_threads, |_: int| Seq::empty()),
         global_ideal: Map::empty(),
+        wg_reg_cap: Map::empty(),
     }
 }
 
@@ -2717,13 +2737,11 @@ pub open spec fn cta_step_warpgroup(
                     ..pre
                 })
             },
-            FlatPtxLine::Inst { inst: KernelInst::SetMaxNReg { regs, .. } } => {
-                &&& l.target_arch.spec_supports_setmaxnreg()
-                &&& 24 <= regs <= 256 && regs % 8 == 0
+            FlatPtxLine::Inst { inst: KernelInst::SetMaxNReg { regs, is_inc } } => {
+                &&& spec_setmaxnreg_pre_ok(l, pre, n, g, regs, is_inc)
                 &&& post == (CtaState {
                     threads: adv_threads,
-                    vclock: next_vclock,
-                    tma_acquired: next_acq,
+                    wg_reg_cap: pre.wg_reg_cap.insert(g as nat, regs as nat),
                     ..pre
                 })
             },
@@ -2771,6 +2789,7 @@ pub open spec fn cta_step_warpgroup(
                 &&& wgmma_qualified(inst)
                 &&& spec_wgmma_bf16_width(n_dim)
                 &&& d_regs.len() == n_dim / 2
+                &&& spec_wgmma_reg_cap_ok(l, lines, pre.wg_reg_cap, g as nat, n_dim)
                 &&& pre.wgmma_seen_fence[g]
                 &&& (forall|i: int|
                     0 <= i < d_regs.len() ==> !pre.wgmma_unfenced_f[g].contains(
@@ -3090,7 +3109,19 @@ pub open spec fn cta_step_single_thread(
                     },
                     _ => (pre.block_branch_history, pre.warp_branch_history, pre.wg_branch_history),
                 };
-                hazard_ok && match next_ideal {
+                let global_store_race_free = match ev {
+                    Some(e) => pre.pending_stores.len() == 0 || spec_global_free_of_pending_stores(
+                        s,
+                        l,
+                        inp,
+                        contexts,
+                        pre.pending_stores,
+                        e.addr,
+                        e.width,
+                    ),
+                    None => true,
+                };
+                hazard_ok && global_store_race_free && match next_ideal {
                     Some(v) => post == (CtaState {
                         threads: pre.threads.update(t, next_th),
                         ideal_regs: pre.ideal_regs.update(t, v.regs),
@@ -3208,15 +3239,10 @@ pub open spec fn cta_step_single_thread(
                 },
                 KernelInst::FenceProxyAsyncSharedCta => {
                     let clk = pre.vclock[t][t] + 1;
-                    let next_unpub = Map::new(
-                        pre.smem_unpublished_generic.dom().filter(
-                            |a: int| pre.smem_unpublished_generic[a] != t as nat,
-                        ),
-                        |a: int| pre.smem_unpublished_generic[a],
-                    );
                     post == (CtaState {
                         threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
-                        smem_unpublished_generic: next_unpub,
+                        smem_last_write: spec_fence_next_last_write(pre, t, clk),
+                        smem_unpublished_generic: spec_fence_next_unpub(pre, t),
                         barrier_released: next_barrier_released(pre, t),
                         barrier_release_clock: next_barrier_release_clock(pre, t, clk),
                         vclock: pre.vclock.update(t, vclock_tick(pre.vclock[t], t)),
@@ -3509,27 +3535,20 @@ pub open spec fn cta_step_single_thread(
                         _ => false,
                     }
                 },
-                KernelInst::BulkCommitGroup => post == (CtaState {
-                    threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
-                    pending_stores: Seq::new(
-                        pre.pending_stores.len(),
-                        |i: int|
-                            if pre.pending_stores[i].group_id is None {
-                                PendingTmaStore {
-                                    group_id: Some(pre.next_bulk_group),
-                                    ..pre.pending_stores[i]
-                                }
-                            } else {
-                                pre.pending_stores[i]
-                            },
-                    ),
-                    next_bulk_group: pre.next_bulk_group + 1,
-                    ..pre
-                }),
+                KernelInst::BulkCommitGroup => {
+                    let gid = spec_thread_bulk_group(pre.next_bulk_group, t as nat);
+                    post == (CtaState {
+                        threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
+                        pending_stores: spec_bulk_commit_stores(pre.pending_stores, t as nat, gid),
+                        next_bulk_group: pre.next_bulk_group.insert(t as nat, gid + 1),
+                        ..pre
+                    })
+                },
                 KernelInst::BulkWaitGroup { max_pending, read_only } => {
                     max_pending <= 7 && bulk_wait_ready(
                         pre.pending_stores,
-                        pre.next_bulk_group,
+                        t as nat,
+                        spec_thread_bulk_group(pre.next_bulk_group, t as nat),
                         max_pending,
                         read_only,
                     ) && post == (CtaState {
@@ -3735,9 +3754,10 @@ pub open spec fn cta_state_safe(
         0 <= g && 128 * g + 128 <= n ==> {
             let pc = (#[trigger] st.threads[128 * g]).pc;
             (pc < lines.len() && line_in_scope(lines[pc as int], CollectiveScope::Warpgroup) && (
-            forall|t: int| 0 <= t < 128 ==> (#[trigger] st.threads[128 * g + t]).pc == pc))
-                ==> exists|next: CtaState| #[trigger]
-                cta_step_warpgroup(l, svc, c, place, lines, st, next, g, pc)
+            forall|t: int| 0 <= t < 128 ==> (#[trigger] st.threads[128 * g + t]).pc == pc)) ==> ((
+            exists|next: CtaState| #[trigger]
+                cta_step_warpgroup(l, svc, c, place, lines, st, next, g, pc))
+                || spec_setmaxnreg_inc_wait_safe(l, lines, st, n, g, pc))
         })
     &&& (n > 0 ==> {
         let pc = st.threads[0].pc;
@@ -4000,6 +4020,256 @@ pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLa
             #[trigger] grid_contexts(l, &inp, base, choices),
             mem,
         )
+}
+
+/// Opaque existential scan for dynamic `setmaxnreg` instructions.
+#[verifier::opaque]
+pub open spec fn has_setmaxnreg_site(lines: Seq<FlatPtxLine>) -> bool {
+    exists|i: int|
+        0 <= i < lines.len() && match #[trigger] lines[i] {
+            FlatPtxLine::Inst { inst: KernelInst::SetMaxNReg { .. } } => true,
+            _ => false,
+        }
+}
+
+/// Whether `lines` contains any dynamic warpgroup register reallocation (`setmaxnreg`).
+pub open spec fn has_setmaxnreg(lines: Seq<FlatPtxLine>) -> bool {
+    has_tma_or_mbar_site(lines) && has_setmaxnreg_site(lines)
+}
+
+/// Opaque CTA register-pool ceiling when a program uses dynamic `setmaxnreg`.
+#[verifier::opaque]
+pub open spec fn spec_setmaxnreg_block_budget(l: &CoreLaunch, hw: HwNumericProfile) -> bool {
+    l.maxnreg is Some && (l.maxnreg->Some_0 as nat) * block_threads(l)
+        <= hw.caps.max_regs_per_cta as nat
+}
+
+/// Opaque register/alignment validity clauses when a program uses dynamic `setmaxnreg`.
+#[verifier::opaque]
+pub open spec fn spec_setmaxnreg_program_valid(
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    hw: HwNumericProfile,
+) -> bool {
+    &&& virtual_register_words(p) <= 512
+    &&& l.maxnreg is Some
+    &&& 24 <= l.maxnreg->Some_0 <= 256
+    &&& l.maxnreg->Some_0 % 8 == 0
+    &&& block_threads(l) % 128 == 0
+    &&& block_threads(l) * (l.maxnreg->Some_0 as nat) <= hw.caps.max_regs_per_cta as nat
+}
+
+/// Effective per-thread register cap for warpgroup `g` (`base` until updated by `setmaxnreg`).
+#[verifier::opaque]
+pub open spec fn spec_wg_regs(cap: Map<nat, nat>, g: nat, base: nat) -> nat {
+    if cap.dom().contains(g) {
+        cap[g]
+    } else {
+        base
+    }
+}
+
+/// Total CTA 32-bit register allocation across warpgroups `0..n_wgs` (`128` threads per warpgroup).
+#[verifier::opaque]
+pub open spec fn spec_cta_wg_reg_sum(cap: Map<nat, nat>, n_wgs: nat, base: nat) -> nat
+    decreases n_wgs,
+{
+    if n_wgs == 0 {
+        0nat
+    } else {
+        128 * spec_wg_regs(cap, (n_wgs - 1) as nat, base) + spec_cta_wg_reg_sum(
+            cap,
+            (n_wgs - 1) as nat,
+            base,
+        )
+    }
+}
+
+/// Blocking safety condition for `SetMaxNReg { is_inc: true }` in `cta_state_safe` when
+/// another warpgroup has not yet released registers; deadlock freedom remains enforced by
+/// `cta_extension` / `cta_step_warpgroup`.
+#[verifier::opaque]
+pub open spec fn spec_setmaxnreg_inc_wait_safe(
+    l: &CoreLaunch,
+    lines: Seq<FlatPtxLine>,
+    st: CtaState,
+    n: nat,
+    g: int,
+    pc: nat,
+) -> bool {
+    match lines[pc as int] {
+        FlatPtxLine::Inst { inst: KernelInst::SetMaxNReg { regs, is_inc: true } } => {
+            &&& l.target_arch.spec_supports_setmaxnreg()
+            &&& n % 128 == 0
+            &&& 24 <= regs <= 256 && regs % 8 == 0
+            &&& l.maxnreg is Some
+            &&& !st.wg_reg_cap.dom().contains(g as nat)
+            &&& {
+                let base = l.maxnreg->Some_0 as nat;
+                &&& 24 <= base <= 256 && base % 8 == 0
+                &&& regs as nat >= spec_wg_regs(st.wg_reg_cap, g as nat, base)
+            }
+            &&& (forall|t: int|
+                0 <= t < 128 ==> (#[trigger] st.wg_branch_history[128 * g + t])
+                    == st.wg_branch_history[128 * g])
+        },
+        _ => false,
+    }
+}
+
+/// Next uncommitted bulk-store group ordinal for thread `t` (`0` before its first commit).
+#[verifier::opaque]
+pub open spec fn spec_thread_bulk_group(m: Map<nat, nat>, t: nat) -> nat {
+    if m.dom().contains(t) {
+        m[t]
+    } else {
+        0nat
+    }
+}
+
+/// Whether thread `t` has causally observed the most recent generic write to shared byte `a`.
+#[verifier::opaque]
+pub open spec fn spec_smem_write_observed(pre: CtaState, t: int, a: int) -> bool {
+    !pre.smem_last_write.dom().contains(a) || {
+        let (w, wclk) = pre.smem_last_write[a];
+        (w as int) < pre.vclock[t].len() && pre.vclock[t][w as int] >= wclk
+    }
+}
+
+/// Whether a global memory access `[addr, addr + bytes)` is disjoint from every un-retired
+/// asynchronous TMA S2G store's global destination cells.
+#[verifier::opaque]
+pub open spec fn spec_global_free_of_pending_stores(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    stores: Seq<PendingTmaStore>,
+    addr: int,
+    bytes: nat,
+) -> bool {
+    forall|i: int|
+        0 <= i < stores.len() ==> {
+            let st = #[trigger] stores[i];
+            let m = l.tensor_maps@[st.map_id as int];
+            let d = buffer_dtype_at(s, m.buf_id as int);
+            let w = element::width(d);
+            let elems = tma_box_elements(m.box_dims@, m.elem_strides@);
+            forall|k: int|
+                0 <= k < elems ==> !spans_overlap(
+                    cell_address(
+                        s,
+                        inp,
+                        contexts[st.issuer as int],
+                        m.buf_id,
+                        #[trigger] tma_global_pos(m.box_dims@, m.elem_strides@, st.coords, k),
+                    ),
+                    w,
+                    addr,
+                    bytes,
+                )
+        }
+}
+
+/// Opaque precondition for `SetMaxNReg` inside `cta_step_warpgroup`: enforces architectural
+/// bounds, single reallocation per warpgroup, monotonicity, and dynamic CTA pool conservation.
+#[verifier::opaque]
+pub open spec fn spec_setmaxnreg_pre_ok(
+    l: &CoreLaunch,
+    pre: CtaState,
+    n: nat,
+    g: int,
+    regs: u32,
+    is_inc: bool,
+) -> bool {
+    let hw = spec_hw_profile(l.target_arch);
+    &&& l.target_arch.spec_supports_setmaxnreg()
+    &&& n % 128 == 0
+    &&& 24 <= regs <= 256 && regs % 8 == 0
+    &&& l.maxnreg is Some
+    &&& !pre.wg_reg_cap.dom().contains(g as nat)
+    &&& {
+        let base = l.maxnreg->Some_0 as nat;
+        let cur = spec_wg_regs(pre.wg_reg_cap, g as nat, base);
+        let next_cap = pre.wg_reg_cap.insert(g as nat, regs as nat);
+        let n_wgs = (n / 128) as nat;
+        &&& 24 <= base <= 256 && base % 8 == 0
+        &&& if is_inc {
+            regs as nat >= cur
+        } else {
+            regs as nat <= cur
+        }
+        &&& spec_cta_wg_reg_sum(next_cap, n_wgs, base) <= n_wgs * 128 * base
+        &&& spec_cta_wg_reg_sum(next_cap, n_wgs, base) <= hw.caps.max_regs_per_cta as nat
+    }
+}
+
+/// Remaining unpublished generic shared bytes after thread `t` executes `FenceProxyAsyncSharedCta`.
+#[verifier::opaque]
+pub open spec fn spec_fence_next_unpub(pre: CtaState, t: int) -> Map<int, nat> {
+    Map::new(
+        pre.smem_unpublished_generic.dom().filter(|a: int| !spec_smem_write_observed(pre, t, a)),
+        |a: int| pre.smem_unpublished_generic[a],
+    )
+}
+
+/// Updated `smem_last_write` stamping publication clock `(t, clk)` onto every byte published
+/// by thread `t`'s `FenceProxyAsyncSharedCta`, forcing downstream async-proxy readers on other
+/// threads to synchronize after the fence.
+#[verifier::opaque]
+pub open spec fn spec_fence_next_last_write(pre: CtaState, t: int, clk: nat) -> Map<
+    int,
+    (nat, nat),
+> {
+    Map::new(
+        pre.smem_last_write.dom().union(
+            pre.smem_unpublished_generic.dom().filter(|a: int| spec_smem_write_observed(pre, t, a)),
+        ),
+        |a: int|
+            if pre.smem_unpublished_generic.dom().contains(a) && spec_smem_write_observed(
+                pre,
+                t,
+                a,
+            ) {
+                (t as nat, clk)
+            } else {
+                pre.smem_last_write[a]
+            },
+    )
+}
+
+/// Seals only `issuer`'s uncommitted `PendingTmaStore` entries into bulk group `gid`.
+#[verifier::opaque]
+pub open spec fn spec_bulk_commit_stores(
+    stores: Seq<PendingTmaStore>,
+    issuer: nat,
+    gid: nat,
+) -> Seq<PendingTmaStore> {
+    Seq::new(
+        stores.len(),
+        |i: int|
+            if stores[i].issuer == issuer && stores[i].group_id is None {
+                PendingTmaStore { group_id: Some(gid), ..stores[i] }
+            } else {
+                stores[i]
+            },
+    )
+}
+
+/// Opaque WGMMA accumulator register-cap floor for `setmaxnreg` programs.
+#[verifier::opaque]
+pub open spec fn spec_wgmma_reg_cap_ok(
+    l: &CoreLaunch,
+    lines: Seq<FlatPtxLine>,
+    wg_reg_cap: Map<nat, nat>,
+    g: nat,
+    n_dim: int,
+) -> bool {
+    has_setmaxnreg(lines) ==> l.maxnreg is Some && spec_wg_regs(
+        wg_reg_cap,
+        g,
+        l.maxnreg->Some_0 as nat,
+    ) >= (n_dim / 2) as nat
 }
 
 } // verus!

@@ -698,6 +698,148 @@ proof fn lemma_mma_k_slice_bounds_all(
     }
 }
 
+/// `warp_mma::ideal_dot` depends only on warp thread states and ideals, not event traces.
+proof fn lemma_ideal_dot_traces_irrel(
+    inst: KernelInst,
+    threads: Seq<ThreadState>,
+    ideals: Seq<IdealValues>,
+    t1: Seq<Seq<MemoryEvent>>,
+    t2: Seq<Seq<MemoryEvent>>,
+    packed: Seq<Map<(u32, int), Cut>>,
+    row: int,
+    col: int,
+)
+    ensures
+        warp_mma::ideal_dot(
+            inst,
+            rounds::WarpState { threads, ideals, traces: t1 },
+            packed,
+            row,
+            col,
+        ) == warp_mma::ideal_dot(
+            inst,
+            rounds::WarpState { threads, ideals, traces: t2 },
+            packed,
+            row,
+            col,
+        ),
+{
+    reveal(warp_mma::ideal_dot);
+}
+
+/// Isolated warp-0 A/B loaded-register packing projection (keeps `[Reg32; 4]` array
+/// triggers out of `lemma_mma_sync_pre_cells`).
+proof fn lemma_mma_sync_pre_ab_regs(
+    inp: &InputState,
+    ctx0: ThreadContext,
+    rl: RingLayout,
+    n_panels: u32,
+    k_prev: nat,
+    a_ld: MmaLoadSite,
+    b_ld: MmaLoadSite,
+    b_half: u32,
+    pre: CtaState,
+    w_pre: Seq<ThreadState>,
+    w_packed: Seq<Map<(u32, int), Cut>>,
+)
+    requires
+        pre.threads.len() == 32 && pre.packed_regs.len() == 32,
+        w_pre == pre.threads.subrange(0, 32),
+        w_packed == pre.packed_regs.subrange(0, 32),
+        a_ld.is_a && !b_ld.is_a,
+        forall|lane: int, j: int|
+            0 <= lane < 32 && 0 <= j < 4 ==> #[trigger] mma_loaded_reg_ok(
+                inp,
+                ctx0,
+                rl,
+                n_panels,
+                k_prev,
+                a_ld,
+                pre,
+                lane,
+                j,
+            ),
+        forall|lane: int, idx: int|
+            0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == b_half as int
+                ==> #[trigger] mma_loaded_reg_ok(
+                inp,
+                ctx0,
+                rl,
+                n_panels,
+                k_prev,
+                b_ld,
+                pre,
+                lane,
+                idx,
+            ),
+    ensures
+        forall|lane: int, j: int|
+            #![trigger w_pre[lane], a_ld.dst_r4[j]]
+            0 <= lane < 32 && 0 <= j < 4 ==> {
+                let rid = a_ld.dst_r4[j].id;
+                let (l0, k0) = mma_load_elem(n_panels, a_ld, lane, j, 0);
+                let (l1, k1) = mma_load_elem(n_panels, a_ld, lane, j, 1);
+                let b0 = old_bits(inp, rl.lhs_buf as int, lhs_global_pos(ctx0, rl, k_prev, l0, k0));
+                let b1 = old_bits(inp, rl.lhs_buf as int, lhs_global_pos(ctx0, rl, k_prev, l1, k1));
+                &&& 0 <= b0 < 65536 && 0 <= b1 < 65536
+                &&& (rid as int) < w_pre[lane].r.len()
+                &&& w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
+                &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
+                &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
+            },
+        forall|lane: int, idx: int|
+            #![trigger w_pre[lane], b_ld.dst_r4[idx]]
+            0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == b_half as int ==> {
+                let rid = b_ld.dst_r4[idx].id;
+                let (l0, k0) = mma_load_elem(n_panels, b_ld, lane, idx, 0);
+                let (l1, k1) = mma_load_elem(n_panels, b_ld, lane, idx, 1);
+                let b0 = old_bits(inp, rl.rhs_buf as int, rhs_global_pos(ctx0, rl, k_prev, l0, k0));
+                let b1 = old_bits(inp, rl.rhs_buf as int, rhs_global_pos(ctx0, rl, k_prev, l1, k1));
+                &&& 0 <= b0 < 65536 && 0 <= b1 < 65536
+                &&& (rid as int) < w_pre[lane].r.len()
+                &&& w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
+                &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
+                &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
+            },
+{
+    assert forall|lane: int, j: int|
+        #![trigger w_pre[lane], a_ld.dst_r4[j]]
+        #![trigger mma_load_elem(n_panels, a_ld, lane, j, 0)]
+        0 <= lane < 32 && 0 <= j < 4 implies {
+        let rid = a_ld.dst_r4[j].id;
+        let (l0, k0) = mma_load_elem(n_panels, a_ld, lane, j, 0);
+        let (l1, k1) = mma_load_elem(n_panels, a_ld, lane, j, 1);
+        let b0 = old_bits(inp, rl.lhs_buf as int, lhs_global_pos(ctx0, rl, k_prev, l0, k0));
+        let b1 = old_bits(inp, rl.lhs_buf as int, lhs_global_pos(ctx0, rl, k_prev, l1, k1));
+        &&& 0 <= b0 < 65536 && 0 <= b1 < 65536
+        &&& (rid as int) < w_pre[lane].r.len()
+        &&& w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
+        &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
+        &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
+    } by {
+        assert(mma_loaded_reg_ok(inp, ctx0, rl, n_panels, k_prev, a_ld, pre, lane, j));
+        assert(w_pre[lane] == pre.threads[lane] && w_packed[lane] == pre.packed_regs[lane]);
+    }
+    assert forall|lane: int, idx: int|
+        #![trigger w_pre[lane], b_ld.dst_r4[idx]]
+        #![trigger mma_load_elem(n_panels, b_ld, lane, idx, 0)]
+        0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == b_half as int implies {
+        let rid = b_ld.dst_r4[idx].id;
+        let (l0, k0) = mma_load_elem(n_panels, b_ld, lane, idx, 0);
+        let (l1, k1) = mma_load_elem(n_panels, b_ld, lane, idx, 1);
+        let b0 = old_bits(inp, rl.rhs_buf as int, rhs_global_pos(ctx0, rl, k_prev, l0, k0));
+        let b1 = old_bits(inp, rl.rhs_buf as int, rhs_global_pos(ctx0, rl, k_prev, l1, k1));
+        &&& 0 <= b0 < 65536 && 0 <= b1 < 65536
+        &&& (rid as int) < w_pre[lane].r.len()
+        &&& w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
+        &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
+        &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
+    } by {
+        assert(mma_loaded_reg_ok(inp, ctx0, rl, n_panels, k_prev, b_ld, pre, lane, idx));
+        assert(w_pre[lane] == pre.threads[lane] && w_packed[lane] == pre.packed_regs[lane]);
+    }
+}
+
 /// Part 2 of `MmaSyncBf16M16N8K16` pre-step facts: per-cell numerical and ideal soundness.
 pub proof fn lemma_mma_sync_pre_cells(pc: PipelineStepCtx, pre: CtaState, g: PipeGhost, si: int)
     requires
@@ -822,56 +964,19 @@ pub proof fn lemma_mma_sync_pre_cells(pc: PipelineStepCtx, pre: CtaState, g: Pip
     let f = warp::f_bank(w_pre);
     let ord = pre.mma_ordinal[0];
     let arch = l.target_arch;
-    assert forall|lane: int, j: int|
-        #![trigger w_pre[lane], a_ld.dst_r4[j]]
-        0 <= lane < 32 && 0 <= j < 4 implies {
-        let rid = a_ld.dst_r4[j].id;
-        let (l0, k0) = mma_load_elem(n_panels, a_ld, lane, j, 0);
-        let (l1, k1) = mma_load_elem(n_panels, a_ld, lane, j, 1);
-        let b0 = old_bits(
-            inp,
-            plan.rl.lhs_buf as int,
-            lhs_global_pos(members[0], plan.rl, k_prev, l0, k0),
-        );
-        let b1 = old_bits(
-            inp,
-            plan.rl.lhs_buf as int,
-            lhs_global_pos(members[0], plan.rl, k_prev, l1, k1),
-        );
-        &&& 0 <= b0 < 65536 && 0 <= b1 < 65536
-        &&& (rid as int) < w_pre[lane].r.len()
-        &&& w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
-        &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
-        &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
-    } by {
-        assert(mma_loaded_reg_ok(inp, members[0], plan.rl, n_panels, k_prev, a_ld, pre, lane, j));
-        assert(w_pre[lane] == pre.threads[lane] && w_packed[lane] == pre.packed_regs[lane]);
-    }
-    assert forall|lane: int, idx: int|
-        #![trigger w_pre[lane], b_ld.dst_r4[idx]]
-        0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == st.b_half as int implies {
-        let rid = b_ld.dst_r4[idx].id;
-        let (l0, k0) = mma_load_elem(n_panels, b_ld, lane, idx, 0);
-        let (l1, k1) = mma_load_elem(n_panels, b_ld, lane, idx, 1);
-        let b0 = old_bits(
-            inp,
-            plan.rl.rhs_buf as int,
-            rhs_global_pos(members[0], plan.rl, k_prev, l0, k0),
-        );
-        let b1 = old_bits(
-            inp,
-            plan.rl.rhs_buf as int,
-            rhs_global_pos(members[0], plan.rl, k_prev, l1, k1),
-        );
-        &&& 0 <= b0 < 65536 && 0 <= b1 < 65536
-        &&& (rid as int) < w_pre[lane].r.len()
-        &&& w_pre[lane].r[rid as int] == Some(b0 + 65536 * b1)
-        &&& w_packed[lane].get((rid, 0int)) == Some(Cut::point(Storage::Bf16.decode(b0)))
-        &&& w_packed[lane].get((rid, 1int)) == Some(Cut::point(Storage::Bf16.decode(b1)))
-    } by {
-        assert(mma_loaded_reg_ok(inp, members[0], plan.rl, n_panels, k_prev, b_ld, pre, lane, idx));
-        assert(w_pre[lane] == pre.threads[lane] && w_packed[lane] == pre.packed_regs[lane]);
-    }
+    lemma_mma_sync_pre_ab_regs(
+        inp,
+        members[0],
+        plan.rl,
+        n_panels,
+        k_prev,
+        a_ld,
+        b_ld,
+        st.b_half,
+        pre,
+        w_pre,
+        w_packed,
+    );
     assert forall|row: int, col: int|
         #![trigger fragments::mma_dot(inst, r, f, row, col)]
         0 <= row < 16 && 0 <= col < 8 implies {
@@ -944,19 +1049,16 @@ pub proof fn lemma_mma_sync_pre_cells(pc: PipelineStepCtx, pre: CtaState, g: Pip
             row,
             col,
         );
-        assert(warp_mma::ideal_dot(
+        lemma_ideal_dot_traces_irrel(
             inst,
-            rounds::WarpState {
-                threads: w_pre,
-                ideals: w_iv_pre,
-                traces: Seq::new(32, |_: int| Seq::empty()),
-            },
+            w_pre,
+            w_iv_pre,
+            Seq::new(32, |_: int| Seq::empty()),
+            w_ws.traces,
             w_packed,
             row,
             col,
-        ) == warp_mma::ideal_dot(inst, w_ws, w_packed, row, col)) by {
-            reveal(warp_mma::ideal_dot);
-        };
+        );
     }
 }
 
