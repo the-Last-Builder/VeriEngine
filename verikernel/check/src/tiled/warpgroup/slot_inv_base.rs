@@ -76,7 +76,11 @@ pub open spec fn wg_count_false(bs: Seq<bool>) -> nat
     if bs.len() == 0 {
         0nat
     } else {
-        wg_count_false(bs.drop_last()) + if bs.last() { 0nat } else { 1nat }
+        wg_count_false(bs.drop_last()) + if bs.last() {
+            0nat
+        } else {
+            1nat
+        }
     }
 }
 
@@ -98,8 +102,8 @@ pub open spec fn wg_passed_wait(
     th: ThreadState,
 ) -> bool {
     let wp = wg_wait_pred(lines, wait_pc);
-    (wait_bra_pc < th.pc && th.pc <= end_pc)
-        || (th.pc == wait_bra_pc && (wp.id as int) < th.p.len() && th.p[wp.id as int] == Some(true))
+    (wait_bra_pc < th.pc && th.pc <= end_pc) || (th.pc == wait_bra_pc && (wp.id as int) < th.p.len()
+        && th.p[wp.id as int] == Some(true))
 }
 
 /// Logical producer issue count (increments at `prod_tx_pc`, invariant across backedge).
@@ -113,7 +117,18 @@ pub open spec fn wg_prod_issued_k(pcs: WgPcs, g: WgGhost, st: CtaState, t: int) 
 
 /// Logical consumer arrival count (increments at `cons_arr_empty_pc`, invariant across backedge).
 pub open spec fn wg_cons_done_k(pcs: WgPcs, g: WgGhost, st: CtaState, ct: int) -> nat {
-    if st.threads[128 + ct].pc > pcs.cons_arr_empty_pc && st.threads[128 + ct].pc <= pcs.cons_back_bra_pc {
+    if st.threads[128 + ct].pc > pcs.cons_arr_empty_pc && st.threads[128 + ct].pc
+        <= pcs.cons_back_bra_pc {
+        g.cons_iter[ct] + 1
+    } else {
+        g.cons_iter[ct]
+    }
+}
+
+/// Logical consumer WGMMA iteration count (increments at `cons_wgmma_wait_pc`, invariant across backedge).
+pub open spec fn wg_cons_wgmma_iter(pcs: WgPcs, g: WgGhost, st: CtaState, ct: int) -> nat {
+    if st.threads[128 + ct].pc > pcs.cons_wgmma_wait_pc && st.threads[128 + ct].pc
+        <= pcs.cons_back_bra_pc {
         g.cons_iter[ct] + 1
     } else {
         g.cons_iter[ct]
@@ -122,7 +137,11 @@ pub open spec fn wg_cons_done_k(pcs: WgPcs, g: WgGhost, st: CtaState, ct: int) -
 
 /// Expected `consumer_cursor[t][addr]` value (defaults to `0` if absent).
 pub open spec fn wg_cursor_val(cur: Map<int, nat>, addr: int) -> nat {
-    if cur.dom().contains(addr) { cur[addr] } else { 0nat }
+    if cur.dom().contains(addr) {
+        cur[addr]
+    } else {
+        0nat
+    }
 }
 
 /// Exact deterministic branch history for thread `t` at `(pc, iter)` under `scope`.
@@ -221,8 +240,24 @@ pub open spec fn wg_acc_word_ok(
 ) -> bool {
     let lay = plan.layout;
     let (row, col) = wg_cell_coord(ctx, plan, ct, a);
-    let exact_r = contraction_exact_real(&ctx.inp, lay.lhs_buf as int, lay.rhs_buf as int, Seq::empty(), row, col, 16 * steps);
-    let exact_c = contraction_exact_cut(&ctx.inp, lay.lhs_buf as int, lay.rhs_buf as int, Seq::empty(), row, col, 16 * steps);
+    let exact_r = contraction_exact_real(
+        &ctx.inp,
+        lay.lhs_buf as int,
+        lay.rhs_buf as int,
+        Seq::empty(),
+        row,
+        col,
+        16 * steps,
+    );
+    let exact_c = contraction_exact_cut(
+        &ctx.inp,
+        lay.lhs_buf as int,
+        lay.rhs_buf as int,
+        Seq::empty(),
+        row,
+        col,
+        16 * steps,
+    );
     &&& Storage::F32.finite(word)
     &&& ideal == exact_c
     &&& abs(Storage::F32.decode(word) - exact_r) <= (steps as real) * real_dy(plan.err.eps_step)
@@ -230,10 +265,24 @@ pub open spec fn wg_acc_word_ok(
 }
 
 /// Decoded output bytes at global `(row, col)` are finite and within `plan.err.total_err`.
-pub open spec fn wg_out_bytes_ok(ctx: WgCtx, plan: WgPlan, row: int, col: int, bytes: Seq<int>) -> bool {
+pub open spec fn wg_out_bytes_ok(
+    ctx: WgCtx,
+    plan: WgPlan,
+    row: int,
+    col: int,
+    bytes: Seq<int>,
+) -> bool {
     let lay = plan.layout;
     let w = lay.elem_bytes() as nat;
-    let exact_r = contraction_exact_real(&ctx.inp, lay.lhs_buf as int, lay.rhs_buf as int, Seq::empty(), row, col, lay.k_val as nat);
+    let exact_r = contraction_exact_real(
+        &ctx.inp,
+        lay.lhs_buf as int,
+        lay.rhs_buf as int,
+        Seq::empty(),
+        row,
+        col,
+        lay.k_val as nat,
+    );
     let bits = if w == 2 {
         bytes[0] + 256 * bytes[1]
     } else {
@@ -254,20 +303,32 @@ pub open spec fn wg_tile_a_loaded(ctx: WgCtx, plan: WgPlan, k_iter: nat, st: Cta
     let lap = k_iter / (lay.stages as nat);
     let base_a = lay.slot_a_addr(&ctx.l, ctx.place(), slot);
     let mb = lay.full_bar_addr(&ctx.l, ctx.place(), slot);
-    &&& (forall|a: int| base_a <= a < base_a + (lay.a_bytes as int) ==> {
-        &&& #[trigger] st.smem.dom().contains(a)
-        &&& !st.smem_unpublished_generic.dom().contains(a)
-        &&& !st.smem_last_write.dom().contains(a)
-        &&& st.smem_tma_sync.get(a) == Some((mb, lap))
-    })
-    &&& (forall|row: int, kk: int| 0 <= row < (lay.tile_m as int) && 0 <= kk < (lay.tile_k as int) ==> {
-        let pos = seq![(ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int) + row, (k_iter as int) * (lay.tile_k as int) + kk];
-        let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), lay.lhs_buf, pos);
-        let phys = #[trigger] tma_swizzle_addr(base_a + (row * (lay.tile_k as int) + kk) * 2, lay.swizzle_a);
-        &&& base_a <= phys && phys + 2 <= base_a + (lay.a_bytes as int) && phys % 2 == 0
-        &&& st.smem.get(phys) == Some(ctx.mem[ga]) && st.smem.get(phys + 1) == Some(ctx.mem[ga + 1])
-        &&& smem_ideal_typed(Storage::Bf16, st.smem_ideal, phys) == Some(Cut::point(Storage::Bf16.decode(element::load(Storage::Bf16, ctx.mem, ga))))
-    })
+    &&& (forall|a: int|
+        base_a <= a < base_a + (lay.a_bytes as int) ==> {
+            &&& #[trigger] st.smem.dom().contains(a)
+            &&& !st.smem_unpublished_generic.dom().contains(a)
+            &&& !st.smem_last_write.dom().contains(a)
+            &&& st.smem_tma_sync.get(a) == Some((mb, lap))
+        })
+    &&& (forall|row: int, kk: int|
+        0 <= row < (lay.tile_m as int) && 0 <= kk < (lay.tile_k as int) ==> {
+            let pos = seq![
+                (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int) + row,
+                (k_iter as int) * (lay.tile_k as int) + kk,
+            ];
+            let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), lay.lhs_buf, pos);
+            let phys = #[trigger] tma_swizzle_addr(
+                base_a + (row * (lay.tile_k as int) + kk) * 2,
+                lay.swizzle_a,
+            );
+            &&& base_a <= phys && phys + 2 <= base_a + (lay.a_bytes as int) && phys % 2 == 0
+            &&& st.smem.get(phys) == Some(ctx.mem[ga]) && st.smem.get(phys + 1) == Some(
+                ctx.mem[ga + 1],
+            )
+            &&& smem_ideal_typed(Storage::Bf16, st.smem_ideal, phys) == Some(
+                Cut::point(Storage::Bf16.decode(element::load(Storage::Bf16, ctx.mem, ga))),
+            )
+        })
 }
 
 /// Tile B (`[tile_n, tile_k]` BF16) bytes & ideal values loaded in slot `k_iter % stages`.
@@ -278,20 +339,32 @@ pub open spec fn wg_tile_b_loaded(ctx: WgCtx, plan: WgPlan, k_iter: nat, st: Cta
     let lap = k_iter / (lay.stages as nat);
     let base_b = lay.slot_b_addr(&ctx.l, ctx.place(), slot);
     let mb = lay.full_bar_addr(&ctx.l, ctx.place(), slot);
-    &&& (forall|a: int| base_b <= a < base_b + (lay.b_bytes as int) ==> {
-        &&& #[trigger] st.smem.dom().contains(a)
-        &&& !st.smem_unpublished_generic.dom().contains(a)
-        &&& !st.smem_last_write.dom().contains(a)
-        &&& st.smem_tma_sync.get(a) == Some((mb, lap))
-    })
-    &&& (forall|col: int, kk: int| 0 <= col < (lay.tile_n as int) && 0 <= kk < (lay.tile_k as int) ==> {
-        let pos = seq![(ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int) + col, (k_iter as int) * (lay.tile_k as int) + kk];
-        let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), lay.rhs_buf, pos);
-        let phys = #[trigger] tma_swizzle_addr(base_b + (col * (lay.tile_k as int) + kk) * 2, lay.swizzle_b);
-        &&& base_b <= phys && phys + 2 <= base_b + (lay.b_bytes as int) && phys % 2 == 0
-        &&& st.smem.get(phys) == Some(ctx.mem[ga]) && st.smem.get(phys + 1) == Some(ctx.mem[ga + 1])
-        &&& smem_ideal_typed(Storage::Bf16, st.smem_ideal, phys) == Some(Cut::point(Storage::Bf16.decode(element::load(Storage::Bf16, ctx.mem, ga))))
-    })
+    &&& (forall|a: int|
+        base_b <= a < base_b + (lay.b_bytes as int) ==> {
+            &&& #[trigger] st.smem.dom().contains(a)
+            &&& !st.smem_unpublished_generic.dom().contains(a)
+            &&& !st.smem_last_write.dom().contains(a)
+            &&& st.smem_tma_sync.get(a) == Some((mb, lap))
+        })
+    &&& (forall|col: int, kk: int|
+        0 <= col < (lay.tile_n as int) && 0 <= kk < (lay.tile_k as int) ==> {
+            let pos = seq![
+                (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int) + col,
+                (k_iter as int) * (lay.tile_k as int) + kk,
+            ];
+            let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), lay.rhs_buf, pos);
+            let phys = #[trigger] tma_swizzle_addr(
+                base_b + (col * (lay.tile_k as int) + kk) * 2,
+                lay.swizzle_b,
+            );
+            &&& base_b <= phys && phys + 2 <= base_b + (lay.b_bytes as int) && phys % 2 == 0
+            &&& st.smem.get(phys) == Some(ctx.mem[ga]) && st.smem.get(phys + 1) == Some(
+                ctx.mem[ga + 1],
+            )
+            &&& smem_ideal_typed(Storage::Bf16, st.smem_ideal, phys) == Some(
+                Cut::point(Storage::Bf16.decode(element::load(Storage::Bf16, ctx.mem, ga))),
+            )
+        })
 }
 
 } // verus!

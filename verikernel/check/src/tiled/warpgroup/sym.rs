@@ -66,7 +66,7 @@ pub enum WgSymU32 {
 }
 
 /// Symbolic 64-bit unsigned register value for warp-specialized WGMMA kernels.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Structural)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum WgSymU64 {
     Unknown,
     OutPtr,
@@ -78,7 +78,7 @@ pub enum WgSymU64 {
 }
 
 /// Symbolic predicate register value for warp-specialized WGMMA kernels.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Structural)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum WgSymPred {
     Unknown,
     IsLeader,
@@ -219,42 +219,64 @@ impl WgEvalEnv {
     pub open spec fn tid(self) -> int {
         self.ctx.coords.tid_x as int
     }
+
     pub open spec fn lane(self) -> int {
         self.ctx.coords.lane_id as int
     }
+
     pub open spec fn wg(self) -> int {
         self.tid() / 128
     }
+
     pub open spec fn cons_wg(self) -> int {
-        if self.wg() >= 1 { self.wg() - 1 } else { 0 }
+        if self.wg() >= 1 {
+            self.wg() - 1
+        } else {
+            0
+        }
     }
+
     pub open spec fn wg_tid(self) -> int {
         self.tid() % 128
     }
+
     pub open spec fn wg_warp(self) -> int {
         self.wg_tid() / 32
     }
+
     pub open spec fn m_base(self) -> int {
         (self.ctx.coords.cta_y as int) * (self.layout.tile_m as int)
     }
+
     pub open spec fn n_base(self) -> int {
         (self.ctx.coords.cta_x as int) * (self.layout.tile_n as int)
     }
+
     pub open spec fn wg_m_base(self) -> int {
         self.m_base() + self.cons_wg() * 64
     }
+
     pub open spec fn st_row(self) -> int {
         self.cons_wg() * 64 + self.wg_warp() * 16 + (self.lane() % 16)
     }
+
     pub open spec fn epi_lin(self, col_off: u32) -> int {
-        self.st_row() * (2 * (self.layout.tile_n as int)) + (self.lane() / 16) * 16 + (col_off as int)
+        self.st_row() * (2 * (self.layout.tile_n as int)) + (self.lane() / 16) * 16 + (
+        col_off as int)
     }
+
     pub open spec fn cur_slot(self) -> nat {
         self.iter % (self.layout.stages as nat)
     }
+
     pub open spec fn cur_parity(self) -> nat {
-        ((if self.is_producer { 1nat } else { 0nat }) + self.iter / (self.layout.stages as nat)) % 2
+        ((if self.is_producer {
+            1nat
+        } else {
+            0nat
+        }) + self.iter / (self.layout.stages as nat)) % 2
     }
+
     pub open spec fn slot_gmma_addr(self, is_b: bool) -> int {
         if is_b {
             self.layout.slot_b_addr(&self.l, self.place, self.cur_slot())
@@ -282,37 +304,36 @@ impl WgEvalEnv {
         &&& 0 <= (self.ctx.coords.cta_x as int)
         &&& ((self.ctx.coords.cta_x as int) + 1) * (lay.tile_n as int) <= (lay.n_val as int)
         &&& self.ctx.params_u64.dom().contains(lay.out_param_id)
-        &&& (self.ctx.params_u64[lay.out_param_id] as int)
-            + (lay.m_val as int) * (lay.n_val as int) * (lay.elem_bytes() as int)
-            <= 18446744073709551616
+        &&& (self.ctx.params_u64[lay.out_param_id] as int) + (lay.m_val as int) * (lay.n_val as int)
+            * (lay.elem_bytes() as int) <= 18446744073709551616
         &&& self.ctx.params_u64.dom().contains(lay.a_param_id)
         &&& self.ctx.params_u64.dom().contains(lay.b_param_id)
         &&& lay.full_region != lay.empty_region
         &&& lay.full_region != lay.arena_region && lay.empty_region != lay.arena_region
         &&& match placement::general_binding(&self.l, self.place, lay.full_region) {
-            Some(r) => (r.base as int) + (r.bytes as int) <= 4294967296
-                && (lay.stages as int) * 8 <= (r.bytes as int),
+            Some(r) => (r.base as int) + (r.bytes as int) <= 4294967296 && (lay.stages as int) * 8
+                <= (r.bytes as int),
             None => false,
         }
         &&& match placement::general_binding(&self.l, self.place, lay.empty_region) {
-            Some(r) => (r.base as int) + (r.bytes as int) <= 4294967296
-                && (lay.stages as int) * 8 <= (r.bytes as int),
+            Some(r) => (r.base as int) + (r.bytes as int) <= 4294967296 && (lay.stages as int) * 8
+                <= (r.bytes as int),
             None => false,
         }
         &&& match placement::general_binding(&self.l, self.place, lay.arena_region) {
-            Some(r) => (r.base as int) % 128 == 0 && (lay.slot_stride as int) % 128 == 0
-                && (r.base as int) + (r.bytes as int) <= 4294967296
-                && (r.bytes as int) <= 1048576
-                && (lay.stages as int) * (lay.slot_stride as int) <= (r.bytes as int)
-                && (self.epi_off > 0 ==> (self.epi_off as int) + 2 * (lay.tile_m as int) * (lay.tile_n as int)
-                    <= (r.bytes as int)),
+            Some(r) => (r.base as int) % 128 == 0 && (lay.slot_stride as int) % 128 == 0 && (
+            r.base as int) + (r.bytes as int) <= 4294967296 && (r.bytes as int) <= 1048576 && (
+            lay.stages as int) * (lay.slot_stride as int) <= (r.bytes as int) && (self.epi_off > 0
+                ==> (self.epi_off as int) + 2 * (lay.tile_m as int) * (lay.tile_n as int) <= (
+            r.bytes as int)),
             None => false,
         }
         &&& (lay.swizzle_a is Xor32B || lay.swizzle_a is Xor64B || lay.swizzle_a is Xor128B)
         &&& (lay.swizzle_b is Xor32B || lay.swizzle_b is Xor64B || lay.swizzle_b is Xor128B)
         &&& (lay.a_bytes as int) == 2 * (lay.tile_m as int) * (lay.tile_k as int)
         &&& (lay.b_bytes as int) == 2 * (lay.tile_n as int) * (lay.tile_k as int)
-        &&& (lay.a_off as int) == 0 && (lay.a_bytes as int) <= (lay.b_off as int) && (lay.b_off as int) % 128 == 0
+        &&& (lay.a_off as int) == 0 && (lay.a_bytes as int) <= (lay.b_off as int) && (
+        lay.b_off as int) % 128 == 0
         &&& (lay.wg_a_bytes() as int) % 128 == 0
         &&& (lay.a_off as int) + (lay.a_bytes as int) <= (lay.slot_stride as int)
         &&& (lay.b_off as int) + (lay.b_bytes as int) <= (lay.slot_stride as int)
@@ -350,10 +371,12 @@ impl WgSymU32 {
             WgSymU32::GlobalRow(extra) => Some(
                 env.wg_m_base() + env.wg_warp() * 16 + (env.lane() / 4) + (extra as int),
             ),
-            WgSymU32::GlobalCol(extra) => Some(env.n_base() + 2 * (env.lane() % 4) + (extra as int)),
+            WgSymU32::GlobalCol(extra) => Some(
+                env.n_base() + 2 * (env.lane() % 4) + (extra as int),
+            ),
             WgSymU32::FlatOut { row_off, col_off } => Some(
-                (env.wg_m_base() + env.wg_warp() * 16 + (env.lane() / 4) + (row_off as int))
-                    * (lay.n_val as int) + env.n_base() + 2 * (env.lane() % 4) + (col_off as int),
+                (env.wg_m_base() + env.wg_warp() * 16 + (env.lane() / 4) + (row_off as int)) * (
+                lay.n_val as int) + env.n_base() + 2 * (env.lane() % 4) + (col_off as int),
             ),
             WgSymU32::WarpStRow => Some(env.wg_warp() * 16 + (env.lane() % 16)),
             WgSymU32::StRow => Some(env.st_row()),
@@ -383,14 +406,19 @@ impl WgSymU32 {
             WgSymU32::RingParity => Some(env.cur_parity() as int),
             WgSymU32::RingParityFlip => Some(1 - (env.cur_parity() as int)),
             WgSymU32::RingParityAdv => Some(
-                (((if env.is_producer { 1nat } else { 0nat })
-                    + (env.iter + 1) / (lay.stages as nat)) % 2) as int,
+                (((if env.is_producer {
+                    1nat
+                } else {
+                    0nat
+                }) + (env.iter + 1) / (lay.stages as nat)) % 2) as int,
             ),
             WgSymU32::SmemAddr { region, slot_stride, wg_a_off, const_off } => Some(
-                region_base_addr(&env.l, env.place, region)->Some_0
-                    + (env.cur_slot() as int) * (slot_stride as int)
-                    + (if wg_a_off { env.cons_wg() * (lay.wg_a_bytes() as int) } else { 0int })
-                    + (const_off as int),
+                region_base_addr(&env.l, env.place, region)->Some_0 + (env.cur_slot() as int) * (
+                slot_stride as int) + (if wg_a_off {
+                    env.cons_wg() * (lay.wg_a_bytes() as int)
+                } else {
+                    0int
+                }) + (const_off as int),
             ),
         }
     }
@@ -404,26 +432,31 @@ impl WgSymU64 {
             WgSymU64::OutPtr => Some(env.ctx.params_u64[lay.out_param_id] as int),
             WgSymU64::TensorMap(pid) => Some(env.ctx.params_u64[pid] as int),
             WgSymU64::ByteOff { row_off, col_off, elem_bytes } => Some(
-                ((env.wg_m_base() + env.wg_warp() * 16 + (env.lane() / 4) + (row_off as int))
-                    * (lay.n_val as int) + env.n_base() + 2 * (env.lane() % 4) + (col_off as int))
-                    * (elem_bytes as int),
+                ((env.wg_m_base() + env.wg_warp() * 16 + (env.lane() / 4) + (row_off as int)) * (
+                lay.n_val as int) + env.n_base() + 2 * (env.lane() % 4) + (col_off as int)) * (
+                elem_bytes as int),
             ),
             WgSymU64::OutAddr { row_off, col_off, elem_bytes } => Some(
-                (env.ctx.params_u64[lay.out_param_id] as int)
-                    + ((env.wg_m_base() + env.wg_warp() * 16 + (env.lane() / 4) + (row_off as int))
-                        * (lay.n_val as int) + env.n_base() + 2 * (env.lane() % 4)
-                        + (col_off as int)) * (elem_bytes as int),
+                (env.ctx.params_u64[lay.out_param_id] as int) + ((env.wg_m_base() + env.wg_warp()
+                    * 16 + (env.lane() / 4) + (row_off as int)) * (lay.n_val as int) + env.n_base()
+                    + 2 * (env.lane() % 4) + (col_off as int)) * (elem_bytes as int),
             ),
             WgSymU64::GmmaDescLo { is_b } => Some((env.slot_gmma_addr(is_b) % 262144) / 16),
             WgSymU64::GmmaDesc { is_b, byte_delta } => {
-                let sw = if is_b { lay.swizzle_b } else { lay.swizzle_a };
+                let sw = if is_b {
+                    lay.swizzle_b
+                } else {
+                    lay.swizzle_a
+                };
                 let sw_p = swizzle_period_bytes(sw);
-                Some(encode_general_wgmma_desc(
-                    env.slot_gmma_addr(is_b) + (byte_delta as int),
-                    16,
-                    8 * sw_p,
-                    sw,
-                ))
+                Some(
+                    encode_general_wgmma_desc(
+                        env.slot_gmma_addr(is_b) + (byte_delta as int),
+                        16,
+                        8 * sw_p,
+                        sw,
+                    ),
+                )
             },
         }
     }
