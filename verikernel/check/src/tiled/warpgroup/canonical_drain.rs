@@ -1,5 +1,7 @@
 //! Universal prefix induction, canonical finite drain schedule (`exists|ext| cta_extension`),
 //! and terminal family satisfaction (`kernel_satisfies_spec`) (owned by Worker B `@wg-consumer`).
+pub mod tile_owner;
+
 use super::plan_valid::*;
 use super::slot_ownership::*;
 use super::{WgCtx, WgPlan};

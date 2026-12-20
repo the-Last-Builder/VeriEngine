@@ -330,7 +330,7 @@ impl WgExtractStats {
 
 /// Verify a warp-specialized WGMMA contraction kernel using optional advisory
 /// hints (`guided_only = false` on public `verify`, preserving strong Hint Erasure).
-pub fn verify_warpgroup_pipeline(
+pub(crate) fn verify_warpgroup_pipeline(
     s: &OpSpec,
     p: &KernelProgram,
     l: &CoreLaunch,
@@ -349,7 +349,7 @@ pub fn verify_warpgroup_pipeline(
 
 /// Internal/benchmark entry point exposing deterministic extraction work counters
 /// (`WgExtractStats`) and strict `guided_only` mode for Concurrency Hint Ablation v2.
-pub fn verify_warpgroup_pipeline_with_stats(
+pub(crate) fn verify_warpgroup_pipeline_with_stats(
     s: &OpSpec,
     p: &KernelProgram,
     l: &CoreLaunch,
