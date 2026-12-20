@@ -27,6 +27,10 @@ use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
 pub mod binding;
+pub mod general_contract;
+pub mod general_memory;
+pub mod general_numerics;
+// General execution and satisfaction facade (depends on and re-exports general_*).
 pub mod general;
 pub mod grid;
 pub mod grouped;

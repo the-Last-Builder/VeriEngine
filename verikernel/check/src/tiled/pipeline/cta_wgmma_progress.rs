@@ -515,6 +515,269 @@ proof fn lemma_wgmma_progress_p0(pc: PipelineStepCtx, pre: CtaState, g: PipeGhos
     }
 }
 
+/// Shared post-step completion for `lemma_wgmma_progress_p1_single`: packages `cta_step`,
+/// preserves `wgmma_extra`, and converts single-thread rank drop into `wgmma_progress_rank` drop.
+proof fn lemma_wgmma_progress_p1_single_finish(
+    ctx: PipelineStepCtx,
+    pre: CtaState,
+    post: CtaState,
+    g: PipeGhost,
+    g2: PipeGhost,
+    t: int,
+)
+    requires
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
+        0 <= t < 128,
+        g.phase == 1 && g2.phase == 1,
+        pre.pending_loads.len() == 0,
+        pre.threads[t].pc < ctx.plan.ret_pc as nat,
+        pre.threads[t].pc != ctx.plan.wait_full_pc as nat,
+        !is_compute_pc(&ctx.plan.compute, pre.threads[t].pc as usize),
+        ctx.common_inv(pre, g),
+        ctx.common_inv(post, g2),
+        wgmma_extra(ctx, pre, g),
+        cta_step_single_thread(
+            &ctx.vc.s,
+            &ctx.vc.l,
+            &ctx.vc.inp,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members(),
+            pre,
+            post,
+            t,
+        ),
+        forall|u: int|
+            0 <= u < 128 && u != t ==> post.threads[u] == pre.threads[u] && g2.t_iter[u]
+                == g.t_iter[u] && g2.acc_steps[u] == g.acc_steps[u],
+        g.t_iter.len() == 128 && g.t_iter[t] <= ctx.num_iters(),
+        g2.t_iter.len() == 128 && g2.t_iter[t] <= ctx.num_iters(),
+        post.pending_loads.len() + ((ctx.num_iters() - g2.t_iter[t]) as nat) * wgmma_iter_weight(
+            &ctx.plan,
+        ) + wgmma_pc_sub_rank(ctx.lines(), &ctx.plan, post.threads[t]) < pre.pending_loads.len() + (
+        (ctx.num_iters() - g.t_iter[t]) as nat) * wgmma_iter_weight(&ctx.plan) + wgmma_pc_sub_rank(
+            ctx.lines(),
+            &ctx.plan,
+            pre.threads[t],
+        ),
+        match &ctx.plan.compute {
+            ComputeSites::Wgmma { fence_pc, wait_pc, .. } => if !(*fence_pc < pre.threads[t].pc
+                && pre.threads[t].pc <= *wait_pc) {
+                post.pending_wgmmas == pre.pending_wgmmas && !(*fence_pc < post.threads[t].pc
+                    && post.threads[t].pc <= *wait_pc) && (post.threads[t].pc
+                    <= ctx.plan.wait_full_pc + 1 || post.threads[t].pc > *wait_pc || (
+                g2.acc_steps[t] == g.acc_steps[t] && g2.t_iter[t] == g.t_iter[t] && (
+                post.threads[t].pc == pre.threads[t].pc || pre.threads[t].pc + 1
+                    == post.threads[t].pc)))
+            } else {
+                g2 == g && ctx.plan.is_pure_pc(pre.threads[t].pc as usize) && post.threads[t].pc
+                    == pre.threads[t].pc + 1 && post.pending_wgmmas == pre.pending_wgmmas
+                    && post.next_wgmma_group == pre.next_wgmma_group && post.wgmma_seen_fence
+                    == pre.wgmma_seen_fence && post.wgmma_unfenced_f == pre.wgmma_unfenced_f
+            },
+            _ => false,
+        },
+    ensures
+        ctx.cta_step(pre, post),
+        wgmma_extra(ctx, post, g2),
+        wgmma_progress_rank(ctx.lines(), &ctx.plan, ctx.num_iters(), post, g2)
+            < wgmma_progress_rank(ctx.lines(), &ctx.plan, ctx.num_iters(), pre, g),
+{
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let base = ctx.vc.base;
+    let mem = ctx.vc.mem;
+    let choices = ctx.vc.choices;
+    let svc = ctx.vc.svc;
+    let plan = &ctx.plan;
+    let c = ctx.c;
+    let lines = ctx.lines();
+    let members = ctx.members();
+    let place = ctx.place();
+    let num_iters = ctx.num_iters();
+    assert(cta_step(s, l, inp, svc, c, place, lines, members, pre, post) && pre.threads.len() == 128
+        && post.threads.len() == 128) by {
+        lemma_pipeline_ctx_elim(ctx);
+        lemma_plan_rl_kind_valid(plan, s, p, l, lines);
+        lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, t);
+        reveal(cta_step);
+        reveal(pipe_ghost_ok);
+        assert(cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t));
+    }
+    let (fence_pc, wait_pc) = match &plan.compute {
+        ComputeSites::Wgmma { fence_pc, wait_pc, .. } => (*fence_pc, *wait_pc),
+        _ => (0usize, 0usize),
+    };
+    let pc = pre.threads[t].pc;
+    if !(fence_pc < pc && pc <= wait_pc) {
+        assert(wgmma_extra(ctx, post, g2)) by {
+            lemma_wgmma_outside_no_pending(ctx, pre, g, t);
+            assert(post.pending_wgmmas.len() == 0 && !(fence_pc < post.threads[t].pc
+                && post.threads[t].pc <= wait_pc));
+            lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
+        }
+    } else {
+        assert(wgmma_extra(ctx, post, g2)) by {
+            lemma_wgmma_extra_preserve_pure_inside(ctx, pre, post, g, t);
+        }
+    }
+    lemma_sum_p1_rank_single_delta(lines, plan, num_iters, pre, post, g, g2, t, 128);
+}
+
+/// Tail branches (`arrive_empty`, `store_sites`, `pure`) of `lemma_wgmma_progress_p1_single`.
+proof fn lemma_wgmma_progress_p1_tail(
+    ctx: PipelineStepCtx,
+    pre: CtaState,
+    g: PipeGhost,
+    t: int,
+) -> (res: (CtaState, PipeGhost))
+    requires
+        ctx.valid_env(),
+        ctx.plan.kind is WgmmaSs,
+        0 <= t < 128,
+        g.phase == 1,
+        pre.pending_loads.len() == 0,
+        pre.threads[t].pc < ctx.plan.ret_pc as nat,
+        pre.threads[t].pc != ctx.plan.wait_full_pc as nat,
+        !is_compute_pc(&ctx.plan.compute, pre.threads[t].pc as usize),
+        pre.threads[t].pc != ctx.plan.loop_hdr_pc as nat,
+        pre.threads[t].pc != ctx.plan.loop_br_pc as nat,
+        pre.threads[t].pc != ctx.plan.prod_br_pc as nat,
+        pre.threads[t].pc != (ctx.plan.wait_empty_pc - 1) as nat,
+        pre.threads[t].pc != ctx.plan.wait_empty_pc as nat,
+        pre.threads[t].pc != (ctx.plan.wait_empty_pc + 1) as nat,
+        pre.threads[t].pc != ctx.plan.prod_sites[0].pc as nat,
+        pre.threads[t].pc != ctx.plan.prod_sites[1].pc as nat,
+        pre.threads[t].pc != ctx.plan.prod_sites[2].pc as nat,
+        pre.threads[t].pc != ctx.plan.prod_join_pc as nat,
+        pre.threads[t].pc != (ctx.plan.wait_full_pc - 1) as nat,
+        pre.threads[t].pc != (ctx.plan.wait_full_pc + 1) as nat,
+        pre.threads[t].pc != ctx.plan.loop_back_pc as nat,
+        pre.threads[t].pc != ctx.plan.loop_exit_pc as nat,
+        ctx.common_inv(pre, g),
+        wgmma_extra(ctx, pre, g),
+    ensures
+        ({
+            let (post, g2) = res;
+            &&& ctx.cta_step(pre, post)
+            &&& ctx.common_inv(post, g2)
+            &&& wgmma_extra(ctx, post, g2)
+            &&& wgmma_progress_rank(ctx.lines(), &ctx.plan, ctx.num_iters(), post, g2)
+                < wgmma_progress_rank(ctx.lines(), &ctx.plan, ctx.num_iters(), pre, g)
+        }),
+{
+    let s = &ctx.vc.s;
+    let p = &ctx.vc.p;
+    let l = &ctx.vc.l;
+    let inp = &ctx.vc.inp;
+    let base = ctx.vc.base;
+    let mem = ctx.vc.mem;
+    let choices = ctx.vc.choices;
+    let svc = ctx.vc.svc;
+    let plan = &ctx.plan;
+    let c = ctx.c;
+    let lines = ctx.lines();
+    let members = ctx.members();
+    let num_iters = ctx.num_iters();
+    let (fence_pc, step0_pc, wait_pc) = match &plan.compute {
+        ComputeSites::Wgmma { fence_pc, step_pcs, wait_pc, .. } => (
+            *fence_pc,
+            step_pcs@[0],
+            *wait_pc,
+        ),
+        _ => (0usize, 0usize, 0usize),
+    };
+    assert(plan.rl.num_threads == 128 && members.len() == 128 && plan.init_br_pc
+        < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc && plan.init_join_pc
+        < plan.barsync_pc && plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc
+        < plan.loop_br_pc && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1
+        < plan.wait_empty_pc && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
+        && plan.prod_sites[0].pc < plan.prod_sites[1].pc && plan.prod_sites[1].pc
+        < plan.prod_sites[2].pc && plan.prod_sites[2].pc < plan.prod_join_pc && plan.prod_join_pc
+        + 1 < plan.wait_full_pc && plan.wait_full_pc + 1 < fence_pc && fence_pc < step0_pc
+        && step0_pc <= wait_pc && wait_pc < plan.arrive_empty_pc && plan.arrive_empty_pc
+        < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc && plan.loop_exit_pc
+        < plan.ret_pc && plan.ret_pc + 1 == lines.len() && plan.store_sites@.len()
+        == plan.kind.num_acc() && cta_state_shapes(pre, 128) && g.t_iter.len() == 128 && g.t_iter[t]
+        <= num_iters && pre.threads[t].pc > plan.barsync_pc as nat) by {
+        lemma_pipeline_ctx_elim(ctx);
+        lemma_plan_rl_kind_valid(plan, s, p, l, lines);
+        lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, t);
+        reveal(PipelinePlan::sites_valid);
+        reveal(PipelinePlan::compute_valid);
+        reveal(wgmma_pcs_sorted);
+        reveal(pipe_ghost_ok);
+        reveal(pipe_phase1_ok);
+        let _ = pre.threads[t];
+        match (plan.kind, &plan.compute) {
+            (PipelineKind::WgmmaSs { k_steps, .. }, ComputeSites::Wgmma { step_pcs, .. }) => {
+                let _ = step_pcs@[0];
+                let _ = step_pcs@[(k_steps - 1) as int];
+            },
+            _ => {},
+        }
+    }
+    let pc = pre.threads[t].pc;
+    let pcu = pc as usize;
+    assert(pcu as nat == pc);
+    if pc == plan.arrive_empty_pc as nat {
+        assert(pre.pending_wgmmas.len() == 0) by {
+            lemma_wgmma_outside_no_pending(ctx, pre, g, t);
+        }
+        let (p2, g2) = lemma_pipe_step_arrive_empty(ctx, pre, g, t);
+        assert(wgmma_pc_sub_rank(lines, plan, p2.threads[t]) < wgmma_pc_sub_rank(
+            lines,
+            plan,
+            pre.threads[t],
+        )) by {
+            reveal(wgmma_pc_sub_rank);
+        }
+        lemma_wgmma_progress_p1_single_finish(ctx, pre, p2, g, g2, t);
+        (p2, g2)
+    } else if exists|i: int|
+        0 <= i < plan.store_sites@.len() && (#[trigger] plan.store_sites@[i]).pc == pcu {
+        let si = choose|i: int|
+            0 <= i < plan.store_sites@.len() && (#[trigger] plan.store_sites@[i]).pc == pcu;
+        assert(plan.loop_exit_pc < plan.store_sites@[si].pc && pre.pending_wgmmas.len() == 0) by {
+            lemma_pipeline_ctx_elim(ctx);
+            reveal(PipelinePlan::sites_valid);
+            let _ = plan.store_sites@[si];
+            lemma_wgmma_outside_no_pending(ctx, pre, g, t);
+        }
+        let (p2, g2) = lemma_pipe_step_store(ctx, pre, g, t, si);
+        assert(wgmma_pc_sub_rank(lines, plan, p2.threads[t]) < wgmma_pc_sub_rank(
+            lines,
+            plan,
+            pre.threads[t],
+        )) by {
+            reveal(wgmma_pc_sub_rank);
+        }
+        lemma_wgmma_progress_p1_single_finish(ctx, pre, p2, g, g2, t);
+        (p2, g2)
+    } else {
+        assert(plan.is_pure_pc(pcu)) by {
+            lemma_pipeline_ctx_elim(ctx);
+            reveal(PipelinePlan::sites_valid);
+            assert(!(exists|i: int|
+                0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).pc == pcu));
+        }
+        lemma_wgmma_pure_inside(ctx, pre, g, t);
+        let p2 = lemma_pipe_step_pure(ctx, pre, g, t);
+        assert(wgmma_pc_sub_rank(lines, plan, p2.threads[t]) < wgmma_pc_sub_rank(
+            lines,
+            plan,
+            pre.threads[t],
+        )) by {
+            reveal(wgmma_pc_sub_rank);
+        }
+        lemma_wgmma_progress_p1_single_finish(ctx, pre, p2, g, g, t);
+        (p2, g)
+    }
+}
+
 /// Phase-1 single-thread progress step when `pending_loads` is empty and thread `t` sits at
 /// a non-`ret_pc`, non-`wait_full_pc`, non-compute PC.
 proof fn lemma_wgmma_progress_p1_single(
@@ -544,7 +807,6 @@ proof fn lemma_wgmma_progress_p1_single(
                 < wgmma_progress_rank(ctx.lines(), &ctx.plan, ctx.num_iters(), pre, g)
         }),
 {
-    lemma_pipeline_ctx_elim(ctx);
     let s = &ctx.vc.s;
     let p = &ctx.vc.p;
     let l = &ctx.vc.l;
@@ -557,10 +819,7 @@ proof fn lemma_wgmma_progress_p1_single(
     let c = ctx.c;
     let lines = ctx.lines();
     let members = ctx.members();
-    let place = ctx.place();
     let num_iters = ctx.num_iters();
-    lemma_plan_rl_kind_valid(plan, s, p, l, lines);
-    lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, t);
     let (fence_pc, step0_pc, wait_pc) = match &plan.compute {
         ComputeSites::Wgmma { fence_pc, step_pcs, wait_pc, .. } => (
             *fence_pc,
@@ -569,19 +828,22 @@ proof fn lemma_wgmma_progress_p1_single(
         ),
         _ => (0usize, 0usize, 0usize),
     };
-    assert(plan.init_br_pc < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc
-        && plan.init_join_pc < plan.barsync_pc && plan.barsync_pc < plan.loop_hdr_pc
-        && plan.loop_hdr_pc < plan.loop_br_pc && plan.loop_br_pc < plan.prod_br_pc
-        && plan.prod_br_pc + 1 < plan.wait_empty_pc && plan.wait_empty_pc + 1
-        < plan.prod_sites[0].pc && plan.prod_sites[0].pc < plan.prod_sites[1].pc
-        && plan.prod_sites[1].pc < plan.prod_sites[2].pc && plan.prod_sites[2].pc
-        < plan.prod_join_pc && plan.prod_join_pc + 1 < plan.wait_full_pc && plan.wait_full_pc + 1
-        < fence_pc && fence_pc < step0_pc && step0_pc <= wait_pc && wait_pc < plan.arrive_empty_pc
-        && plan.arrive_empty_pc < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc
-        && plan.loop_exit_pc < plan.ret_pc && plan.ret_pc + 1 == lines.len()
-        && plan.store_sites@.len() == plan.kind.num_acc() && cta_state_shapes(pre, 128)
-        && g.t_iter.len() == 128 && g.t_iter[t] <= num_iters && pre.threads[t].pc
-        > plan.barsync_pc as nat) by {
+    assert(plan.rl.num_threads == 128 && members.len() == 128 && plan.init_br_pc
+        < plan.init_fence_pc && plan.init_fence_pc < plan.init_join_pc && plan.init_join_pc
+        < plan.barsync_pc && plan.barsync_pc < plan.loop_hdr_pc && plan.loop_hdr_pc
+        < plan.loop_br_pc && plan.loop_br_pc < plan.prod_br_pc && plan.prod_br_pc + 1
+        < plan.wait_empty_pc && plan.wait_empty_pc + 1 < plan.prod_sites[0].pc
+        && plan.prod_sites[0].pc < plan.prod_sites[1].pc && plan.prod_sites[1].pc
+        < plan.prod_sites[2].pc && plan.prod_sites[2].pc < plan.prod_join_pc && plan.prod_join_pc
+        + 1 < plan.wait_full_pc && plan.wait_full_pc + 1 < fence_pc && fence_pc < step0_pc
+        && step0_pc <= wait_pc && wait_pc < plan.arrive_empty_pc && plan.arrive_empty_pc
+        < plan.loop_back_pc && plan.loop_back_pc < plan.loop_exit_pc && plan.loop_exit_pc
+        < plan.ret_pc && plan.ret_pc + 1 == lines.len() && plan.store_sites@.len()
+        == plan.kind.num_acc() && cta_state_shapes(pre, 128) && g.t_iter.len() == 128 && g.t_iter[t]
+        <= num_iters && pre.threads[t].pc > plan.barsync_pc as nat) by {
+        lemma_pipeline_ctx_elim(ctx);
+        lemma_plan_rl_kind_valid(plan, s, p, l, lines);
+        lemma_grid_ctx_env_valid(s, p, l, inp, base, mem, choices, svc, plan, c, t);
         reveal(PipelinePlan::sites_valid);
         reveal(PipelinePlan::compute_valid);
         reveal(wgmma_pcs_sorted);
@@ -597,14 +859,13 @@ proof fn lemma_wgmma_progress_p1_single(
         }
     }
     let pc = pre.threads[t].pc;
-    let pcu = pc as usize;
-    assert(pcu as nat == pc);
-    let (post, g2) = if pc == plan.loop_hdr_pc || pc == plan.loop_br_pc || pc == plan.prod_br_pc
-        || pc == plan.wait_empty_pc - 1 || pc == plan.wait_empty_pc + 1 || pc == plan.prod_join_pc
-        || pc == plan.wait_full_pc - 1 || pc == plan.wait_full_pc + 1 || pc == plan.loop_back_pc
-        || pc == plan.loop_exit_pc {
+    if pc == plan.loop_hdr_pc || pc == plan.loop_br_pc || pc == plan.prod_br_pc || pc
+        == plan.wait_empty_pc - 1 || pc == plan.wait_empty_pc + 1 || pc == plan.prod_join_pc || pc
+        == plan.wait_full_pc - 1 || pc == plan.wait_full_pc + 1 || pc == plan.loop_back_pc || pc
+        == plan.loop_exit_pc {
         let (p2, g2) = lemma_pipe_step_ctrl(ctx, pre, g, t);
-        assert(post_rank_check(lines, plan, num_iters, pre, p2, g, g2, t)) by {
+        assert(post_rank_check(lines, plan, num_iters, pre, p2, g, g2, t) && g2.t_iter.len() == 128
+            && g2.t_iter[t] <= num_iters) by {
             reveal(wgmma_pc_sub_rank);
             if pc == plan.loop_back_pc as nat {
                 reveal(pipe_phase1_ok);
@@ -619,6 +880,7 @@ proof fn lemma_wgmma_progress_p1_single(
                 ;
             }
         }
+        lemma_wgmma_progress_p1_single_finish(ctx, pre, p2, g, g2, t);
         (p2, g2)
     } else if pc == plan.wait_empty_pc as nat {
         assert(t == 0 && pre.pending_wgmmas.len() == 0) by {
@@ -627,6 +889,14 @@ proof fn lemma_wgmma_progress_p1_single(
             let _ = pre.threads[t];
         }
         let (_, p_ready, g_ready) = lemma_pipe_step_wait_empty(ctx, pre, g);
+        assert(wgmma_pc_sub_rank(lines, plan, p_ready.threads[t]) < wgmma_pc_sub_rank(
+            lines,
+            plan,
+            pre.threads[t],
+        )) by {
+            reveal(wgmma_pc_sub_rank);
+        }
+        lemma_wgmma_progress_p1_single_finish(ctx, pre, p_ready, g, g_ready, t);
         (p_ready, g_ready)
     } else if pc == plan.prod_sites[0].pc as nat || pc == plan.prod_sites[1].pc as nat || pc
         == plan.prod_sites[2].pc as nat {
@@ -642,60 +912,16 @@ proof fn lemma_wgmma_progress_p1_single(
             reveal(wgmma_extra_inv);
             let _ = pre.threads[t];
         }
-        lemma_pipe_step_prod_site(ctx, pre, g, pidx)
-    } else if pc == plan.arrive_empty_pc as nat {
-        lemma_wgmma_outside_no_pending(ctx, pre, g, t);
-        lemma_pipe_step_arrive_empty(ctx, pre, g, t)
-    } else if exists|i: int|
-        0 <= i < plan.store_sites@.len() && (#[trigger] plan.store_sites@[i]).pc == pcu {
-        let si = choose|i: int|
-            0 <= i < plan.store_sites@.len() && (#[trigger] plan.store_sites@[i]).pc == pcu;
-        assert(plan.loop_exit_pc < plan.store_sites@[si].pc) by {
-            reveal(PipelinePlan::sites_valid);
-            let _ = plan.store_sites@[si];
+        let (p2, g2) = lemma_pipe_step_prod_site(ctx, pre, g, pidx);
+        assert(p2.pending_loads.len() + wgmma_pc_sub_rank(lines, plan, p2.threads[t])
+            < pre.pending_loads.len() + wgmma_pc_sub_rank(lines, plan, pre.threads[t])) by {
+            reveal(wgmma_pc_sub_rank);
         }
-        lemma_wgmma_outside_no_pending(ctx, pre, g, t);
-        lemma_pipe_step_store(ctx, pre, g, t, si)
+        lemma_wgmma_progress_p1_single_finish(ctx, pre, p2, g, g2, t);
+        (p2, g2)
     } else {
-        assert(plan.is_pure_pc(pcu)) by {
-            reveal(PipelinePlan::sites_valid);
-            assert(!(exists|i: int|
-                0 <= i < plan.init_sites@.len() && (#[trigger] plan.init_sites@[i]).pc == pcu));
-        }
-        lemma_wgmma_pure_inside(ctx, pre, g, t);
-        let p2 = lemma_pipe_step_pure(ctx, pre, g, t);
-        (p2, g)
-    };
-    assert(cta_step(s, l, inp, svc, c, place, lines, members, pre, post)) by {
-        reveal(cta_step);
-        reveal(pipe_ghost_ok);
-        assert(cta_step_single_thread(s, l, inp, place, lines, members, pre, post, t));
+        lemma_wgmma_progress_p1_tail(ctx, pre, g, t)
     }
-    if !(fence_pc < pc && pc <= wait_pc) {
-        lemma_wgmma_outside_no_pending(ctx, pre, g, t);
-        assert(post.pending_wgmmas.len() == 0 && !(fence_pc < post.threads[t].pc
-            && post.threads[t].pc <= wait_pc));
-        lemma_wgmma_extra_preserve_outside(ctx, pre, post, g, g2);
-    } else {
-        assert(g2 == g && plan.is_pure_pc(pcu));
-        lemma_wgmma_extra_preserve_pure_inside(ctx, pre, post, g, t);
-    }
-    assert(post.threads.len() == 128 && g2.phase == 1 && g2.t_iter.len() == 128 && g2.t_iter[t]
-        <= num_iters) by {
-        reveal(pipe_ghost_ok);
-        let _ = post.threads[t];
-    }
-    lemma_sum_p1_rank_single_delta(lines, plan, num_iters, pre, post, g, g2, t, 128);
-    assert(wgmma_progress_rank(lines, plan, num_iters, post, g2) < wgmma_progress_rank(
-        lines,
-        plan,
-        num_iters,
-        pre,
-        g,
-    )) by {
-        reveal(wgmma_pc_sub_rank);
-    }
-    (post, g2)
 }
 
 /// Phase-1 synchronous progress step when `pending_loads` is empty and every thread sits at
