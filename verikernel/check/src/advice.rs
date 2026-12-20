@@ -2,8 +2,7 @@
 //! Neither the suggested coordinate nor the value equality is established here.
 use crate::access::same_bytes;
 use verikernel_format::hint::{
-    Guidance, HintScope, Hints, ReadsFrom, Represents, ScopedRepresents, TargetSlice, Track,
-    TrackBinding,
+    HintScope, Hints, ReadsFrom, Represents, ScopedRepresents, TargetSlice, Track, TrackBinding,
 };
 use verikernel_model::ir::{KernelInst::*, KernelProgram, KernelStmt, RegF32};
 use verimath_model::opspec::{Expr, OpSpec, ValueId};
@@ -43,11 +42,6 @@ pub enum Issue {
     Track { index: usize, reason: Reason },
 }
 
-pub struct Plan {
-    pub observations: Vec<Represents>,
-    pub issue: Option<Issue>,
-}
-
 /// Owned, validated copy of one hint-local `Track` `VeriMath` DAG attached to a loop header.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TrackPlan {
@@ -57,8 +51,8 @@ pub struct TrackPlan {
     pub root: ValueId,
 }
 
-/// Validated 3-primitive advisory plan derived from `Guidance`.
-pub struct GuidedPlan {
+/// Validated 3-primitive advisory plan derived from `Hints`.
+pub struct Plan {
     pub observations: Vec<Represents>,
     pub scoped: Vec<ScopedRepresents>,
     pub reads_from: Vec<ReadsFrom>,
@@ -257,46 +251,21 @@ fn insert(rows: &mut Vec<Represents>, row: Represents) -> (reason: Option<Reason
     None
 }
 
-/// Keep the first scoped suggestion for each defining statement and register. The caller must prove
-/// the suggested relation at the relevant coordinate and execution instance.
-pub fn plan(
-    s: &[u8],
-    p: &[u8],
-    l: &[u8],
-    h: Option<&Hints>,
-    op: &OpSpec,
-    program: &KernelProgram,
-) -> (out: Plan)
+fn plan_observations(src: &[Represents], op: &OpSpec, program: &KernelProgram) -> (out: (
+    Vec<Represents>,
+    Option<Issue>,
+))
+    requires
+        src@.len() <= MAX_ROWS,
     ensures
-        out.observations@.len() <= MAX_ROWS,
-        ordered(out.observations@),
-        out.observations@.len() > 0 ==> {
-            &&& h.is_some()
-            &&& h->Some_0.observations@.len() <= 64
-            &&& h->Some_0.contract@ == s@
-            &&& h->Some_0.program@ == p@
-            &&& h->Some_0.launch@ == l@
-        },
-        forall|i: int|
-            0 <= i < out.observations@.len() ==> {
-                &&& scoped(op, program, #[trigger] out.observations@[i])
-                &&& h->Some_0.observations@.contains(out.observations@[i])
+        out.0@.len() <= MAX_ROWS,
+        ordered(out.0@),
+        forall|j: int|
+            0 <= j < out.0@.len() ==> {
+                &&& scoped(op, program, #[trigger] out.0@[j])
+                &&& src@.contains(out.0@[j])
             },
 {
-    let hints = match h {
-        None => return Plan { observations: Vec::new(), issue: None },
-        Some(hints) => hints,
-    };
-    let src = hints.observations;
-    if src.len() > MAX_ROWS {
-        return Plan { observations: Vec::new(), issue: Some(Issue::Oversized) };
-    }
-    if !same_bytes(hints.contract, s) || !same_bytes(hints.program, p) || !same_bytes(
-        hints.launch,
-        l,
-    ) {
-        return Plan { observations: Vec::new(), issue: Some(Issue::Foreign) };
-    }
     let mut observations: Vec<Represents> = Vec::with_capacity(src.len());
     let mut issue = None;
     let mut i = 0;
@@ -326,7 +295,7 @@ pub fn plan(
         }
         i += 1;
     }
-    Plan { observations, issue }
+    (observations, issue)
 }
 
 pub open spec fn stmt_at_spec(program: &KernelProgram, statement: u32, scope: HintScope) -> Option<
@@ -742,16 +711,17 @@ fn check_track(op: &OpSpec, program: &KernelProgram, t: Track<'_>) -> (out: Resu
     Ok(TrackPlan { loop_statement: t.loop_statement, bindings, nodes, root: t.root })
 }
 
-/// Validate a full 3-primitive `Guidance` envelope bound to exact `(s, p, l)` bytes.
-/// Invalid or foreign hints record diagnostics only and never invalidate the kernel.
-pub fn plan_guided(
+/// Validate a full 3-primitive `Hints` envelope bound to exact `(s, p, l)` bytes.
+/// Keeps the first valid entry per site; invalid or foreign hints record diagnostics only
+/// and never invalidate the kernel. The caller must prove every suggested relation independently.
+pub fn plan(
     s: &[u8],
     p: &[u8],
     l: &[u8],
-    g: Option<&Guidance>,
+    h: Option<&Hints>,
     op: &OpSpec,
     program: &KernelProgram,
-) -> (out: GuidedPlan)
+) -> (out: Plan)
     ensures
         out.observations@.len() <= MAX_ROWS,
         ordered(out.observations@),
@@ -760,17 +730,20 @@ pub fn plan_guided(
         out.tracks@.len() <= MAX_ROWS,
         (out.observations@.len() > 0 || out.scoped@.len() > 0 || out.reads_from@.len() > 0
             || out.tracks@.len() > 0) ==> {
-            &&& g.is_some()
-            &&& g->Some_0.contract@ == s@
-            &&& g->Some_0.program@ == p@
-            &&& g->Some_0.launch@ == l@
+            &&& h.is_some()
+            &&& h->Some_0.observations@.len() <= MAX_ROWS
+            &&& h->Some_0.scoped@.len() <= MAX_ROWS
+            &&& h->Some_0.reads_from@.len() <= MAX_ROWS
+            &&& h->Some_0.tracks@.len() <= MAX_ROWS
+            &&& h->Some_0.contract@ == s@
+            &&& h->Some_0.program@ == p@
+            &&& h->Some_0.launch@ == l@
         },
         forall|i: int|
-            0 <= i < out.observations@.len() ==> scoped(
-                op,
-                program,
-                #[trigger] out.observations@[i],
-            ),
+            0 <= i < out.observations@.len() ==> {
+                &&& scoped(op, program, #[trigger] out.observations@[i])
+                &&& h->Some_0.observations@.contains(out.observations@[i])
+            },
         forall|i: int|
             0 <= i < out.scoped@.len() ==> scoped_extended(op, program, #[trigger] out.scoped@[i]),
         forall|i: int|
@@ -781,19 +754,19 @@ pub fn plan_guided(
         forall|i: int|
             0 <= i < out.tracks@.len() ==> track_valid(op, program, #[trigger] out.tracks@[i]),
 {
-    let guidance = match g {
-        None => return GuidedPlan {
+    let hints = match h {
+        None => return Plan {
             observations: Vec::new(),
             scoped: Vec::new(),
             reads_from: Vec::new(),
             tracks: Vec::new(),
             issue: None,
         },
-        Some(guidance) => guidance,
+        Some(hints) => hints,
     };
-    if guidance.observations.len() > MAX_ROWS || guidance.scoped.len() > MAX_ROWS
-        || guidance.reads_from.len() > MAX_ROWS || guidance.tracks.len() > MAX_ROWS {
-        return GuidedPlan {
+    if hints.observations.len() > MAX_ROWS || hints.scoped.len() > MAX_ROWS
+        || hints.reads_from.len() > MAX_ROWS || hints.tracks.len() > MAX_ROWS {
+        return Plan {
             observations: Vec::new(),
             scoped: Vec::new(),
             reads_from: Vec::new(),
@@ -801,11 +774,11 @@ pub fn plan_guided(
             issue: Some(Issue::Oversized),
         };
     }
-    if !same_bytes(guidance.contract, s) || !same_bytes(guidance.program, p) || !same_bytes(
-        guidance.launch,
+    if !same_bytes(hints.contract, s) || !same_bytes(hints.program, p) || !same_bytes(
+        hints.launch,
         l,
     ) {
-        return GuidedPlan {
+        return Plan {
             observations: Vec::new(),
             scoped: Vec::new(),
             reads_from: Vec::new(),
@@ -813,29 +786,23 @@ pub fn plan_guided(
             issue: Some(Issue::Foreign),
         };
     }
-    let legacy = Hints {
-        contract: guidance.contract,
-        program: guidance.program,
-        launch: guidance.launch,
-        observations: guidance.observations,
-    };
-    let base = plan(s, p, l, Some(&legacy), op, program);
-    let mut issue = base.issue;
+    let (observations, obs_issue) = plan_observations(hints.observations, op, program);
+    let mut issue = obs_issue;
 
-    let mut scoped_out: Vec<ScopedRepresents> = Vec::with_capacity(guidance.scoped.len());
+    let mut scoped_out: Vec<ScopedRepresents> = Vec::with_capacity(hints.scoped.len());
     let mut i = 0;
-    while i < guidance.scoped.len()
+    while i < hints.scoped.len()
         invariant
-            scoped_out@.len() <= i <= guidance.scoped@.len() <= MAX_ROWS,
+            scoped_out@.len() <= i <= hints.scoped@.len() <= MAX_ROWS,
             forall|k: int|
                 0 <= k < scoped_out@.len() ==> scoped_extended(
                     op,
                     program,
                     #[trigger] scoped_out@[k],
                 ),
-        decreases guidance.scoped.len() - i,
+        decreases hints.scoped.len() - i,
     {
-        let row = guidance.scoped[i];
+        let row = hints.scoped[i];
         let reason = match check_scoped(op, program, row) {
             Some(r) => Some(r),
             None => match check_scoped_duplicate(&scoped_out, row) {
@@ -854,16 +821,16 @@ pub fn plan_guided(
         i += 1;
     }
 
-    let mut rf_out: Vec<ReadsFrom> = Vec::with_capacity(guidance.reads_from.len());
+    let mut rf_out: Vec<ReadsFrom> = Vec::with_capacity(hints.reads_from.len());
     let mut j = 0;
-    while j < guidance.reads_from.len()
+    while j < hints.reads_from.len()
         invariant
-            rf_out@.len() <= j <= guidance.reads_from@.len() <= MAX_ROWS,
+            rf_out@.len() <= j <= hints.reads_from@.len() <= MAX_ROWS,
             forall|k: int|
                 0 <= k < rf_out@.len() ==> reads_from_valid(program, #[trigger] rf_out@[k]),
-        decreases guidance.reads_from.len() - j,
+        decreases hints.reads_from.len() - j,
     {
-        let rf = guidance.reads_from[j];
+        let rf = hints.reads_from[j];
         let reason = match check_reads_from(program, rf) {
             Some(r) => Some(r),
             None => match check_reads_from_duplicate(&rf_out, rf) {
@@ -882,16 +849,16 @@ pub fn plan_guided(
         j += 1;
     }
 
-    let mut tracks_out: Vec<TrackPlan> = Vec::with_capacity(guidance.tracks.len());
+    let mut tracks_out: Vec<TrackPlan> = Vec::with_capacity(hints.tracks.len());
     let mut m = 0;
-    while m < guidance.tracks.len()
+    while m < hints.tracks.len()
         invariant
-            tracks_out@.len() <= m <= guidance.tracks@.len() <= MAX_ROWS,
+            tracks_out@.len() <= m <= hints.tracks@.len() <= MAX_ROWS,
             forall|k: int|
                 0 <= k < tracks_out@.len() ==> track_valid(op, program, #[trigger] tracks_out@[k]),
-        decreases guidance.tracks.len() - m,
+        decreases hints.tracks.len() - m,
     {
-        match check_track(op, program, guidance.tracks[m]) {
+        match check_track(op, program, hints.tracks[m]) {
             Ok(tp) => tracks_out.push(tp),
             Err(reason) => {
                 if issue.is_none() {
@@ -902,13 +869,7 @@ pub fn plan_guided(
         m += 1;
     }
 
-    GuidedPlan {
-        observations: base.observations,
-        scoped: scoped_out,
-        reads_from: rf_out,
-        tracks: tracks_out,
-        issue,
-    }
+    Plan { observations, scoped: scoped_out, reads_from: rf_out, tracks: tracks_out, issue }
 }
 
 } // verus!
@@ -1049,6 +1010,9 @@ mod tests {
             program: &p,
             launch: &l,
             observations: rows,
+            scoped: &[],
+            reads_from: &[],
+            tracks: &[],
         };
         plan(&s, &p, &l, Some(&h), &op, program)
     }
@@ -1069,6 +1033,9 @@ mod tests {
             program: &p,
             launch: &l,
             observations: &[FIRST],
+            scoped: &[],
+            reads_from: &[],
+            tracks: &[],
         };
         let foreign = |op: &OpSpec, program: &KernelProgram, launch: &CoreLaunch| {
             let result = plan(
@@ -1432,7 +1399,7 @@ mod tests {
             nodes: &track_nodes,
             root: ValueId { node: 4, output: 0 },
         };
-        let g = Guidance {
+        let h = Hints {
             contract: &s,
             program: &pb,
             launch: &l,
@@ -1441,7 +1408,7 @@ mod tests {
             reads_from: &[good_rf],
             tracks: &[good_track],
         };
-        let out = plan_guided(&s, &pb, &l, Some(&g), &op, &p);
+        let out = plan(&s, &pb, &l, Some(&h), &op, &p);
         assert_eq!(out.issue, None);
         assert_eq!(out.observations, [FIRST]);
         assert_eq!(out.scoped, [good_scoped, body_scoped]);
@@ -1470,13 +1437,13 @@ mod tests {
             nodes: &cyclic_nodes,
             root: ValueId { node: 0, output: 0 },
         };
-        let g_bad = Guidance {
+        let h_bad = Hints {
             scoped: &[bad_iv, good_scoped],
             reads_from: &[bad_lag],
             tracks: &[bad_track],
-            ..g
+            ..h
         };
-        let out_bad = plan_guided(&s, &pb, &l, Some(&g_bad), &op, &p);
+        let out_bad = plan(&s, &pb, &l, Some(&h_bad), &op, &p);
         assert_eq!(
             out_bad.issue,
             Some(Issue::Scoped {
@@ -1488,8 +1455,8 @@ mod tests {
         assert!(out_bad.reads_from.is_empty());
         assert!(out_bad.tracks.is_empty());
 
-        let g_foreign = Guidance { contract: &pb, ..g };
-        let out_foreign = plan_guided(&s, &pb, &l, Some(&g_foreign), &op, &p);
+        let h_foreign = Hints { contract: &pb, ..h };
+        let out_foreign = plan(&s, &pb, &l, Some(&h_foreign), &op, &p);
         assert_eq!(out_foreign.issue, Some(Issue::Foreign));
         assert!(out_foreign.scoped.is_empty());
         assert!(out_foreign.tracks.is_empty());

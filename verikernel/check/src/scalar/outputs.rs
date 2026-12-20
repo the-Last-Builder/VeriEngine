@@ -825,6 +825,9 @@ mod tests {
         let observed = |s: &OpSpec| {
             let mut g = Guide::new(Plan {
                 observations: vec![row],
+                scoped: vec![],
+                reads_from: vec![],
+                tracks: vec![],
                 issue: None,
             });
             g.observe(s, 0, &vec![], &vec![Some(halfway)]);

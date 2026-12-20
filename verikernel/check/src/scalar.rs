@@ -1427,6 +1427,9 @@ mod tests {
                         value: s.math.outputs[0].body,
                         index: 0,
                     }],
+                    scoped: &[],
+                    reads_from: &[],
+                    tracks: &[],
                 };
                 let ptx = verikernel_format::encode_ptx(&l, &p).unwrap();
                 for advice in [None, Some(&hints)] {
@@ -1503,6 +1506,9 @@ mod tests {
                             value: s.math.outputs[0].body,
                             index: 0,
                         }],
+                        scoped: &[],
+                        reads_from: &[],
+                        tracks: &[],
                     };
                     for advice in [None, Some(&hints)] {
                         let verdict = verify(&sb, &pb, &lb, advice).verdict;
@@ -1793,6 +1799,9 @@ mod tests {
                 program: &pb,
                 launch: &lb,
                 observations: rows,
+                scoped: &[],
+                reads_from: &[],
+                tracks: &[],
             };
             let r = verify(&sb, &pb, &lb, Some(&hints));
             let Verdict::Pass(k) = r.verdict else {
@@ -1844,6 +1853,9 @@ mod tests {
             program: &pb,
             launch: &lb,
             observations: &[late],
+            scoped: &[],
+            reads_from: &[],
+            tracks: &[],
         };
         let stale = verify(&sb, &moved, &lb, Some(&hints));
         assert_eq!(stale.work.issue, Some(Issue::Foreign));
@@ -1881,6 +1893,9 @@ mod tests {
             program: &pb,
             launch: &lb,
             observations: &[late],
+            scoped: &[],
+            reads_from: &[],
+            tracks: &[],
         };
         assert!(matches!(
             verify(&tight, &pb, &lb, Some(&strict)).verdict,
@@ -1995,6 +2010,9 @@ mod tests {
                     value: y,
                     index: 0,
                 }],
+                scoped: &[],
+                reads_from: &[],
+                tracks: &[],
             };
             let plain = verify(&sb, &pb, &lb, None);
             let guided = verify(&sb, &pb, &lb, Some(&hints));
@@ -2977,10 +2995,10 @@ mod tests {
     }
 
     #[test]
-    fn symbolic_bf16_dot_loop_verifies_o1_with_erasable_guidance_and_rejects_twins() {
-        use crate::{verify, verify_guided, Verdict};
+    fn symbolic_bf16_dot_loop_verifies_o1_with_erasable_hints_and_rejects_twins() {
+        use crate::{verify, Verdict};
         use verikernel_format::hint::{
-            Guidance, HintScope, Projection, ScopedRepresents, TargetSlice, Track, TrackBinding,
+            HintScope, Hints, Projection, ScopedRepresents, TargetSlice, Track, TrackBinding,
         };
         use verimath_model::opspec::ReduceKind;
         use verimath_model::CoreValueRange;
@@ -3292,7 +3310,7 @@ mod tests {
                 nodes: &track_nodes,
                 root: vid(0),
             }];
-            let g = Guidance {
+            let h = Hints {
                 contract: &sb,
                 program: &pb,
                 launch: &lb,
@@ -3301,16 +3319,16 @@ mod tests {
                 reads_from: &[],
                 tracks: &tracks,
             };
-            let guided = verify_guided(&sb, &pb, &lb, Some(&g));
+            let guided = verify(&sb, &pb, &lb, Some(&h));
             assert!(guided.work.issue.is_none());
             assert!(guided.work.reused >= 2);
             let Verdict::Pass(k_guided) = guided.verdict else {
-                panic!("expected Pass with valid guidance ({arch:?})");
+                panic!("expected Pass with valid hints ({arch:?})");
             };
             assert_eq!(k_plain.emit(), k_guided.emit());
 
             // Adversarial hint erasure: wrong/stale, foreign, oversized, and contradictory
-            // guidance must never cause Invalid or alter the certified PTX bytes.
+            // hints must never cause Invalid or alter the certified PTX bytes.
             let stale_scoped = [ScopedRepresents {
                 statement: 999,
                 scope: HintScope::TopLevel,
@@ -3318,18 +3336,18 @@ mod tests {
                 value: vid(9),
                 slice: TargetSlice::SymbolicCoord,
             }];
-            let stale = Guidance {
+            let stale = Hints {
                 scoped: &stale_scoped,
-                ..g
+                ..h
             };
-            let foreign = Guidance {
+            let foreign = Hints {
                 contract: &sb[..sb.len() - 1],
-                ..g
+                ..h
             };
             let many_scoped = vec![scoped[0]; crate::advice::MAX_ROWS + 1];
-            let oversized = Guidance {
+            let oversized = Hints {
                 scoped: &many_scoped,
-                ..g
+                ..h
             };
             let conflicting_scoped = [
                 scoped[0],
@@ -3338,32 +3356,32 @@ mod tests {
                     ..scoped[0]
                 },
             ];
-            let contradictory = Guidance {
+            let contradictory = Hints {
                 scoped: &conflicting_scoped,
-                ..g
+                ..h
             };
-            for bad_g in [stale, foreign, oversized, contradictory] {
-                let rep = verify_guided(&sb, &pb, &lb, Some(&bad_g));
+            for bad_h in [stale, foreign, oversized, contradictory] {
+                let rep = verify(&sb, &pb, &lb, Some(&bad_h));
                 assert!(rep.work.issue.is_some());
                 let Verdict::Pass(k_bad) = rep.verdict else {
-                    panic!("expected Pass despite adversarial guidance ({arch:?})");
+                    panic!("expected Pass despite adversarial hints ({arch:?})");
                 };
                 assert_eq!(k_plain.emit(), k_bad.emit());
             }
 
             // Negative twins: truncated loop bound or wrong byte stride must never Pass
-            // or spuriously Fail, with or without valid-looking guidance.
+            // or spuriously Fail, with or without valid-looking hints.
             for bad in [build_prog(k_len - 1, 2), build_prog(k_len, 4)] {
                 let pb_bad = freeze_program(&bad).unwrap();
                 assert!(matches!(
                     verify(&sb, &pb_bad, &lb, None).verdict,
                     Verdict::Inconclusive(_)
                 ));
-                let g_twin = Guidance {
+                let h_twin = Hints {
                     program: &pb_bad,
-                    ..g
+                    ..h
                 };
-                let rep = verify_guided(&sb, &pb_bad, &lb, Some(&g_twin));
+                let rep = verify(&sb, &pb_bad, &lb, Some(&h_twin));
                 assert!(matches!(rep.verdict, Verdict::Inconclusive(_)));
             }
         }

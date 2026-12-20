@@ -147,3 +147,179 @@ fn negative_class5_oob_store_smem_race_and_wrong_epilogue_scale_rejected() {
     let (s, p, l) = build_mma_gemm(mma_scale);
     assert_rejected("c5_mma_wrong_epilogue_scale", &s, &p, &l);
 }
+
+#[test]
+fn hint_erasure_bit_identical_on_tiled_and_negative_twins() {
+    use verikernel::{Hints, RegF32, Represents};
+    use verikernel_check::{Verdict, verify};
+    use verimath_model::opspec::ValueId;
+
+    let bogus_obs = Represents {
+        statement: 0,
+        result: RegF32 { id: 0 },
+        value: ValueId { node: 0, output: 0 },
+        index: 0,
+    };
+    let oversized_obs = vec![bogus_obs; 4096];
+    let contradictory_obs = [
+        Represents {
+            statement: 1,
+            result: RegF32 { id: 0 },
+            value: ValueId { node: 0, output: 0 },
+            index: 0,
+        },
+        Represents {
+            statement: 1,
+            result: RegF32 { id: 0 },
+            value: ValueId {
+                node: 999,
+                output: 0,
+            },
+            index: 777,
+        },
+    ];
+    fn build_regimes<'a>(
+        s: &'a [u8],
+        p: &'a [u8],
+        l: &'a [u8],
+        bogus_obs: &'a Represents,
+        oversized_obs: &'a [Represents],
+        contradictory_obs: &'a [Represents],
+    ) -> Vec<(&'static str, Option<Hints<'a>>)> {
+        let foreign_bytes: &'static [u8] = b"foreign-frame-bytes";
+        vec![
+            ("absent", None),
+            (
+                "empty",
+                Some(Hints {
+                    contract: s,
+                    program: p,
+                    launch: l,
+                    observations: &[],
+                    scoped: &[],
+                    reads_from: &[],
+                    tracks: &[],
+                }),
+            ),
+            (
+                "matching",
+                Some(Hints {
+                    contract: s,
+                    program: p,
+                    launch: l,
+                    observations: std::slice::from_ref(bogus_obs),
+                    scoped: &[],
+                    reads_from: &[],
+                    tracks: &[],
+                }),
+            ),
+            (
+                "stale_foreign",
+                Some(Hints {
+                    contract: foreign_bytes,
+                    program: foreign_bytes,
+                    launch: foreign_bytes,
+                    observations: contradictory_obs,
+                    scoped: &[],
+                    reads_from: &[],
+                    tracks: &[],
+                }),
+            ),
+            (
+                "oversized",
+                Some(Hints {
+                    contract: s,
+                    program: p,
+                    launch: l,
+                    observations: oversized_obs,
+                    scoped: &[],
+                    reads_from: &[],
+                    tracks: &[],
+                }),
+            ),
+            (
+                "contradictory",
+                Some(Hints {
+                    contract: s,
+                    program: p,
+                    launch: l,
+                    observations: contradictory_obs,
+                    scoped: &[],
+                    reads_from: &[],
+                    tracks: &[],
+                }),
+            ),
+        ]
+    }
+
+    type FrameCase = (&'static str, Vec<u8>, Vec<u8>, Vec<u8>);
+
+    // Passing tiled kernels: every hint regime must Pass with bit-identical PTX bytes.
+    let passing_cases: Vec<FrameCase> = vec![
+        {
+            let (s, p, l) = build_wgmma_gemm(WgmmaGemmCfg::hopper_baseline());
+            ("wgmma_sm90a", s, p, l)
+        },
+        {
+            let (s, p, l) = build_mma_gemm(MmaGemmCfg::blackwell_baseline());
+            ("mma_sm120a", s, p, l)
+        },
+        {
+            let (s, p, l) = build_md_online_gqa(MdOnlineGqaCfg::sm120a_causal_gqa());
+            ("online_gqa_sm120a", s, p, l)
+        },
+    ];
+    for (name, s, p, l) in &passing_cases {
+        let mut baseline_ptx: Option<Vec<u8>> = None;
+        for (regime, hints) in
+            build_regimes(s, p, l, &bogus_obs, &oversized_obs, &contradictory_obs)
+        {
+            let report = verify(s, p, l, hints.as_ref());
+            let Verdict::Pass(checked) = report.verdict else {
+                panic!("{name} [{regime}] failed hint erasure: expected Pass");
+            };
+            let bytes = checked.emit().to_vec();
+            if let Some(ref expected) = baseline_ptx {
+                assert_eq!(
+                    &bytes, expected,
+                    "{name} [{regime}] emitted non-identical PTX bytes under hint change"
+                );
+            } else {
+                baseline_ptx = Some(bytes);
+            }
+        }
+    }
+
+    // Negative twins: 0 false Pass under every adversarial hint regime.
+    let failing_cases: Vec<FrameCase> = vec![
+        {
+            let mut cfg = WgmmaGemmCfg::hopper_baseline();
+            cfg.fault = WgmmaFault::WrongEmptyParity;
+            let (s, p, l) = build_wgmma_gemm(cfg);
+            ("neg_wgmma_wrong_parity", s, p, l)
+        },
+        {
+            let mut cfg = MmaGemmCfg::blackwell_baseline();
+            cfg.fault = MmaFault::WrongSwizzleAddr;
+            let (s, p, l) = build_mma_gemm(cfg);
+            ("neg_mma_wrong_swizzle", s, p, l)
+        },
+        {
+            let mut cfg = MdOnlineGqaCfg::sm120a_causal_gqa();
+            cfg.fault = OnlineFault::OmitMask;
+            let (s, p, l) = build_md_online_gqa(cfg);
+            ("neg_online_gqa_omit_mask", s, p, l)
+        },
+    ];
+    for (name, s, p, l) in &failing_cases {
+        for (regime, hints) in
+            build_regimes(s, p, l, &bogus_obs, &oversized_obs, &contradictory_obs)
+        {
+            let report = verify(s, p, l, hints.as_ref());
+            assert!(
+                !matches!(report.verdict, Verdict::Pass(_)),
+                "{name} [{regime}] produced false Pass under adversarial hints"
+            );
+        }
+    }
+}
