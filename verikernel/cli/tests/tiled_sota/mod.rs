@@ -23,6 +23,7 @@ pub mod gemm_wgmma;
 pub mod negative_twins;
 pub mod online_gqa;
 pub mod packaging;
+pub mod warpgroup;
 
 fn format_verdict(v: &Verdict<'_>) -> String {
     match v {
