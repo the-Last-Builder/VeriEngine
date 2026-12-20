@@ -1,10 +1,23 @@
 //! $O(|PC_P|)$ step preservation and local safety for prologue (all CTA threads
 //! before `BarSync` and `warpgroup_specialize` split) and Producer WG 0 (`t in 0..128`),
 //! framing consumer and epilogue invariants untouched.
+mod active;
+mod advance;
 pub mod bar_sync;
+mod barriers;
+mod frame;
+mod fund;
+mod hazards;
+mod issue;
 pub mod pcs_facts;
+mod prologue;
 pub mod reg_arith;
 pub mod reg_step;
+mod regular;
+mod ring;
+mod step;
+mod transfer;
+mod wait;
 
 use super::plan_valid::*;
 use super::slot_ownership::*;
@@ -88,15 +101,75 @@ pub proof fn lemma_producer_or_prologue_safe(ctx: WgCtx, plan: WgPlan, st: CtaSt
         forall|w: int|
             0 <= w && 32 * w + 32 <= ctx.n_threads() && (!g.bar_done || w < 4) ==> {
                 let pc = (#[trigger] st.threads[32 * w]).pc;
-                pc < ctx.lines().len() && !line_in_scope(ctx.lines()[pc as int], CollectiveScope::Warp)
+                pc < ctx.lines().len() && !line_in_scope(
+                    ctx.lines()[pc as int],
+                    CollectiveScope::Warp,
+                )
             },
         forall|wg: int|
             1 <= wg < plan.layout.n_wgs() && !g.bar_done ==> {
                 let pc = (#[trigger] st.threads[128 * wg]).pc;
-                pc < ctx.lines().len() && !line_in_scope(ctx.lines()[pc as int], CollectiveScope::Warpgroup)
+                pc < ctx.lines().len() && !line_in_scope(
+                    ctx.lines()[pc as int],
+                    CollectiveScope::Warpgroup,
+                )
             },
 {
-    arbitrary()
+    super::slot_ownership::tma_helpers::lemma_wg_n_threads(ctx, plan);
+    pcs_facts::lemma_wg_pcs_order(&ctx.s, &ctx.p, &ctx.l, plan);
+    reveal(wg_cta_inv);
+    reveal(wg_prologue_inv);
+    let pc = st.threads[0].pc;
+    assert forall|t: int| 0 <= t < ctx.n_threads() implies (#[trigger] st.bar_epoch[t])
+        == st.bar_epoch[0] && st.block_branch_history[t] == st.block_branch_history[0] by {
+        assert(st.threads[t].pc < ctx.lines().len());
+    };
+    if pc < ctx.lines().len() && line_in_scope(ctx.lines()[pc as int], CollectiveScope::Warpgroup)
+        && (forall|t: int| 0 <= t < 128 ==> (#[trigger] st.threads[t]).pc == pc) {
+        reg_step::lemma_producer_wg_step_exists(ctx, plan, st, g, pc);
+    }
+    assert forall|t: int|
+        0 <= t < ctx.n_threads() && is_prologue_or_producer_thread(plan, g, t) implies {
+        let th = #[trigger] st.threads[t];
+        let line = ctx.lines()[th.pc as int];
+        &&& th.pc < ctx.lines().len()
+        &&& !line_in_scope(line, CollectiveScope::Warp)
+        &&& (!g.bar_done ==> !line_in_scope(line, CollectiveScope::Warpgroup))
+        &&& !(line is Inst && line->Inst_inst is BulkWaitGroup)
+        &&& (!(line is Ret) && !line_in_scope(line, CollectiveScope::Block) && !line_in_scope(
+            line,
+            CollectiveScope::Warpgroup,
+        ) ==> exists|next: CtaState| #[trigger]
+            cta_step_single_thread(
+                &ctx.s,
+                &ctx.l,
+                &ctx.inp,
+                ctx.place(),
+                ctx.lines(),
+                ctx.members,
+                st,
+                next,
+                t,
+            ))
+    } by {
+        let s = step::Step { ctx, plan, pre: st, g, t };
+        step::lemma_thread(s);
+        pcs_facts::lemma_wg_prod_pc_scope_facts(&ctx.s, &ctx.p, &ctx.l, plan, st.threads[t].pc);
+        if s.local() {
+            let (next, _) = step::lemma_single(s, None);
+            assert(cta_step_single_thread(
+                &ctx.s,
+                &ctx.l,
+                &ctx.inp,
+                ctx.place(),
+                ctx.lines(),
+                ctx.members,
+                st,
+                next,
+                t,
+            ));
+        }
+    };
 }
 
 /// Prologue or Producer WG 0 single-thread step preserves `wg_cta_inv`.
@@ -127,7 +200,9 @@ pub proof fn lemma_producer_or_prologue_single_step(
     ensures
         wg_cta_inv(ctx, plan, post, g2),
 {
-    arbitrary()
+    let s = step::Step { ctx, plan, pre, g, t };
+    step::lemma_local(s, post);
+    step::lemma_single(s, Some(post)).1
 }
 
 /// CTA-wide prologue `BarSync` step preserves `wg_cta_inv` and flips `g.bar_done`.

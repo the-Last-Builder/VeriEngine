@@ -21,13 +21,7 @@ verus! {
 
 /// Any `Warpgroup`-scope line reachable by thread `0` under `wg_cta_inv` must be
 /// `plan.pcs.prod_dec_pc` (with `g.bar_done && !g.wg_reg_done[0]`).
-pub proof fn lemma_prod_wg_pc_is_dec(
-    ctx: WgCtx,
-    plan: WgPlan,
-    st: CtaState,
-    g: WgGhost,
-    pc: nat,
-)
+pub proof fn lemma_prod_wg_pc_is_dec(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost, pc: nat)
     requires
         ctx.wf(),
         wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
@@ -99,7 +93,12 @@ pub proof fn lemma_producer_wg_step_impl(
     assert(post == (CtaState {
         threads: Seq::new(
             n,
-            |t: int| if 0 <= t < 128 { spec_with_pc(pre.threads[t], pc + 1) } else { pre.threads[t] },
+            |t: int|
+                if 0 <= t < 128 {
+                    spec_with_pc(pre.threads[t], pc + 1)
+                } else {
+                    pre.threads[t]
+                },
         ),
         wg_reg_cap: pre.wg_reg_cap.insert(0nat, lay.prod_regs as nat),
         ..pre
@@ -127,8 +126,10 @@ pub proof fn lemma_producer_wg_step_impl(
         } by {
             let _ = pre.threads[t];
         };
-        assert forall|t: int| 0 <= t < post.threads.len() implies
-            #[trigger] verikernel_model::spec_state_well_formed(post.threads[t]) by {
+        assert forall|t: int|
+            0 <= t < post.threads.len() implies #[trigger] verikernel_model::spec_state_well_formed(
+            post.threads[t],
+        ) by {
             assert(verikernel_model::spec_state_well_formed(pre.threads[t]));
         };
     };
@@ -140,12 +141,16 @@ pub proof fn lemma_producer_wg_step_impl(
         reveal(wg_slots_inv);
         assert(pre.threads[0].pc == pcs.prod_dec_pc && post.threads[0].pc == pcs.prod_dec_pc + 1);
         assert(wg_prod_issued_k(pcs, g2, post, 0) == wg_prod_issued_k(pcs, g, pre, 0));
-        assert forall|ct: int| 0 <= ct < lay.cons_threads() implies wg_cons_done_k(pcs, g2, post, ct)
-            == wg_cons_done_k(pcs, g, pre, ct) && post.vclock[128 + ct][128 + ct]
-            >= pre.vclock[128 + ct][128 + ct] by {
+        assert forall|ct: int| 0 <= ct < lay.cons_threads() implies wg_cons_done_k(
+            pcs,
+            g2,
+            post,
+            ct,
+        ) == wg_cons_done_k(pcs, g, pre, ct) && post.vclock[128 + ct][128 + ct] >= pre.vclock[128
+            + ct][128 + ct] by {
             assert(post.threads[128 + ct] == pre.threads[128 + ct]);
         };
-        assert forall|si: int| 0 <= si < lay.stages as int implies match g2.slots[si] {
+        assert forall|si: int| 0 <= si < lay.stages as int implies match #[trigger] g2.slots[si] {
             SlotPhase::Filling { tx_funded: false, .. } => false,
             _ => true,
         } by {
@@ -156,28 +161,37 @@ pub proof fn lemma_producer_wg_step_impl(
     assert(wg_prod_inv(ctx, plan, post, g2)) by {
         reveal(wg_prologue_inv);
         reveal(wg_prod_inv);
-        reveal(super::super::sym::WgSymFile::matches_thread);
+        assert forall|t: int| 0 <= t < 128 implies (#[trigger] pre.threads[t]).pc == pc by {
+            reveal(cta_step_warpgroup);
+            assert(pre.threads.subrange(0, 128)[t] == pre.threads[t]);
+        };
         assert forall|t: int| 0 <= t < 128 implies {
             let th = #[trigger] post.threads[t];
-            &&& th.pc == pcs.prod_dec_pc + 1
+            &&& th.pc == pcs.prod_dec_pc + 1 && g.prod_iter[t] == 0
+            &&& pre.threads[t].pc == pcs.prod_dec_pc
             &&& plan.sym_at@[th.pc as int].matches_thread(wg_eval_env(ctx, plan, t, 0), th)
         } by {
-            let _ = pre.threads[t];
+            assert(pre.threads[t].pc == pcs.prod_dec_pc);
+            assert(plan.sym_at@[pc as int].matches_thread(
+                wg_eval_env(ctx, plan, t, 0),
+                pre.threads[t],
+            ));
+            reveal(super::super::sym::WgSymFile::matches_thread);
         };
     };
     assert(wg_cons_inv(ctx, plan, post, g2)) by {
         reveal(wg_prologue_inv);
         reveal(wg_reg_inv);
         reveal(wg_slots_inv);
-        assert forall|ct: int| 0 <= ct < lay.cons_threads() implies post.threads[128 + ct]
-            == pre.threads[128 + ct] by {};
+        assert forall|ct: int| 0 <= ct < lay.cons_threads() implies #[trigger] post.threads[128
+            + ct] == pre.threads[128 + ct] by {};
         lemma_wg_cons_frame_unchanged(ctx, plan, pre, post, g, g2);
     };
     assert(wg_epi_inv(ctx, plan, post, g2)) by {
         reveal(wg_prologue_inv);
         reveal(wg_epi_inv);
-        assert forall|ct: int| 0 <= ct < lay.cons_threads() implies post.threads[128 + ct]
-            == pre.threads[128 + ct] by {};
+        assert forall|ct: int| 0 <= ct < lay.cons_threads() implies #[trigger] post.threads[128
+            + ct] == pre.threads[128 + ct] by {};
         lemma_wg_epi_frame_unchanged(ctx, plan, pre, post, g, g2);
     };
     g2
@@ -219,17 +233,31 @@ pub proof fn lemma_producer_wg_step_exists(
     let next = CtaState {
         threads: Seq::new(
             n,
-            |t: int| if 0 <= t < 128 { spec_with_pc(st.threads[t], pc + 1) } else { st.threads[t] },
+            |t: int|
+                if 0 <= t < 128 {
+                    spec_with_pc(st.threads[t], pc + 1)
+                } else {
+                    st.threads[t]
+                },
         ),
         wg_reg_cap: st.wg_reg_cap.insert(0nat, lay.prod_regs as nat),
         ..st
     };
     let adv = Seq::new(
         n,
-        |t: int| if 128 * 0 <= t < 128 * 0 + 128 { spec_with_pc(st.threads[t], pc + 1) } else { st.threads[t] },
+        |t: int|
+            if 128 * 0 <= t < 128 * 0 + 128 {
+                spec_with_pc(st.threads[t], pc + 1)
+            } else {
+                st.threads[t]
+            },
     );
     assert(next.threads =~= adv);
-    assert(next == (CtaState { threads: adv, wg_reg_cap: st.wg_reg_cap.insert(0nat, lay.prod_regs as nat), ..st }));
+    assert(next == (CtaState {
+        threads: adv,
+        wg_reg_cap: st.wg_reg_cap.insert(0nat, lay.prod_regs as nat),
+        ..st
+    }));
     assert forall|t: int| 0 <= t < 128 implies (#[trigger] st.threads.subrange(0, 128)[t]).pc == pc
         && st.wg_branch_history[t] == st.wg_branch_history[0] by {
         let _ = st.threads[t];

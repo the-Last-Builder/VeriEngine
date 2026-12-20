@@ -1,11 +1,12 @@
 //! Shared clause-preservation frame lemmas (`wg_slots_inv`, `wg_cons_inv`, `wg_epi_inv`)
 //! reused across `slot_ownership` and `producer_frame` (`<= 6` args/fn).
-pub use super::frame_cons::lemma_wg_cons_frame_unchanged;
 use super::super::plan_valid::*;
 use super::super::slot_inv_base::*;
 use super::super::slot_inv_cons::*;
 use super::super::slot_inv_ring::*;
 use super::super::{WgCtx, WgEpiloguePlan, WgPlan};
+pub use super::frame_cons::lemma_wg_cons_frame_unchanged;
+use super::tma_g2s_slot_self::*;
 use super::tma_helpers::*;
 use crate::tiled::pipeline::ring_layout::slot_laps_done;
 use crate::tiled::pipeline::sym_val::region_base_addr;
@@ -38,8 +39,8 @@ pub proof fn lemma_wg_slots_frame_unchanged(
         post.barrier_phase_tma == pre.barrier_phase_tma,
         post.smem == pre.smem && post.smem_ideal == pre.smem_ideal,
         post.smem_last_write == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads,
-        post.smem_tma_sync == pre.smem_tma_sync
-            && post.smem_unpublished_generic == pre.smem_unpublished_generic,
+        post.smem_tma_sync == pre.smem_tma_sync && post.smem_unpublished_generic
+            == pre.smem_unpublished_generic,
         g2.bar_done ==> {
             let lay = plan.layout;
             let pcs = plan.pcs;
@@ -66,147 +67,39 @@ pub proof fn lemma_wg_slots_frame_unchanged(
     hide(wg_count_false);
     hide(tma_has_acquired);
     lemma_wg_n_threads(ctx, plan);
-    reveal(wg_slots_inv);
-    lemma_wg_tiles_frame_smem_eq(ctx, plan, pre, post);
-    if g2.bar_done {
-        let lay = plan.layout;
-        let pcs = plan.pcs;
-        let stgs = lay.stages as nat;
-        let cth = lay.cons_threads();
-        assert forall|si: nat| si < stgs implies {
-            let fm = #[trigger] lay.full_bar_addr(&ctx.l, ctx.place(), si);
-            let sa = lay.slot_a_addr(&ctx.l, ctx.place(), si);
-            let sb = lay.slot_b_addr(&ctx.l, ctx.place(), si);
-            match g2.slots[si as int] {
-                SlotPhase::Empty { epoch } => forall|ct: int|
-                    0 <= ct < cth ==> slot_laps_done(wg_cons_done_k(pcs, g2, post, ct), stgs, si)
-                        == epoch,
-                SlotPhase::Filling { epoch, a_issued, b_issued, a_done, b_done, tx_funded } => {
-                    let fb = post.barriers[fm];
-                    &&& (!tx_funded ==> g2.prod_iter[0] == g.prod_iter[0] && post.threads[0].pc
-                        == pre.threads[0].pc && fb.observed && fb.pending == 1)
-                    &&& (!tx_funded && (!a_issued || a_done) && (!b_issued || b_done) ==> {
-                        let ra: int = if !a_issued { lay.a_bytes as int } else { 0 };
-                        let rb: int = if !b_issued { lay.b_bytes as int } else { 0 };
-                        fb.debt == -(((lay.a_bytes as int) - ra) + ((lay.b_bytes as int) - rb))
-                    })
-                    &&& (!tx_funded && a_issued && !a_done && (!b_issued || b_done) ==> forall|
-                        ia: int,
-                    |
-                        0 <= ia < post.pending_loads.len() && (
-                        #[trigger] post.pending_loads[ia]).smem_addr == sa ==> {
-                            let ra = post.pending_loads[ia].remaining_bytes as int;
-                            let rb: int = if !b_issued { lay.b_bytes as int } else { 0 };
-                            fb.debt == -(((lay.a_bytes as int) - ra) + ((lay.b_bytes as int) - rb))
-                        })
-                    &&& (!tx_funded && (!a_issued || a_done) && b_issued && !b_done ==> forall|
-                        ib: int,
-                    |
-                        0 <= ib < post.pending_loads.len() && (
-                        #[trigger] post.pending_loads[ib]).smem_addr == sb ==> {
-                            let ra: int = if !a_issued { lay.a_bytes as int } else { 0 };
-                            let rb = post.pending_loads[ib].remaining_bytes as int;
-                            fb.debt == -(((lay.a_bytes as int) - ra) + ((lay.b_bytes as int) - rb))
-                        })
-                    &&& (forall|ct: int|
-                        0 <= ct < cth ==> slot_laps_done(
-                            wg_cons_done_k(pcs, g2, post, ct),
-                            stgs,
-                            si,
-                        ) == epoch)
-                    &&& (forall|a: int|
-                        sa <= a < sa + (lay.a_bytes as int)
-                            && #[trigger] post.smem_tma_sync.dom().contains(a) && !a_done ==> (
-                        epoch > 0 && post.smem_tma_sync[a].0 == fm
-                            && post.smem_tma_sync[a].1 < epoch))
-                    &&& (forall|a: int|
-                        sb <= a < sb + (lay.b_bytes as int)
-                            && #[trigger] post.smem_tma_sync.dom().contains(a) && !b_done ==> (
-                        epoch > 0 && post.smem_tma_sync[a].0 == fm
-                            && post.smem_tma_sync[a].1 < epoch))
-                },
-                SlotPhase::Readable { epoch, arrived } => forall|ct: int|
-                    0 <= ct < cth ==> slot_laps_done(wg_cons_done_k(pcs, g2, post, ct), stgs, si)
-                        == if (#[trigger] arrived[ct]) {
-                        epoch + 1
-                    } else {
-                        epoch
-                    },
-            }
-        } by {
-            let fm = lay.full_bar_addr(&ctx.l, ctx.place(), si);
-            let sa = lay.slot_a_addr(&ctx.l, ctx.place(), si);
-            let sb = lay.slot_b_addr(&ctx.l, ctx.place(), si);
+    if !g.bar_done {
+        reveal(wg_slots_inv);
+    } else {
+        lemma_wg_tiles_frame_smem_eq(ctx, plan, pre, post);
+        lemma_project_pending_loads_inv(ctx, plan, pre, g);
+        if pre.pending_loads.len() > 0 {
+            lemma_filling_witness(ctx, plan, pre, g);
+        }
+        assert(wg_pending_loads_inv(ctx, plan, post, g2));
+        assert forall|si: nat| si < plan.layout.stages as nat implies #[trigger] wg_slot_clause(
+            ctx,
+            plan,
+            post,
+            g2,
+            si,
+        ) by {
+            lemma_project_slot_clause(ctx, plan, pre, g, si);
+            lemma_empty_reads(ctx, plan, pre, g, si);
+            lemma_slot_clause_filling_bridge(ctx, plan, pre, g, si);
+            let em = plan.layout.empty_bar_addr(&ctx.l, ctx.place(), si);
+            let fm = plan.layout.full_bar_addr(&ctx.l, ctx.place(), si);
+            reveal(wg_slot_clause);
+            assert forall|ep: nat|
+                ep < pre.barriers[em].generation implies #[trigger] tma_has_acquired(
+                post.barrier_phase_tma[(em, ep)],
+                fm,
+                ep,
+            ) by {
+                assert(pre.barrier_phase_tma.dom().contains((em, ep)));
+            };
             assert(g2.slots[si as int] == g.slots[si as int]);
-            match g2.slots[si as int] {
-                SlotPhase::Empty { .. } => {
-                    assert forall|ct: int| 0 <= ct < cth implies wg_cons_done_k(pcs, g, pre, ct)
-                        == wg_cons_done_k(pcs, g2, post, ct) by {};
-                },
-                SlotPhase::Filling { epoch, a_issued, b_issued, a_done, b_done, tx_funded } => {
-                    assert forall|ct: int| 0 <= ct < cth implies wg_cons_done_k(pcs, g, pre, ct)
-                        == wg_cons_done_k(pcs, g2, post, ct) by {};
-                    if !tx_funded {
-                        let ia0 = if a_issued && !a_done {
-                            choose|ia: int|
-                                0 <= ia < pre.pending_loads.len() && (
-                                #[trigger] pre.pending_loads[ia]).smem_addr == sa
-                        } else {
-                            0int
-                        };
-                        let ib0 = if b_issued && !b_done {
-                            choose|ib: int|
-                                0 <= ib < pre.pending_loads.len() && (
-                                #[trigger] pre.pending_loads[ib]).smem_addr == sb
-                        } else {
-                            0int
-                        };
-                        let _ = (pre.pending_loads[ia0], pre.pending_loads[ib0]);
-                        assert forall|ia: int|
-                            0 <= ia < post.pending_loads.len() && (
-                            #[trigger] post.pending_loads[ia]).smem_addr == sa && a_issued
-                                && !a_done && (!b_issued || b_done) implies post.barriers[fm].debt
-                            == -(((lay.a_bytes as int) - (
-                            post.pending_loads[ia].remaining_bytes as int)) + ((lay.b_bytes as int)
-                            - (if !b_issued { lay.b_bytes as int } else { 0 }))) by {
-                            let _ = (pre.pending_loads[ia], pre.pending_loads[ib0]);
-                        };
-                        assert forall|ib: int|
-                            0 <= ib < post.pending_loads.len() && (
-                            #[trigger] post.pending_loads[ib]).smem_addr == sb && (!a_issued
-                                || a_done) && b_issued && !b_done implies post.barriers[fm].debt
-                            == -(((lay.a_bytes as int) - (if !a_issued {
-                                lay.a_bytes as int
-                            } else {
-                                0
-                            })) + ((lay.b_bytes as int) - (
-                            post.pending_loads[ib].remaining_bytes as int))) by {
-                            let _ = (pre.pending_loads[ia0], pre.pending_loads[ib]);
-                        };
-                    }
-                    assert forall|a: int|
-                        sa <= a < sa + (lay.a_bytes as int)
-                            && #[trigger] post.smem_tma_sync.dom().contains(a) && !a_done implies (
-                        epoch > 0 && post.smem_tma_sync[a].0 == fm
-                            && post.smem_tma_sync[a].1 < epoch) by {
-                        let _ = pre.smem_last_reads.dom().contains(a);
-                    };
-                    assert forall|a: int|
-                        sb <= a < sb + (lay.b_bytes as int)
-                            && #[trigger] post.smem_tma_sync.dom().contains(a) && !b_done implies (
-                        epoch > 0 && post.smem_tma_sync[a].0 == fm
-                            && post.smem_tma_sync[a].1 < epoch) by {
-                        let _ = pre.smem_last_reads.dom().contains(a);
-                    };
-                },
-                SlotPhase::Readable { arrived, .. } => {
-                    assert forall|ct: int| 0 <= ct < cth implies {
-                        let _ = #[trigger] arrived[ct];
-                        wg_cons_done_k(pcs, g, pre, ct) == wg_cons_done_k(pcs, g2, post, ct)
-                    } by {};
-                },
-            }
         };
+        lemma_assemble_slots_inv(ctx, plan, post, g2);
     }
 }
 
@@ -226,8 +119,8 @@ proof fn lemma_wg_epi_frame_global(
         wg_epi_inv(ctx, plan, pre, g),
         g2.bar_done == g.bar_done && g2.epi == g.epi,
         post.pending_stores == pre.pending_stores && post.global_ideal == pre.global_ideal,
-        post.smem_last_write == pre.smem_last_write
-            && post.smem_unpublished_generic == pre.smem_unpublished_generic,
+        post.smem_last_write == pre.smem_last_write && post.smem_unpublished_generic
+            == pre.smem_unpublished_generic,
         forall|t: int| 1 <= t < ctx.n_threads() ==> (#[trigger] post.events[t]) == pre.events[t],
         forall|i: int|
             0 <= i < post.events[0].len() ==> {
@@ -283,9 +176,13 @@ proof fn lemma_wg_epi_frame_s2g(
                         && #[trigger] event_at(&ctx.s, &ctx.inp, ctx.ctx0(), e, rb, rp)
             },
         ({
-            let eb = region_base_addr(&ctx.l, ctx.place(), plan.epilogue->TmaStoreS2g_epi_bar_region)->Some_0;
-            let eaddr = region_base_addr(&ctx.l, ctx.place(), plan.layout.arena_region)->Some_0
-                + (plan.epilogue->TmaStoreS2g_epi_off as int);
+            let eb = region_base_addr(
+                &ctx.l,
+                ctx.place(),
+                plan.epilogue->TmaStoreS2g_epi_bar_region,
+            )->Some_0;
+            let eaddr = region_base_addr(&ctx.l, ctx.place(), plan.layout.arena_region)->Some_0 + (
+            plan.epilogue->TmaStoreS2g_epi_off as int);
             let epi_bytes = plan.epilogue->TmaStoreS2g_epi_bytes;
             g2.bar_done ==> {
                 &&& post.barriers[eb] == pre.barriers[eb]
@@ -296,12 +193,12 @@ proof fn lemma_wg_epi_frame_s2g(
                     0 <= u < ctx.n_threads() ==> post.vclock[128][u] == pre.vclock[128][u])
                 &&& (forall|t: int|
                     128 <= t < ctx.n_threads() ==> (#[trigger] post.threads[t]) == pre.threads[t]
-                        && post.packed_regs[t] == pre.packed_regs[t]
-                        && post.consumer_cursor[t] == pre.consumer_cursor[t]
-                        && post.vclock[t] == pre.vclock[t])
-                &&& (forall|a: int|
-                    #[trigger] post.smem_last_write.dom().contains(a)
-                        ==> pre.smem_last_write.dom().contains(a))
+                        && post.packed_regs[t] == pre.packed_regs[t] && post.consumer_cursor[t]
+                        == pre.consumer_cursor[t] && post.vclock[t] == pre.vclock[t])
+                &&& (forall|a: int| #[trigger]
+                    post.smem_last_write.dom().contains(a) ==> pre.smem_last_write.dom().contains(
+                        a,
+                    ))
                 &&& (forall|a: int|
                     eaddr <= a < eaddr + (epi_bytes as int) ==> {
                         &&& post.smem.get(a) == pre.smem.get(a)
@@ -329,13 +226,18 @@ proof fn lemma_wg_epi_frame_s2g(
     reveal(wg_epi_inv);
     reveal(spec_smem_write_observed);
     let lay = plan.layout;
+    assert(post.events[128] == pre.events[128]);
     if g2.bar_done {
         let epi_off = plan.epilogue->TmaStoreS2g_epi_off;
         let epi_bytes = plan.epilogue->TmaStoreS2g_epi_bytes;
         let epi_swizzle = plan.epilogue->TmaStoreS2g_epi_swizzle;
-        let eb = region_base_addr(&ctx.l, ctx.place(), plan.epilogue->TmaStoreS2g_epi_bar_region)->Some_0;
-        let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0
-            + (epi_off as int);
+        let eb = region_base_addr(
+            &ctx.l,
+            ctx.place(),
+            plan.epilogue->TmaStoreS2g_epi_bar_region,
+        )->Some_0;
+        let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0 + (
+        epi_off as int);
         assert(post.barriers[eb] == pre.barriers[eb]);
         assert(post.barrier_phase_vclock.dom().contains((eb, 0nat))
             == pre.barrier_phase_vclock.dom().contains((eb, 0nat)));
@@ -351,23 +253,24 @@ proof fn lemma_wg_epi_frame_s2g(
             &&& !post.smem_last_reads.dom().contains(a)
             &&& (post.smem_last_write.dom().contains(a) ==> {
                 let (w, clk) = post.smem_last_write[a];
-                128 <= (w as int) < ctx.n_threads() && clk <= post.vclock[w as int][w as int]
-                    && (g2.epi.epi_arrived[(w as int) - 128]
-                    ==> post.barrier_phase_vclock.dom().contains((
+                128 <= (w as int) < ctx.n_threads() && clk <= post.vclock[w as int][w as int] && (
+                g2.epi.epi_arrived[(w as int) - 128] ==> post.barrier_phase_vclock.dom().contains(
+                    (
                         region_base_addr(
                             &ctx.l,
                             ctx.place(),
                             plan.epilogue->TmaStoreS2g_epi_bar_region,
                         )->Some_0,
                         0nat,
-                    )) && clk <= post.barrier_phase_vclock[(
-                        region_base_addr(
-                            &ctx.l,
-                            ctx.place(),
-                            plan.epilogue->TmaStoreS2g_epi_bar_region,
-                        )->Some_0,
-                        0nat,
-                    )][w as int])
+                    ),
+                ) && clk <= post.barrier_phase_vclock[(
+                    region_base_addr(
+                        &ctx.l,
+                        ctx.place(),
+                        plan.epilogue->TmaStoreS2g_epi_bar_region,
+                    )->Some_0,
+                    0nat,
+                )][w as int])
             })
             &&& (post.smem_unpublished_generic.dom().contains(a) ==> {
                 let o = post.smem_unpublished_generic[a];
@@ -386,8 +289,8 @@ proof fn lemma_wg_epi_frame_s2g(
                 let o = post.smem_unpublished_generic[a];
                 assert(pre.smem_unpublished_generic.dom().contains(a)
                     && pre.smem_unpublished_generic[a] == o);
-                assert(post.smem_last_write.dom().contains(a)
-                    && post.smem_last_write[a] == pre.smem_last_write[a]);
+                assert(post.smem_last_write.dom().contains(a) && post.smem_last_write[a]
+                    == pre.smem_last_write[a]);
                 assert(post.vclock[o as int] == pre.vclock[o as int]);
                 assert(spec_smem_write_observed(pre, o as int, a));
                 assert(spec_smem_write_observed(post, o as int, a));
@@ -415,18 +318,17 @@ proof fn lemma_wg_epi_frame_s2g(
             eaddr <= a < eaddr + (epi_bytes as int)
                 && #[trigger] post.smem_last_write.dom().contains(a) implies {
             let (w, clk) = post.smem_last_write[a];
-            128 <= (w as int) < ctx.n_threads() && clk <= post.vclock[w as int][w as int]
-                && (g2.epi.epi_arrived[(w as int) - 128]
-                ==> post.barrier_phase_vclock.dom().contains((eb, 0nat)) && clk
-                    <= post.barrier_phase_vclock[(eb, 0nat)][w as int])
+            128 <= (w as int) < ctx.n_threads() && clk <= post.vclock[w as int][w as int] && (
+            g2.epi.epi_arrived[(w as int) - 128] ==> post.barrier_phase_vclock.dom().contains(
+                (eb, 0nat),
+            ) && clk <= post.barrier_phase_vclock[(eb, 0nat)][w as int])
         } by {
             let _ = post.smem_tma_sync.dom().contains(a);
         };
         assert(post.threads[128] == pre.threads[128]);
-        assert forall|ct: int| 0 <= ct < lay.cons_threads() implies (
-        #[trigger] post.threads[128 + ct]) == pre.threads[128 + ct]
-            && post.packed_regs[128 + ct] == pre.packed_regs[128 + ct]
-            && post.consumer_cursor[128 + ct] == pre.consumer_cursor[128 + ct] by {
+        assert forall|ct: int| 0 <= ct < lay.cons_threads() implies (#[trigger] post.threads[128
+            + ct]) == pre.threads[128 + ct] && post.packed_regs[128 + ct] == pre.packed_regs[128
+            + ct] && post.consumer_cursor[128 + ct] == pre.consumer_cursor[128 + ct] by {
             let _ = post.threads[128 + ct];
         };
         assert forall|cw: int, lane: int|
@@ -466,13 +368,19 @@ proof fn lemma_wg_epi_frame_s2g(
             if (c_loc / 16) < g.epi.warps_done[r_loc / 16] {
                 assert(eaddr <= phys && phys + 2 <= eaddr + (epi_bytes as int));
                 assert(post.smem.get(phys) == pre.smem.get(phys) && post.smem.get(phys + 1)
-                    == pre.smem.get(phys + 1) && post.smem_ideal.get(phys)
-                    == pre.smem_ideal.get(phys));
+                    == pre.smem.get(phys + 1) && post.smem_ideal.get(phys) == pre.smem_ideal.get(
+                    phys,
+                ));
             } else {
                 assert(!pre.smem_last_write.dom().contains(phys)
                     && !pre.smem_last_write.dom().contains(phys + 1));
             }
         };
+        if g2.epi.s2g_retired {
+            assert(wg_epi_inv(ctx, plan, post, g2));
+        } else {
+            assert(wg_epi_inv(ctx, plan, post, g2));
+        }
     }
 }
 
@@ -523,10 +431,10 @@ pub proof fn lemma_wg_epi_frame_unchanged(
                     &&& (forall|t: int|
                         128 <= t < ctx.n_threads() ==> (#[trigger] post.threads[t])
                             == pre.threads[t] && post.packed_regs[t] == pre.packed_regs[t]
-                            && post.consumer_cursor[t] == pre.consumer_cursor[t]
-                            && post.vclock[t] == pre.vclock[t])
-                    &&& (forall|a: int|
-                        #[trigger] post.smem_last_write.dom().contains(a)
+                            && post.consumer_cursor[t] == pre.consumer_cursor[t] && post.vclock[t]
+                            == pre.vclock[t])
+                    &&& (forall|a: int| #[trigger]
+                        post.smem_last_write.dom().contains(a)
                             ==> pre.smem_last_write.dom().contains(a))
                     &&& (forall|a: int|
                         eaddr <= a < eaddr + (epi_bytes as int) ==> {
@@ -545,7 +453,14 @@ pub proof fn lemma_wg_epi_frame_unchanged(
         wg_epi_inv(ctx, plan, post, g2),
 {
     match plan.epilogue {
-        WgEpiloguePlan::GlobalStore { .. } => lemma_wg_epi_frame_global(ctx, plan, pre, post, g, g2),
+        WgEpiloguePlan::GlobalStore { .. } => lemma_wg_epi_frame_global(
+            ctx,
+            plan,
+            pre,
+            post,
+            g,
+            g2,
+        ),
         WgEpiloguePlan::TmaStoreS2g { .. } => lemma_wg_epi_frame_s2g(ctx, plan, pre, post, g, g2),
     }
 }

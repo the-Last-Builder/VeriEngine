@@ -5,13 +5,14 @@ use super::super::plan_valid::*;
 use super::super::slot_inv_base::*;
 use super::super::slot_inv_cons::*;
 use super::super::slot_inv_ring::*;
+use super::super::sym::WgSymFile;
 use super::super::{WgCtx, WgLayout, WgPlan};
 use super::tma_helpers::*;
 use crate::tiled::pipeline::ring_layout::slot_laps_done;
-use verikernel_model::ThreadState;
-use verikernel_model::ideal::{IdealValues, ideal_reg};
+use verikernel_model::ideal::{ideal_reg, IdealValues};
 use verikernel_model::ir::{F32Operand, FlatPtxLine, KernelInst, RegF32};
 use verikernel_model::satisfaction::general::*;
+use verikernel_model::ThreadState;
 use verimath_model::analysis::Cut;
 use vstd::arithmetic::div_mod::lemma_mod_bound;
 use vstd::prelude::*;
@@ -31,11 +32,11 @@ pub open spec fn wg_cons_frame_pre(
     &&& wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan)
     &&& wg_cons_inv(ctx, plan, pre, g)
     &&& g2.bar_done == g.bar_done
-    &&& g2.cons_iter == g.cons_iter && g2.wgmma_k == g.wgmma_k
-        && g2.wgmma_committed == g.wgmma_committed && g2.acc_words == g.acc_words
+    &&& g2.cons_iter == g.cons_iter && g2.wgmma_k == g.wgmma_k && g2.wgmma_committed
+        == g.wgmma_committed && g2.acc_words == g.acc_words
     &&& post.pending_wgmmas == pre.pending_wgmmas && post.next_wgmma_group == pre.next_wgmma_group
-    &&& post.wgmma_seen_fence == pre.wgmma_seen_fence
-        && post.wgmma_unfenced_f == pre.wgmma_unfenced_f
+    &&& post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f
+        == pre.wgmma_unfenced_f
     &&& (g2.bar_done ==> {
         let lay = plan.layout;
         let stgs = lay.stages as nat;
@@ -55,7 +56,10 @@ pub open spec fn wg_cons_frame_pre(
             #![trigger post.threads[128 + ct]]
             0 <= ct < lay.cons_threads() ==> {
                 let t = 128 + ct;
-                &&& post.threads[t] == pre.threads[t]
+                // Store retirement changes only the issuer's memory view.
+                &&& post.threads[t].pc == pre.threads[t].pc
+                &&& post.threads[t].r == pre.threads[t].r && post.threads[t].rd == pre.threads[t].rd
+                &&& post.threads[t].f == pre.threads[t].f && post.threads[t].p == pre.threads[t].p
                 &&& post.ideal_regs[t] == pre.ideal_regs[t]
                 &&& post.warp_branch_history[t] == pre.warp_branch_history[t]
                 &&& post.wg_branch_history[t] == pre.wg_branch_history[t]
@@ -67,14 +71,17 @@ pub open spec fn wg_cons_frame_pre(
 
 proof fn lemma_ideal_reg_indep_words(
     th: ThreadState,
+    old_th: ThreadState,
     regs: Map<u32, Cut>,
     w1: Map<int, Cut>,
     w2: Map<int, Cut>,
     reg: RegF32,
 )
+    requires
+        th.f == old_th.f,
     ensures
         ideal_reg(th, IdealValues { regs, words: w1 }, reg) == ideal_reg(
-            th,
+            old_th,
             IdealValues { regs, words: w2 },
             reg,
         ),
@@ -204,14 +211,14 @@ spec fn wg_cons_threads_slice(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost
                         }
                     } else {
                         forall|zpc: int|
-                            (pcs.cons_inc_pc as int) < zpc < (th.pc as int)
-                                && #[trigger] lines[zpc] == (FlatPtxLine::Inst {
+                            (pcs.cons_inc_pc as int) < zpc < (th.pc as int) && #[trigger] lines[zpc]
+                                == (FlatPtxLine::Inst {
                                 inst: KernelInst::MovF32 {
                                     dst_f: reg,
                                     src_f32: F32Operand::Bits { bits: 0 },
                                 },
-                            }) ==> th.f[reg.id as int] == Some(0) && !st.ideal_regs[t].dom()
-                                .contains(reg.id)
+                            }) ==> th.f[reg.id as int] == Some(0)
+                                && !st.ideal_regs[t].dom().contains(reg.id)
                     }
                 })
         }
@@ -239,7 +246,7 @@ proof fn lemma_wg_cons_frame_threads(
     hide(wgmma_latest_pending);
     hide(wg_cursor_val);
     hide(tma_has_acquired);
-    hide(wg_passed_wait);
+
     hide(wg_wait_pred);
     lemma_wg_n_threads(ctx, plan);
     reveal(wg_cons_inv);
@@ -264,7 +271,26 @@ proof fn lemma_wg_cons_frame_threads(
             pcs.cons_arr_empty_pc,
             th,
         );
-        &&& th == pre.threads[t]
+        &&& th.pc == pre.threads[t].pc
+        &&& waited == wg_passed_wait(
+            lines,
+            pcs.cons_wait_pc,
+            pcs.cons_wait_bra_pc,
+            pcs.cons_arr_empty_pc,
+            pre.threads[t],
+        )
+        &&& wg_passed_wait(lines, pcs.cons_wait_pc, pcs.cons_wait_bra_pc, pcs.cons_back_bra_pc, th)
+            == wg_passed_wait(
+            lines,
+            pcs.cons_wait_pc,
+            pcs.cons_wait_bra_pc,
+            pcs.cons_back_bra_pc,
+            pre.threads[t],
+        )
+        &&& (th.pc < pcs.done_label_pc ==> plan.sym_at@[th.pc as int].matches_thread(
+            wg_eval_env(ctx, plan, t, k),
+            th,
+        ))
         &&& wg_cons_steps(plan, post, g2, ct) == wg_cons_steps(plan, pre, g, ct)
         &&& (k < lay.trips() && waited ==> {
             let si = k % stgs;
@@ -293,7 +319,14 @@ proof fn lemma_wg_cons_frame_threads(
     } by {
         let t = 128 + ct;
         let k = g.cons_iter[ct];
-        let _ = pre.threads[t];
+        if post.threads[t].pc < pcs.done_label_pc {
+            let sym = plan.sym_at@[post.threads[t].pc as int];
+            let env = wg_eval_env(ctx, plan, t, k);
+            assert(sym.matches_thread(env, pre.threads[t]));
+            assert(sym.matches_thread(env, post.threads[t])) by {
+                reveal(WgSymFile::matches_thread);
+            };
+        }
         if k < lay.trips() && wg_passed_wait(
             lines,
             pcs.cons_wait_pc,
@@ -305,8 +338,8 @@ proof fn lemma_wg_cons_frame_threads(
             let si = k % stgs;
             let _ = g.slots[si as int];
         }
-        assert forall|a: int| 0 <= a < lay.num_acc() && post.threads[t].pc >= pcs.cons_hdr_pc
-            implies {
+        assert forall|a: int|
+            0 <= a < lay.num_acc() && post.threads[t].pc >= pcs.cons_hdr_pc implies {
             let reg = #[trigger] pcs.cons_acc_regs@[a];
             ideal_reg(
                 post.threads[t],
@@ -321,6 +354,7 @@ proof fn lemma_wg_cons_frame_threads(
             let reg = pcs.cons_acc_regs@[a];
             lemma_ideal_reg_indep_words(
                 post.threads[t],
+                pre.threads[t],
                 post.ideal_regs[t],
                 post.global_ideal,
                 pre.global_ideal,
@@ -353,26 +387,37 @@ pub proof fn lemma_wg_cons_frame_unchanged(
     hide(slot_laps_done);
     hide(wgmma_latest_pending);
     hide(regf32_seq_set);
+    hide(wg_cons_steps);
+
+    hide(WgLayout::trips);
+    hide(WgLayout::num_acc);
     hide(wg_cursor_val);
     hide(tma_has_acquired);
     hide(wg_passed_wait);
     hide(wg_wait_pred);
     lemma_wg_n_threads(ctx, plan);
-    if !g2.bar_done {
-        reveal(wg_cons_inv);
-    } else {
+    reveal(wg_cons_inv);
+    if g2.bar_done {
         lemma_wg_cons_frame_threads(ctx, plan, pre, post, g, g2);
-        reveal(wg_cons_inv);
         let lay = plan.layout;
         let pcs = plan.pcs;
         let cth = lay.cons_threads();
-        assert forall|cwg: int| 0 <= cwg < lay.cons_wgs as int implies {
-            let _ = #[trigger] g2.wgmma_k[cwg];
+        assert forall|t: int|
+            #![trigger post.threads[t]]
+            #![trigger pre.threads[t]]
+            128 <= t < 128 + cth implies post.threads[t].pc == pre.threads[t].pc by {
+            assert(post.threads[128 + (t - 128)].pc == pre.threads[128 + (t - 128)].pc);
+        };
+        assert forall|cwg: int|
+            #![trigger g2.wgmma_k[cwg]]
+            #![trigger post.threads[128 * (1 + cwg)]]
+            0 <= cwg < lay.cons_wgs as int implies {
             let wg = (1 + cwg) as nat;
             let ct0 = 128 * cwg;
             let in_block = pcs.cons_wgmma_fence_pc < post.threads[128 * (wg as int)].pc
                 && post.threads[128 * (wg as int)].pc <= pcs.cons_wgmma_wait_pc;
-            &&& post.threads[128 * (wg as int)] == pre.threads[128 * (wg as int)]
+            &&& post.threads[128 * (1 + cwg) + 0int].pc == post.threads[128 * (wg as int)].pc
+            &&& post.threads[128 * (wg as int)].pc == pre.threads[128 * (wg as int)].pc
             &&& (in_block <==> (exists|lt: int|
                 #![trigger post.threads[128 * (1 + cwg) + lt]]
                 0 <= lt < 128 && pcs.cons_wgmma_fence_pc < post.threads[128 * (1 + cwg) + lt].pc
@@ -380,13 +425,36 @@ pub proof fn lemma_wg_cons_frame_unchanged(
             &&& (forall|lt: int|
                 #![trigger post.threads[128 * (1 + cwg) + lt]]
                 #![trigger pre.threads[128 * (1 + cwg) + lt]]
-                0 <= lt < 128 ==> post.threads[128 * (1 + cwg) + lt]
-                    == pre.threads[128 * (1 + cwg) + lt])
+                0 <= lt < 128 ==> post.threads[128 * (1 + cwg) + lt].pc == pre.threads[128 * (1
+                    + cwg) + lt].pc)
+            &&& (in_block ==> {
+                let lo = if g2.wgmma_k[cwg] == 0 {
+                    pcs.cons_wgmma_fence_pc
+                } else {
+                    pcs.cons_wgmma_pcs@[g2.wgmma_k[cwg] as int - 1]
+                };
+                let hi = if g2.wgmma_k[cwg] < lay.k_steps as nat {
+                    pcs.cons_wgmma_pcs@[g2.wgmma_k[cwg] as int]
+                } else if !g2.wgmma_committed[cwg] {
+                    pcs.cons_commit_pc
+                } else {
+                    pcs.cons_wgmma_wait_pc
+                };
+                forall|lt: int|
+                    #![trigger post.threads[128 * (1 + cwg) + lt]]
+                    #![trigger g2.cons_iter[128*cwg + lt]]
+                    0 <= lt < 128 ==> {
+                        let th = post.threads[128 * (1 + cwg) + lt];
+                        &&& g2.cons_iter[128 * cwg + lt] == g2.cons_iter[ct0]
+                        &&& lo < th.pc <= hi
+                        &&& (g2.wgmma_committed[cwg] <==> th.pc == pcs.cons_wgmma_wait_pc)
+                    }
+            })
             &&& (forall|lt: int|
                 0 <= lt < 128 ==> #[trigger] wg_cons_wgmma_iter(pcs, g2, post, 128 * cwg + lt)
                     == wg_cons_wgmma_iter(pcs, g2, post, ct0))
         } by {
-            let _ = g.wgmma_k[cwg];
+            assert(g.wgmma_k[cwg] <= lay.k_steps as nat);
             let wg = (1 + cwg) as nat;
             let ct0 = 128 * cwg;
             assert(0 <= ct0 < cth && 128 + ct0 == 128 * (wg as int)) by (nonlinear_arith)
@@ -400,8 +468,8 @@ pub proof fn lemma_wg_cons_frame_unchanged(
             assert forall|lt: int|
                 #![trigger post.threads[128 * (1 + cwg) + lt]]
                 #![trigger pre.threads[128 * (1 + cwg) + lt]]
-                0 <= lt < 128 implies post.threads[128 * (1 + cwg) + lt]
-                == pre.threads[128 * (1 + cwg) + lt] by {
+                0 <= lt < 128 implies post.threads[128 * (1 + cwg) + lt].pc == pre.threads[128 * (1
+                + cwg) + lt].pc by {
                 let ct = 128 * cwg + lt;
                 assert(0 <= ct < cth && 128 + ct == 128 * (1 + cwg) + lt) by (nonlinear_arith)
                     requires
@@ -412,21 +480,48 @@ pub proof fn lemma_wg_cons_frame_unchanged(
                 ;
                 let _ = post.threads[128 + ct];
             };
-            if pcs.cons_wgmma_fence_pc < post.threads[128 * (wg as int)].pc
-                && post.threads[128 * (wg as int)].pc <= pcs.cons_wgmma_wait_pc
-            {
+            if pcs.cons_wgmma_fence_pc < post.threads[128 * (wg as int)].pc && post.threads[128 * (
+            wg as int)].pc <= pcs.cons_wgmma_wait_pc {
+                assert(pcs.cons_wgmma_fence_pc < pre.threads[128 * (wg as int)].pc
+                    <= pcs.cons_wgmma_wait_pc);
+                let lo = if g.wgmma_k[cwg] == 0 {
+                    pcs.cons_wgmma_fence_pc
+                } else {
+                    pcs.cons_wgmma_pcs@[g.wgmma_k[cwg] as int - 1]
+                };
+                let hi = if g.wgmma_k[cwg] < lay.k_steps as nat {
+                    pcs.cons_wgmma_pcs@[g.wgmma_k[cwg] as int]
+                } else if !g.wgmma_committed[cwg] {
+                    pcs.cons_commit_pc
+                } else {
+                    pcs.cons_wgmma_wait_pc
+                };
+                assert forall|lt: int|
+                    #![trigger post.threads[128 * (1 + cwg) + lt]]
+                    #![trigger g2.cons_iter[128*cwg + lt]]
+                    0 <= lt < 128 implies {
+                    let th = post.threads[128 * (1 + cwg) + lt];
+                    &&& g2.cons_iter[128 * cwg + lt] == g2.cons_iter[ct0]
+                    &&& lo < th.pc <= hi
+                    &&& (g2.wgmma_committed[cwg] <==> th.pc == pcs.cons_wgmma_wait_pc)
+                } by {
+                    let u = 128 * (1 + cwg) + lt;
+                    assert(pre.threads[u].pc == post.threads[u].pc);
+                    assert(lo < pre.threads[u].pc <= hi);
+                    assert(g.cons_iter[128 * cwg + lt] == g.cons_iter[ct0]);
+                };
                 assert(post.threads[128 * (1 + cwg) + 0int] == post.threads[128 * (wg as int)]);
             }
             if exists|lt: int|
                 #![trigger post.threads[128 * (1 + cwg) + lt]]
                 0 <= lt < 128 && pcs.cons_wgmma_fence_pc < post.threads[128 * (1 + cwg) + lt].pc
-                    <= pcs.cons_wgmma_wait_pc
-            {
+                    <= pcs.cons_wgmma_wait_pc {
                 let lt = choose|lt: int|
                     #![trigger post.threads[128 * (1 + cwg) + lt]]
                     0 <= lt < 128 && pcs.cons_wgmma_fence_pc < post.threads[128 * (1 + cwg) + lt].pc
                         <= pcs.cons_wgmma_wait_pc;
-                assert(pre.threads[128 * (1 + cwg) + lt] == post.threads[128 * (1 + cwg) + lt]);
+                assert(pre.threads[128 * (1 + cwg) + lt].pc == post.threads[128 * (1 + cwg)
+                    + lt].pc);
             }
             assert forall|lt: int| 0 <= lt < 128 implies #[trigger] wg_cons_wgmma_iter(
                 pcs,
@@ -443,10 +538,15 @@ pub proof fn lemma_wg_cons_frame_unchanged(
                         cth == (lay.cons_wgs as nat) * 128,
                 ;
                 let _ = post.threads[128 * (1 + cwg) + lt];
-                assert(wg_cons_wgmma_iter(pcs, g, pre, 128 * cwg + lt)
-                    == wg_cons_wgmma_iter(pcs, g, pre, ct0));
+                assert(wg_cons_wgmma_iter(pcs, g, pre, 128 * cwg + lt) == wg_cons_wgmma_iter(
+                    pcs,
+                    g,
+                    pre,
+                    ct0,
+                ));
             };
         };
+        assert(wg_cons_inv(ctx, plan, post, g2));
     }
 }
 

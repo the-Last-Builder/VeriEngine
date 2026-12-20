@@ -82,6 +82,7 @@ proof fn lemma_unpack_s2g_read(
 {
     hide(tma_swizzle_addr);
     broadcast use super::tma_helpers::axiom_seq_new_2;
+
     reveal(cta_step_tma_store_read);
     assert(verikernel_model::effects::element::width(Storage::Bf16) == 2nat);
     let st = pre.pending_stores[idx];
@@ -141,6 +142,7 @@ proof fn lemma_pack_s2g_read(
 {
     hide(tma_swizzle_addr);
     broadcast use super::tma_helpers::axiom_seq_new_2;
+
     reveal(cta_step_tma_store_read);
     let st = pre.pending_stores[0];
     let m = l.tensor_maps@[st.map_id as int];
@@ -175,12 +177,7 @@ proof fn lemma_pack_s2g_read(
 
 /// When `st.pending_stores.len() > 0` under `wg_cta_inv`, every consumer warp
 /// has completed all `stmatrix` chunks (`warps_done[cw] == tile_n / 16`).
-pub proof fn lemma_s2g_issued_all_warps_done(
-    ctx: WgCtx,
-    plan: WgPlan,
-    st: CtaState,
-    g: WgGhost,
-)
+pub proof fn lemma_s2g_issued_all_warps_done(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost)
     requires
         ctx.wf(),
         wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
@@ -192,8 +189,8 @@ pub proof fn lemma_s2g_issued_all_warps_done(
         g.epi.s2g_issued && !g.epi.s2g_retired,
         st.pending_stores.len() == 1,
         forall|cw: int|
-            0 <= cw < 4 * (plan.layout.cons_wgs as int) ==> (#[trigger] g.epi.warps_done[cw])
-                == (plan.layout.tile_n as nat) / 16,
+            0 <= cw < 4 * (plan.layout.cons_wgs as int) ==> (#[trigger] g.epi.warps_done[cw]) == (
+            plan.layout.tile_n as nat) / 16,
 {
     lemma_wg_pcs_order(&ctx.s, &ctx.p, &ctx.l, plan);
     lemma_wg_epi_pc_facts(&ctx.s, &ctx.p, &ctx.l, plan);
@@ -206,10 +203,16 @@ pub proof fn lemma_s2g_issued_all_warps_done(
     match plan.epilogue {
         WgEpiloguePlan::GlobalStore { .. } => {},
         WgEpiloguePlan::TmaStoreS2g {
-            epi_bar_region, stmatrix_sites, arr_pc, wait_pc, wait_bra_pc, s2g_pc, ..
+            epi_bar_region,
+            stmatrix_sites,
+            arr_pc,
+            wait_pc,
+            wait_bra_pc,
+            s2g_pc,
+            ..
         } => {
-            assert(g.bar_done && g.epi.s2g_issued && !g.epi.s2g_retired
-                && st.pending_stores.len() == 1);
+            assert(g.bar_done && g.epi.s2g_issued && !g.epi.s2g_retired && st.pending_stores.len()
+                == 1);
             assert(st.threads[128].pc > s2g_pc && st.threads[128].pc <= plan.pcs.ret_pc);
             assert(wg_passed_wait(
                 ctx.lines(),
@@ -263,8 +266,8 @@ proof fn lemma_s2g_box_facts(ctx: WgCtx, plan: WgPlan)
             &&& ctx.l.tensor_maps@[c_map_id as int].elem_strides@ == seq![1u32, 1u32]
             &&& buffer_dtype_at(&ctx.s, lay.out_buf as int) == Storage::Bf16
             &&& lay.out_dtype is Bf16
-            &&& tma_box_elements(seq![lay.tile_n, lay.tile_m], seq![1u32, 1u32]) == (lay.tile_m
-                as nat) * (lay.tile_n as nat)
+            &&& tma_box_elements(seq![lay.tile_n, lay.tile_m], seq![1u32, 1u32]) == (
+            lay.tile_m as nat) * (lay.tile_n as nat)
             &&& lay.tile_m == 64 * lay.cons_wgs && (lay.tile_n == 32 || lay.tile_n == 64)
             &&& lay.cons_wgs >= 1
         }),
@@ -276,7 +279,8 @@ proof fn lemma_s2g_box_facts(ctx: WgCtx, plan: WgPlan)
     reveal(super::super::sym::WgEvalEnv::valid);
     lemma_wg_plan_env_valid(ctx, plan, 0, 0);
     let lay = plan.layout;
-    assert(lay.tile_m as int <= lay.m_val as int && lay.tile_n as int <= lay.n_val as int) by (nonlinear_arith)
+    assert(lay.tile_m as int <= lay.m_val as int && lay.tile_n as int <= lay.n_val as int)
+        by (nonlinear_arith)
         requires
             ((ctx.ctx0().coords.cta_y as int) + 1) * (lay.tile_m as int) <= (lay.m_val as int),
             ((ctx.ctx0().coords.cta_x as int) + 1) * (lay.tile_n as int) <= (lay.n_val as int),
@@ -289,25 +293,19 @@ proof fn lemma_s2g_box_facts(ctx: WgCtx, plan: WgPlan)
 }
 
 /// Isolated `wg_epi_inv` preservation across `cta_step_tma_store_read` (no `cta_step_*` reveal).
-proof fn lemma_s2g_read_epi_inv(
-    ctx: WgCtx,
-    plan: WgPlan,
-    pre: CtaState,
-    post: CtaState,
-    g: WgGhost,
-)
+proof fn lemma_s2g_read_epi_inv(ctx: WgCtx, plan: WgPlan, pre: CtaState, post: CtaState, g: WgGhost)
     requires
         ctx.wf(),
         wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
         wg_epi_inv(ctx, plan, pre, g),
         g.bar_done && plan.epilogue is TmaStoreS2g && pre.pending_stores.len() == 1,
         forall|cw: int|
-            0 <= cw < 4 * (plan.layout.cons_wgs as int) ==> (#[trigger] g.epi.warps_done[cw])
-                == (plan.layout.tile_n as nat) / 16,
+            0 <= cw < 4 * (plan.layout.cons_wgs as int) ==> (#[trigger] g.epi.warps_done[cw]) == (
+            plan.layout.tile_n as nat) / 16,
         ({
             let lay = plan.layout;
-            let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0
-                + (plan.epilogue->TmaStoreS2g_epi_off as int);
+            let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0 + (
+            plan.epilogue->TmaStoreS2g_epi_off as int);
             let esw = plan.epilogue->TmaStoreS2g_epi_swizzle;
             let elems = (lay.tile_m as nat) * (lay.tile_n as nat);
             let sb = post.pending_stores[0].snapshot_bytes;
@@ -336,7 +334,12 @@ proof fn lemma_s2g_read_epi_inv(
                 })
         }),
     ensures
-        wg_epi_inv(ctx, plan, post, WgGhost { epi: EpiGhost { s2g_read_done: true, ..g.epi }, ..g }),
+        wg_epi_inv(
+            ctx,
+            plan,
+            post,
+            WgGhost { epi: EpiGhost { s2g_read_done: true, ..g.epi }, ..g },
+        ),
 {
     hide(tma_swizzle_addr);
     hide(contraction_exact_cut);
@@ -348,28 +351,53 @@ proof fn lemma_s2g_read_epi_inv(
     let lay = plan.layout;
     let tn = lay.tile_n as int;
     let elems = (lay.tile_m as nat) * (lay.tile_n as nat);
-    let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0
-        + (plan.epilogue->TmaStoreS2g_epi_off as int);
+    let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0 + (
+    plan.epilogue->TmaStoreS2g_epi_off as int);
     let epi_bytes = plan.epilogue->TmaStoreS2g_epi_bytes;
     let esw = plan.epilogue->TmaStoreS2g_epi_swizzle;
     let sb = post.pending_stores[0].snapshot_bytes;
     let si = post.pending_stores[0].snapshot_ideals;
+    let eb = region_base_addr(
+        &ctx.l,
+        ctx.place(),
+        plan.epilogue->TmaStoreS2g_epi_bar_region,
+    )->Some_0;
     assert forall|a: int|
         eaddr <= a < eaddr + (epi_bytes as int)
             && #[trigger] post.smem_unpublished_generic.dom().contains(a) implies {
         let o = post.smem_unpublished_generic[a];
-        spec_smem_write_observed(post, o as int, a)
+        128 <= (o as int) < ctx.n_threads() && !g.epi.fenced[(o as int) - 128]
+            && post.smem_last_write.dom().contains(a) && spec_smem_write_observed(post, o as int, a)
     } by {
         let _ = pre.smem_tma_sync.dom().contains(a);
-        assert(spec_smem_write_observed(pre, pre.smem_unpublished_generic[a] as int, a));
     };
-    assert forall|k: int| 0 <= k < elems implies {
+    assert forall|a: int|
+        eaddr <= a < eaddr + (epi_bytes as int) && #[trigger] post.smem_last_reads.dom().contains(
+            a,
+        ) implies false by {
+        let _ = pre.smem_tma_sync.dom().contains(a);
+    };
+    assert forall|a: int|
+        eaddr <= a < eaddr + (epi_bytes as int) && #[trigger] post.smem_last_write.dom().contains(
+            a,
+        ) implies {
+        let (w, clk) = post.smem_last_write[a];
+        128 <= (w as int) < ctx.n_threads() && clk <= post.vclock[w as int][w as int] && (
+        g.epi.epi_arrived[(w as int) - 128] ==> post.barrier_phase_vclock.dom().contains((eb, 0nat))
+            && clk <= post.barrier_phase_vclock[(eb, 0nat)][w as int])
+    } by {
+        let _ = pre.smem_tma_sync.dom().contains(a);
+    };
+    assert forall|k: int|
+        #![trigger post.pending_stores[0].snapshot_bytes[k]]
+        #![trigger post.pending_stores[0].snapshot_ideals[k]]
+        0 <= k < elems implies {
         let (r_loc, c_loc) = (k / tn, k % tn);
         let (row, col) = (
             (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int) + r_loc,
             (ctx.ctx0().coords.cta_x as int) * tn + c_loc,
         );
-        &&& wg_out_bytes_ok(ctx, plan, row, col, #[trigger] post.pending_stores[0].snapshot_bytes[k])
+        &&& wg_out_bytes_ok(ctx, plan, row, col, post.pending_stores[0].snapshot_bytes[k])
         &&& post.pending_stores[0].snapshot_ideals[k] == contraction_exact_cut(
             &ctx.inp,
             lay.lhs_buf as int,
@@ -433,8 +461,11 @@ pub proof fn lemma_epi_tma_read_impl(
     lemma_s2g_box_facts(ctx, plan);
     lemma_wg_n_threads(ctx, plan);
     assert(idx == 0 && pre.pending_stores[0].map_id == plan.epilogue->TmaStoreS2g_c_map_id
-        && pre.pending_stores[0].smem_addr == region_base_addr(&ctx.l, ctx.place(), plan.layout.arena_region)->Some_0
-            + (plan.epilogue->TmaStoreS2g_epi_off as int)) by {
+        && pre.pending_stores[0].smem_addr == region_base_addr(
+        &ctx.l,
+        ctx.place(),
+        plan.layout.arena_region,
+    )->Some_0 + (plan.epilogue->TmaStoreS2g_epi_off as int)) by {
         reveal(wg_cta_inv);
         reveal(wg_epi_inv);
     };
@@ -455,8 +486,8 @@ pub proof fn lemma_epi_tma_read_impl(
     assert(wg_prod_inv(ctx, plan, post, g2)) by {
         reveal(wg_prologue_inv);
         reveal(wg_prod_inv);
-        assert forall|t: int| 0 <= t < 128 implies (#[trigger] post.threads[t]) == pre.threads[t]
-            by {};
+        assert forall|t: int| 0 <= t < 128 implies (#[trigger] post.threads[t])
+            == pre.threads[t] by {};
         let _ = pre.threads[0];
         let _ = post.threads[0];
     };
@@ -468,17 +499,18 @@ pub proof fn lemma_epi_tma_read_impl(
         lemma_wg_cons_frame_unchanged(ctx, plan, pre, post, g, g2);
     };
     assert(post.pending_stores.len() == 1 && post.pending_stores[0].smem_read_done
-        && post.pending_stores[0].snapshot_bytes == sb
-        && post.pending_stores[0].snapshot_ideals == si);
+        && post.pending_stores[0].snapshot_bytes == sb && post.pending_stores[0].snapshot_ideals
+        == si);
     assert forall|k: int| 0 <= k < (lay.tile_m as nat) * (lay.tile_n as nat) implies {
-        let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0
-            + (plan.epilogue->TmaStoreS2g_epi_off as int);
+        let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0 + (
+        plan.epilogue->TmaStoreS2g_epi_off as int);
         let phys = tma_swizzle_addr(eaddr + k * 2, plan.epilogue->TmaStoreS2g_epi_swizzle);
         &&& (#[trigger] post.pending_stores[0].snapshot_bytes[k]).len() == 2
         &&& post.pending_stores[0].snapshot_bytes[k][0] == pre.smem[phys]
         &&& post.pending_stores[0].snapshot_bytes[k][1] == pre.smem[phys + 1]
-        &&& smem_ideal_typed(Storage::Bf16, pre.smem_ideal, phys)
-            == Some(post.pending_stores[0].snapshot_ideals[k])
+        &&& smem_ideal_typed(Storage::Bf16, pre.smem_ideal, phys) == Some(
+            post.pending_stores[0].snapshot_ideals[k],
+        )
     } by {
         assert(s2g_read_elem_ok(&ctx.l, pre, 0, sb, si, k));
     };
@@ -505,37 +537,39 @@ proof fn lemma_s2g_read_witness_elems(
         g.bar_done,
         g.epi.s2g_issued && !g.epi.s2g_retired,
         forall|cw: int|
-            0 <= cw < 4 * (plan.layout.cons_wgs as int) ==> (#[trigger] g.epi.warps_done[cw])
-                == (plan.layout.tile_n as nat) / 16,
+            0 <= cw < 4 * (plan.layout.cons_wgs as int) ==> (#[trigger] g.epi.warps_done[cw]) == (
+            plan.layout.tile_n as nat) / 16,
         ({
             let lay = plan.layout;
             let tn = lay.tile_n as int;
             let tm = lay.tile_m as int;
             let elems = (lay.tile_m as nat) * (lay.tile_n as nat);
-            let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0
-                + (plan.epilogue->TmaStoreS2g_epi_off as int);
+            let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0 + (
+            plan.epilogue->TmaStoreS2g_epi_off as int);
             let epi_swizzle = plan.epilogue->TmaStoreS2g_epi_swizzle;
             &&& sb == Seq::new(
                 elems,
-                |k: int| {
-                    let phys = tma_swizzle_addr(eaddr + k * 2, epi_swizzle);
-                    Seq::new(2, |j: int| pre.smem[phys + j])
-                },
+                |k: int|
+                    {
+                        let phys = tma_swizzle_addr(eaddr + k * 2, epi_swizzle);
+                        Seq::new(2, |j: int| pre.smem[phys + j])
+                    },
             )
             &&& si == Seq::new(
                 elems,
-                |k: int| {
-                    let (r_loc, c_loc) = (k / tn, k % tn);
-                    contraction_exact_cut(
-                        &ctx.inp,
-                        lay.lhs_buf as int,
-                        lay.rhs_buf as int,
-                        Seq::empty(),
-                        (ctx.ctx0().coords.cta_y as int) * tm + r_loc,
-                        (ctx.ctx0().coords.cta_x as int) * tn + c_loc,
-                        lay.k_val as nat,
-                    )
-                },
+                |k: int|
+                    {
+                        let (r_loc, c_loc) = (k / tn, k % tn);
+                        contraction_exact_cut(
+                            &ctx.inp,
+                            lay.lhs_buf as int,
+                            lay.rhs_buf as int,
+                            Seq::empty(),
+                            (ctx.ctx0().coords.cta_y as int) * tm + r_loc,
+                            (ctx.ctx0().coords.cta_x as int) * tn + c_loc,
+                            lay.k_val as nat,
+                        )
+                    },
             )
         }),
     ensures
@@ -564,8 +598,8 @@ proof fn lemma_s2g_read_witness_elems(
     let st = pre.pending_stores[0];
     let m = ctx.l.tensor_maps@[st.map_id as int];
     assert(st.map_id == plan.epilogue->TmaStoreS2g_c_map_id && st.smem_addr == eaddr
-        && st.total_bytes == plan.epilogue->TmaStoreS2g_epi_bytes as nat
-        && m.swizzle == epi_swizzle);
+        && st.total_bytes == plan.epilogue->TmaStoreS2g_epi_bytes as nat && m.swizzle
+        == epi_swizzle);
     assert forall|k: int| 0 <= k < elems implies #[trigger] s2g_read_elem_ok(
         &ctx.l,
         pre,
@@ -626,7 +660,18 @@ pub proof fn lemma_pending_store_can_read_impl(
         0 <= idx < pre.pending_stores.len(),
         !pre.pending_stores[idx].smem_read_done,
     ensures
-        cta_step(&ctx.s, &ctx.l, &ctx.inp, ctx.svc, ctx.c, ctx.place(), ctx.lines(), ctx.members, pre, res.0),
+        cta_step(
+            &ctx.s,
+            &ctx.l,
+            &ctx.inp,
+            ctx.svc,
+            ctx.c,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members,
+            pre,
+            res.0,
+        ),
         wg_cta_inv(ctx, plan, res.0, res.1),
         res.0.pending_stores[idx].smem_read_done,
 {
@@ -641,25 +686,27 @@ pub proof fn lemma_pending_store_can_read_impl(
     let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0 + (epi_off as int);
     let sb = Seq::new(
         elems,
-        |k: int| {
-            let phys = tma_swizzle_addr(eaddr + k * 2, epi_swizzle);
-            Seq::new(2, |j: int| pre.smem[phys + j])
-        },
+        |k: int|
+            {
+                let phys = tma_swizzle_addr(eaddr + k * 2, epi_swizzle);
+                Seq::new(2, |j: int| pre.smem[phys + j])
+            },
     );
     let si = Seq::new(
         elems,
-        |k: int| {
-            let (r_loc, c_loc) = (k / tn, k % tn);
-            contraction_exact_cut(
-                &ctx.inp,
-                lay.lhs_buf as int,
-                lay.rhs_buf as int,
-                Seq::empty(),
-                (ctx.ctx0().coords.cta_y as int) * tm + r_loc,
-                (ctx.ctx0().coords.cta_x as int) * tn + c_loc,
-                lay.k_val as nat,
-            )
-        },
+        |k: int|
+            {
+                let (r_loc, c_loc) = (k / tn, k % tn);
+                contraction_exact_cut(
+                    &ctx.inp,
+                    lay.lhs_buf as int,
+                    lay.rhs_buf as int,
+                    Seq::empty(),
+                    (ctx.ctx0().coords.cta_y as int) * tm + r_loc,
+                    (ctx.ctx0().coords.cta_x as int) * tn + c_loc,
+                    lay.k_val as nat,
+                )
+            },
     );
     let post = CtaState {
         pending_stores: pre.pending_stores.update(
@@ -677,8 +724,18 @@ pub proof fn lemma_pending_store_can_read_impl(
     lemma_pack_s2g_read(&ctx.s, &ctx.l, pre, post, sb, si);
     let g2 = lemma_epi_tma_read_impl(ctx, plan, pre, post, g, 0);
     assert(idx == 0);
-    assert(cta_step(&ctx.s, &ctx.l, &ctx.inp, ctx.svc, ctx.c, ctx.place(), ctx.lines(), ctx.members, pre, post))
-        by {
+    assert(cta_step(
+        &ctx.s,
+        &ctx.l,
+        &ctx.inp,
+        ctx.svc,
+        ctx.c,
+        ctx.place(),
+        ctx.lines(),
+        ctx.members,
+        pre,
+        post,
+    )) by {
         reveal(cta_step);
         reveal(wg_cta_inv);
         reveal(wg_prologue_inv);

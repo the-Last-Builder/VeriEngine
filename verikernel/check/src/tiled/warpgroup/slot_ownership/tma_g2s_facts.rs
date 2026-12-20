@@ -19,7 +19,7 @@ use verikernel_model::satisfaction::general::*;
 use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::{buffer_dtype_at, readable_buffer};
 use verimath_model::opspec::semantics::buffer_shape;
-use verimath_model::opspec::tensor::{Shape, inside, offset, size};
+use verimath_model::opspec::tensor::{inside, offset, size, Shape};
 use verimath_model::opspec::Storage;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
@@ -32,7 +32,13 @@ proof fn lemma_xor_bits_bound(a: int, b: int, bits: nat)
         1 <= bits <= 3,
         0 <= a && 0 <= b,
     ensures
-        0 <= xor_bits(a, b, bits) < (if bits == 1 { 2int } else if bits == 2 { 4int } else { 8int }),
+        0 <= xor_bits(a, b, bits) < (if bits == 1 {
+            2int
+        } else if bits == 2 {
+            4int
+        } else {
+            8int
+        }),
 {
     reveal_with_fuel(xor_bits, 4);
 }
@@ -81,12 +87,7 @@ proof fn lemma_swizzle_chunk_in_row(sw: SwizzleKind, chunk: int, row: int) -> (n
 /// Any 128B-aligned interval `[base, base + len)` with `len % 128 == 0` is strictly
 /// closed under `tma_swizzle_addr` (`Linear | Xor32B | Xor64B | Xor128B`), preserving
 /// byte-within-16B offset, 2B pair contiguity, and involution.
-pub proof fn lemma_tma_swizzle_block128_bijection(
-    sw: SwizzleKind,
-    base: int,
-    len: int,
-    x: int,
-)
+pub proof fn lemma_tma_swizzle_block128_bijection(sw: SwizzleKind, base: int, len: int, x: int)
     requires
         !matches!(sw, SwizzleKind::Pad16B),
         base >= 0 && base % 128 == 0,
@@ -139,19 +140,43 @@ pub proof fn lemma_tma_swizzle_block128_bijection(
 }
 
 /// Isolated static tensor-map, buffer, and tile-byte alignment facts for tile A or B.
-proof fn lemma_g2s_static_facts(ctx: WgCtx, plan: WgPlan, is_a: bool)
+pub(crate) proof fn lemma_g2s_static_facts(ctx: WgCtx, plan: WgPlan, is_a: bool)
     requires
         ctx.wf(),
         wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
     ensures
         ({
             let lay = plan.layout;
-            let map_id: u32 = if is_a { lay.a_map_id } else { lay.b_map_id };
-            let rows: u32 = if is_a { lay.tile_m } else { lay.tile_n };
-            let sw = if is_a { lay.swizzle_a } else { lay.swizzle_b };
-            let buf = if is_a { lay.lhs_buf } else { lay.rhs_buf };
-            let dim0: int = if is_a { lay.m_val as int } else { lay.n_val as int };
-            let bytes: int = if is_a { lay.a_bytes as int } else { lay.b_bytes as int };
+            let map_id: u32 = if is_a {
+                lay.a_map_id
+            } else {
+                lay.b_map_id
+            };
+            let rows: u32 = if is_a {
+                lay.tile_m
+            } else {
+                lay.tile_n
+            };
+            let sw = if is_a {
+                lay.swizzle_a
+            } else {
+                lay.swizzle_b
+            };
+            let buf = if is_a {
+                lay.lhs_buf
+            } else {
+                lay.rhs_buf
+            };
+            let dim0: int = if is_a {
+                lay.m_val as int
+            } else {
+                lay.n_val as int
+            };
+            let bytes: int = if is_a {
+                lay.a_bytes as int
+            } else {
+                lay.b_bytes as int
+            };
             let row_c: int = if is_a {
                 (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int)
             } else {
@@ -182,8 +207,16 @@ proof fn lemma_g2s_static_facts(ctx: WgCtx, plan: WgPlan, is_a: bool)
     reveal(super::super::sym::WgEvalEnv::valid);
     lemma_wg_plan_env_valid(ctx, plan, 0, 0);
     let lay = plan.layout;
-    let buf = if is_a { lay.lhs_buf } else { lay.rhs_buf };
-    let dim0: int = if is_a { lay.m_val as int } else { lay.n_val as int };
+    let buf = if is_a {
+        lay.lhs_buf
+    } else {
+        lay.rhs_buf
+    };
+    let dim0: int = if is_a {
+        lay.m_val as int
+    } else {
+        lay.n_val as int
+    };
     assert(buffer_shape(&ctx.s, &ctx.inp, buf as int) =~= seq![dim0, lay.k_val as int]);
     assert(ctx.s.effects.access@[buf as int] == verimath_model::opspec::Access::In);
     lemma_fundamental_div_mod(lay.k_val as int, lay.tile_k as int);
@@ -195,19 +228,27 @@ proof fn lemma_g2s_static_facts(ctx: WgCtx, plan: WgPlan, is_a: bool)
             (lay.k_val as int) == (lay.tile_k as int) * ((lay.k_val as int) / (lay.tile_k as int))
                 + ((lay.k_val as int) % (lay.tile_k as int)),
     ;
-    assert(0 <= (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int)
-        && (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int) + (lay.tile_m as int)
-        <= lay.m_val as int && 0 <= (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int)
-        && (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int)
-        + (lay.tile_n as int) <= lay.n_val as int) by (nonlinear_arith)
+    assert(0 <= (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int) && (
+    ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int) + (lay.tile_m as int) <= lay.m_val as int
+        && 0 <= (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int) && (
+    ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int) + (lay.tile_n as int) <= lay.n_val as int)
+        by (nonlinear_arith)
         requires
             ctx.ctx0().coords.cta_y >= 0 && ctx.ctx0().coords.cta_x >= 0,
             lay.tile_m >= 64 && lay.tile_n >= 32,
             ((ctx.ctx0().coords.cta_y as int) + 1) * (lay.tile_m as int) <= lay.m_val as int,
             ((ctx.ctx0().coords.cta_x as int) + 1) * (lay.tile_n as int) <= lay.n_val as int,
     ;
-    let rows: int = if is_a { lay.tile_m as int } else { lay.tile_n as int };
-    let bytes: int = if is_a { lay.a_bytes as int } else { lay.b_bytes as int };
+    let rows: int = if is_a {
+        lay.tile_m as int
+    } else {
+        lay.tile_n as int
+    };
+    let bytes: int = if is_a {
+        lay.a_bytes as int
+    } else {
+        lay.b_bytes as int
+    };
     let qr: int = if is_a {
         2 * (lay.cons_wgs as int)
     } else if rows == 32 {
@@ -297,10 +338,26 @@ pub proof fn lemma_g2s_load_facts(
             let stgs = lay.stages as nat;
             let ld = pre.pending_loads[idx];
             let k = ep * stgs + si;
-            let rows: u32 = if is_a { lay.tile_m } else { lay.tile_n };
-            let sw = if is_a { lay.swizzle_a } else { lay.swizzle_b };
-            let buf = if is_a { lay.lhs_buf } else { lay.rhs_buf };
-            let dim0: int = if is_a { lay.m_val as int } else { lay.n_val as int };
+            let rows: u32 = if is_a {
+                lay.tile_m
+            } else {
+                lay.tile_n
+            };
+            let sw = if is_a {
+                lay.swizzle_a
+            } else {
+                lay.swizzle_b
+            };
+            let buf = if is_a {
+                lay.lhs_buf
+            } else {
+                lay.rhs_buf
+            };
+            let dim0: int = if is_a {
+                lay.m_val as int
+            } else {
+                lay.n_val as int
+            };
             let row_c: int = if is_a {
                 (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int)
             } else {
@@ -313,14 +370,18 @@ pub proof fn lemma_g2s_load_facts(
             &&& ld.generation == ep && 0 < ld.remaining_bytes <= ld.total_bytes
             &&& (if is_a {
                 g.slots[si as int]->Filling_a_issued && !g.slots[si as int]->Filling_a_done
-                    && ld.map_id == lay.a_map_id
-                    && ld.smem_addr == lay.slot_a_addr(&ctx.l, ctx.place(), si)
-                    && ld.total_bytes == lay.a_bytes as nat
+                    && ld.map_id == lay.a_map_id && ld.smem_addr == lay.slot_a_addr(
+                    &ctx.l,
+                    ctx.place(),
+                    si,
+                ) && ld.total_bytes == lay.a_bytes as nat
             } else {
                 g.slots[si as int]->Filling_b_issued && !g.slots[si as int]->Filling_b_done
-                    && ld.map_id == lay.b_map_id
-                    && ld.smem_addr == lay.slot_b_addr(&ctx.l, ctx.place(), si)
-                    && ld.total_bytes == lay.b_bytes as nat
+                    && ld.map_id == lay.b_map_id && ld.smem_addr == lay.slot_b_addr(
+                    &ctx.l,
+                    ctx.place(),
+                    si,
+                ) && ld.total_bytes == lay.b_bytes as nat
             })
             &&& ld.coords == seq![(k as int) * (lay.tile_k as int), row_c]
             &&& (ld.map_id as int) < ctx.l.tensor_maps@.len()
@@ -360,20 +421,17 @@ pub proof fn lemma_g2s_load_facts(
                 let k = epoch * stgs + si;
                 &&& ld.issuer == 0 && ld.mbar_addr == lay.full_bar_addr(&ctx.l, ctx.place(), si)
                 &&& ld.generation == epoch && 0 < ld.remaining_bytes <= ld.total_bytes
-                &&& ((a_issued && !a_done && ld.map_id == lay.a_map_id
-                    && ld.smem_addr == lay.slot_a_addr(&ctx.l, ctx.place(), si)
-                    && ld.total_bytes == lay.a_bytes as nat
-                    && ld.coords == seq![
-                        (k as int) * (lay.tile_k as int),
-                        (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int),
-                    ])
-                    || (b_issued && !b_done && ld.map_id == lay.b_map_id
-                        && ld.smem_addr == lay.slot_b_addr(&ctx.l, ctx.place(), si)
-                        && ld.total_bytes == lay.b_bytes as nat
-                        && ld.coords == seq![
-                            (k as int) * (lay.tile_k as int),
-                            (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int),
-                        ]))
+                &&& ((a_issued && !a_done && ld.map_id == lay.a_map_id && ld.smem_addr
+                    == lay.slot_a_addr(&ctx.l, ctx.place(), si) && ld.total_bytes
+                    == lay.a_bytes as nat && ld.coords == seq![
+                    (k as int) * (lay.tile_k as int),
+                    (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int),
+                ]) || (b_issued && !b_done && ld.map_id == lay.b_map_id && ld.smem_addr
+                    == lay.slot_b_addr(&ctx.l, ctx.place(), si) && ld.total_bytes
+                    == lay.b_bytes as nat && ld.coords == seq![
+                    (k as int) * (lay.tile_k as int),
+                    (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int),
+                ]))
             },
             _ => false,
         };
@@ -382,20 +440,17 @@ pub proof fn lemma_g2s_load_facts(
             let k = epoch * stgs + si;
             &&& ld.issuer == 0 && ld.mbar_addr == lay.full_bar_addr(&ctx.l, ctx.place(), si)
             &&& ld.generation == epoch && 0 < ld.remaining_bytes <= ld.total_bytes
-            &&& ((a_issued && !a_done && ld.map_id == lay.a_map_id
-                && ld.smem_addr == lay.slot_a_addr(&ctx.l, ctx.place(), si)
-                && ld.total_bytes == lay.a_bytes as nat
+            &&& ((a_issued && !a_done && ld.map_id == lay.a_map_id && ld.smem_addr
+                == lay.slot_a_addr(&ctx.l, ctx.place(), si) && ld.total_bytes == lay.a_bytes as nat
                 && ld.coords == seq![
-                    (k as int) * (lay.tile_k as int),
-                    (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int),
-                ])
-                || (b_issued && !b_done && ld.map_id == lay.b_map_id
-                    && ld.smem_addr == lay.slot_b_addr(&ctx.l, ctx.place(), si)
-                    && ld.total_bytes == lay.b_bytes as nat
-                    && ld.coords == seq![
-                        (k as int) * (lay.tile_k as int),
-                        (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int),
-                    ]))
+                (k as int) * (lay.tile_k as int),
+                (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int),
+            ]) || (b_issued && !b_done && ld.map_id == lay.b_map_id && ld.smem_addr
+                == lay.slot_b_addr(&ctx.l, ctx.place(), si) && ld.total_bytes == lay.b_bytes as nat
+                && ld.coords == seq![
+                (k as int) * (lay.tile_k as int),
+                (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int),
+            ]))
         },
         _ => false,
     }) by {
@@ -417,10 +472,13 @@ pub proof fn lemma_g2s_load_facts(
             reveal(wg_prod_inv);
             let _ = pre.threads[0];
         };
-        assert(slot_laps_done(issued, stgs, si) == (if tx_funded { ep + 1 } else { ep })
-            && (!tx_funded ==> g.prod_iter[0] < lay.trips() && si == g.prod_iter[0] % stgs
-                && (pre.threads[0].pc == plan.pcs.prod_tma_b_pc
-                    || pre.threads[0].pc == plan.pcs.prod_tx_pc))) by {
+        assert(slot_laps_done(issued, stgs, si) == (if tx_funded {
+            ep + 1
+        } else {
+            ep
+        }) && (!tx_funded ==> g.prod_iter[0] < lay.trips() && si == g.prod_iter[0] % stgs && (
+        pre.threads[0].pc == plan.pcs.prod_tma_b_pc || pre.threads[0].pc == plan.pcs.prod_tx_pc)))
+            by {
             reveal(wg_cta_inv);
             reveal(wg_slots_inv);
             let _ = lay.full_bar_addr(&ctx.l, ctx.place(), si);
@@ -433,7 +491,11 @@ pub proof fn lemma_g2s_load_facts(
                 let q = issued / stgs;
                 assert((issued - 1 - si) as int == (stgs as int) * (q - 1) + ((stgs as int) - 1))
                     by (nonlinear_arith)
-                    requires issued == stgs * q + si, issued > si, stgs >= 2;
+                    requires
+                        issued == stgs * q + si,
+                        issued > si,
+                        stgs >= 2,
+                ;
                 lemma_fundamental_div_mod_converse(
                     (issued - 1 - si) as int,
                     stgs as int,
@@ -458,7 +520,8 @@ pub proof fn lemma_g2s_load_facts(
             ;
         }
     };
-    assert((k as int) * (lay.tile_k as int) + (lay.tile_k as int) <= lay.k_val as int) by (nonlinear_arith)
+    assert((k as int) * (lay.tile_k as int) + (lay.tile_k as int) <= lay.k_val as int)
+        by (nonlinear_arith)
         requires
             0 <= (k as int) < (lay.trips() as int),
             (lay.trips() as int) * (lay.tile_k as int) == lay.k_val as int,
@@ -532,8 +595,10 @@ proof fn lemma_global_ideal_in_out_buf(
                     0 <= dr < 64,
                     0 <= dc < lay.tile_n as int,
                     lay.tile_m == 64 * lay.cons_wgs,
-                    ((ctx.ctx0().coords.cta_y as int) + 1) * (lay.tile_m as int) <= lay.m_val as int,
-                    ((ctx.ctx0().coords.cta_x as int) + 1) * (lay.tile_n as int) <= lay.n_val as int,
+                    ((ctx.ctx0().coords.cta_y as int) + 1) * (lay.tile_m as int)
+                        <= lay.m_val as int,
+                    ((ctx.ctx0().coords.cta_x as int) + 1) * (lay.tile_n as int)
+                        <= lay.n_val as int,
             ;
             (r, c)
         },
@@ -551,8 +616,10 @@ proof fn lemma_global_ideal_in_out_buf(
                     ctx.ctx0().coords.cta_x >= 0,
                     0 <= rl < lay.tile_m as int,
                     0 <= cl < lay.tile_n as int,
-                    ((ctx.ctx0().coords.cta_y as int) + 1) * (lay.tile_m as int) <= lay.m_val as int,
-                    ((ctx.ctx0().coords.cta_x as int) + 1) * (lay.tile_n as int) <= lay.n_val as int,
+                    ((ctx.ctx0().coords.cta_y as int) + 1) * (lay.tile_m as int)
+                        <= lay.m_val as int,
+                    ((ctx.ctx0().coords.cta_x as int) + 1) * (lay.tile_n as int)
+                        <= lay.n_val as int,
             ;
             (r, c)
         },
@@ -611,7 +678,11 @@ pub proof fn lemma_buf_disjoint_from_global_ideal(
     let off_in = offset(sh, pos);
     assert(0 <= off_in < size(sh) as int) by {
         assert(sh =~= seq![
-            if buf == lay.lhs_buf { lay.m_val as int } else { lay.n_val as int },
+            if buf == lay.lhs_buf {
+                lay.m_val as int
+            } else {
+                lay.n_val as int
+            },
             lay.k_val as int,
         ]);
         assert(sh =~= seq![sh[0], sh[1]] && pos =~= seq![pos[0], pos[1]]);
@@ -641,8 +712,9 @@ pub proof fn lemma_buf_disjoint_from_global_ideal(
             assert(out_sh =~= seq![lay.m_val as int, lay.n_val as int]);
             lemma_offset_2d(lay.m_val as int, lay.n_val as int, orow, ocol);
             reveal_with_fuel(size, 3);
-            assert(out_sh.skip(1) =~= seq![lay.n_val as int] && out_sh.skip(1).skip(1)
-                =~= Seq::<int>::empty());
+            assert(out_sh.skip(1) =~= seq![lay.n_val as int] && out_sh.skip(1).skip(1) =~= Seq::<
+                int,
+            >::empty());
             assert(size(out_sh) == (lay.m_val as nat) * (lay.n_val as nat)) by (nonlinear_arith)
                 requires
                     size(out_sh) == (lay.m_val as nat) * ((lay.n_val as nat) * 1nat),

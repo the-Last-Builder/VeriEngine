@@ -7,6 +7,7 @@ use super::super::plan_valid::*;
 use super::super::sym::*;
 use super::super::sym_step::*;
 use super::super::{WgEpiloguePlan, WgPlan};
+pub use super::regular::lemma_wg_prod_pure_line_at;
 use verikernel_model::ir::*;
 use verikernel_model::launch::CoreLaunch;
 use verikernel_model::satisfaction::general::*;
@@ -107,7 +108,11 @@ pub proof fn lemma_wg_init_site_at(
                     },
                 } => (addr.id as int) < plan.sym_at@[site.pc as int].r.len()
                     && plan.sym_at@[site.pc as int].r[addr.id as int] == WgSymU32::SmemAddr {
-                    region: if site.is_full { lay.full_region } else { lay.empty_region },
+                    region: if site.is_full {
+                        lay.full_region
+                    } else {
+                        lay.empty_region
+                    },
                     slot_stride: 0,
                     wg_a_off: false,
                     const_off: (site.stage * 8) as u32,
@@ -136,8 +141,8 @@ pub proof fn lemma_wg_epi_pc_facts(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch
                 &&& stores@.len() == plan.layout.num_acc()
                 &&& (forall|k: int|
                     0 <= k < stores@.len() ==> (plan.pcs.cons_exit_label_pc as int) < (
-                    #[trigger] stores@[k]).pc as int && (stores@[k].pc as int)
-                        < (plan.pcs.done_label_pc as int))
+                    #[trigger] stores@[k]).pc as int && (stores@[k].pc as int) < (
+                    plan.pcs.done_label_pc as int))
             },
             WgEpiloguePlan::TmaStoreS2g {
                 epi_bar_region,
@@ -175,8 +180,8 @@ pub proof fn lemma_wg_epi_pc_facts(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch
                 &&& stmatrix_sites@.len() == plan.layout.num_acc() / 8
                 &&& (forall|ch: int|
                     0 <= ch < stmatrix_sites@.len() ==> (pcs.cons_exit_label_pc as int) < (
-                    #[trigger] stmatrix_sites@[ch]).pc as int && (stmatrix_sites@[ch].pc as int)
-                        < (fence_pc as int))
+                    #[trigger] stmatrix_sites@[ch]).pc as int && (stmatrix_sites@[ch].pc as int) < (
+                    fence_pc as int))
             },
         },
 {
@@ -209,6 +214,7 @@ pub proof fn lemma_wg_prod_pc_scope_facts(
             &&& (line_in_scope(lines[pc as int], CollectiveScope::Warpgroup) ==> pc
                 == pcs.prod_dec_pc as nat)
             &&& !line_in_scope(lines[pc as int], CollectiveScope::Warp)
+            &&& !(lines[pc as int] is Inst && lines[pc as int]->Inst_inst is BulkWaitGroup)
         }),
 {
     lemma_wg_pcs_order(s, p, l, plan);
@@ -244,52 +250,6 @@ pub proof fn lemma_wg_prod_pc_scope_facts(
     }
 }
 
-/// Extract `wg_step_sym_inst` and `wg_sym_file_wf` for a single pure PC in prologue/producer.
-pub proof fn lemma_wg_prod_pure_line_at(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    plan: WgPlan,
-    pc: int,
-)
-    requires
-        wg_plan_valid(s, p, l, plan),
-        (0 <= pc < plan.pcs.init_bra_pc as int) || ((plan.pcs.init_bra_pc as int) < pc
-            < (plan.pcs.init_fence_pc as int) && !wg_is_ring_init_pc(plan, pc)
-            && match plan.epilogue {
-            WgEpiloguePlan::TmaStoreS2g { epi_bar_init_pc, .. } => pc != epi_bar_init_pc as int,
-            WgEpiloguePlan::GlobalStore { .. } => true,
-        }) || ((plan.pcs.bar_sync_pc as int) < pc < (plan.pcs.split_bra_pc as int)) || ((
-        plan.pcs.prod_dec_pc as int) < pc < (plan.pcs.prod_leader_bra_pc as int)) || ((
-        plan.pcs.prod_leader_bra_pc as int) < pc < (plan.pcs.prod_hdr_pc as int)) || ((
-        plan.pcs.prod_hdr_pc as int) < pc < (plan.pcs.prod_cond_bra_pc as int)) || ((
-        plan.pcs.prod_cond_bra_pc as int) < pc < (plan.pcs.prod_wait_label_pc as int)) || ((
-        plan.pcs.prod_wait_bra_pc as int) < pc < (plan.pcs.prod_tma_a_pc as int)) || ((
-        plan.pcs.prod_tx_pc as int) < pc < (plan.pcs.prod_back_bra_pc as int)),
-    ensures
-        ({
-            let lines = kernel_lines(p);
-            let sym = plan.sym_at@;
-            &&& 0 <= pc < lines.len()
-            &&& pc + 1 < sym.len()
-            &&& wg_sym_file_wf(plan.layout, wg_plan_epi_off(plan), sym[pc])
-            &&& lines[pc] is Inst
-            &&& wg_step_sym_inst(
-                plan.layout,
-                wg_plan_epi_off(plan),
-                wg_plan_c_param_id(plan),
-                sym[pc],
-                lines[pc]->Inst_inst,
-                sym[pc + 1],
-            )
-        }),
-{
-    reveal(wg_plan_valid);
-    reveal(wg_pcs_valid);
-    let lines = kernel_lines(p);
-    let _ = lines[pc];
-}
-
 /// Extract producer/prologue control, branch-scope, wait, and TMA site shapes
 /// for a specific named PC without leaking `wg_pure_range_ok`.
 pub proof fn lemma_wg_prod_special_sites(
@@ -308,46 +268,41 @@ pub proof fn lemma_wg_prod_special_sites(
             let sym = plan.sym_at@;
             let tx_bytes = (lay.a_bytes + lay.b_bytes) as u32;
             &&& match lines[pcs.init_bra_pc as int] {
-                FlatPtxLine::BranchIf { pred, negated: true, target_label } =>
-                    (pred.id as int) < sym[pcs.init_bra_pc as int].p.len()
-                        && sym[pcs.init_bra_pc as int].p[pred.id as int] == WgSymPred::IsLeader
-                        && spec_find_label(lines, target_label) == Some(pcs.init_join_pc as nat),
+                FlatPtxLine::BranchIf { pred, negated: true, target_label } => (pred.id as int)
+                    < sym[pcs.init_bra_pc as int].p.len()
+                    && sym[pcs.init_bra_pc as int].p[pred.id as int] == WgSymPred::IsLeader
+                    && spec_find_label(lines, target_label) == Some(pcs.init_join_pc as nat),
                 _ => false,
             }
             &&& wg_sym_subsumes(sym[pcs.init_bra_pc as int], sym[pcs.init_bra_pc as int + 1])
             &&& wg_sym_subsumes(sym[pcs.init_bra_pc as int], sym[pcs.init_join_pc as int])
-            &&& wg_sym_subsumes(sym[pcs.init_fence_pc as int + 1], sym[pcs.init_join_pc as int])
+            &&& wg_sym_subsumes(sym[pcs.init_fence_pc as int], sym[pcs.init_join_pc as int])
             &&& lines[pcs.init_fence_pc as int] == (FlatPtxLine::Inst {
                 inst: KernelInst::FenceMbarrierInitReleaseCluster,
             })
-            &&& sym[pcs.init_fence_pc as int + 1] == sym[pcs.init_fence_pc as int]
             &&& lines[pcs.init_join_pc as int] is Label
             &&& sym[pcs.bar_sync_pc as int] == sym[pcs.init_join_pc as int]
             &&& match lines[pcs.split_bra_pc as int] {
-                FlatPtxLine::BranchIf { pred, negated: true, target_label } =>
-                    (pred.id as int) < sym[pcs.split_bra_pc as int].p.len()
-                        && sym[pcs.split_bra_pc as int].p[pred.id as int] == WgSymPred::IsProd
-                        && spec_find_label(lines, target_label) == Some(pcs.cons_label_pc as nat),
+                FlatPtxLine::BranchIf { pred, negated: true, target_label } => (pred.id as int)
+                    < sym[pcs.split_bra_pc as int].p.len()
+                    && sym[pcs.split_bra_pc as int].p[pred.id as int] == WgSymPred::IsProd
+                    && spec_find_label(lines, target_label) == Some(pcs.cons_label_pc as nat),
                 _ => false,
             }
             &&& match lines[pcs.prod_leader_bra_pc as int] {
-                FlatPtxLine::BranchIf { pred, negated: true, target_label } =>
-                    (pred.id as int) < sym[pcs.prod_leader_bra_pc as int].p.len()
-                        && sym[pcs.prod_leader_bra_pc as int].p[pred.id as int]
-                            == WgSymPred::IsLeader
-                        && spec_find_label(lines, target_label)
-                            == Some(pcs.prod_skip_label_pc as nat),
+                FlatPtxLine::BranchIf { pred, negated: true, target_label } => (pred.id as int)
+                    < sym[pcs.prod_leader_bra_pc as int].p.len()
+                    && sym[pcs.prod_leader_bra_pc as int].p[pred.id as int] == WgSymPred::IsLeader
+                    && spec_find_label(lines, target_label) == Some(pcs.prod_skip_label_pc as nat),
                 _ => false,
             }
             &&& lines[pcs.prod_hdr_pc as int] is Label
-            &&& wg_loop_entry_ok(sym[pcs.prod_hdr_pc as int - 1], sym[pcs.prod_hdr_pc as int], true)
             &&& sym[pcs.prod_hdr_pc as int + 1] == sym[pcs.prod_hdr_pc as int]
             &&& match lines[pcs.prod_cond_bra_pc as int] {
-                FlatPtxLine::BranchIf { pred, negated: true, target_label } =>
-                    (pred.id as int) < sym[pcs.prod_cond_bra_pc as int].p.len()
-                        && sym[pcs.prod_cond_bra_pc as int].p[pred.id as int] == WgSymPred::KCond
-                        && spec_find_label(lines, target_label)
-                            == Some(pcs.prod_exit_label_pc as nat),
+                FlatPtxLine::BranchIf { pred, negated: true, target_label } => (pred.id as int)
+                    < sym[pcs.prod_cond_bra_pc as int].p.len()
+                    && sym[pcs.prod_cond_bra_pc as int].p[pred.id as int] == WgSymPred::KCond
+                    && spec_find_label(lines, target_label) == Some(pcs.prod_exit_label_pc as nat),
                 _ => false,
             }
             &&& sym[pcs.prod_cond_bra_pc as int + 1] == sym[pcs.prod_cond_bra_pc as int]
@@ -370,8 +325,8 @@ pub proof fn lemma_wg_prod_special_sites(
                     wg_a_off: false,
                     const_off: 0,
                 } && (pr.id as int) < sym[pcs.prod_wait_pc as int].r.len()
-                    && sym[pcs.prod_wait_pc as int].r[pr.id as int] == WgSymU32::RingParity
-                    && bp == pred && (pred.id as int) < sym[pcs.prod_wait_pc as int].p.len()
+                    && sym[pcs.prod_wait_pc as int].r[pr.id as int] == WgSymU32::RingParity && bp
+                    == pred && (pred.id as int) < sym[pcs.prod_wait_pc as int].p.len()
                     && spec_find_label(lines, target_label) == Some(pcs.prod_wait_label_pc as nat)
                     && sym[pcs.prod_wait_bra_pc as int] == WgSymFile {
                     p: sym[pcs.prod_wait_pc as int].p.update(pred.id as int, WgSymPred::WaitReady),
@@ -394,21 +349,21 @@ pub proof fn lemma_wg_prod_special_sites(
                         coords,
                         mbar: MbarTarget::AddrReg { addr },
                     },
-                } => map_id == lay.a_map_id && coords@.len() == 2
-                    && (desc_rd.id as int) < sym[pcs.prod_tma_a_pc as int].rd.len()
-                    && sym[pcs.prod_tma_a_pc as int].rd[desc_rd.id as int]
-                        == WgSymU64::TensorMap(lay.a_param_id)
-                    && (dst_smem.id as int) < sym[pcs.prod_tma_a_pc as int].r.len()
+                } => map_id == lay.a_map_id && coords@.len() == 2 && (desc_rd.id as int)
+                    < sym[pcs.prod_tma_a_pc as int].rd.len()
+                    && sym[pcs.prod_tma_a_pc as int].rd[desc_rd.id as int] == WgSymU64::TensorMap(
+                    lay.a_param_id,
+                ) && (dst_smem.id as int) < sym[pcs.prod_tma_a_pc as int].r.len()
                     && sym[pcs.prod_tma_a_pc as int].r[dst_smem.id as int] == WgSymU32::SmemAddr {
                     region: lay.arena_region,
                     slot_stride: lay.slot_stride,
                     wg_a_off: false,
                     const_off: 0,
                 } && (coords@[0].id as int) < sym[pcs.prod_tma_a_pc as int].r.len()
-                    && sym[pcs.prod_tma_a_pc as int].r[coords@[0].id as int] == WgSymU32::LoopK
-                    && (coords@[1].id as int) < sym[pcs.prod_tma_a_pc as int].r.len()
-                    && sym[pcs.prod_tma_a_pc as int].r[coords@[1].id as int] == WgSymU32::MBase
-                    && (addr.id as int) < sym[pcs.prod_tma_a_pc as int].r.len()
+                    && sym[pcs.prod_tma_a_pc as int].r[coords@[0].id as int] == WgSymU32::LoopK && (
+                coords@[1].id as int) < sym[pcs.prod_tma_a_pc as int].r.len()
+                    && sym[pcs.prod_tma_a_pc as int].r[coords@[1].id as int] == WgSymU32::MBase && (
+                addr.id as int) < sym[pcs.prod_tma_a_pc as int].r.len()
                     && sym[pcs.prod_tma_a_pc as int].r[addr.id as int] == WgSymU32::SmemAddr {
                     region: lay.full_region,
                     slot_stride: 8,
@@ -426,21 +381,21 @@ pub proof fn lemma_wg_prod_special_sites(
                         coords,
                         mbar: MbarTarget::AddrReg { addr },
                     },
-                } => map_id == lay.b_map_id && coords@.len() == 2
-                    && (desc_rd.id as int) < sym[pcs.prod_tma_b_pc as int].rd.len()
-                    && sym[pcs.prod_tma_b_pc as int].rd[desc_rd.id as int]
-                        == WgSymU64::TensorMap(lay.b_param_id)
-                    && (dst_smem.id as int) < sym[pcs.prod_tma_b_pc as int].r.len()
+                } => map_id == lay.b_map_id && coords@.len() == 2 && (desc_rd.id as int)
+                    < sym[pcs.prod_tma_b_pc as int].rd.len()
+                    && sym[pcs.prod_tma_b_pc as int].rd[desc_rd.id as int] == WgSymU64::TensorMap(
+                    lay.b_param_id,
+                ) && (dst_smem.id as int) < sym[pcs.prod_tma_b_pc as int].r.len()
                     && sym[pcs.prod_tma_b_pc as int].r[dst_smem.id as int] == WgSymU32::SmemAddr {
                     region: lay.arena_region,
                     slot_stride: lay.slot_stride,
                     wg_a_off: false,
                     const_off: lay.b_off,
                 } && (coords@[0].id as int) < sym[pcs.prod_tma_b_pc as int].r.len()
-                    && sym[pcs.prod_tma_b_pc as int].r[coords@[0].id as int] == WgSymU32::LoopK
-                    && (coords@[1].id as int) < sym[pcs.prod_tma_b_pc as int].r.len()
-                    && sym[pcs.prod_tma_b_pc as int].r[coords@[1].id as int] == WgSymU32::NBase
-                    && (addr.id as int) < sym[pcs.prod_tma_b_pc as int].r.len()
+                    && sym[pcs.prod_tma_b_pc as int].r[coords@[0].id as int] == WgSymU32::LoopK && (
+                coords@[1].id as int) < sym[pcs.prod_tma_b_pc as int].r.len()
+                    && sym[pcs.prod_tma_b_pc as int].r[coords@[1].id as int] == WgSymU32::NBase && (
+                addr.id as int) < sym[pcs.prod_tma_b_pc as int].r.len()
                     && sym[pcs.prod_tma_b_pc as int].r[addr.id as int] == WgSymU32::SmemAddr {
                     region: lay.full_region,
                     slot_stride: 8,
@@ -465,16 +420,16 @@ pub proof fn lemma_wg_prod_special_sites(
                 _ => false,
             }
             &&& match lines[pcs.prod_back_bra_pc as int] {
-                FlatPtxLine::Branch { target_label } =>
-                    spec_find_label(lines, target_label) == Some(pcs.prod_hdr_pc as nat),
+                FlatPtxLine::Branch { target_label } => spec_find_label(lines, target_label)
+                    == Some(pcs.prod_hdr_pc as nat),
                 _ => false,
             }
             &&& wg_loop_backedge_ok(sym[pcs.prod_back_bra_pc as int], sym[pcs.prod_hdr_pc as int])
             &&& lines[pcs.prod_exit_label_pc as int] is Label
             &&& lines[pcs.prod_skip_label_pc as int] is Label
             &&& match lines[pcs.prod_done_bra_pc as int] {
-                FlatPtxLine::Branch { target_label } =>
-                    spec_find_label(lines, target_label) == Some(pcs.done_label_pc as nat),
+                FlatPtxLine::Branch { target_label } => spec_find_label(lines, target_label)
+                    == Some(pcs.done_label_pc as nat),
                 _ => false,
             }
             &&& !branch_controls_scope(lines, pcs.init_bra_pc as int, CollectiveScope::Block)
