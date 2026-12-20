@@ -1,10 +1,19 @@
 //! Scope scalar suggestions to the submitted frames and static definitions.
 //! Neither the suggested coordinate nor the value equality is established here.
+mod roles;
+mod scope;
+mod validate;
+
 use crate::access::same_bytes;
-use verikernel_format::hint::{
-    HintScope, Hints, ReadsFrom, Represents, ScopedRepresents, TargetSlice, Track, TrackBinding,
+pub use roles::*;
+use scope::stmt_defines;
+pub use scope::*;
+pub use validate::*;
+use validate::{
+    check_reads_from, check_reads_from_duplicate, check_scoped, check_scoped_duplicate, check_track,
 };
-use verikernel_model::ir::{KernelInst::*, KernelProgram, KernelStmt, RegF32};
+use verikernel_format::hint::{Hints, ReadsFrom, Represents, ScopedRepresents, TrackBinding};
+use verikernel_model::ir::KernelProgram;
 use verimath_model::opspec::{Expr, OpSpec, ValueId};
 use vstd::prelude::*;
 
@@ -60,62 +69,12 @@ pub struct Plan {
     pub issue: Option<Issue>,
 }
 
-/// Top-level F32 results include each MMA destination and each loop exit carry.
-pub open spec fn defines(stmt: KernelStmt, result: RegF32) -> bool {
-    match stmt {
-        KernelStmt::Inst {
-            inst: MovF32 { dst_f, .. }
-            | AddRnF32 { dst_f, .. }
-            | SubRnF32 { dst_f, .. }
-            | MulRnF32 { dst_f, .. }
-            | FmaRnF32 { dst_f, .. }
-            | MaxF32 { dst_f, .. }
-            | SelpF32 { dst_f, .. }
-            | Ex2ApproxF32 { dst_f, .. }
-            | RcpApproxFtzF32 { dst_f, .. }
-            | ShflSyncBflyF32 { dst_f, .. }
-            | LdGlobalF32 { dst_f, .. }
-            | LdGlobalBf16ToF32 { dst_f, .. },
-            ..
-        } => dst_f == result,
-        KernelStmt::Inst { inst: MmaSyncBf16M16N8K16 { d_f4, .. }, .. } => {
-            d_f4[0] == result || d_f4[1] == result || d_f4[2] == result || d_f4[3] == result
-        },
-        KernelStmt::Inst {
-            inst: WgmmaMmaAsyncSsBf16 { d_regs, .. }
-            | WgmmaMmaAsyncRsBf16 { d_regs, .. },
-            ..
-        } => d_regs@.contains(result),
-        KernelStmt::WhileLtU32 { loop_state_f32, .. } => loop_state_f32@.contains(result),
-        _ => false,
-    }
-}
-
 pub open spec fn scoped(op: &OpSpec, program: &KernelProgram, row: Represents) -> bool {
     &&& row.result.id < program.reg_f_count
     &&& row.statement < program.body@.len()
     &&& defines(program.body@[row.statement as int], row.result)
     &&& row.value.output == 0
     &&& row.value.node < op.math.nodes@.len()
-}
-
-fn destination(d: &[RegF32], result: RegF32) -> (found: bool)
-    ensures
-        found == d@.contains(result),
-{
-    let mut i = 0;
-    while i < d.len()
-        invariant
-            i <= d.len(),
-            forall|j: int| 0 <= j < i ==> #[trigger] d[j] != result,
-        decreases d.len() - i,
-    {
-        if d[i].id == result.id {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 fn check_row(op: &OpSpec, program: &KernelProgram, row: Represents) -> (reason: Option<Reason>)
@@ -129,38 +88,7 @@ fn check_row(op: &OpSpec, program: &KernelProgram, row: Represents) -> (reason: 
     if pc >= program.body.len() {
         return Some(Reason::MissingPosition);
     }
-    let defines_result = match &program.body[pc] {
-        KernelStmt::Inst {
-            inst: MovF32 { dst_f, .. }
-            | AddRnF32 { dst_f, .. }
-            | SubRnF32 { dst_f, .. }
-            | MulRnF32 { dst_f, .. }
-            | FmaRnF32 { dst_f, .. }
-            | MaxF32 { dst_f, .. }
-            | SelpF32 { dst_f, .. }
-            | Ex2ApproxF32 { dst_f, .. }
-            | RcpApproxFtzF32 { dst_f, .. }
-            | ShflSyncBflyF32 { dst_f, .. }
-            | LdGlobalF32 { dst_f, .. }
-            | LdGlobalBf16ToF32 { dst_f, .. },
-            ..
-        } => dst_f.id == row.result.id,
-        KernelStmt::Inst { inst: MmaSyncBf16M16N8K16 { d_f4, .. }, .. } => {
-            d_f4[0].id == row.result.id || d_f4[1].id == row.result.id || d_f4[2].id
-                == row.result.id || d_f4[3].id == row.result.id
-        },
-        KernelStmt::Inst {
-            inst: WgmmaMmaAsyncSsBf16 { d_regs, .. }
-            | WgmmaMmaAsyncRsBf16 { d_regs, .. },
-            ..
-        } => destination(d_regs.as_slice(), row.result),
-        KernelStmt::WhileLtU32 { loop_state_f32, .. } => destination(
-            loop_state_f32.as_slice(),
-            row.result,
-        ),
-        _ => false,
-    };
-    if !defines_result {
+    if !stmt_defines(&program.body[pc], row.result) {
         return Some(Reason::WrongPosition);
     }
     if row.value.output != 0 || row.value.node as usize >= op.math.nodes.len() {
@@ -298,419 +226,6 @@ fn plan_observations(src: &[Represents], op: &OpSpec, program: &KernelProgram) -
     (observations, issue)
 }
 
-pub open spec fn stmt_at_spec(program: &KernelProgram, statement: u32, scope: HintScope) -> Option<
-    KernelStmt,
-> {
-    match scope {
-        HintScope::TopLevel => if statement < program.body@.len() {
-            Some(program.body@[statement as int])
-        } else {
-            None
-        },
-        HintScope::LoopHeader { loop_statement } => if statement == loop_statement && loop_statement
-            < program.body@.len() && program.body@[loop_statement as int] is WhileLtU32 {
-            Some(program.body@[loop_statement as int])
-        } else {
-            None
-        },
-        HintScope::LoopBody { loop_statement, body_statement } => if statement == body_statement
-            && loop_statement < program.body@.len() {
-            match program.body@[loop_statement as int] {
-                KernelStmt::WhileLtU32 { body, .. } => if body_statement < body@.len() {
-                    Some(body@[body_statement as int])
-                } else {
-                    None
-                },
-                _ => None,
-            }
-        } else {
-            None
-        },
-    }
-}
-
-pub open spec fn scoped_extended(
-    op: &OpSpec,
-    program: &KernelProgram,
-    row: ScopedRepresents,
-) -> bool {
-    &&& row.result.id < program.reg_f_count
-    &&& row.value.output == 0
-    &&& row.value.node < op.math.nodes@.len()
-    &&& match stmt_at_spec(program, row.statement, row.scope) {
-        Some(stmt) => {
-            &&& defines(stmt, row.result)
-            &&& match row.slice {
-                TargetSlice::RecurrencePrefix { iv } => match stmt {
-                    KernelStmt::WhileLtU32 { iv: loop_iv, .. } => loop_iv == iv,
-                    _ => false,
-                },
-                TargetSlice::Point { .. } | TargetSlice::SymbolicCoord => true,
-            }
-        },
-        None => false,
-    }
-}
-
-pub open spec fn reads_from_valid(program: &KernelProgram, rf: ReadsFrom) -> bool {
-    &&& stmt_at_spec(program, rf.consumer_statement, rf.consumer_scope) is Some
-    &&& stmt_at_spec(program, rf.producer_statement, rf.producer_scope) is Some
-    &&& rf.generation_stride > 0
-}
-
-pub open spec fn track_child_ok(id: ValueId, idx: nat) -> bool {
-    id.output == 0 && id.node < idx
-}
-
-pub open spec fn track_node_valid(e: Expr, idx: nat, bindings_len: nat) -> bool {
-    match e {
-        Expr::BoolLit { .. } | Expr::IntLit { .. } | Expr::RealLit { .. } => true,
-        Expr::Scalar { id } => id < bindings_len,
-        Expr::Unary { arg, .. } | Expr::Cast { arg, .. } | Expr::Quantize { arg, .. } => {
-            track_child_ok(arg, idx)
-        },
-        Expr::Decode { bits, .. } => track_child_ok(bits, idx),
-        Expr::Binary { lhs, rhs, .. } => track_child_ok(lhs, idx) && track_child_ok(rhs, idx),
-        Expr::If { cond, then_expr, else_expr } => {
-            track_child_ok(cond, idx) && track_child_ok(then_expr, idx) && track_child_ok(
-                else_expr,
-                idx,
-            )
-        },
-        _ => false,
-    }
-}
-
-pub open spec fn track_binding_valid(
-    op: &OpSpec,
-    program: &KernelProgram,
-    b: TrackBinding,
-) -> bool {
-    match b {
-        TrackBinding::Register { reg, .. } => reg.id < program.reg_f_count,
-        TrackBinding::SpecValue { value } => value.output == 0 && value.node < op.math.nodes@.len(),
-    }
-}
-
-pub open spec fn track_valid(op: &OpSpec, program: &KernelProgram, t: TrackPlan) -> bool {
-    &&& t.loop_statement < program.body@.len()
-    &&& program.body@[t.loop_statement as int] is WhileLtU32
-    &&& t.bindings@.len() <= MAX_TRACK_BINDINGS
-    &&& 0 < t.nodes@.len() <= MAX_TRACK_NODES
-    &&& t.root.output == 0 && t.root.node < t.nodes@.len()
-    &&& forall|k: int|
-        0 <= k < t.bindings@.len() ==> track_binding_valid(op, program, #[trigger] t.bindings@[k])
-    &&& forall|k: int|
-        0 <= k < t.nodes@.len() ==> track_node_valid(
-            #[trigger] t.nodes@[k],
-            k as nat,
-            t.bindings@.len(),
-        )
-}
-
-fn stmt_defines(stmt: &KernelStmt, result: RegF32) -> (ok: bool)
-    ensures
-        ok == defines(*stmt, result),
-{
-    match stmt {
-        KernelStmt::Inst {
-            inst: MovF32 { dst_f, .. }
-            | AddRnF32 { dst_f, .. }
-            | SubRnF32 { dst_f, .. }
-            | MulRnF32 { dst_f, .. }
-            | FmaRnF32 { dst_f, .. }
-            | MaxF32 { dst_f, .. }
-            | SelpF32 { dst_f, .. }
-            | Ex2ApproxF32 { dst_f, .. }
-            | RcpApproxFtzF32 { dst_f, .. }
-            | ShflSyncBflyF32 { dst_f, .. }
-            | LdGlobalF32 { dst_f, .. }
-            | LdGlobalBf16ToF32 { dst_f, .. },
-            ..
-        } => dst_f.id == result.id,
-        KernelStmt::Inst { inst: MmaSyncBf16M16N8K16 { d_f4, .. }, .. } => {
-            d_f4[0].id == result.id || d_f4[1].id == result.id || d_f4[2].id == result.id
-                || d_f4[3].id == result.id
-        },
-        KernelStmt::Inst {
-            inst: WgmmaMmaAsyncSsBf16 { d_regs, .. }
-            | WgmmaMmaAsyncRsBf16 { d_regs, .. },
-            ..
-        } => destination(d_regs.as_slice(), result),
-        KernelStmt::WhileLtU32 { loop_state_f32, .. } => destination(
-            loop_state_f32.as_slice(),
-            result,
-        ),
-        _ => false,
-    }
-}
-
-fn resolve_stmt(program: &KernelProgram, statement: u32, scope: HintScope) -> (out: Option<
-    &KernelStmt,
->)
-    ensures
-        match out {
-            Some(s) => stmt_at_spec(program, statement, scope) == Some(*s),
-            None => stmt_at_spec(program, statement, scope) is None,
-        },
-{
-    match scope {
-        HintScope::TopLevel => {
-            let pc = statement as usize;
-            if pc < program.body.len() {
-                Some(&program.body[pc])
-            } else {
-                None
-            }
-        },
-        HintScope::LoopHeader { loop_statement } => {
-            let lpc = loop_statement as usize;
-            if statement != loop_statement || lpc >= program.body.len() {
-                return None;
-            }
-            if matches!(program.body[lpc], KernelStmt::WhileLtU32 { .. }) {
-                Some(&program.body[lpc])
-            } else {
-                None
-            }
-        },
-        HintScope::LoopBody { loop_statement, body_statement } => {
-            let lpc = loop_statement as usize;
-            let bpc = body_statement as usize;
-            if statement != body_statement || lpc >= program.body.len() {
-                return None;
-            }
-            match &program.body[lpc] {
-                KernelStmt::WhileLtU32 { body, .. } => {
-                    if bpc < body.len() {
-                        Some(&body[bpc])
-                    } else {
-                        None
-                    }
-                },
-                _ => None,
-            }
-        },
-    }
-}
-
-fn check_scoped(op: &OpSpec, program: &KernelProgram, row: ScopedRepresents) -> (reason: Option<
-    Reason,
->)
-    ensures
-        reason.is_none() == scoped_extended(op, program, row),
-{
-    if row.result.id >= program.reg_f_count {
-        return Some(Reason::WrongPosition);
-    }
-    let Some(stmt) = resolve_stmt(program, row.statement, row.scope) else {
-        return Some(Reason::InvalidScope);
-    };
-    if !stmt_defines(stmt, row.result) {
-        return Some(Reason::WrongPosition);
-    }
-    if let TargetSlice::RecurrencePrefix { iv } = row.slice {
-        match stmt {
-            KernelStmt::WhileLtU32 { iv: loop_iv, .. } if loop_iv.id == iv.id => {},
-            _ => return Some(Reason::InvalidScope),
-        }
-    }
-    if row.value.output != 0 || row.value.node as usize >= op.math.nodes.len() {
-        return Some(Reason::MissingValue);
-    }
-    None
-}
-
-fn scope_eq(a: HintScope, b: HintScope) -> (eq: bool)
-    ensures
-        eq == (a == b),
-{
-    match (a, b) {
-        (HintScope::TopLevel, HintScope::TopLevel) => true,
-        (
-            HintScope::LoopHeader { loop_statement: x },
-            HintScope::LoopHeader { loop_statement: y },
-        ) => x == y,
-        (
-            HintScope::LoopBody { loop_statement: lx, body_statement: bx },
-            HintScope::LoopBody { loop_statement: ly, body_statement: by },
-        ) => lx == ly && bx == by,
-        _ => false,
-    }
-}
-
-fn slice_eq(a: TargetSlice, b: TargetSlice) -> (eq: bool)
-    ensures
-        eq == (a == b),
-{
-    match (a, b) {
-        (TargetSlice::Point { index: x }, TargetSlice::Point { index: y }) => x == y,
-        (TargetSlice::SymbolicCoord, TargetSlice::SymbolicCoord) => true,
-        (TargetSlice::RecurrencePrefix { iv: x }, TargetSlice::RecurrencePrefix { iv: y }) => {
-            x.id == y.id
-        },
-        _ => false,
-    }
-}
-
-fn check_scoped_duplicate(existing: &Vec<ScopedRepresents>, row: ScopedRepresents) -> (reason:
-    Option<Reason>) {
-    let mut i = 0;
-    while i < existing.len()
-        invariant
-            i <= existing.len(),
-        decreases existing.len() - i,
-    {
-        let prev = existing[i];
-        if prev.statement == row.statement && scope_eq(prev.scope, row.scope) && prev.result.id
-            == row.result.id {
-            return if prev.value.node == row.value.node && prev.value.output == row.value.output
-                && slice_eq(prev.slice, row.slice) {
-                Some(Reason::Duplicate)
-            } else {
-                Some(Reason::Conflict)
-            };
-        }
-        i += 1;
-    }
-    None
-}
-
-fn check_reads_from(program: &KernelProgram, rf: ReadsFrom) -> (reason: Option<Reason>)
-    ensures
-        reason.is_none() == reads_from_valid(program, rf),
-{
-    if resolve_stmt(program, rf.consumer_statement, rf.consumer_scope).is_none() {
-        return Some(Reason::InvalidScope);
-    }
-    if resolve_stmt(program, rf.producer_statement, rf.producer_scope).is_none() {
-        return Some(Reason::InvalidScope);
-    }
-    if rf.generation_stride <= 0 {
-        return Some(Reason::InvalidLag);
-    }
-    None
-}
-
-fn check_reads_from_duplicate(existing: &Vec<ReadsFrom>, rf: ReadsFrom) -> (reason: Option<
-    Reason,
->) {
-    let mut i = 0;
-    while i < existing.len()
-        invariant
-            i <= existing.len(),
-        decreases existing.len() - i,
-    {
-        let prev = existing[i];
-        if prev.consumer_statement == rf.consumer_statement && scope_eq(
-            prev.consumer_scope,
-            rf.consumer_scope,
-        ) {
-            return if prev.producer_statement == rf.producer_statement && scope_eq(
-                prev.producer_scope,
-                rf.producer_scope,
-            ) && prev.generation_stride == rf.generation_stride && prev.generation_offset
-                == rf.generation_offset {
-                Some(Reason::Duplicate)
-            } else {
-                Some(Reason::Conflict)
-            };
-        }
-        i += 1;
-    }
-    None
-}
-
-fn child_ok(id: ValueId, idx: usize) -> (ok: bool)
-    ensures
-        ok == track_child_ok(id, idx as nat),
-{
-    id.output == 0 && (id.node as usize) < idx
-}
-
-fn node_ok(e: &Expr, idx: usize, bindings_len: usize) -> (ok: bool)
-    ensures
-        ok == track_node_valid(*e, idx as nat, bindings_len as nat),
-{
-    match e {
-        Expr::BoolLit { .. } | Expr::IntLit { .. } | Expr::RealLit { .. } => true,
-        Expr::Scalar { id } => (*id as usize) < bindings_len,
-        Expr::Unary { arg, .. } | Expr::Cast { arg, .. } | Expr::Quantize { arg, .. } => {
-            child_ok(*arg, idx)
-        },
-        Expr::Decode { bits, .. } => child_ok(*bits, idx),
-        Expr::Binary { lhs, rhs, .. } => child_ok(*lhs, idx) && child_ok(*rhs, idx),
-        Expr::If { cond, then_expr, else_expr } => {
-            child_ok(*cond, idx) && child_ok(*then_expr, idx) && child_ok(*else_expr, idx)
-        },
-        _ => false,
-    }
-}
-
-fn check_track(op: &OpSpec, program: &KernelProgram, t: Track<'_>) -> (out: Result<
-    TrackPlan,
-    Reason,
->)
-    ensures
-        out is Ok ==> track_valid(op, program, out->Ok_0),
-{
-    let lpc = t.loop_statement as usize;
-    if lpc >= program.body.len() || !matches!(program.body[lpc], KernelStmt::WhileLtU32 { .. }) {
-        return Err(Reason::InvalidScope);
-    }
-    if t.bindings.len() > MAX_TRACK_BINDINGS || t.nodes.is_empty() || t.nodes.len()
-        > MAX_TRACK_NODES {
-        return Err(Reason::InvalidTrack);
-    }
-    if t.root.output != 0 || t.root.node as usize >= t.nodes.len() {
-        return Err(Reason::MissingValue);
-    }
-    let mut bindings = Vec::with_capacity(t.bindings.len());
-    let mut i = 0;
-    while i < t.bindings.len()
-        invariant
-            i <= t.bindings@.len() <= MAX_TRACK_BINDINGS,
-            bindings@.len() == i,
-            forall|k: int| 0 <= k < i ==> track_binding_valid(op, program, #[trigger] bindings@[k]),
-        decreases t.bindings.len() - i,
-    {
-        let b = t.bindings[i];
-        match b {
-            TrackBinding::Register { reg, .. } => {
-                if reg.id >= program.reg_f_count {
-                    return Err(Reason::WrongPosition);
-                }
-            },
-            TrackBinding::SpecValue { value } => {
-                if value.output != 0 || value.node as usize >= op.math.nodes.len() {
-                    return Err(Reason::MissingValue);
-                }
-            },
-        }
-        bindings.push(b);
-        i += 1;
-    }
-    let mut nodes = Vec::with_capacity(t.nodes.len());
-    let mut j = 0;
-    while j < t.nodes.len()
-        invariant
-            j <= t.nodes@.len() <= MAX_TRACK_NODES,
-            nodes@.len() == j,
-            bindings@.len() == t.bindings@.len(),
-            forall|k: int|
-                0 <= k < j ==> track_node_valid(#[trigger] nodes@[k], k as nat, bindings@.len()),
-        decreases t.nodes.len() - j,
-    {
-        let e = t.nodes[j];
-        if !node_ok(&e, j, bindings.len()) {
-            return Err(Reason::InvalidTrack);
-        }
-        nodes.push(e);
-        j += 1;
-    }
-    Ok(TrackPlan { loop_statement: t.loop_statement, bindings, nodes, root: t.root })
-}
-
 /// Validate a full 3-primitive `Hints` envelope bound to exact `(s, p, l)` bytes.
 /// Keeps the first valid entry per site; invalid or foreign hints record diagnostics only
 /// and never invalidate the kernel. The caller must prove every suggested relation independently.
@@ -745,12 +260,15 @@ pub fn plan(
                 &&& h->Some_0.observations@.contains(out.observations@[i])
             },
         forall|i: int|
-            0 <= i < out.scoped@.len() ==> scoped_extended(op, program, #[trigger] out.scoped@[i]),
+            0 <= i < out.scoped@.len() ==> {
+                &&& scoped_extended(op, program, #[trigger] out.scoped@[i])
+                &&& h->Some_0.scoped@.contains(out.scoped@[i])
+            },
         forall|i: int|
-            0 <= i < out.reads_from@.len() ==> reads_from_valid(
-                program,
-                #[trigger] out.reads_from@[i],
-            ),
+            0 <= i < out.reads_from@.len() ==> {
+                &&& reads_from_valid(program, #[trigger] out.reads_from@[i])
+                &&& h->Some_0.reads_from@.contains(out.reads_from@[i])
+            },
         forall|i: int|
             0 <= i < out.tracks@.len() ==> track_valid(op, program, #[trigger] out.tracks@[i]),
 {
@@ -795,11 +313,10 @@ pub fn plan(
         invariant
             scoped_out@.len() <= i <= hints.scoped@.len() <= MAX_ROWS,
             forall|k: int|
-                0 <= k < scoped_out@.len() ==> scoped_extended(
-                    op,
-                    program,
-                    #[trigger] scoped_out@[k],
-                ),
+                0 <= k < scoped_out@.len() ==> {
+                    &&& scoped_extended(op, program, #[trigger] scoped_out@[k])
+                    &&& hints.scoped@.contains(scoped_out@[k])
+                },
         decreases hints.scoped.len() - i,
     {
         let row = hints.scoped[i];
@@ -808,6 +325,7 @@ pub fn plan(
             None => match check_scoped_duplicate(&scoped_out, row) {
                 Some(r) => Some(r),
                 None => {
+                    assert(hints.scoped@.contains(row));
                     scoped_out.push(row);
                     None
                 },
@@ -827,7 +345,10 @@ pub fn plan(
         invariant
             rf_out@.len() <= j <= hints.reads_from@.len() <= MAX_ROWS,
             forall|k: int|
-                0 <= k < rf_out@.len() ==> reads_from_valid(program, #[trigger] rf_out@[k]),
+                0 <= k < rf_out@.len() ==> {
+                    &&& reads_from_valid(program, #[trigger] rf_out@[k])
+                    &&& hints.reads_from@.contains(rf_out@[k])
+                },
         decreases hints.reads_from.len() - j,
     {
         let rf = hints.reads_from[j];
@@ -836,6 +357,7 @@ pub fn plan(
             None => match check_reads_from_duplicate(&rf_out, rf) {
                 Some(r) => Some(r),
                 None => {
+                    assert(hints.reads_from@.contains(rf));
                     rf_out.push(rf);
                     None
                 },
@@ -876,8 +398,10 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use verikernel_format::hint::{HintScope, TargetSlice, Track};
     use verikernel_format::{encode_ptx, freeze_launch, freeze_program, freeze_spec};
-    use verikernel_model::ir::{F32Operand, Pred, Reg32, Reg64};
+    use verikernel_model::ir::KernelInst::*;
+    use verikernel_model::ir::{F32Operand, KernelStmt, Pred, Reg32, Reg64, RegF32};
     use verikernel_model::launch::{CoreLaunch, DimExpr, TargetArch};
     use verimath_model::opspec::*;
     use verimath_model::CoreDy;
