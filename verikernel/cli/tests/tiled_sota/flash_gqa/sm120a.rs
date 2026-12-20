@@ -102,6 +102,25 @@ impl FlashGqaSm120aCfg {
         cfg
     }
 
+    /// Frozen-checker unseen Blackwell 4-stage `D=64, S=1024, H=16/4` blind schedule (`swap_grid_xy=true`).
+    pub fn d64_s1024_h16_s4_swap() -> Self {
+        Self {
+            name: "flash_gqa_sm120a_d64_s1024_h16_s4_swap",
+            entry: "flash_gqa_sm120a_d64_s1024_h16_s4_swap",
+            target: TargetArch::Sm120a,
+            batch: 2,
+            heads: 16,
+            kv_heads: 4,
+            seq_len: 1024,
+            head_dim: 64,
+            stages: 4,
+            swap_grid_xy: true,
+            maxnreg: Some(128),
+            abs_tol: CoreDy { m: 1, e: -4 },
+            fault: FlashGqaFault::None,
+        }
+    }
+
     pub fn grid_dims(self) -> [u64; 3] {
         let q_blocks = self.seq_len / 64;
         let h = u64::from(self.heads);

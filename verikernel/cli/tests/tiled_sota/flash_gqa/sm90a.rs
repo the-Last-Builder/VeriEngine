@@ -140,6 +140,25 @@ impl FlashGqaSm90aCfg {
         }
     }
 
+    /// Frozen-checker unseen 2-WG 3-stage `D=128, S=2048, H=16/2` blind schedule (`swap_grid_xy=true`).
+    pub fn d128_s2048_h16_wg2_s3_swap() -> Self {
+        Self {
+            name: "flash_gqa_sm90a_d128_s2048_h16_wg2_s3_swap",
+            entry: "flash_gqa_sm90a_d128_s2048_h16_wg2_s3_swap",
+            batch: 2,
+            heads: 16,
+            kv_heads: 2,
+            seq_len: 2048,
+            head_dim: 128,
+            n_wgs: 2,
+            stages: 3,
+            swap_grid_xy: true,
+            maxnreg: Some(184),
+            abs_tol: CoreDy { m: 1, e: -4 },
+            fault: FlashGqaFault::None,
+        }
+    }
+
     pub fn br(self) -> u32 {
         64 * self.n_wgs
     }

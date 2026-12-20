@@ -484,3 +484,43 @@ fn flash_gqa_formal_verify_and_package() {
     }
     check_preset_times("flash_gqa", &times);
 }
+
+#[test]
+fn flash_gqa_frozen_checker_blind_schedules_pass_and_package() {
+    use crate::tiled_sota::{check_preset_times, packaging::assert_packaged_sota, verify_preset};
+
+    let mut times = Vec::new();
+    for cfg in [
+        FlashGqaSm90aCfg::d128_s1024_s3_swap(),
+        FlashGqaSm90aCfg::d128_s2048_h16_wg2_s3_swap(),
+    ] {
+        let sub = build_flash_gqa_sm90a(cfg);
+        let (checked, elapsed) = verify_preset(cfg.name, &sub);
+        times.push(elapsed);
+        assert_packaged_sota(
+            &checked,
+            "flash_gqa_blind",
+            cfg.name,
+            "sm_90a",
+            cfg.entry,
+            4,
+            [cfg.block_x(), 1, 1],
+        );
+    }
+
+    let cfg120 = FlashGqaSm120aCfg::d64_s1024_h16_s4_swap();
+    let sub120 = build_flash_gqa_sm120a(cfg120);
+    let (checked120, elapsed120) = verify_preset(cfg120.name, &sub120);
+    times.push(elapsed120);
+    assert_packaged_sota(
+        &checked120,
+        "flash_gqa_blind",
+        cfg120.name,
+        "sm_120a",
+        cfg120.entry,
+        4,
+        [128, 1, 1],
+    );
+
+    check_preset_times("flash_gqa_blind", &times);
+}
