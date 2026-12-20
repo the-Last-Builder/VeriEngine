@@ -93,8 +93,8 @@ pub proof fn lemma_certify_tc_online_spec(
                 &&& !s.effects.null_slot_protected@[k]
                 &&& (buf.dtype is Bf16 || buf.dtype is F32)
                 &&& (k == sp.out_buf as int ==> buf.value_range is None)
-                &&& (k != sp.out_buf as int ==> s.effects.access@[k] == Access::In
-                    && buf.dtype == Storage::Bf16 && unit_range_with_zero(buf.value_range))
+                &&& (k != sp.out_buf as int ==> s.effects.access@[k] == Access::In && buf.dtype
+                    == Storage::Bf16 && unit_range_with_zero(buf.value_range))
                 &&& (forall|a: int|
                     0 <= a < 4 ==> match #[trigger] buf.shape@[a] {
                         Extent::Const { val } => 0 < val <= u32::MAX as u64,
@@ -119,35 +119,39 @@ pub proof fn lemma_certify_tc_online_spec(
         }
     }
     assert(effects_well_formed(s));
-    assert forall|bid: int| 0 <= bid < s.domain.buffers@.len() && bid != sp.out_buf as int implies
-        (#[trigger] s.effects.access@[bid]) == Access::In by {
+    assert forall|bid: int| 0 <= bid < s.domain.buffers@.len() && bid != sp.out_buf as int implies (
+    #[trigger] s.effects.access@[bid]) == Access::In by {
         assert(s.domain.buffers@[bid].shape@.len() == 4);
     }
     lemma_math_wf_one(s, sp.out_buf, sp.root);
     assert(well_formed(s));
     assert(input_domain_nonempty(s));
     assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
-        &&& (forall|cs: Shape| inside(buffer_shape(s, &inp, sp.q_buf as int), cs) ==> {
-            let bits = #[trigger] tensor_bits(&inp, sp.q_buf as int, cs);
-            Storage::Bf16.finite(bits) && abs(Storage::Bf16.decode(bits)) <= 1real
-        })
-        &&& (forall|cs: Shape| inside(buffer_shape(s, &inp, sp.k_buf as int), cs) ==> {
-            let bits = #[trigger] tensor_bits(&inp, sp.k_buf as int, cs);
-            Storage::Bf16.finite(bits) && abs(Storage::Bf16.decode(bits)) <= 1real
-        })
-        &&& (forall|cs: Shape| inside(buffer_shape(s, &inp, sp.v_buf as int), cs) ==> {
-            let bits = #[trigger] tensor_bits(&inp, sp.v_buf as int, cs);
-            Storage::Bf16.finite(bits) && abs(Storage::Bf16.decode(bits)) <= 1real
-        })
-        &&& (forall|p: Shape| inside(buffer_shape(s, &inp, sp.out_buf as int), p) ==> {
-            let ev = #[trigger] out_expr_eval(s, &inp, p);
-            let xs = tc_nd_row_samples(s, &inp, &sp, p[0], p[1], p[2], p[3]);
-            let exact0 = xs.fold(0, sp.seq_len as int, Cut::point(0real));
-            let y = exact0.numerator.div(exact0.mass);
-            &&& p.len() == 4 && exact0.normalized() == Some(y)
-            &&& y.wf() && y.abs().le(Cut::point(1real))
-            &&& expr_w::denotes(ev, y) && reference_value_defined(sp.out_dtype, ev)
-        })
+        &&& (forall|cs: Shape|
+            inside(buffer_shape(s, &inp, sp.q_buf as int), cs) ==> {
+                let bits = #[trigger] tensor_bits(&inp, sp.q_buf as int, cs);
+                Storage::Bf16.finite(bits) && abs(Storage::Bf16.decode(bits)) <= 1real
+            })
+        &&& (forall|cs: Shape|
+            inside(buffer_shape(s, &inp, sp.k_buf as int), cs) ==> {
+                let bits = #[trigger] tensor_bits(&inp, sp.k_buf as int, cs);
+                Storage::Bf16.finite(bits) && abs(Storage::Bf16.decode(bits)) <= 1real
+            })
+        &&& (forall|cs: Shape|
+            inside(buffer_shape(s, &inp, sp.v_buf as int), cs) ==> {
+                let bits = #[trigger] tensor_bits(&inp, sp.v_buf as int, cs);
+                Storage::Bf16.finite(bits) && abs(Storage::Bf16.decode(bits)) <= 1real
+            })
+        &&& (forall|p: Shape|
+            inside(buffer_shape(s, &inp, sp.out_buf as int), p) ==> {
+                let ev = #[trigger] out_expr_eval(s, &inp, p);
+                let xs = tc_nd_row_samples(s, &inp, &sp, p[0], p[1], p[2], p[3]);
+                let exact0 = xs.fold(0, sp.seq_len as int, Cut::point(0real));
+                let y = exact0.numerator.div(exact0.mass);
+                &&& p.len() == 4 && exact0.normalized() == Some(y)
+                &&& y.wf() && y.abs().le(Cut::point(1real))
+                &&& expr_w::denotes(ev, y) && reference_value_defined(sp.out_dtype, ev)
+            })
     } by {
         assert(buffer_input_ok(s, &inp, sp.q_buf as int));
         assert(buffer_input_ok(s, &inp, sp.k_buf as int));
@@ -187,13 +191,20 @@ pub proof fn lemma_certify_tc_online_spec(
                 assert(oi == 0);
                 assert forall|p: Shape|
                     #![trigger inside(buffer_shape(s, &inp, sp.out_buf as int), p)]
-                    inside(buffer_shape(s, &inp, sp.out_buf as int), p) implies
-                    reference_value_defined(
-                        sp.out_dtype,
-                        eval_expr(s, &inp, p, Seq::empty(), &sp.root),
-                    ) by {
-                    assert(out_expr_eval(s, &inp, p)
-                        == eval_expr(s, &inp, p, Seq::empty(), &sp.root));
+                    inside(
+                        buffer_shape(s, &inp, sp.out_buf as int),
+                        p,
+                    ) implies reference_value_defined(
+                    sp.out_dtype,
+                    eval_expr(s, &inp, p, Seq::empty(), &sp.root),
+                ) by {
+                    assert(out_expr_eval(s, &inp, p) == eval_expr(
+                        s,
+                        &inp,
+                        p,
+                        Seq::empty(),
+                        &sp.root,
+                    ));
                 }
             }
         }

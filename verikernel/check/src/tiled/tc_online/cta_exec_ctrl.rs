@@ -47,8 +47,7 @@ pub open spec fn cta_pure_frame(pre: CtaState, post: CtaState, t: int) -> bool {
     &&& cta_state_shapes(post, n)
     &&& (forall|u: int|
         0 <= u < n && u != t ==> (#[trigger] post.threads[u]) == pre.threads[u]
-            && post.ideal_regs[u] == pre.ideal_regs[u]
-            && post.packed_regs[u] == pre.packed_regs[u])
+            && post.ideal_regs[u] == pre.ideal_regs[u] && post.packed_regs[u] == pre.packed_regs[u])
     &&& post.events == pre.events && post.global_ideal == pre.global_ideal
     &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
     &&& post.smem_last_write == pre.smem_last_write && post.smem_last_reads == pre.smem_last_reads
@@ -133,12 +132,8 @@ pub proof fn lemma_exec_label(env: CtaStepEnv, pre: CtaState, t: int) -> (post: 
 }
 
 /// Step an unconditional `FlatPtxLine::Branch { target_label }` to `target_pc`.
-pub proof fn lemma_exec_branch(
-    env: CtaStepEnv,
-    pre: CtaState,
-    t: int,
-    target_pc: nat,
-) -> (post: CtaState)
+pub proof fn lemma_exec_branch(env: CtaStepEnv, pre: CtaState, t: int, target_pc: nat) -> (post:
+    CtaState)
     requires
         cta_state_shapes(pre, env.contexts.len()),
         spec_labels_unique(env.lines),
@@ -184,8 +179,10 @@ pub proof fn lemma_exec_branch_if(
         pre.threads[t].pc < env.lines.len(),
         target_pc < env.lines.len(),
         match (env.lines[pre.threads[t].pc as int], env.lines[target_pc as int]) {
-            (FlatPtxLine::BranchIf { pred, target_label: l1, .. }, FlatPtxLine::Label { id: l2 }) =>
-                l1 == l2 && spec_current_p(pre.threads[t], pred) == Ok(bit),
+            (
+                FlatPtxLine::BranchIf { pred, target_label: l1, .. },
+                FlatPtxLine::Label { id: l2 },
+            ) => l1 == l2 && spec_current_p(pre.threads[t], pred) == Ok(bit),
             _ => false,
         },
     ensures
@@ -194,12 +191,41 @@ pub proof fn lemma_exec_branch_if(
         cta_pure_frame(pre, post, t),
         ({
             let ln = env.lines[pre.threads[t].pc as int];
-            let taken = if ln->BranchIf_negated { !bit } else { bit };
-            let npc = if taken { target_pc } else { pre.threads[t].pc + 1 };
+            let taken = if ln->BranchIf_negated {
+                !bit
+            } else {
+                bit
+            };
+            let npc = if taken {
+                target_pc
+            } else {
+                pre.threads[t].pc + 1
+            };
             &&& post.threads[t] == spec_with_pc(pre.threads[t], npc)
-            &&& post.block_branch_history == record_branch_history(env.lines, pre.block_branch_history, t, pre.threads[t].pc, taken, CollectiveScope::Block)
-            &&& post.warp_branch_history == record_branch_history(env.lines, pre.warp_branch_history, t, pre.threads[t].pc, taken, CollectiveScope::Warp)
-            &&& post.wg_branch_history == record_branch_history(env.lines, pre.wg_branch_history, t, pre.threads[t].pc, taken, CollectiveScope::Warpgroup)
+            &&& post.block_branch_history == record_branch_history(
+                env.lines,
+                pre.block_branch_history,
+                t,
+                pre.threads[t].pc,
+                taken,
+                CollectiveScope::Block,
+            )
+            &&& post.warp_branch_history == record_branch_history(
+                env.lines,
+                pre.warp_branch_history,
+                t,
+                pre.threads[t].pc,
+                taken,
+                CollectiveScope::Warp,
+            )
+            &&& post.wg_branch_history == record_branch_history(
+                env.lines,
+                pre.wg_branch_history,
+                t,
+                pre.threads[t].pc,
+                taken,
+                CollectiveScope::Warpgroup,
+            )
         }),
         post.ideal_regs[t] == pre.ideal_regs[t],
         post.packed_regs[t] == pre.packed_regs[t],
@@ -210,14 +236,43 @@ pub proof fn lemma_exec_branch_if(
     let th = pre.threads[t];
     let ln = env.lines[th.pc as int];
     let lbl = ln->BranchIf_target_label;
-    let taken = if ln->BranchIf_negated { !bit } else { bit };
+    let taken = if ln->BranchIf_negated {
+        !bit
+    } else {
+        bit
+    };
     lemma_label_pc(env.lines, lbl, target_pc);
-    let npc = if taken { target_pc } else { th.pc + 1 };
+    let npc = if taken {
+        target_pc
+    } else {
+        th.pc + 1
+    };
     let post = CtaState {
         threads: pre.threads.update(t, spec_with_pc(th, npc)),
-        block_branch_history: record_branch_history(env.lines, pre.block_branch_history, t, th.pc, taken, CollectiveScope::Block),
-        warp_branch_history: record_branch_history(env.lines, pre.warp_branch_history, t, th.pc, taken, CollectiveScope::Warp),
-        wg_branch_history: record_branch_history(env.lines, pre.wg_branch_history, t, th.pc, taken, CollectiveScope::Warpgroup),
+        block_branch_history: record_branch_history(
+            env.lines,
+            pre.block_branch_history,
+            t,
+            th.pc,
+            taken,
+            CollectiveScope::Block,
+        ),
+        warp_branch_history: record_branch_history(
+            env.lines,
+            pre.warp_branch_history,
+            t,
+            th.pc,
+            taken,
+            CollectiveScope::Warp,
+        ),
+        wg_branch_history: record_branch_history(
+            env.lines,
+            pre.wg_branch_history,
+            t,
+            th.pc,
+            taken,
+            CollectiveScope::Warpgroup,
+        ),
         ..pre
     };
     assert(pre.ideal_regs.update(t, pre.ideal_regs[t]) =~= pre.ideal_regs);
@@ -239,11 +294,22 @@ pub proof fn lemma_exec_u32_src(
         pre.threads[t].pc < env.lines.len(),
         (dst.id as int) < pre.threads[t].r.len(),
         env.lines[pre.threads[t].pc as int] is Inst,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, env.lines[pre.threads[t].pc as int]->Inst_inst),
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            env.lines[pre.threads[t].pc as int]->Inst_inst,
+        ),
         match env.lines[pre.threads[t].pc as int]->Inst_inst {
-            KernelInst::ReadSpecial { dst_r, reg } => dst_r == dst && val == spec_read_special(env.contexts[t].coords, reg),
-            KernelInst::MovU32 { dst_r, src_u32 } => dst_r == dst && spec_read_u32_operand(src_u32, pre.threads[t].r) == Ok(val),
-            KernelInst::SmemBase { dst_r, region_id } => dst_r == dst && match placement::general_binding(&env.l, env.place, region_id) {
+            KernelInst::ReadSpecial { dst_r, reg } => dst_r == dst && val == spec_read_special(
+                env.contexts[t].coords,
+                reg,
+            ),
+            KernelInst::MovU32 { dst_r, src_u32 } => dst_r == dst && spec_read_u32_operand(
+                src_u32,
+                pre.threads[t].r,
+            ) == Ok(val),
+            KernelInst::SmemBase { dst_r, region_id } => dst_r == dst
+                && match placement::general_binding(&env.l, env.place, region_id) {
                 Some(r) => val == r.base as int,
                 None => false,
             },
@@ -253,11 +319,18 @@ pub proof fn lemma_exec_u32_src(
         env.step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] env.step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
-        post.threads[t] == spec_with_pc(spec_set_r(pre.threads[t], dst.id, val), pre.threads[t].pc + 1),
+        post.threads[t] == spec_with_pc(
+            spec_set_r(pre.threads[t], dst.id, val),
+            pre.threads[t].pc + 1,
+        ),
         post.ideal_regs[t] == pre.ideal_regs[t],
         post.packed_regs[t] == clear_packed_reg(pre.packed_regs[t], dst.id),
         post.wgmma_unfenced_f == pre.wgmma_unfenced_f,
-        post.wgmma_unfenced_r == mark_unfenced_r(pre.wgmma_unfenced_r, t, env.lines[pre.threads[t].pc as int]->Inst_inst),
+        post.wgmma_unfenced_r == mark_unfenced_r(
+            pre.wgmma_unfenced_r,
+            t,
+            env.lines[pre.threads[t].pc as int]->Inst_inst,
+        ),
 {
     reveal(cta_step_single_thread);
     let th = pre.threads[t];
@@ -289,28 +362,77 @@ pub proof fn lemma_exec_u32_alu(
         pre.threads[t].pc < env.lines.len(),
         (dst.id as int) < pre.threads[t].r.len(),
         env.lines[pre.threads[t].pc as int] is Inst,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, env.lines[pre.threads[t].pc as int]->Inst_inst),
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            env.lines[pre.threads[t].pc as int]->Inst_inst,
+        ),
         match env.lines[pre.threads[t].pc as int]->Inst_inst {
-            KernelInst::AddU32 { dst_r, lhs_r, rhs_u32 } => dst_r == dst && spec_eval_add_u32(pre.threads[t], lhs_r, rhs_u32) == Ok(val),
-            KernelInst::SubU32 { dst_r, lhs_r, rhs_u32 } => dst_r == dst && spec_eval_sub_u32(pre.threads[t], lhs_r, rhs_u32) == Ok(val),
-            KernelInst::MulLoU32 { dst_r, lhs_r, rhs_u32 } => dst_r == dst && spec_eval_mul_lo_u32(pre.threads[t], lhs_r, rhs_u32) == Ok(val),
-            KernelInst::MadLoU32 { dst_r, a_r, b_u32, c_r } => dst_r == dst && spec_eval_mad_lo_u32(pre.threads[t], a_r, b_u32, c_r) == Ok(val),
-            KernelInst::ShlB32 { dst_r, src_r, shift } => dst_r == dst && spec_eval_shl_b32(pre.threads[t], src_r, shift) == Ok(val),
-            KernelInst::ShrU32 { dst_r, src_r, shift } => dst_r == dst && spec_eval_shr_u32(pre.threads[t], src_r, shift) == Ok(val),
-            KernelInst::AndB32 { dst_r, src_r, mask } => dst_r == dst && spec_eval_and_b32(pre.threads[t], src_r, mask) == Ok(val),
-            KernelInst::XorB32 { dst_r, lhs_r, rhs_u32 } => dst_r == dst && spec_eval_xor_b32(pre.threads[t], lhs_r, rhs_u32) == Ok(val),
-            KernelInst::SelpU32 { dst_r, a_u32, b_u32, pred } => dst_r == dst && spec_eval_selp_u32(pre.threads[t], a_u32, b_u32, pred) == Ok(val),
+            KernelInst::AddU32 { dst_r, lhs_r, rhs_u32 } => dst_r == dst && spec_eval_add_u32(
+                pre.threads[t],
+                lhs_r,
+                rhs_u32,
+            ) == Ok(val),
+            KernelInst::SubU32 { dst_r, lhs_r, rhs_u32 } => dst_r == dst && spec_eval_sub_u32(
+                pre.threads[t],
+                lhs_r,
+                rhs_u32,
+            ) == Ok(val),
+            KernelInst::MulLoU32 { dst_r, lhs_r, rhs_u32 } => dst_r == dst && spec_eval_mul_lo_u32(
+                pre.threads[t],
+                lhs_r,
+                rhs_u32,
+            ) == Ok(val),
+            KernelInst::MadLoU32 { dst_r, a_r, b_u32, c_r } => dst_r == dst && spec_eval_mad_lo_u32(
+                pre.threads[t],
+                a_r,
+                b_u32,
+                c_r,
+            ) == Ok(val),
+            KernelInst::ShlB32 { dst_r, src_r, shift } => dst_r == dst && spec_eval_shl_b32(
+                pre.threads[t],
+                src_r,
+                shift,
+            ) == Ok(val),
+            KernelInst::ShrU32 { dst_r, src_r, shift } => dst_r == dst && spec_eval_shr_u32(
+                pre.threads[t],
+                src_r,
+                shift,
+            ) == Ok(val),
+            KernelInst::AndB32 { dst_r, src_r, mask } => dst_r == dst && spec_eval_and_b32(
+                pre.threads[t],
+                src_r,
+                mask,
+            ) == Ok(val),
+            KernelInst::XorB32 { dst_r, lhs_r, rhs_u32 } => dst_r == dst && spec_eval_xor_b32(
+                pre.threads[t],
+                lhs_r,
+                rhs_u32,
+            ) == Ok(val),
+            KernelInst::SelpU32 { dst_r, a_u32, b_u32, pred } => dst_r == dst && spec_eval_selp_u32(
+                pre.threads[t],
+                a_u32,
+                b_u32,
+                pred,
+            ) == Ok(val),
             _ => false,
         },
     ensures
         env.step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] env.step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
-        post.threads[t] == spec_with_pc(spec_set_r(pre.threads[t], dst.id, val), pre.threads[t].pc + 1),
+        post.threads[t] == spec_with_pc(
+            spec_set_r(pre.threads[t], dst.id, val),
+            pre.threads[t].pc + 1,
+        ),
         post.ideal_regs[t] == pre.ideal_regs[t],
         post.packed_regs[t] == clear_packed_reg(pre.packed_regs[t], dst.id),
         post.wgmma_unfenced_f == pre.wgmma_unfenced_f,
-        post.wgmma_unfenced_r == mark_unfenced_r(pre.wgmma_unfenced_r, t, env.lines[pre.threads[t].pc as int]->Inst_inst),
+        post.wgmma_unfenced_r == mark_unfenced_r(
+            pre.wgmma_unfenced_r,
+            t,
+            env.lines[pre.threads[t].pc as int]->Inst_inst,
+        ),
 {
     reveal(cta_step_single_thread);
     let th = pre.threads[t];
@@ -342,21 +464,36 @@ pub proof fn lemma_exec_setp_u32(
         pre.threads[t].pc < env.lines.len(),
         (dst.id as int) < pre.threads[t].p.len(),
         env.lines[pre.threads[t].pc as int] is Inst,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, env.lines[pre.threads[t].pc as int]->Inst_inst),
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            env.lines[pre.threads[t].pc as int]->Inst_inst,
+        ),
         match env.lines[pre.threads[t].pc as int]->Inst_inst {
-            KernelInst::SetpU32 { dst_p, op, lhs_r, rhs_u32 } =>
-                dst_p == dst && spec_eval_setp_u32(pre.threads[t], op, lhs_r, rhs_u32) == Ok(bit),
+            KernelInst::SetpU32 { dst_p, op, lhs_r, rhs_u32 } => dst_p == dst && spec_eval_setp_u32(
+                pre.threads[t],
+                op,
+                lhs_r,
+                rhs_u32,
+            ) == Ok(bit),
             _ => false,
         },
     ensures
         env.step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] env.step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
-        post.threads[t] == spec_with_pc(spec_set_p(pre.threads[t], dst.id, bit), pre.threads[t].pc + 1),
+        post.threads[t] == spec_with_pc(
+            spec_set_p(pre.threads[t], dst.id, bit),
+            pre.threads[t].pc + 1,
+        ),
         post.ideal_regs[t] == pre.ideal_regs[t],
         post.packed_regs[t] == pre.packed_regs[t],
         post.wgmma_unfenced_f == pre.wgmma_unfenced_f,
-        post.wgmma_unfenced_r == mark_unfenced_r(pre.wgmma_unfenced_r, t, env.lines[pre.threads[t].pc as int]->Inst_inst),
+        post.wgmma_unfenced_r == mark_unfenced_r(
+            pre.wgmma_unfenced_r,
+            t,
+            env.lines[pre.threads[t].pc as int]->Inst_inst,
+        ),
 {
     reveal(cta_step_single_thread);
     let th = pre.threads[t];
@@ -374,38 +511,52 @@ pub proof fn lemma_exec_setp_u32(
 }
 
 /// Step a `Reg64` instruction (`LoadParamTensorMap`, `CvtU64U32`, `OrB64Imm`, `AddU64Imm`).
-pub proof fn lemma_exec_u64(
-    env: CtaStepEnv,
-    pre: CtaState,
-    t: int,
-    dst: Reg64,
-    val: int,
-) -> (post: CtaState)
+pub proof fn lemma_exec_u64(env: CtaStepEnv, pre: CtaState, t: int, dst: Reg64, val: int) -> (post:
+    CtaState)
     requires
         cta_state_shapes(pre, env.contexts.len()),
         0 <= t < env.contexts.len(),
         pre.threads[t].pc < env.lines.len(),
         (dst.id as int) < pre.threads[t].rd.len(),
         env.lines[pre.threads[t].pc as int] is Inst,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, env.lines[pre.threads[t].pc as int]->Inst_inst),
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            env.lines[pre.threads[t].pc as int]->Inst_inst,
+        ),
         match env.lines[pre.threads[t].pc as int]->Inst_inst {
-            KernelInst::LoadParamTensorMap { dst_rd, param_id } =>
-                dst_rd == dst && env.contexts[t].params_u64.dom().contains(param_id)
-                    && val == env.contexts[t].params_u64[param_id] as int,
-            KernelInst::CvtU64U32 { dst_rd, src_r } => dst_rd == dst && spec_current_r(pre.threads[t], src_r) == Ok(val),
-            KernelInst::OrB64Imm { dst_rd, src_rd, imm64 } => dst_rd == dst && spec_eval_or_b64_imm(pre.threads[t], src_rd, imm64) == Ok(val),
-            KernelInst::AddU64Imm { dst_rd, lhs_rd, imm64 } => dst_rd == dst && spec_eval_add_u64_imm(pre.threads[t], lhs_rd, imm64) == Ok(val),
+            KernelInst::LoadParamTensorMap { dst_rd, param_id } => dst_rd == dst
+                && env.contexts[t].params_u64.dom().contains(param_id) && val
+                == env.contexts[t].params_u64[param_id] as int,
+            KernelInst::CvtU64U32 { dst_rd, src_r } => dst_rd == dst && spec_current_r(
+                pre.threads[t],
+                src_r,
+            ) == Ok(val),
+            KernelInst::OrB64Imm { dst_rd, src_rd, imm64 } => dst_rd == dst && spec_eval_or_b64_imm(
+                pre.threads[t],
+                src_rd,
+                imm64,
+            ) == Ok(val),
+            KernelInst::AddU64Imm { dst_rd, lhs_rd, imm64 } => dst_rd == dst
+                && spec_eval_add_u64_imm(pre.threads[t], lhs_rd, imm64) == Ok(val),
             _ => false,
         },
     ensures
         env.step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] env.step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
-        post.threads[t] == spec_with_pc(spec_set_rd(pre.threads[t], dst.id, val), pre.threads[t].pc + 1),
+        post.threads[t] == spec_with_pc(
+            spec_set_rd(pre.threads[t], dst.id, val),
+            pre.threads[t].pc + 1,
+        ),
         post.ideal_regs[t] == pre.ideal_regs[t],
         post.packed_regs[t] == pre.packed_regs[t],
         post.wgmma_unfenced_f == pre.wgmma_unfenced_f,
-        post.wgmma_unfenced_r == mark_unfenced_r(pre.wgmma_unfenced_r, t, env.lines[pre.threads[t].pc as int]->Inst_inst),
+        post.wgmma_unfenced_r == mark_unfenced_r(
+            pre.wgmma_unfenced_r,
+            t,
+            env.lines[pre.threads[t].pc as int]->Inst_inst,
+        ),
 {
     reveal(cta_step_single_thread);
     let th = pre.threads[t];

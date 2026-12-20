@@ -46,19 +46,11 @@ fn find_tmap_4d(l: &CoreLaunch, buf_id: u32, box_rows: u32) -> (out: Option<(u32
             let mi = map_id as usize;
             if mi < l.tensor_maps.len() {
                 let m = &l.tensor_maps[mi];
-                if m.buf_id == buf_id
-                    && matches!(m.swizzle, SwizzleKind::Xor128B)
-                    && m.box_dims.len() == 4
-                    && m.elem_strides.len() == 4
-                    && m.box_dims[0] == 64
-                    && m.box_dims[1] == box_rows
-                    && m.box_dims[2] == 1
-                    && m.box_dims[3] == 1
-                    && m.elem_strides[0] == 1
-                    && m.elem_strides[1] == 1
-                    && m.elem_strides[2] == 1
-                    && m.elem_strides[3] == 1
-                {
+                if m.buf_id == buf_id && matches!(m.swizzle, SwizzleKind::Xor128B)
+                    && m.box_dims.len() == 4 && m.elem_strides.len() == 4 && m.box_dims[0] == 64
+                    && m.box_dims[1] == box_rows && m.box_dims[2] == 1 && m.box_dims[3] == 1
+                    && m.elem_strides[0] == 1 && m.elem_strides[1] == 1 && m.elem_strides[2] == 1
+                    && m.elem_strides[3] == 1 {
                     if pi <= u32::MAX as usize {
                         proof {
                             assert(m.box_dims@ =~= seq![64u32, box_rows, 1u32, 1u32]);
@@ -106,11 +98,8 @@ fn check_region_exec(l: &CoreLaunch, rid: u32, min_bytes: u64, min_align: u32) -
             let Some(bytes) = region_bytes_exec(l, d) else {
                 return false;
             };
-            if bytes >= min_bytes
-                && bytes <= 1_048_576
-                && d.align_bytes >= min_align
-                && d.align_bytes % min_align == 0
-            {
+            if bytes >= min_bytes && bytes <= 1_048_576 && d.align_bytes >= min_align
+                && d.align_bytes % min_align == 0 {
                 proof {
                     assert(placement::names(l.shared_regions@, rid, i as int));
                 }
@@ -164,7 +153,11 @@ fn detect_backend_and_rev(lines: &Vec<FlatPtxLine>) -> (out: (TcBackend, bool))
         }
         i += 1;
     }
-    let backend = if has_wgmma { TcBackend::Wgmma } else { TcBackend::MmaSync };
+    let backend = if has_wgmma {
+        TcBackend::Wgmma
+    } else {
+        TcBackend::MmaSync
+    };
     (backend, has_wgmma && has_sub)
 }
 
@@ -209,7 +202,7 @@ fn find_shared_regions(l: &CoreLaunch) -> (out: Option<(u32, u32, u32, u32, u32,
 
 /// Extract and formally certify `TcGeo::valid` for `(s, l, sp, lines)` with a
 /// chosen `swap_grid_xy` flag (hint-free caller tries `false`, then `true` if needed).
-pub fn extract_tc_geo(
+pub(crate) fn extract_tc_geo(
     s: &OpSpec,
     l: &CoreLaunch,
     sp: &TcOnlineSpec,
@@ -265,8 +258,16 @@ pub fn extract_tc_geo(
     ) {
         return None;
     }
-    let grid_x: u64 = if swap_grid_xy { sp.heads as u64 } else { q_blocks };
-    let grid_y: u64 = if swap_grid_xy { q_blocks } else { sp.heads as u64 };
+    let grid_x: u64 = if swap_grid_xy {
+        sp.heads as u64
+    } else {
+        q_blocks
+    };
+    let grid_y: u64 = if swap_grid_xy {
+        q_blocks
+    } else {
+        sp.heads as u64
+    };
     let grid_ok = matches!(&l.grid[0], DimExpr::Const { val } if *val == grid_x)
         && matches!(&l.grid[1], DimExpr::Const { val } if *val == grid_y)
         && matches!(&l.grid[2], DimExpr::Const { val } if *val == sp.batch);
@@ -282,20 +283,22 @@ pub fn extract_tc_geo(
     if stages < 2 || stages > 8 || arena_bytes > 1_048_576 {
         return None;
     }
-    if q_bar_region == full_region
-        || q_bar_region == empty_region
-        || q_bar_region == arena_region
-        || full_region == empty_region
-        || full_region == arena_region
-        || empty_region == arena_region
-    {
+    if q_bar_region == full_region || q_bar_region == empty_region || q_bar_region == arena_region
+        || full_region == empty_region || full_region == arena_region || empty_region
+        == arena_region {
         return None;
     }
-    if !check_region_exec(l, q_bar_region, 8, 8)
-        || !check_region_exec(l, full_region, (stages as u64) * 8, 8)
-        || !check_region_exec(l, empty_region, (stages as u64) * 8, 8)
-        || !check_region_exec(l, arena_region, arena_bytes as u64, 1024)
-    {
+    if !check_region_exec(l, q_bar_region, 8, 8) || !check_region_exec(
+        l,
+        full_region,
+        (stages as u64) * 8,
+        8,
+    ) || !check_region_exec(l, empty_region, (stages as u64) * 8, 8) || !check_region_exec(
+        l,
+        arena_region,
+        arena_bytes as u64,
+        1024,
+    ) {
         return None;
     }
     let q_wg_bytes = 64u32 * sp.feat_dim * 2u32;
@@ -308,7 +311,11 @@ pub fn extract_tc_geo(
     let slot_stride = align128_u32(2u32 * kv_tile_bytes)?;
     let kv_ring_off = align128_u32(q_bytes)?;
     let pipe_end = kv_ring_off.checked_add(stages.checked_mul(slot_stride)?)?;
-    let vt_off = if wgmma { align128_u32(pipe_end)? } else { 0u32 };
+    let vt_off = if wgmma {
+        align128_u32(pipe_end)?
+    } else {
+        0u32
+    };
     if slot_stride % 1024 != 0 || kv_ring_off % 1024 != 0 || (wgmma && vt_off % 1024 != 0) {
         return None;
     }
@@ -372,12 +379,14 @@ pub fn extract_tc_geo(
             DimExpr::Const { val: sp.batch },
         ]);
         assert(l.block@ =~= seq![num_threads, 1u32, 1u32]);
-        assert(real_dy(tc_online_budget_dy(
-            geo.seq_len as u32,
-            geo.max_kv_iters() as u32,
-            geo.feat_dim,
-            sp.out_dtype,
-        )) <= real_dy(sp.abs_tol));
+        assert(real_dy(
+            tc_online_budget_dy(
+                geo.seq_len as u32,
+                geo.max_kv_iters() as u32,
+                geo.feat_dim,
+                sp.out_dtype,
+            ),
+        ) <= real_dy(sp.abs_tol));
     }
     Some(geo)
 }

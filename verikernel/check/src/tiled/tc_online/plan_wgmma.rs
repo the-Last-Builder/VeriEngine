@@ -26,12 +26,20 @@ pub open spec fn wgmma_mask_elem_off(i: int) -> int {
 
 /// Exact PC offset of `j_tile in 0..4` inside one `V -> V_T` strip (`62` lines total).
 pub open spec fn vt_jtile_off(j: int) -> int {
-    if j == 0 { 0 } else { 14 + 16 * (j - 1) }
+    if j == 0 {
+        0
+    } else {
+        14 + 16 * (j - 1)
+    }
 }
 
 /// Fence PC inside Hopper Stage-1 (`pc + 4` for `D=64`, `pc + 9` for `D=128`).
 pub open spec fn wgmma_s1_fence_pc(geo: TcGeo, pc: int) -> int {
-    if geo.d_halves == 1 { pc + 4 } else { pc + 9 }
+    if geo.d_halves == 1 {
+        pc + 4
+    } else {
+        pc + 9
+    }
 }
 
 /// Exact Stage-1 `WgmmaMmaAsyncSsBf16` sequence (`16` lines for `D=64`, `31` for `D=128`).
@@ -46,7 +54,11 @@ pub open spec fn wgmma_stage1_valid(
     let lsc = lp.lsc@;
     let p_fence = wgmma_s1_fence_pc(geo, pc);
     let p_h1 = p_fence + 11;
-    let p_commit = if geo.d_halves == 1 { p_h1 } else { p_h1 + 10 };
+    let p_commit = if geo.d_halves == 1 {
+        p_h1
+    } else {
+        p_h1 + 10
+    };
     &&& lsc.len() == 16 && lp.s_regs@.len() == 32
     &&& regs.dq0 is Some && lp.dk0 is Some && lp.da_s is Some && lp.db_s is Some
     &&& 0 <= pc && p_commit + 1 == end_pc && end_pc <= lines.len()
@@ -69,10 +81,18 @@ pub open spec fn wgmma_stage1_valid(
         1 <= ks < 4 ==> {
             let q = wgmma_s1_fence_pc(geo, pc) + 2 + 3 * (ks - 1);
             &&& lines[q] == (FlatPtxLine::Inst {
-                inst: KernelInst::AddU64Imm { dst_rd: lp.da_s->Some_0, lhs_rd: regs.dq0->Some_0, imm64: (2 * ks) as u64 },
+                inst: KernelInst::AddU64Imm {
+                    dst_rd: lp.da_s->Some_0,
+                    lhs_rd: regs.dq0->Some_0,
+                    imm64: (2 * ks) as u64,
+                },
             })
             &&& lines[q + 1] == (FlatPtxLine::Inst {
-                inst: KernelInst::AddU64Imm { dst_rd: lp.db_s->Some_0, lhs_rd: lp.dk0->Some_0, imm64: (2 * ks) as u64 },
+                inst: KernelInst::AddU64Imm {
+                    dst_rd: lp.db_s->Some_0,
+                    lhs_rd: lp.dk0->Some_0,
+                    imm64: (2 * ks) as u64,
+                },
             })
             &&& wgmma_ss_at(lines, q + 2, lp.s_regs@, lp.da_s->Some_0, lp.db_s->Some_0, true)
         })
@@ -83,10 +103,18 @@ pub open spec fn wgmma_stage1_valid(
             1 <= ks < 4 ==> {
                 let q = wgmma_s1_fence_pc(geo, pc) + 12 + 3 * (ks - 1);
                 &&& lines[q] == (FlatPtxLine::Inst {
-                    inst: KernelInst::AddU64Imm { dst_rd: lp.da_s->Some_0, lhs_rd: regs.dq1->Some_0, imm64: (2 * ks) as u64 },
+                    inst: KernelInst::AddU64Imm {
+                        dst_rd: lp.da_s->Some_0,
+                        lhs_rd: regs.dq1->Some_0,
+                        imm64: (2 * ks) as u64,
+                    },
                 })
                 &&& lines[q + 1] == (FlatPtxLine::Inst {
-                    inst: KernelInst::AddU64Imm { dst_rd: lp.db_s->Some_0, lhs_rd: lp.dk1->Some_0, imm64: (2 * ks) as u64 },
+                    inst: KernelInst::AddU64Imm {
+                        dst_rd: lp.db_s->Some_0,
+                        lhs_rd: lp.dk1->Some_0,
+                        imm64: (2 * ks) as u64,
+                    },
                 })
                 &&& wgmma_ss_at(lines, q + 2, lp.s_regs@, lp.da_s->Some_0, lp.db_s->Some_0, true)
             })
@@ -154,34 +182,79 @@ pub open spec fn vt_strip_valid(
     let vals = [lsc[0], lsc[1], lsc[2], lsc[3]];
     &&& lsc.len() == 16 && regs.dst_row_lane is Some && regs.dst_col_lane is Some
     &&& 0 <= pc && pc + 69 <= lines.len()
-    &&& lines[pc] == (FlatPtxLine::Inst { inst: KernelInst::ShlB32 { dst_r: lsc[12], src_r: strip_r, shift: 4 } })
+    &&& lines[pc] == (FlatPtxLine::Inst {
+        inst: KernelInst::ShlB32 { dst_r: lsc[12], src_r: strip_r, shift: 4 },
+    })
     &&& lines[pc + 1] == (FlatPtxLine::Inst {
-        inst: KernelInst::AddU32 { dst_r: lsc[6], lhs_r: lsc[12], rhs_u32: U32Operand::Reg { reg: regs.dst_row_lane->Some_0 } },
+        inst: KernelInst::AddU32 {
+            dst_r: lsc[6],
+            lhs_r: lsc[12],
+            rhs_u32: U32Operand::Reg { reg: regs.dst_row_lane->Some_0 },
+        },
     })
-    &&& lines[pc + 2] == (FlatPtxLine::Inst { inst: KernelInst::ShrU32 { dst_r: lsc[12], src_r: strip_r, shift: 2 } })
+    &&& lines[pc + 2] == (FlatPtxLine::Inst {
+        inst: KernelInst::ShrU32 { dst_r: lsc[12], src_r: strip_r, shift: 2 },
+    })
     &&& lines[pc + 3] == (FlatPtxLine::Inst {
-        inst: KernelInst::MadLoU32 { dst_r: lsc[4], a_r: lsc[12], b_u32: U32Operand::Imm { val: 8192 }, c_r: lsc[14] },
+        inst: KernelInst::MadLoU32 {
+            dst_r: lsc[4],
+            a_r: lsc[12],
+            b_u32: U32Operand::Imm { val: 8192 },
+            c_r: lsc[14],
+        },
     })
-    &&& lines[pc + 4] == (FlatPtxLine::Inst { inst: KernelInst::AndB32 { dst_r: lsc[12], src_r: strip_r, mask: 3 } })
-    &&& lines[pc + 5] == (FlatPtxLine::Inst { inst: KernelInst::ShlB32 { dst_r: lsc[12], src_r: lsc[12], shift: 5 } })
+    &&& lines[pc + 4] == (FlatPtxLine::Inst {
+        inst: KernelInst::AndB32 { dst_r: lsc[12], src_r: strip_r, mask: 3 },
+    })
+    &&& lines[pc + 5] == (FlatPtxLine::Inst {
+        inst: KernelInst::ShlB32 { dst_r: lsc[12], src_r: lsc[12], shift: 5 },
+    })
     &&& lines[pc + 6] == (FlatPtxLine::Inst {
-        inst: KernelInst::AddU32 { dst_r: lsc[5], lhs_r: lsc[12], rhs_u32: U32Operand::Reg { reg: regs.col_lane } },
+        inst: KernelInst::AddU32 {
+            dst_r: lsc[5],
+            lhs_r: lsc[12],
+            rhs_u32: U32Operand::Reg { reg: regs.col_lane },
+        },
     })
     &&& (forall|j: int|
         #![trigger vt_jtile_off(j)]
         0 <= j < 4 ==> {
             let p = pc + 7 + vt_jtile_off(j);
-            let src_row = if j == 0 { regs.lane_lo16 } else { lsc[8] };
-            let swz0 = if j == 0 { p } else { p + 1 };
-            let dst_col = if j == 0 { regs.dst_col_lane->Some_0 } else { lsc[8] };
-            let swz1 = if j == 0 { swz0 + 7 } else { swz0 + 8 };
+            let src_row = if j == 0 {
+                regs.lane_lo16
+            } else {
+                lsc[8]
+            };
+            let swz0 = if j == 0 {
+                p
+            } else {
+                p + 1
+            };
+            let dst_col = if j == 0 {
+                regs.dst_col_lane->Some_0
+            } else {
+                lsc[8]
+            };
+            let swz1 = if j == 0 {
+                swz0 + 7
+            } else {
+                swz0 + 8
+            };
             &&& (j > 0 ==> lines[p] == (FlatPtxLine::Inst {
-                inst: KernelInst::AddU32 { dst_r: lsc[8], lhs_r: regs.lane_lo16, rhs_u32: U32Operand::Imm { val: (16 * j) as u32 } },
+                inst: KernelInst::AddU32 {
+                    dst_r: lsc[8],
+                    lhs_r: regs.lane_lo16,
+                    rhs_u32: U32Operand::Imm { val: (16 * j) as u32 },
+                },
             }))
             &&& swizzled_xor128b_at(lines, swz0, lsc[7], lsc[9], lsc[10], lsc[4], src_row, lsc[5])
             &&& ldm4_at(lines, swz0 + 6, vals, lsc[7], false)
             &&& (j > 0 ==> lines[swz0 + 7] == (FlatPtxLine::Inst {
-                inst: KernelInst::AddU32 { dst_r: lsc[8], lhs_r: regs.dst_col_lane->Some_0, rhs_u32: U32Operand::Imm { val: (32 * j) as u32 } },
+                inst: KernelInst::AddU32 {
+                    dst_r: lsc[8],
+                    lhs_r: regs.dst_col_lane->Some_0,
+                    rhs_u32: U32Operand::Imm { val: (32 * j) as u32 },
+                },
             }))
             &&& swizzled_xor128b_at(lines, swz1, lsc[7], lsc[9], lsc[10], lsc[13], lsc[6], dst_col)
             &&& stm4_at(lines, swz1 + 6, lsc[7], vals, true)
@@ -198,36 +271,54 @@ pub open spec fn wgmma_vt_block_valid(
     arrive_ce_pc: int,
 ) -> bool {
     let lsc = lp.lsc@;
-    let spw: int = if geo.feat_dim == 128 && geo.n_wgs == 1 { 2 } else { 1 };
+    let spw: int = if geo.feat_dim == 128 && geo.n_wgs == 1 {
+        2
+    } else {
+        1
+    };
     let vt0 = lp.vt_start_pc as int;
     &&& !(geo.n_wgs == 2 && geo.feat_dim == 64)
     &&& lsc.len() == 16 && regs.gwarp is Some
     &&& (if geo.n_wgs == 2 {
-        lp.vt_bar_pre_pc == Some(after_s1_pc as usize)
-            && vt0 == after_s1_pc + 1
-            && 0 <= after_s1_pc < lines.len()
-            && lines[after_s1_pc] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
+        lp.vt_bar_pre_pc == Some(after_s1_pc as usize) && vt0 == after_s1_pc + 1 && 0 <= after_s1_pc
+            < lines.len() && lines[after_s1_pc] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
     } else {
         lp.vt_bar_pre_pc is None && vt0 == after_s1_pc
     })
     &&& 0 <= vt0 && vt0 < lines.len()
     &&& lines[vt0] == (FlatPtxLine::Inst {
-        inst: KernelInst::AddU32 { dst_r: lsc[13], lhs_r: regs.arena_base, rhs_u32: U32Operand::Imm { val: geo.vt_off } },
+        inst: KernelInst::AddU32 {
+            dst_r: lsc[13],
+            lhs_r: regs.arena_base,
+            rhs_u32: U32Operand::Imm { val: geo.vt_off },
+        },
     })
     &&& (if spw == 1 {
-        vt_strip_valid(lines, regs, lsc, regs.gwarp->Some_0, vt0 + 1)
-            && lp.vt_fence_pc as int == vt0 + 70
+        vt_strip_valid(lines, regs, lsc, regs.gwarp->Some_0, vt0 + 1) && lp.vt_fence_pc as int
+            == vt0 + 70
     } else {
         &&& vt0 + 142 < lines.len()
         &&& lines[vt0 + 1] == (FlatPtxLine::Inst {
-            inst: KernelInst::MulLoU32 { dst_r: lsc[11], lhs_r: regs.gwarp->Some_0, rhs_u32: U32Operand::Imm { val: 2 } },
+            inst: KernelInst::MulLoU32 {
+                dst_r: lsc[11],
+                lhs_r: regs.gwarp->Some_0,
+                rhs_u32: U32Operand::Imm { val: 2 },
+            },
         })
         &&& vt_strip_valid(lines, regs, lsc, lsc[11], vt0 + 2)
         &&& lines[vt0 + 71] == (FlatPtxLine::Inst {
-            inst: KernelInst::MulLoU32 { dst_r: lsc[11], lhs_r: regs.gwarp->Some_0, rhs_u32: U32Operand::Imm { val: 2 } },
+            inst: KernelInst::MulLoU32 {
+                dst_r: lsc[11],
+                lhs_r: regs.gwarp->Some_0,
+                rhs_u32: U32Operand::Imm { val: 2 },
+            },
         })
         &&& lines[vt0 + 72] == (FlatPtxLine::Inst {
-            inst: KernelInst::AddU32 { dst_r: lsc[11], lhs_r: lsc[11], rhs_u32: U32Operand::Imm { val: 1 } },
+            inst: KernelInst::AddU32 {
+                dst_r: lsc[11],
+                lhs_r: lsc[11],
+                rhs_u32: U32Operand::Imm { val: 1 },
+            },
         })
         &&& vt_strip_valid(lines, regs, lsc, lsc[11], vt0 + 73)
         &&& lp.vt_fence_pc as int == vt0 + 142
@@ -236,9 +327,13 @@ pub open spec fn wgmma_vt_block_valid(
     &&& lp.wgmma_wait_s1_pc as int == lp.vt_fence_pc as int + 2
     &&& arrive_ce_pc == lp.vt_fence_pc as int + 3
     &&& arrive_ce_pc < lines.len()
-    &&& lines[lp.vt_fence_pc as int] == (FlatPtxLine::Inst { inst: KernelInst::FenceProxyAsyncSharedCta })
+    &&& lines[lp.vt_fence_pc as int] == (FlatPtxLine::Inst {
+        inst: KernelInst::FenceProxyAsyncSharedCta,
+    })
     &&& lines[lp.vt_bar_post_pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
-    &&& lines[lp.wgmma_wait_s1_pc as int] == (FlatPtxLine::Inst { inst: KernelInst::WgmmaWaitGroup { max_pending: 0 } })
+    &&& lines[lp.wgmma_wait_s1_pc as int] == (FlatPtxLine::Inst {
+        inst: KernelInst::WgmmaWaitGroup { max_pending: 0 },
+    })
     &&& lines[arrive_ce_pc] == (FlatPtxLine::Inst {
         inst: KernelInst::MbarrierArrive { target: MbarTarget::AddrReg { addr: lsc[15] } },
     })
@@ -258,28 +353,62 @@ pub open spec fn wgmma_mask_block_valid(
     &&& 0 <= if_pc && if_pc + 97 == end_pc && end_pc < lines.len()
     &&& if_block_bounds(lines, if_pc, end_pc, lp.is_diag_p->Some_0)
     &&& lines[if_pc + 1] == (FlatPtxLine::Inst {
-        inst: KernelInst::AddU32 { dst_r: lsc[0], lhs_r: regs.kv_j, rhs_u32: U32Operand::Reg { reg: regs.pair } },
+        inst: KernelInst::AddU32 {
+            dst_r: lsc[0],
+            lhs_r: regs.kv_j,
+            rhs_u32: U32Operand::Reg { reg: regs.pair },
+        },
     })
     &&& lines[if_pc + 2] == (FlatPtxLine::Inst {
-        inst: KernelInst::AddU32 { dst_r: lsc[1], lhs_r: regs.row0_glob, rhs_u32: U32Operand::Imm { val: 8 } },
+        inst: KernelInst::AddU32 {
+            dst_r: lsc[1],
+            lhs_r: regs.row0_glob,
+            rhs_u32: U32Operand::Imm { val: 8 },
+        },
     })
     &&& (forall|i: int|
         #![trigger wgmma_mask_elem_off(i)]
         0 <= i < 32 ==> {
             let p = if_pc + 3 + wgmma_mask_elem_off(i);
             let c_off: u32 = (8 * (i / 4) + (i % 2)) as u32;
-            let j_r = if c_off == 0 { lsc[0] } else { lsc[2] };
-            let sp_pc = if c_off == 0 { p } else { p + 1 };
-            let row_r = if (i % 4) < 2 { regs.row0_glob } else { lsc[1] };
+            let j_r = if c_off == 0 {
+                lsc[0]
+            } else {
+                lsc[2]
+            };
+            let sp_pc = if c_off == 0 {
+                p
+            } else {
+                p + 1
+            };
+            let row_r = if (i % 4) < 2 {
+                regs.row0_glob
+            } else {
+                lsc[1]
+            };
             let sr = lp.s_regs@[i];
             &&& (c_off > 0 ==> lines[p] == (FlatPtxLine::Inst {
-                inst: KernelInst::AddU32 { dst_r: lsc[2], lhs_r: lsc[0], rhs_u32: U32Operand::Imm { val: c_off } },
+                inst: KernelInst::AddU32 {
+                    dst_r: lsc[2],
+                    lhs_r: lsc[0],
+                    rhs_u32: U32Operand::Imm { val: c_off },
+                },
             }))
             &&& lines[sp_pc] == (FlatPtxLine::Inst {
-                inst: KernelInst::SetpU32 { dst_p: lp.loop_p, op: CmpOp::Gt, lhs_r: j_r, rhs_u32: U32Operand::Reg { reg: row_r } },
+                inst: KernelInst::SetpU32 {
+                    dst_p: lp.loop_p,
+                    op: CmpOp::Gt,
+                    lhs_r: j_r,
+                    rhs_u32: U32Operand::Reg { reg: row_r },
+                },
             })
             &&& lines[sp_pc + 1] == (FlatPtxLine::Inst {
-                inst: KernelInst::SelpF32 { dst_f: sr, a_f32: F32Operand::Bits { bits: mask_bits }, b_f: sr, pred: lp.loop_p },
+                inst: KernelInst::SelpF32 {
+                    dst_f: sr,
+                    a_f32: F32Operand::Bits { bits: mask_bits },
+                    b_f: sr,
+                    pred: lp.loop_p,
+                },
             })
         })
 }
@@ -298,19 +427,32 @@ pub open spec fn wgmma_stage2_valid(
     &&& 0 <= s2_pc && s2_pc + 10 == adv_pc && adv_pc <= lines.len()
     &&& lp.wgmma_wait_s2_pc as int == s2_pc + 9
     &&& lines[s2_pc] == (FlatPtxLine::Inst { inst: KernelInst::WgmmaFence })
-    &&& wgmma_rs_at(lines, s2_pc + 1, regs.o_regs@, [lsc[0], lsc[1], lsc[2], lsc[3]], regs.dvt0->Some_0, geo.feat_dim)
+    &&& wgmma_rs_at(
+        lines,
+        s2_pc + 1,
+        regs.o_regs@,
+        [lsc[0], lsc[1], lsc[2], lsc[3]],
+        regs.dvt0->Some_0,
+        geo.feat_dim,
+    )
     &&& (forall|kb: int|
         #![trigger lines[s2_pc + 2 + 2 * (kb - 1)]]
         1 <= kb < 4 ==> {
             let q = s2_pc + 2 + 2 * (kb - 1);
             let a_r4 = [lsc[4 * kb], lsc[4 * kb + 1], lsc[4 * kb + 2], lsc[4 * kb + 3]];
             &&& lines[q] == (FlatPtxLine::Inst {
-                inst: KernelInst::AddU64Imm { dst_rd: lp.da_s->Some_0, lhs_rd: regs.dvt0->Some_0, imm64: (2 * kb) as u64 },
+                inst: KernelInst::AddU64Imm {
+                    dst_rd: lp.da_s->Some_0,
+                    lhs_rd: regs.dvt0->Some_0,
+                    imm64: (2 * kb) as u64,
+                },
             })
             &&& wgmma_rs_at(lines, q + 1, regs.o_regs@, a_r4, lp.da_s->Some_0, geo.feat_dim)
         })
     &&& lines[s2_pc + 8] == (FlatPtxLine::Inst { inst: KernelInst::WgmmaCommitGroup })
-    &&& lines[s2_pc + 9] == (FlatPtxLine::Inst { inst: KernelInst::WgmmaWaitGroup { max_pending: 0 } })
+    &&& lines[s2_pc + 9] == (FlatPtxLine::Inst {
+        inst: KernelInst::WgmmaWaitGroup { max_pending: 0 },
+    })
 }
 
 /// Complete Hopper WGMMA loop body specification `[loop_hdr_pc .. loop_exit_pc]`.
@@ -330,7 +472,15 @@ pub open spec fn tc_wgmma_loop_valid(
     &&& pcs.loop_body_pc as int == pcs.loop_hdr_pc as int + 3
     &&& pcs.wait_full_pc as int == lp.pref_if_end as int + 1
     &&& pcs.stage1_pc as int == pcs.wait_full_pc as int + 9
-    &&& tc_loop_bounds_valid(lines, geo, regs, lp, pcs.loop_hdr_pc as int, pcs.loop_latch_pc as int, pcs.loop_exit_pc as int)
+    &&& tc_loop_bounds_valid(
+        lines,
+        geo,
+        regs,
+        lp,
+        pcs.loop_hdr_pc as int,
+        pcs.loop_latch_pc as int,
+        pcs.loop_exit_pc as int,
+    )
     &&& tc_loop_prefetch_valid(lines, geo, regs, lp, pcs.loop_body_pc as int)
     &&& tc_loop_wait_full_valid(lines, geo, regs, lp, pcs.wait_full_pc as int, lp.lsc@[2])
     &&& wgmma_stage1_valid(lines, geo, regs, lp, pcs.stage1_pc as int, pcs.after_s1_pc as int)
@@ -340,7 +490,11 @@ pub open spec fn tc_wgmma_loop_valid(
     &&& (forall|i: int|
         #![trigger lines[pcs.scale_pc as int + i]]
         0 <= i < 32 ==> lines[pcs.scale_pc as int + i] == (FlatPtxLine::Inst {
-            inst: KernelInst::MulRnF32 { dst_f: lp.s_regs@[i], lhs_f: lp.s_regs@[i], rhs_f32: isqrt },
+            inst: KernelInst::MulRnF32 {
+                dst_f: lp.s_regs@[i],
+                lhs_f: lp.s_regs@[i],
+                rhs_f32: isqrt,
+            },
         }))
     &&& lines[pcs.scale_pc as int + 32] == (FlatPtxLine::Inst {
         inst: KernelInst::SetpU32 {
@@ -352,10 +506,24 @@ pub open spec fn tc_wgmma_loop_valid(
     })
     &&& lp.mask1_if_pc == Some((pcs.scale_pc + 33) as usize)
     &&& lp.mask1_end_pc == Some((pcs.scale_pc + 130) as usize)
-    &&& wgmma_mask_block_valid(lines, regs, lp, pcs.scale_pc as int + 33, pcs.scale_pc as int + 130, TC_NEG_16)
+    &&& wgmma_mask_block_valid(
+        lines,
+        regs,
+        lp,
+        pcs.scale_pc as int + 33,
+        pcs.scale_pc as int + 130,
+        TC_NEG_16,
+    )
     &&& tc_local_max_valid(lines, lp.s_regs@, f, pcs.scale_pc as int + 131)
     &&& pcs.max_shfl0_pc as int == pcs.scale_pc as int + 163
-    &&& tc_max_and_rescale_valid(lines, regs, lp, pcs.max_shfl0_pc as int, pcs.max_shfl1_pc as int, pcs.rescale_pc as int)
+    &&& tc_max_and_rescale_valid(
+        lines,
+        regs,
+        lp,
+        pcs.max_shfl0_pc as int,
+        pcs.max_shfl1_pc as int,
+        pcs.rescale_pc as int,
+    )
     &&& pcs.ex2_pc as int == pcs.rescale_pc as int + 12 + regs.o_regs@.len()
     &&& (pcs.ex2_pc as int) + 96 < lines.len()
     &&& (forall|i: int|
@@ -363,27 +531,56 @@ pub open spec fn tc_wgmma_loop_valid(
         0 <= i < 32 ==> {
             let q = pcs.ex2_pc as int + 3 * i;
             let sr = lp.s_regs@[i];
-            let mr = if (i % 4) < 2 { regs.m0 } else { regs.m1 };
-            &&& lines[q] == (FlatPtxLine::Inst { inst: KernelInst::SubRnF32 { dst_f: sr, lhs_f: sr, rhs_f: mr } })
-            &&& lines[q + 1] == (FlatPtxLine::Inst { inst: KernelInst::MulRnF32 { dst_f: sr, lhs_f: sr, rhs_f32: il2 } })
-            &&& lines[q + 2] == (FlatPtxLine::Inst { inst: KernelInst::Ex2ApproxF32 { dst_f: sr, src_f: sr, ftz: true } })
+            let mr = if (i % 4) < 2 {
+                regs.m0
+            } else {
+                regs.m1
+            };
+            &&& lines[q] == (FlatPtxLine::Inst {
+                inst: KernelInst::SubRnF32 { dst_f: sr, lhs_f: sr, rhs_f: mr },
+            })
+            &&& lines[q + 1] == (FlatPtxLine::Inst {
+                inst: KernelInst::MulRnF32 { dst_f: sr, lhs_f: sr, rhs_f32: il2 },
+            })
+            &&& lines[q + 2] == (FlatPtxLine::Inst {
+                inst: KernelInst::Ex2ApproxF32 { dst_f: sr, src_f: sr, ftz: true },
+            })
         })
     &&& lp.mask2_if_pc == Some((pcs.ex2_pc + 96) as usize)
     &&& lp.mask2_end_pc == Some((pcs.ex2_pc + 193) as usize)
     &&& wgmma_mask_block_valid(lines, regs, lp, pcs.ex2_pc as int + 96, pcs.ex2_pc as int + 193, 0)
     &&& (pcs.ex2_pc as int) + 228 <= lines.len()
-    &&& lines[pcs.ex2_pc as int + 194] == (FlatPtxLine::Inst { inst: KernelInst::MovF32 { dst_f: f[0], src_f32: F32Operand::Bits { bits: 0 } } })
-    &&& lines[pcs.ex2_pc as int + 195] == (FlatPtxLine::Inst { inst: KernelInst::MovF32 { dst_f: f[1], src_f32: F32Operand::Bits { bits: 0 } } })
+    &&& lines[pcs.ex2_pc as int + 194] == (FlatPtxLine::Inst {
+        inst: KernelInst::MovF32 { dst_f: f[0], src_f32: F32Operand::Bits { bits: 0 } },
+    })
+    &&& lines[pcs.ex2_pc as int + 195] == (FlatPtxLine::Inst {
+        inst: KernelInst::MovF32 { dst_f: f[1], src_f32: F32Operand::Bits { bits: 0 } },
+    })
     &&& (forall|i: int|
         #![trigger lines[pcs.ex2_pc as int + 196 + i]]
         0 <= i < 32 ==> {
-            let acc = if (i % 4) < 2 { f[0] } else { f[1] };
+            let acc = if (i % 4) < 2 {
+                f[0]
+            } else {
+                f[1]
+            };
             lines[pcs.ex2_pc as int + 196 + i] == (FlatPtxLine::Inst {
-                inst: KernelInst::AddRnF32 { dst_f: acc, lhs_f: acc, rhs_f32: F32Operand::Reg { reg: lp.s_regs@[i] } },
+                inst: KernelInst::AddRnF32 {
+                    dst_f: acc,
+                    lhs_f: acc,
+                    rhs_f32: F32Operand::Reg { reg: lp.s_regs@[i] },
+                },
             })
         })
     &&& pcs.sum_shfl0_pc as int == pcs.ex2_pc as int + 228
-    &&& tc_sum_and_pack_valid(lines, regs, lp, pcs.sum_shfl0_pc as int, pcs.sum_shfl1_pc as int, pcs.pack_pc as int)
+    &&& tc_sum_and_pack_valid(
+        lines,
+        regs,
+        lp,
+        pcs.sum_shfl0_pc as int,
+        pcs.sum_shfl1_pc as int,
+        pcs.pack_pc as int,
+    )
     &&& pcs.stage2_pc as int == pcs.pack_pc as int + 16
     &&& wgmma_stage2_valid(lines, geo, regs, lp, pcs.stage2_pc as int, pcs.advance_pc as int)
     &&& tc_loop_advance_valid(lines, geo, regs, lp, pcs.advance_pc as int, pcs.loop_latch_pc as int)

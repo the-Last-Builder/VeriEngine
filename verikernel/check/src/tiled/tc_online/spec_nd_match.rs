@@ -79,7 +79,7 @@ pub fn check_graph_ordered_nd(nodes: &Vec<Expr>) -> (ok: bool)
     true
 }
 
-pub fn expr_get_nd(nodes: &Vec<Expr>, id: ValueId) -> (out: Option<&Expr>)
+pub(crate) fn expr_get_nd(nodes: &Vec<Expr>, id: ValueId) -> (out: Option<&Expr>)
     requires
         graph_ordered(nodes@),
     ensures
@@ -96,7 +96,7 @@ pub fn expr_get_nd(nodes: &Vec<Expr>, id: ValueId) -> (out: Option<&Expr>)
     }
 }
 
-pub fn match_bin_nd(nodes: &Vec<Expr>, id: ValueId, op: BinaryOp) -> (out: Option<
+pub(crate) fn match_bin_nd(nodes: &Vec<Expr>, id: ValueId, op: BinaryOp) -> (out: Option<
     (ValueId, ValueId),
 >)
     requires
@@ -109,21 +109,31 @@ pub fn match_bin_nd(nodes: &Vec<Expr>, id: ValueId, op: BinaryOp) -> (out: Optio
 {
     match expr_get_nd(nodes, id) {
         Some(Expr::Binary { binary_op, lhs, rhs }) => {
-            let eq = matches!(
+            let eq =
+                matches!(
                 (binary_op, op),
                 (BinaryOp::Add, BinaryOp::Add)
                     | (BinaryOp::Mul, BinaryOp::Mul)
                     | (BinaryOp::Div, BinaryOp::Div)
                     | (BinaryOp::FloorDiv, BinaryOp::FloorDiv)
             );
-            if eq { Some((*lhs, *rhs)) } else { None }
+            if eq {
+                Some((*lhs, *rhs))
+            } else {
+                None
+            }
         },
         _ => None,
     }
 }
 
-pub fn check_const_or_len(nodes: &Vec<Expr>, id: ValueId, val: u64, buf: u32, axis: u32) -> (ok:
-    bool)
+pub(crate) fn check_const_or_len(
+    nodes: &Vec<Expr>,
+    id: ValueId,
+    val: u64,
+    buf: u32,
+    axis: u32,
+) -> (ok: bool)
     requires
         graph_ordered(nodes@),
     ensures
@@ -136,7 +146,7 @@ pub fn check_const_or_len(nodes: &Vec<Expr>, id: ValueId, val: u64, buf: u32, ax
     }
 }
 
-pub fn check_group_head(nodes: &Vec<Expr>, id: ValueId, per_group: u32) -> (ok: bool)
+pub(crate) fn check_group_head(nodes: &Vec<Expr>, id: ValueId, per_group: u32) -> (ok: bool)
     requires
         graph_ordered(nodes@),
     ensures
@@ -154,7 +164,7 @@ pub fn check_group_head(nodes: &Vec<Expr>, id: ValueId, per_group: u32) -> (ok: 
         && matches!(expr_get_nd(nodes, rhs), Some(Expr::IntLit { int_val }) if *int_val == per_group as i64)
 }
 
-pub fn match_idx_4d(
+pub(crate) fn match_idx_4d(
     nodes: &Vec<Expr>,
     idx_id: ValueId,
     h_dim: u32,
@@ -192,9 +202,13 @@ pub fn match_idx_4d(
     }
     let (mul_h, hg_id) = match_bin_nd(nodes, bh_id, BinaryOp::Add)?;
     let (b_id, h_lit) = match_bin_nd(nodes, mul_h, BinaryOp::Mul)?;
-    if !matches!(expr_get_nd(nodes, b_id), Some(Expr::Coord { axis: 0 }))
-        || !check_const_or_len(nodes, h_lit, h_dim as u64, buf, 1)
-    {
+    if !matches!(expr_get_nd(nodes, b_id), Some(Expr::Coord { axis: 0 })) || !check_const_or_len(
+        nodes,
+        h_lit,
+        h_dim as u64,
+        buf,
+        1,
+    ) {
         return None;
     }
     Some((hg_id, pos_id, comp_id))
@@ -367,7 +381,11 @@ pub proof fn lemma_zero_input_valid(s: &OpSpec, w: Seq<u64>) -> (inp: InputState
 {
     let dims_fn = |id: u32| -> int
         {
-            if (id as int) < w.len() { w[id as int] as int } else { 1int }
+            if (id as int) < w.len() {
+                w[id as int] as int
+            } else {
+                1int
+            }
         };
     let tensors_fn = |bid: u32| -> BitTensor
         {
@@ -379,11 +397,7 @@ pub proof fn lemma_zero_input_valid(s: &OpSpec, w: Seq<u64>) -> (inp: InputState
             };
             BitTensor { dims: sh, at: |_cs: Shape| 0int, defined: true }
         };
-    let inp = InputState {
-        dims: dims_fn,
-        scalar_bits: |_id: u32| 0int,
-        tensors: tensors_fn,
-    };
+    let inp = InputState { dims: dims_fn, scalar_bits: |_id: u32| 0int, tensors: tensors_fn };
     assert forall|id: int| 0 <= id < s.domain.dims@.len() implies dim_assignment_ok(
         s,
         &inp,

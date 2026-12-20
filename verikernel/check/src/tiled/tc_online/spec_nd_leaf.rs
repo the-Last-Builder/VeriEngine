@@ -22,13 +22,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Evaluate one inner dot iteration `(q_read, k_read)` cleanly isolated from outer folds.
-proof fn lemma_eval_dot_reads(
-    ec: TcNdEvalCtx,
-    frame: Seq<Value>,
-    j: int,
-    d: int,
-    a: Value,
-)
+proof fn lemma_eval_dot_reads(ec: TcNdEvalCtx, frame: Seq<Value>, j: int, d: int, a: Value)
     requires
         tc_spec_buffers_ok(&ec.s, &ec.sp),
         domain_assumptions(&ec.s, &ec.inp),
@@ -44,12 +38,23 @@ proof fn lemma_eval_dot_reads(
             let group = ec.p[1] / (ec.sp.per_group as int);
             let q_sh = buffer_shape(&ec.s, &ec.inp, ec.sp.q_buf as int);
             let k_sh = buffer_shape(&ec.s, &ec.inp, ec.sp.k_buf as int);
-            let q_row = (ec.p[0] * (ec.sp.heads as int) + ec.p[1]) * (ec.sp.seq_len as int) + ec.p[2];
+            let q_row = (ec.p[0] * (ec.sp.heads as int) + ec.p[1]) * (ec.sp.seq_len as int)
+                + ec.p[2];
             let k_row = (ec.p[0] * (ec.sp.kv_heads as int) + group) * (ec.sp.seq_len as int) + j;
-            let qb = old_bits(&ec.inp, ec.sp.q_buf as int, coord(q_sh, q_row * (ec.sp.feat_dim as int) + d));
-            let kb = old_bits(&ec.inp, ec.sp.k_buf as int, coord(k_sh, k_row * (ec.sp.feat_dim as int) + d));
-            &&& eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &ec.ast.q_read) == Value::Real(exact(Storage::Bf16.decode(qb)))
-            &&& eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &ec.ast.k_read) == Value::Real(exact(Storage::Bf16.decode(kb)))
+            let qb = old_bits(
+                &ec.inp,
+                ec.sp.q_buf as int,
+                coord(q_sh, q_row * (ec.sp.feat_dim as int) + d),
+            );
+            let kb = old_bits(
+                &ec.inp,
+                ec.sp.k_buf as int,
+                coord(k_sh, k_row * (ec.sp.feat_dim as int) + d),
+            );
+            &&& eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &ec.ast.q_read)
+                == Value::Real(exact(Storage::Bf16.decode(qb)))
+            &&& eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &ec.ast.k_read)
+                == Value::Real(exact(Storage::Bf16.decode(kb)))
             &&& expr_sort(&ec.s, 4, inner_sorts, &ec.ast.q_read) == Some(Sort::Real)
             &&& expr_sort(&ec.s, 4, inner_sorts, &ec.ast.k_read) == Some(Sort::Real)
         }),
@@ -72,41 +77,95 @@ proof fn lemma_eval_dot_reads(
     let df = nd_dot_frame(d, a, frame);
     let inner_sorts = seq![Sort::Int, Sort::Real] + seq![Sort::Int, Sort::Real];
     assert(df[0] == Value::Int(d) && df[2] == Value::Int(j));
-    assert forall|x: ValueId| #[trigger] node_at(ec.s.math.nodes@, x) == Some(Expr::Coord { axis: 1 })
-        implies expr_sort(&ec.s, 4, inner_sorts, &x) == Some(Sort::Int)
-            && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &x) == Value::Int(head) by {
-        reveal(eval_node); reveal(expr_sort);
+    assert forall|x: ValueId| #[trigger]
+        node_at(ec.s.math.nodes@, x) == Some(Expr::Coord { axis: 1 }) implies expr_sort(
+        &ec.s,
+        4,
+        inner_sorts,
+        &x,
+    ) == Some(Sort::Int) && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &x) == Value::Int(
+        head,
+    ) by {
+        reveal(eval_node);
+        reveal(expr_sort);
     }
-    assert forall|x: ValueId| #[trigger] node_at(ec.s.math.nodes@, x) == Some(Expr::Coord { axis: 2 })
-        implies expr_sort(&ec.s, 4, inner_sorts, &x) == Some(Sort::Int)
-            && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &x) == Value::Int(i) by {
-        reveal(eval_node); reveal(expr_sort);
+    assert forall|x: ValueId| #[trigger]
+        node_at(ec.s.math.nodes@, x) == Some(Expr::Coord { axis: 2 }) implies expr_sort(
+        &ec.s,
+        4,
+        inner_sorts,
+        &x,
+    ) == Some(Sort::Int) && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &x) == Value::Int(
+        i,
+    ) by {
+        reveal(eval_node);
+        reveal(expr_sort);
     }
-    assert forall|x: ValueId| #[trigger] node_at(ec.s.math.nodes@, x) == Some(Expr::Local { depth: 0 })
-        implies expr_sort(&ec.s, 4, inner_sorts, &x) == Some(Sort::Int)
-            && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &x) == Value::Int(d) by {
-        reveal(eval_node); reveal(expr_sort);
+    assert forall|x: ValueId| #[trigger]
+        node_at(ec.s.math.nodes@, x) == Some(Expr::Local { depth: 0 }) implies expr_sort(
+        &ec.s,
+        4,
+        inner_sorts,
+        &x,
+    ) == Some(Sort::Int) && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &x) == Value::Int(
+        d,
+    ) by {
+        reveal(eval_node);
+        reveal(expr_sort);
     }
-    assert forall|x: ValueId| #[trigger] node_at(ec.s.math.nodes@, x) == Some(Expr::Local { depth: 2 })
-        implies expr_sort(&ec.s, 4, inner_sorts, &x) == Some(Sort::Int)
-            && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &x) == Value::Int(j) by {
-        reveal(eval_node); reveal(expr_sort);
+    assert forall|x: ValueId| #[trigger]
+        node_at(ec.s.math.nodes@, x) == Some(Expr::Local { depth: 2 }) implies expr_sort(
+        &ec.s,
+        4,
+        inner_sorts,
+        &x,
+    ) == Some(Sort::Int) && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &x) == Value::Int(
+        j,
+    ) by {
+        reveal(eval_node);
+        reveal(expr_sort);
     }
-    assert forall|x: ValueId| #[trigger] group_head_ok(ec.s.math.nodes@, x, ec.sp.per_group)
-        implies expr_sort(&ec.s, 4, inner_sorts, &x) == Some(Sort::Int)
-            && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &x) == Value::Int(group) by {
+    assert forall|x: ValueId| #[trigger]
+        group_head_ok(ec.s.math.nodes@, x, ec.sp.per_group) implies expr_sort(
+        &ec.s,
+        4,
+        inner_sorts,
+        &x,
+    ) == Some(Sort::Int) && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &x) == Value::Int(
+        group,
+    ) by {
         lemma_group_step(ec, df, inner_sorts, x);
     }
-    lemma_eval_4d_idx(ec, df, inner_sorts,
-        Idx4dArgs { idx_id: ec.ast.q_idx, buf: ec.sp.q_buf, h_dim: ec.sp.heads, hg_val: head, pos_val: i, comp_val: d },
+    lemma_eval_4d_idx(
+        ec,
+        df,
+        inner_sorts,
+        Idx4dArgs {
+            idx_id: ec.ast.q_idx,
+            buf: ec.sp.q_buf,
+            h_dim: ec.sp.heads,
+            hg_val: head,
+            pos_val: i,
+            comp_val: d,
+        },
         Idx4dPreds {
             hg_ok: |x: ValueId| node_at(ec.s.math.nodes@, x) == Some(Expr::Coord { axis: 1 }),
             pos_ok: |x: ValueId| node_at(ec.s.math.nodes@, x) == Some(Expr::Coord { axis: 2 }),
             comp_ok: |x: ValueId| node_at(ec.s.math.nodes@, x) == Some(Expr::Local { depth: 0 }),
         },
     );
-    lemma_eval_4d_idx(ec, df, inner_sorts,
-        Idx4dArgs { idx_id: ec.ast.k_idx, buf: ec.sp.k_buf, h_dim: ec.sp.kv_heads, hg_val: group, pos_val: j, comp_val: d },
+    lemma_eval_4d_idx(
+        ec,
+        df,
+        inner_sorts,
+        Idx4dArgs {
+            idx_id: ec.ast.k_idx,
+            buf: ec.sp.k_buf,
+            h_dim: ec.sp.kv_heads,
+            hg_val: group,
+            pos_val: j,
+            comp_val: d,
+        },
         Idx4dPreds {
             hg_ok: |x: ValueId| group_head_ok(ec.s.math.nodes@, x, ec.sp.per_group),
             pos_ok: |x: ValueId| node_at(ec.s.math.nodes@, x) == Some(Expr::Local { depth: 2 }),
@@ -177,23 +236,50 @@ proof fn lemma_eval_outer_leaf(ec: TcNdEvalCtx, j: int, acc: Value)
     assert(frame + Seq::<Value>::empty() =~= frame);
     let outer_sorts = seq![Sort::Int, Sort::Real];
     let inner_sorts = seq![Sort::Int, Sort::Real] + outer_sorts;
-    assert forall|x: ValueId| #[trigger] group_head_ok(ec.s.math.nodes@, x, ec.sp.per_group)
-        implies expr_sort(&ec.s, 4, outer_sorts, &x) == Some(Sort::Int)
-            && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &x) == Value::Int(group) by {
+    assert forall|x: ValueId| #[trigger]
+        group_head_ok(ec.s.math.nodes@, x, ec.sp.per_group) implies expr_sort(
+        &ec.s,
+        4,
+        outer_sorts,
+        &x,
+    ) == Some(Sort::Int) && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &x)
+        == Value::Int(group) by {
         lemma_group_step(ec, frame, outer_sorts, x);
     }
-    assert forall|x: ValueId| #[trigger] node_at(ec.s.math.nodes@, x) == Some(Expr::Local { depth: 0 })
-        implies expr_sort(&ec.s, 4, outer_sorts, &x) == Some(Sort::Int)
-            && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &x) == Value::Int(j) by {
-        reveal(eval_node); reveal(expr_sort);
+    assert forall|x: ValueId| #[trigger]
+        node_at(ec.s.math.nodes@, x) == Some(Expr::Local { depth: 0 }) implies expr_sort(
+        &ec.s,
+        4,
+        outer_sorts,
+        &x,
+    ) == Some(Sort::Int) && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &x)
+        == Value::Int(j) by {
+        reveal(eval_node);
+        reveal(expr_sort);
     }
-    assert forall|x: ValueId| #[trigger] node_at(ec.s.math.nodes@, x) == Some(Expr::Coord { axis: 3 })
-        implies expr_sort(&ec.s, 4, outer_sorts, &x) == Some(Sort::Int)
-            && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &x) == Value::Int(comp) by {
-        reveal(eval_node); reveal(expr_sort);
+    assert forall|x: ValueId| #[trigger]
+        node_at(ec.s.math.nodes@, x) == Some(Expr::Coord { axis: 3 }) implies expr_sort(
+        &ec.s,
+        4,
+        outer_sorts,
+        &x,
+    ) == Some(Sort::Int) && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &x)
+        == Value::Int(comp) by {
+        reveal(eval_node);
+        reveal(expr_sort);
     }
-    lemma_eval_4d_idx(ec, frame, outer_sorts,
-        Idx4dArgs { idx_id: ec.ast.v_idx, buf: ec.sp.v_buf, h_dim: ec.sp.kv_heads, hg_val: group, pos_val: j, comp_val: comp },
+    lemma_eval_4d_idx(
+        ec,
+        frame,
+        outer_sorts,
+        Idx4dArgs {
+            idx_id: ec.ast.v_idx,
+            buf: ec.sp.v_buf,
+            h_dim: ec.sp.kv_heads,
+            hg_val: group,
+            pos_val: j,
+            comp_val: comp,
+        },
         Idx4dPreds {
             hg_ok: |x: ValueId| group_head_ok(ec.s.math.nodes@, x, ec.sp.per_group),
             pos_ok: |x: ValueId| node_at(ec.s.math.nodes@, x) == Some(Expr::Local { depth: 0 }),
@@ -203,7 +289,11 @@ proof fn lemma_eval_outer_leaf(ec: TcNdEvalCtx, j: int, acc: Value)
     lemma_read_step(ec, frame, outer_sorts, ec.ast.v_read, ec.sp.v_buf, ec.ast.v_idx);
     let kv_sh = buffer_shape(&ec.s, &ec.inp, ec.sp.v_buf as int);
     let k_row = (b * (ec.sp.kv_heads as int) + group) * (ec.sp.seq_len as int) + j;
-    let v_bits = old_bits(&ec.inp, ec.sp.v_buf as int, coord(kv_sh, k_row * (ec.sp.feat_dim as int) + comp));
+    let v_bits = old_bits(
+        &ec.inp,
+        ec.sp.v_buf as int,
+        coord(kv_sh, k_row * (ec.sp.feat_dim as int) + comp),
+    );
     let v_real = Storage::Bf16.decode(v_bits);
     lemma_point(v_real);
     lemma_point(abs(v_real));
@@ -217,18 +307,34 @@ proof fn lemma_eval_outer_leaf(ec: TcNdEvalCtx, j: int, acc: Value)
         let q_sh = buffer_shape(&ec.s, &ec.inp, ec.sp.q_buf as int);
         let k_sh = buffer_shape(&ec.s, &ec.inp, ec.sp.k_buf as int);
         let q_row = (b * (ec.sp.heads as int) + head) * (ec.sp.seq_len as int) + i;
-        let qb = old_bits(&ec.inp, ec.sp.q_buf as int, coord(q_sh, q_row * (ec.sp.feat_dim as int) + d));
-        let kb = old_bits(&ec.inp, ec.sp.k_buf as int, coord(k_sh, k_row * (ec.sp.feat_dim as int) + d));
-        &&& eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &ec.ast.q_read) == Value::Real(exact(Storage::Bf16.decode(qb)))
-        &&& eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &ec.ast.k_read) == Value::Real(exact(Storage::Bf16.decode(kb)))
+        let qb = old_bits(
+            &ec.inp,
+            ec.sp.q_buf as int,
+            coord(q_sh, q_row * (ec.sp.feat_dim as int) + d),
+        );
+        let kb = old_bits(
+            &ec.inp,
+            ec.sp.k_buf as int,
+            coord(k_sh, k_row * (ec.sp.feat_dim as int) + d),
+        );
+        &&& eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &ec.ast.q_read) == Value::Real(
+            exact(Storage::Bf16.decode(qb)),
+        )
+        &&& eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, df, &ec.ast.k_read) == Value::Real(
+            exact(Storage::Bf16.decode(kb)),
+        )
         &&& expr_sort(&ec.s, 4, inner_sorts, &ec.ast.q_read) == Some(Sort::Real)
         &&& expr_sort(&ec.s, 4, inner_sorts, &ec.ast.k_read) == Some(Sort::Real)
     } by {
         lemma_eval_dot_reads(ec, frame, j, d, a);
     }
     assert(value_valid(Value::Int(0)));
-    assert(expr_sort(&ec.s, 4, inner_sorts, &ec.ast.q_read) == Some(Sort::Real)
-        && expr_sort(&ec.s, 4, inner_sorts, &ec.ast.k_read) == Some(Sort::Real)) by {
+    assert(expr_sort(&ec.s, 4, inner_sorts, &ec.ast.q_read) == Some(Sort::Real) && expr_sort(
+        &ec.s,
+        4,
+        inner_sorts,
+        &ec.ast.k_read,
+    ) == Some(Sort::Real)) by {
         assert(nd_dot_frame(0, Value::Int(0), frame) == nd_dot_frame(0, Value::Int(0), frame));
     }
     lemma_dot_fold_node_step(ec, frame);
@@ -274,7 +380,10 @@ proof fn lemma_tc_samples_wf(ec: TcNdEvalCtx)
     ;
     let kv_sh = buffer_shape(&ec.s, &ec.inp, ec.sp.v_buf as int);
     assert(kv_sh =~= seq![
-        ec.sp.batch as int, ec.sp.kv_heads as int, ec.sp.seq_len as int, ec.sp.feat_dim as int,
+        ec.sp.batch as int,
+        ec.sp.kv_heads as int,
+        ec.sp.seq_len as int,
+        ec.sp.feat_dim as int,
     ]);
     assert(buffer_input_ok(&ec.s, &ec.inp, ec.sp.v_buf as int));
     assert forall|j: int| 0 <= j < ec.sp.seq_len as int implies (#[trigger] xs.scores[j]).wf()
@@ -282,16 +391,24 @@ proof fn lemma_tc_samples_wf(ec: TcNdEvalCtx)
         let q_row = (ec.p[0] * (ec.sp.heads as int) + ec.p[1]) * (ec.sp.seq_len as int) + ec.p[2];
         let k_row = (ec.p[0] * (ec.sp.kv_heads as int) + group) * (ec.sp.seq_len as int) + j;
         let dot = tc_flat_dot_real(
-            &ec.inp, ec.sp.q_buf as int, ec.sp.k_buf as int,
+            &ec.inp,
+            ec.sp.q_buf as int,
+            ec.sp.k_buf as int,
             buffer_shape(&ec.s, &ec.inp, ec.sp.q_buf as int),
             buffer_shape(&ec.s, &ec.inp, ec.sp.k_buf as int),
-            q_row, k_row, ec.sp.feat_dim as int, ec.sp.feat_dim as nat,
+            q_row,
+            k_row,
+            ec.sp.feat_dim as int,
+            ec.sp.feat_dim as nat,
         );
         lemma_point(dot);
         ring::lemma_mul(Cut::point(dot), r.reciprocal());
         let cs = seq![ec.p[0], group, j, ec.p[3]];
         lemma_horner_4d(
-            ec.sp.batch as int, ec.sp.kv_heads as int, ec.sp.seq_len as int, ec.sp.feat_dim as int,
+            ec.sp.batch as int,
+            ec.sp.kv_heads as int,
+            ec.sp.seq_len as int,
+            ec.sp.feat_dim as int,
             cs,
         );
         assert(coord(kv_sh, k_row * (ec.sp.feat_dim as int) + ec.p[3]) =~= cs);
@@ -307,14 +424,20 @@ proof fn lemma_tc_samples_wf(ec: TcNdEvalCtx)
         ring::quotient::lemma_abs_point(Storage::Bf16.decode(bits));
         limits::lemma_point_order(abs(Storage::Bf16.decode(bits)), 1real);
     }
-    assert forall|j: int| 0 <= j < ec.sp.seq_len as int && #[trigger] xs.active[j] implies
-        xs.values[j].abs().le(Cut::point(1real)) by {
+    assert forall|j: int|
+        0 <= j < ec.sp.seq_len as int && #[trigger] xs.active[j] implies xs.values[j].abs().le(
+        Cut::point(1real),
+    ) by {
         assert(xs.scores[j].wf());
     }
     assert(xs.active[ec.p[2]]);
     assert(xs.has_active(0, ec.sp.seq_len as int));
     weighted_range::lemma_fold_bound(
-        xs, 0, ec.sp.seq_len as int, Cut::point(0real), Cut::point(1real),
+        xs,
+        0,
+        ec.sp.seq_len as int,
+        Cut::point(0real),
+        Cut::point(1real),
     );
 }
 
@@ -357,7 +480,11 @@ pub proof fn lemma_tc_nd_eval_out(ec: TcNdEvalCtx)
     };
     let sums = expr_w::Sums {
         mass: expr_w::Sum { step: ec.ast.mass_step, acc: ec.ast.mass_acc, term: ec.ast.weight_id },
-        numerator: expr_w::Sum { step: ec.ast.num_step, acc: ec.ast.num_acc, term: ec.ast.num_term },
+        numerator: expr_w::Sum {
+            step: ec.ast.num_step,
+            acc: ec.ast.num_acc,
+            term: ec.ast.num_term,
+        },
         weight: ec.ast.weight_id,
         value: ec.ast.v_read,
     };
@@ -365,14 +492,24 @@ pub proof fn lemma_tc_nd_eval_out(ec: TcNdEvalCtx)
     lemma_eval_outer_leaf(ec, 0, Value::Int(0));
     assert forall|j: int, acc: Value|
         0 <= j < ec.sp.seq_len as int && value_valid(acc) implies #[trigger] sums.leaves(
-        env, xs, j, acc,
+        env,
+        xs,
+        j,
+        acc,
     ) by {
         lemma_eval_outer_leaf(ec, j, acc);
     }
     lemma_outer_folds_seeded(ec);
     lemma_point(0real);
     verimath_check::model_proofs::opspec::weighted::lemma_quotient(
-        env, sums, xs, 0, ec.sp.seq_len as int, ec.ast.mass_fold, ec.ast.num_fold, ec.sp.root,
+        env,
+        sums,
+        xs,
+        0,
+        ec.sp.seq_len as int,
+        ec.ast.mass_fold,
+        ec.ast.num_fold,
+        ec.sp.root,
         Cut::point(0real),
     );
     let exact0 = xs.fold(0, ec.sp.seq_len as int, Cut::point(0real));

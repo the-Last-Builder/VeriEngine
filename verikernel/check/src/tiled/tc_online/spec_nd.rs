@@ -73,13 +73,16 @@ fn check_buffers_4d(s: &OpSpec) -> (out: Option<Buf4dGeo>)
     };
     let (batch, h64, seq_len, d64) = (*batch, *h64, *seq_len, *d64);
     if batch == 0 || batch > u32::MAX as u64 || h64 == 0 || h64 > u32::MAX as u64 || seq_len == 0
-        || seq_len > 4096 || (d64 != 64 && d64 != 128)
-    {
+        || seq_len > 4096 || (d64 != 64 && d64 != 128) {
         return None;
     }
     let heads = h64 as u32;
     let feat_dim = d64 as u32;
-    let kv_b_idx: usize = if out_buf == 1 { 2 } else { 1 };
+    let kv_b_idx: usize = if out_buf == 1 {
+        2
+    } else {
+        1
+    };
     let kb = &s.domain.buffers[kv_b_idx];
     if kb.shape.len() != 4 {
         return None;
@@ -99,7 +102,8 @@ fn check_buffers_4d(s: &OpSpec) -> (out: Option<Buf4dGeo>)
                 0 < kv64 <= h64 <= u32::MAX as u64,
                 heads == h64 as u32 && kv_heads == kv64 as u32,
                 per_group == (h64 / kv64) as u32,
-                h64 as int == (kv64 as int) * ((h64 as int) / (kv64 as int)) + (h64 as int) % (kv64 as int),
+                h64 as int == (kv64 as int) * ((h64 as int) / (kv64 as int)) + (h64 as int) % (
+                kv64 as int),
                 (h64 as int) % (kv64 as int) == 0,
         ;
         assert(ob.shape@ =~= seq![
@@ -109,16 +113,18 @@ fn check_buffers_4d(s: &OpSpec) -> (out: Option<Buf4dGeo>)
             Extent::Const { val: feat_dim as u64 },
         ]);
     }
-    Some(Buf4dGeo {
-        batch,
-        heads,
-        kv_heads,
-        per_group,
-        seq_len,
-        feat_dim,
-        out_buf,
-        out_dtype: ob.dtype,
-    })
+    Some(
+        Buf4dGeo {
+            batch,
+            heads,
+            kv_heads,
+            per_group,
+            seq_len,
+            feat_dim,
+            out_buf,
+            out_dtype: ob.dtype,
+        },
+    )
 }
 
 /// Extract and formally certify a 4D causal online rescaled-monoid `OpSpec`
@@ -128,26 +134,17 @@ pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
         out is Some ==> out->Some_0.valid(s),
 {
     if !s.domain.constraints.is_empty() || !s.domain.scalars.is_empty()
-        || !matches!(s.numerics.mode, Mode::ExactAlgebraic) || !check_graph_ordered_nd(&s.math.nodes)
-        || s.effects.access.len() != 4 || s.effects.null_slot_protected.len() != 4
-        || s.numerics.output_tolerance.len() != 4
-    {
+        || !matches!(s.numerics.mode, Mode::ExactAlgebraic) || !check_graph_ordered_nd(
+        &s.math.nodes,
+    ) || s.effects.access.len() != 4 || s.effects.null_slot_protected.len() != 4
+        || s.numerics.output_tolerance.len() != 4 {
         return None;
     }
     let dims_w = check_dims_witness(&s.domain.dims)?;
-    let Buf4dGeo {
-        batch,
-        heads,
-        kv_heads,
-        per_group,
-        seq_len,
-        feat_dim,
-        out_buf,
-        out_dtype,
-    } = check_buffers_4d(s)?;
+    let Buf4dGeo { batch, heads, kv_heads, per_group, seq_len, feat_dim, out_buf, out_dtype } =
+        check_buffers_4d(s)?;
     if !matches!(s.effects.access[out_buf as usize], Access::Out)
-        || s.effects.null_slot_protected[out_buf as usize]
-    {
+        || s.effects.null_slot_protected[out_buf as usize] {
         return None;
     }
     let mut bi: usize = 0;
@@ -168,9 +165,8 @@ pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
                     &&& !s.effects.null_slot_protected@[k]
                     &&& (buf.dtype is Bf16 || buf.dtype is F32)
                     &&& (k == out_buf as int ==> buf.value_range is None)
-                    &&& (k != out_buf as int ==> s.effects.access@[k] == Access::In
-                        && buf.dtype == Storage::Bf16
-                        && unit_range_with_zero(buf.value_range))
+                    &&& (k != out_buf as int ==> s.effects.access@[k] == Access::In && buf.dtype
+                        == Storage::Bf16 && unit_range_with_zero(buf.value_range))
                     &&& (forall|a: int|
                         0 <= a < 4 ==> match #[trigger] buf.shape@[a] {
                             Extent::Const { val } => 0 < val <= u32::MAX as u64,
@@ -179,17 +175,16 @@ pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
                 },
         decreases 4 - bi,
     {
-        if s.domain.buffers[bi].elem_invariant.is_some()
-            || s.domain.buffers[bi].shape.len() != 4
-            || s.effects.null_slot_protected[bi]
-        {
+        if s.domain.buffers[bi].elem_invariant.is_some() || s.domain.buffers[bi].shape.len() != 4
+            || s.effects.null_slot_protected[bi] {
             return None;
         }
         let mut ax: usize = 0;
         while ax < 4
             invariant
                 0 <= ax <= 4,
-                bi < 4 && s.domain.buffers@.len() == 4 && s.domain.buffers@[bi as int].shape@.len() == 4,
+                bi < 4 && s.domain.buffers@.len() == 4 && s.domain.buffers@[bi as int].shape@.len()
+                    == 4,
                 forall|a: int|
                     0 <= a < ax ==> match #[trigger] s.domain.buffers@[bi as int].shape@[a] {
                         Extent::Const { val } => 0 < val <= u32::MAX as u64,
@@ -209,9 +204,9 @@ pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
             }
         } else {
             if !matches!(s.effects.access[bi], Access::In)
-                || !matches!(s.domain.buffers[bi].dtype, Storage::Bf16)
-                || !check_unit_range(s.domain.buffers[bi].value_range)
-            {
+                || !matches!(s.domain.buffers[bi].dtype, Storage::Bf16) || !check_unit_range(
+                s.domain.buffers[bi].value_range,
+            ) {
                 return None;
             }
         }
@@ -243,66 +238,79 @@ pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
         || !check_const_or_len(nodes, *s_hi_num, seq_len, out_buf, 2)
         || !matches!(expr_get_nd(nodes, *mi), Some(Expr::RealLit { real_val }) if real_val.m == 0 && real_val.e == 0)
         || !matches!(expr_get_nd(nodes, *ml), Some(Expr::IntLit { int_val: 0 }))
-        || !check_const_or_len(nodes, *s_hi_mass, seq_len, out_buf, 2)
-    {
+        || !check_const_or_len(nodes, *s_hi_mass, seq_len, out_buf, 2) {
         return None;
     }
     let (num_acc, num_term) = match_bin_nd(nodes, *num_step, BinaryOp::Add)?;
     let (mass_acc, weight_id) = match_bin_nd(nodes, *mass_step, BinaryOp::Add)?;
     let (nw, v_read) = match_bin_nd(nodes, num_term, BinaryOp::Mul)?;
     if !matches!(expr_get_nd(nodes, num_acc), Some(Expr::Local { depth: 1 }))
-        || !matches!(expr_get_nd(nodes, mass_acc), Some(Expr::Local { depth: 1 }))
-        || nw.node != weight_id.node || nw.output != weight_id.output
-    {
+        || !matches!(expr_get_nd(nodes, mass_acc), Some(Expr::Local { depth: 1 })) || nw.node
+        != weight_id.node || nw.output != weight_id.output {
         return None;
     }
     let Some(Expr::Read { buf: v_buf, index: v_idx }) = expr_get_nd(nodes, v_read) else {
         return None;
     };
-    let Some(Expr::If { cond: mask_cond, then_expr: zero_w, else_expr: exp_id }) =
-        expr_get_nd(nodes, weight_id) else {
+    let Some(Expr::If { cond: mask_cond, then_expr: zero_w, else_expr: exp_id }) = expr_get_nd(
+        nodes,
+        weight_id,
+    ) else {
         return None;
     };
-    if !matches!(expr_get_nd(nodes, *zero_w), Some(Expr::RealLit { real_val }) if real_val.m == 0 && real_val.e == 0)
-    {
+    if !matches!(expr_get_nd(nodes, *zero_w), Some(Expr::RealLit { real_val }) if real_val.m == 0 && real_val.e == 0) {
         return None;
     }
     let (mask_gt, i_coord, j_outer) = match expr_get_nd(nodes, *mask_cond) {
-        Some(Expr::Binary { binary_op: BinaryOp::Gt, lhs, rhs })
-            if matches!(expr_get_nd(nodes, *lhs), Some(Expr::Local { depth: 0 }))
-                && matches!(expr_get_nd(nodes, *rhs), Some(Expr::Coord { axis: 2 })) =>
-            (true, *rhs, *lhs),
-        Some(Expr::Binary { binary_op: BinaryOp::Lt, lhs, rhs })
-            if matches!(expr_get_nd(nodes, *lhs), Some(Expr::Coord { axis: 2 }))
-                && matches!(expr_get_nd(nodes, *rhs), Some(Expr::Local { depth: 0 })) =>
-            (false, *lhs, *rhs),
+        Some(
+            Expr::Binary { binary_op: BinaryOp::Gt, lhs, rhs },
+        ) if matches!(expr_get_nd(nodes, *lhs), Some(Expr::Local { depth: 0 }))
+            && matches!(expr_get_nd(nodes, *rhs), Some(Expr::Coord { axis: 2 })) => (
+            true,
+            *rhs,
+            *lhs,
+        ),
+        Some(
+            Expr::Binary { binary_op: BinaryOp::Lt, lhs, rhs },
+        ) if matches!(expr_get_nd(nodes, *lhs), Some(Expr::Coord { axis: 2 }))
+            && matches!(expr_get_nd(nodes, *rhs), Some(Expr::Local { depth: 0 })) => (
+            false,
+            *lhs,
+            *rhs,
+        ),
         _ => return None,
     };
-    let Some(Expr::Unary { unary_op: UnaryOp::Exp, arg: score_id }) = expr_get_nd(nodes, *exp_id)
-    else {
+    let Some(Expr::Unary { unary_op: UnaryOp::Exp, arg: score_id }) = expr_get_nd(
+        nodes,
+        *exp_id,
+    ) else {
         return None;
     };
     let (dot_id, div_id) = match_bin_nd(nodes, *score_id, BinaryOp::Div)?;
-    let Some(Expr::Unary { unary_op: UnaryOp::Sqrt, arg: dim_id }) = expr_get_nd(nodes, div_id)
-    else {
+    let Some(Expr::Unary { unary_op: UnaryOp::Sqrt, arg: dim_id }) = expr_get_nd(
+        nodes,
+        div_id,
+    ) else {
         return None;
     };
-    let Some(Expr::Unary { unary_op: UnaryOp::ToReal, arg: feat_w }) = expr_get_nd(nodes, *dim_id)
-    else {
+    let Some(Expr::Unary { unary_op: UnaryOp::ToReal, arg: feat_w }) = expr_get_nd(
+        nodes,
+        *dim_id,
+    ) else {
         return None;
     };
-    if !matches!(expr_get_nd(nodes, *feat_w), Some(Expr::IntLit { int_val }) if *int_val == feat_dim as i64)
-    {
+    if !matches!(expr_get_nd(nodes, *feat_w), Some(Expr::IntLit { int_val }) if *int_val == feat_dim as i64) {
         return None;
     }
-    let Some(Expr::Fold { init: di, lo: dl, hi: dh, step: dot_step }) = expr_get_nd(nodes, dot_id)
-    else {
+    let Some(Expr::Fold { init: di, lo: dl, hi: dh, step: dot_step }) = expr_get_nd(
+        nodes,
+        dot_id,
+    ) else {
         return None;
     };
     if !matches!(expr_get_nd(nodes, *di), Some(Expr::RealLit { real_val }) if real_val.m == 0 && real_val.e == 0)
         || !matches!(expr_get_nd(nodes, *dl), Some(Expr::IntLit { int_val: 0 }))
-        || !matches!(expr_get_nd(nodes, *dh), Some(Expr::IntLit { int_val }) if *int_val == feat_dim as i64)
-    {
+        || !matches!(expr_get_nd(nodes, *dh), Some(Expr::IntLit { int_val }) if *int_val == feat_dim as i64) {
         return None;
     }
     let (dot_acc, dot_term) = match_bin_nd(nodes, *dot_step, BinaryOp::Add)?;
@@ -317,15 +325,29 @@ pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
         return None;
     };
     let (q_buf, k_buf, v_buf) = (*q_buf, *k_buf, *v_buf);
-    if q_buf >= 4 || k_buf >= 4 || v_buf >= 4 || q_buf == out_buf || k_buf == out_buf
-        || v_buf == out_buf
-    {
+    if q_buf >= 4 || k_buf >= 4 || v_buf >= 4 || q_buf == out_buf || k_buf == out_buf || v_buf
+        == out_buf {
         return None;
     }
-    if !check_shape_4d(&s.domain.buffers[q_buf as usize].shape, batch, heads as u64, seq_len, feat_dim as u64)
-        || !check_shape_4d(&s.domain.buffers[k_buf as usize].shape, batch, kv_heads as u64, seq_len, feat_dim as u64)
-        || !check_shape_4d(&s.domain.buffers[v_buf as usize].shape, batch, kv_heads as u64, seq_len, feat_dim as u64)
-    {
+    if !check_shape_4d(
+        &s.domain.buffers[q_buf as usize].shape,
+        batch,
+        heads as u64,
+        seq_len,
+        feat_dim as u64,
+    ) || !check_shape_4d(
+        &s.domain.buffers[k_buf as usize].shape,
+        batch,
+        kv_heads as u64,
+        seq_len,
+        feat_dim as u64,
+    ) || !check_shape_4d(
+        &s.domain.buffers[v_buf as usize].shape,
+        batch,
+        kv_heads as u64,
+        seq_len,
+        feat_dim as u64,
+    ) {
         return None;
     }
     let (v_hg, v_pos, v_comp) = match_idx_4d(nodes, *v_idx, kv_heads, seq_len, feat_dim, v_buf)?;
@@ -339,22 +361,58 @@ pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
         || !matches!(expr_get_nd(nodes, q_comp), Some(Expr::Local { depth: 0 }))
         || !check_group_head(nodes, k_hg, per_group)
         || !matches!(expr_get_nd(nodes, k_pos), Some(Expr::Local { depth: 2 }))
-        || !matches!(expr_get_nd(nodes, k_comp), Some(Expr::Local { depth: 0 }))
-    {
+        || !matches!(expr_get_nd(nodes, k_comp), Some(Expr::Local { depth: 0 })) {
         return None;
     }
     let sp = TcOnlineSpec {
-        batch, heads, kv_heads, per_group, seq_len, feat_dim,
-        q_buf, k_buf, v_buf, out_buf, out_dtype, abs_tol, rel_tol, scale, root,
+        batch,
+        heads,
+        kv_heads,
+        per_group,
+        seq_len,
+        feat_dim,
+        q_buf,
+        k_buf,
+        v_buf,
+        out_buf,
+        out_dtype,
+        abs_tol,
+        rel_tol,
+        scale,
+        root,
     };
     proof {
         let ast = TcNdAst {
-            num_fold, mass_fold, s_hi_num: *s_hi_num, s_hi_mass: *s_hi_mass,
-            num_step: *num_step, mass_step: *mass_step, num_acc, mass_acc, num_term,
-            weight_id, zero_w: *zero_w, mask_cond: *mask_cond, mask_gt, i_coord, j_outer,
-            exp_id: *exp_id, score_id: *score_id, dot_id, div_id, dim_id: *dim_id,
-            feat_w: *feat_w, dot_step: *dot_step, dot_acc, dot_term,
-            q_read, q_idx: *q_idx, k_read, k_idx: *k_idx, v_read, v_idx: *v_idx,
+            num_fold,
+            mass_fold,
+            s_hi_num: *s_hi_num,
+            s_hi_mass: *s_hi_mass,
+            num_step: *num_step,
+            mass_step: *mass_step,
+            num_acc,
+            mass_acc,
+            num_term,
+            weight_id,
+            zero_w: *zero_w,
+            mask_cond: *mask_cond,
+            mask_gt,
+            i_coord,
+            j_outer,
+            exp_id: *exp_id,
+            score_id: *score_id,
+            dot_id,
+            div_id,
+            dim_id: *dim_id,
+            feat_w: *feat_w,
+            dot_step: *dot_step,
+            dot_acc,
+            dot_term,
+            q_read,
+            q_idx: *q_idx,
+            k_read,
+            k_idx: *k_idx,
+            v_read,
+            v_idx: *v_idx,
         };
         reveal(TcNdAst::shape);
         lemma_dy_to_rat_wf(z);
@@ -367,7 +425,9 @@ pub fn extract_tc_online_spec(s: &OpSpec) -> (out: Option<TcOnlineSpec>)
         lemma_rat_compare(dy_to_rat(z), dy_to_rat(rel_tol));
         lemma_dy_scale(z);
         assert(real_dy(z) == 0real) by (nonlinear_arith)
-            requires real_dy(z) == 0real * two(0);
+            requires
+                real_dy(z) == 0real * two(0),
+        ;
         lemma_certify_tc_online_spec(s, sp, ast, dims_w@);
     }
     Some(sp)

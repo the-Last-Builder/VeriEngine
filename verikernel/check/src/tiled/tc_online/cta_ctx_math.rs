@@ -61,11 +61,24 @@ pub proof fn lemma_flat4_bound(b: int, h: int, s: int, d: int, cb: int, ch: int,
         0 <= ((cb * h + ch) * s + ci) * d + cd < b * h * s * d,
 {
     let bh = cb * h + ch;
-    assert(0 <= bh < b * h) by (nonlinear_arith) requires 0 <= cb < b, 0 <= ch < h, bh == cb * h + ch;
+    assert(0 <= bh < b * h) by (nonlinear_arith)
+        requires
+            0 <= cb < b,
+            0 <= ch < h,
+            bh == cb * h + ch,
+    ;
     let bhs = bh * s + ci;
-    assert(0 <= bhs < (b * h) * s) by (nonlinear_arith) requires 0 <= bh < b * h, 0 <= ci < s, bhs == bh * s + ci;
+    assert(0 <= bhs < (b * h) * s) by (nonlinear_arith)
+        requires
+            0 <= bh < b * h,
+            0 <= ci < s,
+            bhs == bh * s + ci,
+    ;
     assert(0 <= bhs * d + cd < ((b * h) * s) * d) by (nonlinear_arith)
-        requires 0 <= bhs < (b * h) * s, 0 <= cd < d;
+        requires
+            0 <= bhs < (b * h) * s,
+            0 <= cd < d,
+    ;
 }
 
 /// Inactive suffix of a `Samples` stream contributes zero to `Samples::fold`.
@@ -95,7 +108,9 @@ pub proof fn lemma_fold_prefix_eq(a: Samples, b: Samples, k: int, m: Cut)
         0 <= k <= a.scores.len() && k <= b.scores.len(),
         a.scores.len() == a.active.len() && a.scores.len() == a.values.len(),
         b.scores.len() == b.active.len() && b.scores.len() == b.values.len(),
-        forall|j: int| 0 <= j < k ==> a.scores[j] == b.scores[j] && a.active[j] == b.active[j] && a.values[j] == b.values[j],
+        forall|j: int|
+            0 <= j < k ==> a.scores[j] == b.scores[j] && a.active[j] == b.active[j] && a.values[j]
+                == b.values[j],
     ensures
         a.fold(0, k, m) == b.fold(0, k, m),
     decreases k,
@@ -152,8 +167,26 @@ pub proof fn lemma_qkv_half_valid(ctx: TcCtaCtx, i: int, j: int, d: int)
     lemma_shape4_size(sp.batch as int, sp.kv_heads as int, sl, dh);
     let q_row = (ctx.cta_batch() * (sp.heads as int) + ctx.cta_head()) * sl + i;
     let k_row = (ctx.cta_batch() * (sp.kv_heads as int) + ctx.kv_head()) * sl + j;
-    lemma_flat4_bound(sp.batch as int, sp.heads as int, sl, dh, ctx.cta_batch(), ctx.cta_head(), i, d);
-    lemma_flat4_bound(sp.batch as int, sp.kv_heads as int, sl, dh, ctx.cta_batch(), ctx.kv_head(), j, d);
+    lemma_flat4_bound(
+        sp.batch as int,
+        sp.heads as int,
+        sl,
+        dh,
+        ctx.cta_batch(),
+        ctx.cta_head(),
+        i,
+        d,
+    );
+    lemma_flat4_bound(
+        sp.batch as int,
+        sp.kv_heads as int,
+        sl,
+        dh,
+        ctx.cta_batch(),
+        ctx.kv_head(),
+        j,
+        d,
+    );
     lemma_coord_inside(q_sh, q_row * dh + d);
     lemma_coord_inside(k_sh, k_row * dh + d);
     lemma_coord_inside(v_sh, k_row * dh + d);
@@ -179,14 +212,33 @@ pub proof fn lemma_causal_truncation_eq(ctx: TcCtaCtx, i: int, d: int, scores: S
         scores.len() == ctx.kv_limit(),
     ensures
         ({
-            let full = tc_nd_row_samples(&ctx.s, &ctx.inp, &ctx.sp(), ctx.cta_batch(), ctx.cta_head(), i, d);
+            let full = tc_nd_row_samples(
+                &ctx.s,
+                &ctx.inp,
+                &ctx.sp(),
+                ctx.cta_batch(),
+                ctx.cta_head(),
+                i,
+                d,
+            );
             let trunc = ctx.row_vecs(i, d, scores).samples();
-            trunc.fold(0, ctx.kv_limit(), Cut::point(0real))
-                == full.fold(0, ctx.sp().seq_len as int, Cut::point(0real))
+            trunc.fold(0, ctx.kv_limit(), Cut::point(0real)) == full.fold(
+                0,
+                ctx.sp().seq_len as int,
+                Cut::point(0real),
+            )
         }),
 {
     lemma_cta_ctx_coords(ctx);
-    let full = tc_nd_row_samples(&ctx.s, &ctx.inp, &ctx.sp(), ctx.cta_batch(), ctx.cta_head(), i, d);
+    let full = tc_nd_row_samples(
+        &ctx.s,
+        &ctx.inp,
+        &ctx.sp(),
+        ctx.cta_batch(),
+        ctx.cta_head(),
+        i,
+        d,
+    );
     let trunc = ctx.row_vecs(i, d, scores).samples();
     let lim = ctx.kv_limit();
     let sl = ctx.sp().seq_len as int;
@@ -201,18 +253,23 @@ pub proof fn lemma_causal_truncation_eq(ctx: TcCtaCtx, i: int, d: int, scores: S
     lemma_inv_sqrt_word(sp.feat_dim);
     let inv_r = inv_sqrt_ideal(sp.feat_dim);
     assert(full.wf()) by {
-        assert forall|j: int| 0 <= j < sl implies (#[trigger] full.scores[j]).wf() && full.values[j].wf() by {
+        assert forall|j: int| 0 <= j < sl implies (#[trigger] full.scores[j]).wf()
+            && full.values[j].wf() by {
             lemma_point(ctx.row_dot(i, j));
             ring::lemma_mul(Cut::point(ctx.row_dot(i, j)), inv_r);
             let sh = buffer_shape(&ctx.s, &ctx.inp, sp.v_buf as int);
             let k_row = (ctx.cta_batch() * (sp.kv_heads as int) + ctx.kv_head()) * sl + j;
-            lemma_point(Storage::Bf16.decode(old_bits(&ctx.inp, sp.v_buf as int, coord(sh, k_row * dh + d))));
+            lemma_point(
+                Storage::Bf16.decode(
+                    old_bits(&ctx.inp, sp.v_buf as int, coord(sh, k_row * dh + d)),
+                ),
+            );
         }
     }
     assert forall|j: int| lim <= j < sl implies !full.active[j] by {}
     lemma_fold_inactive_tail(full, lim, sl, zero);
-    assert forall|j: int| 0 <= j < lim implies trunc.scores[j] == full.scores[j]
-        && trunc.active[j] == full.active[j] && trunc.values[j] == full.values[j] by {
+    assert forall|j: int| 0 <= j < lim implies trunc.scores[j] == full.scores[j] && trunc.active[j]
+        == full.active[j] && trunc.values[j] == full.values[j] by {
         lemma_qkv_half_valid(ctx, i, j, d);
         assert(trunc.scores[j] == scaled_score_ideal(sp.feat_dim, ctx.row_dot(i, j)));
     }
@@ -226,8 +283,9 @@ pub proof fn lemma_flat_dot_prefix(ctx: TcCtaCtx, i: int, j: int, nm1: nat, dot:
         0 <= i < ctx.sp().seq_len as int && 0 <= j < ctx.sp().seq_len as int,
         16 * (nm1 + 1) <= ctx.geo().feat_dim as nat && m <= 16,
         dot.a.len() == 16 && dot.b.len() == 16,
-        forall|k: int| 0 <= k < 16 ==> dot.a[k] == ctx.q_half(i, 16 * (nm1 as int) + k)
-            && dot.b[k] == ctx.k_half(j, 16 * (nm1 as int) + k),
+        forall|k: int|
+            0 <= k < 16 ==> dot.a[k] == ctx.q_half(i, 16 * (nm1 as int) + k) && dot.b[k]
+                == ctx.k_half(j, 16 * (nm1 as int) + k),
     ensures
         ({
             let sp = ctx.sp();
@@ -237,8 +295,28 @@ pub proof fn lemma_flat_dot_prefix(ctx: TcCtaCtx, i: int, j: int, nm1: nat, dot:
             let k_row = (ctx.cta_batch() * (sp.kv_heads as int) + ctx.kv_head()) * sl + j;
             let q_sh = buffer_shape(&ctx.s, &ctx.inp, sp.q_buf as int);
             let k_sh = buffer_shape(&ctx.s, &ctx.inp, sp.k_buf as int);
-            let prev = tc_flat_dot_real(&ctx.inp, sp.q_buf as int, sp.k_buf as int, q_sh, k_sh, q_row, k_row, dh, 16 * nm1);
-            let cur = tc_flat_dot_real(&ctx.inp, sp.q_buf as int, sp.k_buf as int, q_sh, k_sh, q_row, k_row, dh, 16 * nm1 + m);
+            let prev = tc_flat_dot_real(
+                &ctx.inp,
+                sp.q_buf as int,
+                sp.k_buf as int,
+                q_sh,
+                k_sh,
+                q_row,
+                k_row,
+                dh,
+                16 * nm1,
+            );
+            let cur = tc_flat_dot_real(
+                &ctx.inp,
+                sp.q_buf as int,
+                sp.k_buf as int,
+                q_sh,
+                k_sh,
+                q_row,
+                k_row,
+                dh,
+                16 * nm1 + m,
+            );
             cur == prev + (dot.decoded(m).x - Storage::F32.decode(dot.c as int))
         }),
     decreases m,
@@ -272,7 +350,17 @@ proof fn lemma_build_s1_dot_step(ctx: TcCtaCtx, i: int, j: int, n: nat) -> (out:
             let q_sh = buffer_shape(&ctx.s, &ctx.inp, sp.q_buf as int);
             let k_sh = buffer_shape(&ctx.s, &ctx.inp, sp.k_buf as int);
             &&& Storage::F32.finite(w as int)
-            &&& ex == tc_flat_dot_real(&ctx.inp, sp.q_buf as int, sp.k_buf as int, q_sh, k_sh, q_row, k_row, dh, 16 * n)
+            &&& ex == tc_flat_dot_real(
+                &ctx.inp,
+                sp.q_buf as int,
+                sp.k_buf as int,
+                q_sh,
+                k_sh,
+                q_row,
+                k_row,
+                dh,
+                16 * n,
+            )
             &&& abs(ex) <= (16 * n) as real
             &&& abs(Storage::F32.decode(w as int) - ex) <= (n as real) / 8192real
         }),
@@ -303,8 +391,15 @@ proof fn lemma_build_s1_dot_step(ctx: TcCtaCtx, i: int, j: int, n: nat) -> (out:
         let a_seq = Seq::new(16nat, |k: int| ctx.q_half(i, 16 * (nm1 as int) + k));
         let b_seq = Seq::new(16nat, |k: int| ctx.k_half(j, 16 * (nm1 as int) + k));
         let dot = Bf16Dot { a: a_seq, b: b_seq, c: pw };
-        let pf = |k: int| Cut::point(Storage::Bf16.decode(a_seq[k] as int)).mul(Cut::point(Storage::Bf16.decode(b_seq[k] as int)));
-        assert forall|k: int| #![trigger pf(k)] #![trigger dot.a[k]] #![trigger dot.b[k]] 0 <= k < 16 implies {
+        let pf = |k: int|
+            Cut::point(Storage::Bf16.decode(a_seq[k] as int)).mul(
+                Cut::point(Storage::Bf16.decode(b_seq[k] as int)),
+            );
+        assert forall|k: int|
+            #![trigger pf(k)]
+            #![trigger dot.a[k]]
+            #![trigger dot.b[k]]
+            0 <= k < 16 implies {
             let av = Storage::Bf16.decode(dot.a[k] as int);
             let bv = Storage::Bf16.decode(dot.b[k] as int);
             &&& Storage::Bf16.finite(dot.a[k] as int) && Storage::Bf16.finite(dot.b[k] as int)
@@ -347,11 +442,12 @@ pub proof fn lemma_tc_row_vecs_valid(ctx: TcCtaCtx, row_scores: Seq<Seq<int>>, r
         ctx.wf(),
         0 <= r_loc < ctx.geo().br as int && 0 <= d < ctx.geo().feat_dim as int,
         row_scores.len() == ctx.geo().br as nat && row_scores[r_loc].len() == ctx.kv_limit(),
-        forall|j: int| 0 <= j < ctx.kv_limit() ==> #[trigger] tc_scaled_score(
-            ctx.geo().feat_dim,
-            ctx.row_dot(ctx.q_cta_row0() + r_loc, j),
-            row_scores[r_loc][j],
-        ),
+        forall|j: int|
+            0 <= j < ctx.kv_limit() ==> #[trigger] tc_scaled_score(
+                ctx.geo().feat_dim,
+                ctx.row_dot(ctx.q_cta_row0() + r_loc, j),
+                row_scores[r_loc][j],
+            ),
     ensures
         ctx.row_vecs(ctx.q_cta_row0() + r_loc, d, row_scores[r_loc]).valid(),
 {
@@ -378,49 +474,85 @@ pub proof fn lemma_tc_row_vecs_valid(ctx: TcCtaCtx, row_scores: Seq<Seq<int>>, r
 
 /// Tiny projection: pairwise barrier-address disjointness and arena/barrier disjointness.
 pub proof fn lemma_bar_addrs_disjoint(ctx: TcCtaCtx)
-    requires ctx.wf(),
+    requires
+        ctx.wf(),
     ensures
-        forall|si: nat| #![trigger ctx.full_bar_addr(si)] #![trigger ctx.empty_bar_addr(si)] si < ctx.geo().stages ==>
-            ctx.full_bar_addr(si) != ctx.q_bar_addr() && ctx.empty_bar_addr(si) != ctx.q_bar_addr(),
-        forall|si: nat, sj: nat| #![trigger ctx.full_bar_addr(si), ctx.empty_bar_addr(sj)]
-            si < ctx.geo().stages && sj < ctx.geo().stages ==> ctx.full_bar_addr(si) != ctx.empty_bar_addr(sj),
-        forall|si: nat, sj: nat| #![trigger ctx.full_bar_addr(si), ctx.full_bar_addr(sj)]
-            si < ctx.geo().stages && sj < ctx.geo().stages && si != sj ==> ctx.full_bar_addr(si) != ctx.full_bar_addr(sj),
-        forall|si: nat, sj: nat| #![trigger ctx.empty_bar_addr(si), ctx.empty_bar_addr(sj)]
-            si < ctx.geo().stages && sj < ctx.geo().stages && si != sj ==> ctx.empty_bar_addr(si) != ctx.empty_bar_addr(sj),
+        forall|si: nat|
+            #![trigger ctx.full_bar_addr(si)]
+            #![trigger ctx.empty_bar_addr(si)]
+            si < ctx.geo().stages ==> ctx.full_bar_addr(si) != ctx.q_bar_addr()
+                && ctx.empty_bar_addr(si) != ctx.q_bar_addr(),
+        forall|si: nat, sj: nat|
+            #![trigger ctx.full_bar_addr(si), ctx.empty_bar_addr(sj)]
+            si < ctx.geo().stages && sj < ctx.geo().stages ==> ctx.full_bar_addr(si)
+                != ctx.empty_bar_addr(sj),
+        forall|si: nat, sj: nat|
+            #![trigger ctx.full_bar_addr(si), ctx.full_bar_addr(sj)]
+            si < ctx.geo().stages && sj < ctx.geo().stages && si != sj ==> ctx.full_bar_addr(si)
+                != ctx.full_bar_addr(sj),
+        forall|si: nat, sj: nat|
+            #![trigger ctx.empty_bar_addr(si), ctx.empty_bar_addr(sj)]
+            si < ctx.geo().stages && sj < ctx.geo().stages && si != sj ==> ctx.empty_bar_addr(si)
+                != ctx.empty_bar_addr(sj),
         !spans_overlap(ctx.arena_base(), ctx.geo().arena_bytes as nat, ctx.q_bar_addr(), 8),
-        forall|si: nat| #![trigger ctx.full_bar_addr(si)] #![trigger ctx.empty_bar_addr(si)] si < ctx.geo().stages ==>
-            !spans_overlap(ctx.arena_base(), ctx.geo().arena_bytes as nat, ctx.full_bar_addr(si), 8)
-            && !spans_overlap(ctx.arena_base(), ctx.geo().arena_bytes as nat, ctx.empty_bar_addr(si), 8),
+        forall|si: nat|
+            #![trigger ctx.full_bar_addr(si)]
+            #![trigger ctx.empty_bar_addr(si)]
+            si < ctx.geo().stages ==> !spans_overlap(
+                ctx.arena_base(),
+                ctx.geo().arena_bytes as nat,
+                ctx.full_bar_addr(si),
+                8,
+            ) && !spans_overlap(
+                ctx.arena_base(),
+                ctx.geo().arena_bytes as nat,
+                ctx.empty_bar_addr(si),
+                8,
+            ),
 {
     let g = ctx.geo();
     let pl = ctx.place();
-    assert(g.q_bar_region != g.full_region && g.q_bar_region != g.empty_region
-        && g.q_bar_region != g.arena_region && g.full_region != g.empty_region
-        && g.full_region != g.arena_region && g.empty_region != g.arena_region
-        && region_ok(&ctx.l, g.q_bar_region, 8, 8)
-        && region_ok(&ctx.l, g.full_region, (g.stages as nat) * 8, 8)
-        && region_ok(&ctx.l, g.empty_region, (g.stages as nat) * 8, 8)
-        && region_ok(&ctx.l, g.arena_region, g.arena_bytes as nat, 1024)
-        && g.stages >= 2 && (g.n_wgs == 1 || g.n_wgs == 2)
-        && (g.feat_dim == 64 || g.feat_dim == 128) && g.q_wg_bytes == 64 * g.feat_dim * 2
-        && g.q_bytes == g.n_wgs * g.q_wg_bytes && g.q_bytes <= g.arena_bytes
-        && placement::general_admissible(&ctx.l, pl)) by {
-        reveal(TcCtaCtx::wf); reveal(tc_plan_valid); reveal(TcGeo::valid); reveal(async_service_configured);
+    assert(g.q_bar_region != g.full_region && g.q_bar_region != g.empty_region && g.q_bar_region
+        != g.arena_region && g.full_region != g.empty_region && g.full_region != g.arena_region
+        && g.empty_region != g.arena_region && region_ok(&ctx.l, g.q_bar_region, 8, 8) && region_ok(
+        &ctx.l,
+        g.full_region,
+        (g.stages as nat) * 8,
+        8,
+    ) && region_ok(&ctx.l, g.empty_region, (g.stages as nat) * 8, 8) && region_ok(
+        &ctx.l,
+        g.arena_region,
+        g.arena_bytes as nat,
+        1024,
+    ) && g.stages >= 2 && (g.n_wgs == 1 || g.n_wgs == 2) && (g.feat_dim == 64 || g.feat_dim == 128)
+        && g.q_wg_bytes == 64 * g.feat_dim * 2 && g.q_bytes == g.n_wgs * g.q_wg_bytes && g.q_bytes
+        <= g.arena_bytes && placement::general_admissible(&ctx.l, pl)) by {
+        reveal(TcCtaCtx::wf);
+        reveal(tc_plan_valid);
+        reveal(TcGeo::valid);
+        reveal(async_service_configured);
     }
     assert(g.arena_bytes >= 8192) by (nonlinear_arith)
-        requires g.n_wgs == 1 || g.n_wgs == 2, g.feat_dim == 64 || g.feat_dim == 128,
-            g.q_wg_bytes == 64 * g.feat_dim * 2, g.q_bytes == g.n_wgs * g.q_wg_bytes, g.q_bytes <= g.arena_bytes;
+        requires
+            g.n_wgs == 1 || g.n_wgs == 2,
+            g.feat_dim == 64 || g.feat_dim == 128,
+            g.q_wg_bytes == 64 * g.feat_dim * 2,
+            g.q_bytes == g.n_wgs * g.q_wg_bytes,
+            g.q_bytes <= g.arena_bytes,
+    ;
     reveal(placement::general_shared);
     let ds = ctx.l.shared_regions@;
-    let iq = choose|i: int| #[trigger] placement::names(ds, g.q_bar_region, i)
-        && placement::region_bytes(&ctx.l, ds[i]) >= 8;
-    let ifu = choose|i: int| #[trigger] placement::names(ds, g.full_region, i)
-        && placement::region_bytes(&ctx.l, ds[i]) >= (g.stages as nat) * 8;
-    let iem = choose|i: int| #[trigger] placement::names(ds, g.empty_region, i)
-        && placement::region_bytes(&ctx.l, ds[i]) >= (g.stages as nat) * 8;
-    let iar = choose|i: int| #[trigger] placement::names(ds, g.arena_region, i)
-        && placement::region_bytes(&ctx.l, ds[i]) >= g.arena_bytes as nat;
+    let iq = choose|i: int| #[trigger]
+        placement::names(ds, g.q_bar_region, i) && placement::region_bytes(&ctx.l, ds[i]) >= 8;
+    let ifu = choose|i: int| #[trigger]
+        placement::names(ds, g.full_region, i) && placement::region_bytes(&ctx.l, ds[i]) >= (
+        g.stages as nat) * 8;
+    let iem = choose|i: int| #[trigger]
+        placement::names(ds, g.empty_region, i) && placement::region_bytes(&ctx.l, ds[i]) >= (
+        g.stages as nat) * 8;
+    let iar = choose|i: int| #[trigger]
+        placement::names(ds, g.arena_region, i) && placement::region_bytes(&ctx.l, ds[i])
+            >= g.arena_bytes as nat;
     assert(iq != ifu && iq != iem && iq != iar && ifu != iem && ifu != iar && iem != iar);
     lemma_unique_region_idx(&ctx.l, g.q_bar_region, iq);
     lemma_unique_region_idx(&ctx.l, g.full_region, ifu);

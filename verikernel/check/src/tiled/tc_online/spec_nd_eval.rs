@@ -197,47 +197,164 @@ pub proof fn lemma_eval_4d_idx(
             &&& inside(sh, cs) && 0 <= flat < size(sh) as int && coord(sh, flat) =~= cs
         }),
 {
-    let sh = seq![
+    let sh = seq![ec.sp.batch as int, a.h_dim as int, ec.sp.seq_len as int, ec.sp.feat_dim as int];
+    let cs = seq![ec.p[0], a.hg_val, a.pos_val, a.comp_val];
+    assert(buffer_shape(&ec.s, &ec.inp, a.buf as int) =~= sh);
+    lemma_horner_4d(
         ec.sp.batch as int,
         a.h_dim as int,
         ec.sp.seq_len as int,
         ec.sp.feat_dim as int,
-    ];
-    let cs = seq![ec.p[0], a.hg_val, a.pos_val, a.comp_val];
-    assert(buffer_shape(&ec.s, &ec.inp, a.buf as int) =~= sh);
-    lemma_horner_4d(ec.sp.batch as int, a.h_dim as int, ec.sp.seq_len as int, ec.sp.feat_dim as int, cs);
+        cs,
+    );
     match node_at(ec.s.math.nodes@, a.idx_id) {
         Some(verimath_model::opspec::Expr::Binary { lhs: mul_d, rhs: comp_id, .. }) => {
             match node_at(ec.s.math.nodes@, mul_d) {
                 Some(verimath_model::opspec::Expr::Binary { lhs: row_id, rhs: d_lit, .. }) => {
                     match node_at(ec.s.math.nodes@, row_id) {
-                        Some(verimath_model::opspec::Expr::Binary { lhs: mul_s, rhs: pos_id, .. }) => {
+                        Some(
+                            verimath_model::opspec::Expr::Binary { lhs: mul_s, rhs: pos_id, .. },
+                        ) => {
                             match node_at(ec.s.math.nodes@, mul_s) {
-                                Some(verimath_model::opspec::Expr::Binary { lhs: bh_id, rhs: s_lit, .. }) => {
+                                Some(
+                                    verimath_model::opspec::Expr::Binary {
+                                        lhs: bh_id,
+                                        rhs: s_lit,
+                                        ..
+                                    },
+                                ) => {
                                     match node_at(ec.s.math.nodes@, bh_id) {
-                                        Some(verimath_model::opspec::Expr::Binary { lhs: mul_h, rhs: hg_id, .. }) => {
+                                        Some(
+                                            verimath_model::opspec::Expr::Binary {
+                                                lhs: mul_h,
+                                                rhs: hg_id,
+                                                ..
+                                            },
+                                        ) => {
                                             match node_at(ec.s.math.nodes@, mul_h) {
-                                                Some(verimath_model::opspec::Expr::Binary { lhs: b_id, rhs: h_lit, .. }) => {
-                                                    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, locals, &b_id) == Value::Int(ec.p[0]));
-                                                    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, locals, &h_lit) == Value::Int(a.h_dim as int));
-                                                    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, locals, &mul_h) == Value::Int(ec.p[0] * (a.h_dim as int)));
-                                                    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, locals, &bh_id) == Value::Int(ec.p[0] * (a.h_dim as int) + a.hg_val));
-                                                    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, locals, &s_lit) == Value::Int(ec.sp.seq_len as int));
-                                                    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, locals, &mul_s) == Value::Int((ec.p[0] * (a.h_dim as int) + a.hg_val) * (ec.sp.seq_len as int)));
-                                                    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, locals, &row_id) == Value::Int((ec.p[0] * (a.h_dim as int) + a.hg_val) * (ec.sp.seq_len as int) + a.pos_val));
-                                                    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, locals, &d_lit) == Value::Int(ec.sp.feat_dim as int));
-                                                    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, locals, &mul_d) == Value::Int(((ec.p[0] * (a.h_dim as int) + a.hg_val) * (ec.sp.seq_len as int) + a.pos_val) * (ec.sp.feat_dim as int)));
-                                                    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, locals, &a.idx_id) == Value::Int(((ec.p[0] * (a.h_dim as int) + a.hg_val) * (ec.sp.seq_len as int) + a.pos_val) * (ec.sp.feat_dim as int) + a.comp_val));
-                                                    assert(expr_sort(&ec.s, 4, lsorts, &b_id) == Some(Sort::Int));
-                                                    assert(expr_sort(&ec.s, 4, lsorts, &h_lit) == Some(Sort::Int));
-                                                    assert(expr_sort(&ec.s, 4, lsorts, &mul_h) == Some(Sort::Int));
-                                                    assert(expr_sort(&ec.s, 4, lsorts, &bh_id) == Some(Sort::Int));
-                                                    assert(expr_sort(&ec.s, 4, lsorts, &s_lit) == Some(Sort::Int));
-                                                    assert(expr_sort(&ec.s, 4, lsorts, &mul_s) == Some(Sort::Int));
-                                                    assert(expr_sort(&ec.s, 4, lsorts, &row_id) == Some(Sort::Int));
-                                                    assert(expr_sort(&ec.s, 4, lsorts, &d_lit) == Some(Sort::Int));
-                                                    assert(expr_sort(&ec.s, 4, lsorts, &mul_d) == Some(Sort::Int));
-                                                    assert(expr_sort(&ec.s, 4, lsorts, &a.idx_id) == Some(Sort::Int));
+                                                Some(
+                                                    verimath_model::opspec::Expr::Binary {
+                                                        lhs: b_id,
+                                                        rhs: h_lit,
+                                                        ..
+                                                    },
+                                                ) => {
+                                                    assert(eval_node(
+                                                        &ec.s,
+                                                        ec.s.math.nodes@,
+                                                        &ec.inp,
+                                                        ec.p,
+                                                        locals,
+                                                        &b_id,
+                                                    ) == Value::Int(ec.p[0]));
+                                                    assert(eval_node(
+                                                        &ec.s,
+                                                        ec.s.math.nodes@,
+                                                        &ec.inp,
+                                                        ec.p,
+                                                        locals,
+                                                        &h_lit,
+                                                    ) == Value::Int(a.h_dim as int));
+                                                    assert(eval_node(
+                                                        &ec.s,
+                                                        ec.s.math.nodes@,
+                                                        &ec.inp,
+                                                        ec.p,
+                                                        locals,
+                                                        &mul_h,
+                                                    ) == Value::Int(ec.p[0] * (a.h_dim as int)));
+                                                    assert(eval_node(
+                                                        &ec.s,
+                                                        ec.s.math.nodes@,
+                                                        &ec.inp,
+                                                        ec.p,
+                                                        locals,
+                                                        &bh_id,
+                                                    ) == Value::Int(
+                                                        ec.p[0] * (a.h_dim as int) + a.hg_val,
+                                                    ));
+                                                    assert(eval_node(
+                                                        &ec.s,
+                                                        ec.s.math.nodes@,
+                                                        &ec.inp,
+                                                        ec.p,
+                                                        locals,
+                                                        &s_lit,
+                                                    ) == Value::Int(ec.sp.seq_len as int));
+                                                    assert(eval_node(
+                                                        &ec.s,
+                                                        ec.s.math.nodes@,
+                                                        &ec.inp,
+                                                        ec.p,
+                                                        locals,
+                                                        &mul_s,
+                                                    ) == Value::Int(
+                                                        (ec.p[0] * (a.h_dim as int) + a.hg_val) * (
+                                                        ec.sp.seq_len as int),
+                                                    ));
+                                                    assert(eval_node(
+                                                        &ec.s,
+                                                        ec.s.math.nodes@,
+                                                        &ec.inp,
+                                                        ec.p,
+                                                        locals,
+                                                        &row_id,
+                                                    ) == Value::Int(
+                                                        (ec.p[0] * (a.h_dim as int) + a.hg_val) * (
+                                                        ec.sp.seq_len as int) + a.pos_val,
+                                                    ));
+                                                    assert(eval_node(
+                                                        &ec.s,
+                                                        ec.s.math.nodes@,
+                                                        &ec.inp,
+                                                        ec.p,
+                                                        locals,
+                                                        &d_lit,
+                                                    ) == Value::Int(ec.sp.feat_dim as int));
+                                                    assert(eval_node(
+                                                        &ec.s,
+                                                        ec.s.math.nodes@,
+                                                        &ec.inp,
+                                                        ec.p,
+                                                        locals,
+                                                        &mul_d,
+                                                    ) == Value::Int(
+                                                        ((ec.p[0] * (a.h_dim as int) + a.hg_val) * (
+                                                        ec.sp.seq_len as int) + a.pos_val) * (
+                                                        ec.sp.feat_dim as int),
+                                                    ));
+                                                    assert(eval_node(
+                                                        &ec.s,
+                                                        ec.s.math.nodes@,
+                                                        &ec.inp,
+                                                        ec.p,
+                                                        locals,
+                                                        &a.idx_id,
+                                                    ) == Value::Int(
+                                                        ((ec.p[0] * (a.h_dim as int) + a.hg_val) * (
+                                                        ec.sp.seq_len as int) + a.pos_val) * (
+                                                        ec.sp.feat_dim as int) + a.comp_val,
+                                                    ));
+                                                    assert(expr_sort(&ec.s, 4, lsorts, &b_id)
+                                                        == Some(Sort::Int));
+                                                    assert(expr_sort(&ec.s, 4, lsorts, &h_lit)
+                                                        == Some(Sort::Int));
+                                                    assert(expr_sort(&ec.s, 4, lsorts, &mul_h)
+                                                        == Some(Sort::Int));
+                                                    assert(expr_sort(&ec.s, 4, lsorts, &bh_id)
+                                                        == Some(Sort::Int));
+                                                    assert(expr_sort(&ec.s, 4, lsorts, &s_lit)
+                                                        == Some(Sort::Int));
+                                                    assert(expr_sort(&ec.s, 4, lsorts, &mul_s)
+                                                        == Some(Sort::Int));
+                                                    assert(expr_sort(&ec.s, 4, lsorts, &row_id)
+                                                        == Some(Sort::Int));
+                                                    assert(expr_sort(&ec.s, 4, lsorts, &d_lit)
+                                                        == Some(Sort::Int));
+                                                    assert(expr_sort(&ec.s, 4, lsorts, &mul_d)
+                                                        == Some(Sort::Int));
+                                                    assert(expr_sort(&ec.s, 4, lsorts, &a.idx_id)
+                                                        == Some(Sort::Int));
                                                     let _ = (hg_id, pos_id, comp_id);
                                                 },
                                                 _ => {},
@@ -387,9 +504,21 @@ pub proof fn lemma_eval_dot_steps(
             == Value::Real(next_n));
         assert(abs(qv * kv) == abs(qv) * abs(kv)) by (nonlinear_arith)
             requires
-                abs(qv) == if qv >= 0real { qv } else { -qv },
-                abs(kv) == if kv >= 0real { kv } else { -kv },
-                abs(qv * kv) == if qv * kv >= 0real { qv * kv } else { -(qv * kv) },
+                abs(qv) == if qv >= 0real {
+                    qv
+                } else {
+                    -qv
+                },
+                abs(kv) == if kv >= 0real {
+                    kv
+                } else {
+                    -kv
+                },
+                abs(qv * kv) == if qv * kv >= 0real {
+                    qv * kv
+                } else {
+                    -(qv * kv)
+                },
         ;
         assert(next_n.valid && abs(next_n.x) <= next_n.mag);
         lemma_eval_dot_steps(ec, outer_locals, j, d_start + 1, Value::Real(next_n));

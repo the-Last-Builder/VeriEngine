@@ -36,15 +36,37 @@ proof fn lemma_sym_step_shr(
         pre.threads[t].pc < ctx.lines().len(),
         ctx.lines()[pre.threads[t].pc as int] is Inst,
         ctx.lines()[pre.threads[t].pc as int]->Inst_inst is ShrU32,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, ctx.lines()[pre.threads[t].pc as int]->Inst_inst),
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf, pre.threads[t], pre.ideal_regs[t]),
-        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(sf_next),
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            ctx.lines()[pre.threads[t].pc as int]->Inst_inst,
+        ),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf,
+            pre.threads[t],
+            pre.ideal_regs[t],
+        ),
+        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(
+            sf_next,
+        ),
     ensures
         tc_step_env(ctx).step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] tc_step_env(ctx).step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
         post.threads[t].pc == pre.threads[t].pc + 1,
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf_next, post.threads[t], post.ideal_regs[t]),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf_next,
+            post.threads[t],
+            post.ideal_regs[t],
+        ),
 {
     lemma_cta_ctx_coords(ctx);
     lemma_cta_regions_valid(ctx);
@@ -69,7 +91,10 @@ proof fn lemma_sym_step_shr(
             lemma_sym_upd_r(ctx, t, sf, pre, post, (dst_r, v_sym, val));
             post
         },
-        _ => { assert(false); pre },
+        _ => {
+            assert(false);
+            pre
+        },
     }
 }
 
@@ -87,15 +112,37 @@ proof fn lemma_sym_step_and(
         pre.threads[t].pc < ctx.lines().len(),
         ctx.lines()[pre.threads[t].pc as int] is Inst,
         ctx.lines()[pre.threads[t].pc as int]->Inst_inst is AndB32,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, ctx.lines()[pre.threads[t].pc as int]->Inst_inst),
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf, pre.threads[t], pre.ideal_regs[t]),
-        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(sf_next),
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            ctx.lines()[pre.threads[t].pc as int]->Inst_inst,
+        ),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf,
+            pre.threads[t],
+            pre.ideal_regs[t],
+        ),
+        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(
+            sf_next,
+        ),
     ensures
         tc_step_env(ctx).step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] tc_step_env(ctx).step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
         post.threads[t].pc == pre.threads[t].pc + 1,
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf_next, post.threads[t], post.ideal_regs[t]),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf_next,
+            post.threads[t],
+            post.ideal_regs[t],
+        ),
 {
     lemma_cta_ctx_coords(ctx);
     lemma_cta_regions_valid(ctx);
@@ -118,7 +165,10 @@ proof fn lemma_sym_step_and(
             lemma_sym_upd_r(ctx, t, sf, pre, post, (dst_r, v_sym, val));
             post
         },
-        _ => { assert(false); pre },
+        _ => {
+            assert(false);
+            pre
+        },
     }
 }
 
@@ -136,15 +186,37 @@ proof fn lemma_sym_step_shl(
         pre.threads[t].pc < ctx.lines().len(),
         ctx.lines()[pre.threads[t].pc as int] is Inst,
         ctx.lines()[pre.threads[t].pc as int]->Inst_inst is ShlB32,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, ctx.lines()[pre.threads[t].pc as int]->Inst_inst),
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf, pre.threads[t], pre.ideal_regs[t]),
-        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(sf_next),
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            ctx.lines()[pre.threads[t].pc as int]->Inst_inst,
+        ),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf,
+            pre.threads[t],
+            pre.ideal_regs[t],
+        ),
+        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(
+            sf_next,
+        ),
     ensures
         tc_step_env(ctx).step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] tc_step_env(ctx).step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
         post.threads[t].pc == pre.threads[t].pc + 1,
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf_next, post.threads[t], post.ideal_regs[t]),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf_next,
+            post.threads[t],
+            post.ideal_regs[t],
+        ),
 {
     lemma_cta_ctx_coords(ctx);
     lemma_cta_regions_valid(ctx);
@@ -160,7 +232,10 @@ proof fn lemma_sym_step_shl(
             assert(0 <= aval <= 3 && (shift == 1 || shift == 3 || shift == 4 || shift == 6));
             assert(pow2(shift as nat) <= 64);
             assert(aval * (pow2(shift as nat) as int) < 4294967296) by (nonlinear_arith)
-                requires 0 <= aval <= 3, pow2(shift as nat) <= 64;
+                requires
+                    0 <= aval <= 3,
+                    pow2(shift as nat) <= 64,
+            ;
             let val = spec_shl_b32(aval, shift);
             lemma_shl_iter_mul(aval, shift as nat);
             lemma_small_mod((aval * (pow2(shift as nat) as int)) as nat, 4294967296nat);
@@ -170,7 +245,10 @@ proof fn lemma_sym_step_shl(
             lemma_sym_upd_r(ctx, t, sf, pre, post, (dst_r, v_sym, val));
             post
         },
-        _ => { assert(false); pre },
+        _ => {
+            assert(false);
+            pre
+        },
     }
 }
 
@@ -187,12 +265,29 @@ proof fn lemma_sym_step_arith(
         0 <= t < ctx.n_threads(),
         pre.threads[t].pc < ctx.lines().len(),
         ctx.lines()[pre.threads[t].pc as int] is Inst,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, ctx.lines()[pre.threads[t].pc as int]->Inst_inst),
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf, pre.threads[t], pre.ideal_regs[t]),
-        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(sf_next),
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            ctx.lines()[pre.threads[t].pc as int]->Inst_inst,
+        ),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf,
+            pre.threads[t],
+            pre.ideal_regs[t],
+        ),
+        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(
+            sf_next,
+        ),
         match ctx.lines()[pre.threads[t].pc as int]->Inst_inst {
-            KernelInst::SubU32 { .. } | KernelInst::MulLoU32 { .. }
-                | KernelInst::AddU32 { .. } | KernelInst::MadLoU32 { .. } | KernelInst::SetpU32 { .. } => true,
+            KernelInst::SubU32 { .. }
+            | KernelInst::MulLoU32 { .. }
+            | KernelInst::AddU32 { .. }
+            | KernelInst::MadLoU32 { .. }
+            | KernelInst::SetpU32 { .. } => true,
             _ => false,
         },
     ensures
@@ -200,7 +295,15 @@ proof fn lemma_sym_step_arith(
         forall|p2: CtaState| #[trigger] tc_step_env(ctx).step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
         post.threads[t].pc == pre.threads[t].pc + 1,
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf_next, post.threads[t], post.ideal_regs[t]),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf_next,
+            post.threads[t],
+            post.ideal_regs[t],
+        ),
 {
     lemma_cta_ctx_coords(ctx);
     lemma_cta_regions_valid(ctx);
@@ -215,11 +318,24 @@ proof fn lemma_sym_step_arith(
     assert(0 <= cta_q_row0(g, tc) < ctx.kv_limit() <= 4096);
     let rar = placement::general_binding(&ctx.l, ctx.place(), g.arena_region)->Some_0;
     assert(rar.base as int == ctx.arena_base());
-    assert(wg_id * (g.q_wg_bytes as int) == (if wg_id == 0 { 0 } else { g.q_wg_bytes as int })) by (nonlinear_arith)
-        requires wg_id == 0 || wg_id == 1;
+    assert(wg_id * (g.q_wg_bytes as int) == (if wg_id == 0 {
+        0
+    } else {
+        g.q_wg_bytes as int
+    })) by (nonlinear_arith)
+        requires
+            wg_id == 0 || wg_id == 1,
+    ;
     assert(g.q_wg_bytes == 8192 || g.q_wg_bytes == 16384);
-    assert((g.q_bytes as int) == (if g.n_wgs == 1 { g.q_wg_bytes as int } else { 2 * (g.q_wg_bytes as int) })) by (nonlinear_arith)
-        requires g.q_bytes == g.n_wgs * g.q_wg_bytes, g.n_wgs == 1 || g.n_wgs == 2;
+    assert((g.q_bytes as int) == (if g.n_wgs == 1 {
+        g.q_wg_bytes as int
+    } else {
+        2 * (g.q_wg_bytes as int)
+    })) by (nonlinear_arith)
+        requires
+            g.q_bytes == g.n_wgs * g.q_wg_bytes,
+            g.n_wgs == 1 || g.n_wgs == 2,
+    ;
     match inst {
         KernelInst::SubU32 { dst_r, lhs_r, rhs_u32: U32Operand::Reg { reg } } => {
             let lv = lemma_sym_get_r(ctx, t, sf, th, pre.ideal_regs[t], lhs_r);
@@ -234,7 +350,12 @@ proof fn lemma_sym_step_arith(
             let lv = lemma_sym_get_r(ctx, t, sf, th, pre.ideal_regs[t], lhs_r);
             let prod = lv * (val as int);
             assert(0 <= prod < 4294967296) by (nonlinear_arith)
-                requires prod == lv * (val as int), 0 <= lv < ctx.q_blocks(), val == g.br, ctx.q_blocks() * (g.br as int) <= 4096;
+                requires
+                    prod == lv * (val as int),
+                    0 <= lv < ctx.q_blocks(),
+                    val == g.br,
+                    ctx.q_blocks() * (g.br as int) <= 4096,
+            ;
             lemma_small_mod(prod as nat, 4294967296nat);
             let post = lemma_exec_u32_alu(env, pre, t, dst_r, prod);
             lemma_sym_upd_r(ctx, t, sf, pre, post, (dst_r, TcSymU32::QCtaRow0, prod));
@@ -268,12 +389,17 @@ proof fn lemma_sym_step_arith(
         },
         KernelInst::SetpU32 { dst_p, lhs_r, .. } => {
             let _ = lemma_sym_get_r(ctx, t, sf, th, pre.ideal_regs[t], lhs_r);
-            assert(sf.p.len() == th.p.len()) by { reveal(tc_sym_agrees); }
+            assert(sf.p.len() == th.p.len()) by {
+                reveal(tc_sym_agrees);
+            }
             let post = lemma_exec_setp_u32(env, pre, t, dst_p, tc.coords.tid_x == 0);
             lemma_sym_upd_other(ctx, t, sf, sf_next, pre, post);
             post
         },
-        _ => { assert(false); pre },
+        _ => {
+            assert(false);
+            pre
+        },
     }
 }
 
@@ -290,13 +416,31 @@ proof fn lemma_sym_step_misc(
         0 <= t < ctx.n_threads(),
         pre.threads[t].pc < ctx.lines().len(),
         ctx.lines()[pre.threads[t].pc as int] is Inst,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, ctx.lines()[pre.threads[t].pc as int]->Inst_inst),
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf, pre.threads[t], pre.ideal_regs[t]),
-        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(sf_next),
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            ctx.lines()[pre.threads[t].pc as int]->Inst_inst,
+        ),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf,
+            pre.threads[t],
+            pre.ideal_regs[t],
+        ),
+        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(
+            sf_next,
+        ),
         match ctx.lines()[pre.threads[t].pc as int]->Inst_inst {
-            KernelInst::LoadParamTensorMap { .. } | KernelInst::ReadSpecial { .. }
-                | KernelInst::MovU32 { .. } | KernelInst::SmemBase { .. }
-                | KernelInst::CvtU64U32 { .. } | KernelInst::OrB64Imm { .. } | KernelInst::MovF32 { .. } => true,
+            KernelInst::LoadParamTensorMap { .. }
+            | KernelInst::ReadSpecial { .. }
+            | KernelInst::MovU32 { .. }
+            | KernelInst::SmemBase { .. }
+            | KernelInst::CvtU64U32 { .. }
+            | KernelInst::OrB64Imm { .. }
+            | KernelInst::MovF32 { .. } => true,
             _ => false,
         },
     ensures
@@ -304,7 +448,15 @@ proof fn lemma_sym_step_misc(
         forall|p2: CtaState| #[trigger] tc_step_env(ctx).step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
         post.threads[t].pc == pre.threads[t].pc + 1,
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf_next, post.threads[t], post.ideal_regs[t]),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf_next,
+            post.threads[t],
+            post.ideal_regs[t],
+        ),
 {
     lemma_cta_ctx_coords(ctx);
     lemma_cta_regions_valid(ctx);
@@ -319,12 +471,27 @@ proof fn lemma_sym_step_misc(
     assert(0 <= cta_q_row0(g, tc) < ctx.kv_limit() <= 4096);
     let rar = placement::general_binding(&ctx.l, ctx.place(), g.arena_region)->Some_0;
     assert(rar.base as int == ctx.arena_base());
-    assert(wg_id * (g.q_wg_bytes as int) == (if wg_id == 0 { 0 } else { g.q_wg_bytes as int })) by (nonlinear_arith)
-        requires wg_id == 0 || wg_id == 1;
+    assert(wg_id * (g.q_wg_bytes as int) == (if wg_id == 0 {
+        0
+    } else {
+        g.q_wg_bytes as int
+    })) by (nonlinear_arith)
+        requires
+            wg_id == 0 || wg_id == 1,
+    ;
     assert(g.q_wg_bytes == 8192 || g.q_wg_bytes == 16384);
-    assert((g.q_bytes as int) == (if g.n_wgs == 1 { g.q_wg_bytes as int } else { 2 * (g.q_wg_bytes as int) })) by (nonlinear_arith)
-        requires g.q_bytes == g.n_wgs * g.q_wg_bytes, g.n_wgs == 1 || g.n_wgs == 2;
-    assert(sf.r.len() == th.r.len() && sf.rd.len() == th.rd.len() && sf.f.len() == th.f.len()) by { reveal(tc_sym_agrees); }
+    assert((g.q_bytes as int) == (if g.n_wgs == 1 {
+        g.q_wg_bytes as int
+    } else {
+        2 * (g.q_wg_bytes as int)
+    })) by (nonlinear_arith)
+        requires
+            g.q_bytes == g.n_wgs * g.q_wg_bytes,
+            g.n_wgs == 1 || g.n_wgs == 2,
+    ;
+    assert(sf.r.len() == th.r.len() && sf.rd.len() == th.rd.len() && sf.f.len() == th.f.len()) by {
+        reveal(tc_sym_agrees);
+    }
     match inst {
         KernelInst::LoadParamTensorMap { dst_rd, param_id } => {
             let v = tc.params_u64[param_id] as int;
@@ -347,7 +514,14 @@ proof fn lemma_sym_step_misc(
         KernelInst::SmemBase { dst_r, region_id } => {
             let r = placement::general_binding(&ctx.l, ctx.place(), region_id)->Some_0;
             let post = lemma_exec_u32_src(env, pre, t, dst_r, r.base as int);
-            lemma_sym_upd_r(ctx, t, sf, pre, post, (dst_r, TcSymU32::SmemOff { region: region_id, off: 0 }, r.base as int));
+            lemma_sym_upd_r(
+                ctx,
+                t,
+                sf,
+                pre,
+                post,
+                (dst_r, TcSymU32::SmemOff { region: region_id, off: 0 }, r.base as int),
+            );
             post
         },
         KernelInst::CvtU64U32 { dst_rd, src_r } => {
@@ -357,20 +531,36 @@ proof fn lemma_sym_step_misc(
             post
         },
         KernelInst::OrB64Imm { dst_rd, src_rd, imm64 } => {
-            assert(spec_current_rd(th, src_rd) == Ok(eval_tc_u64(g, &ctx.l, ctx.place(), tc, sf.rd[src_rd.id as int])->Some_0)) by {
+            assert(spec_current_rd(th, src_rd) == Ok(
+                eval_tc_u64(g, &ctx.l, ctx.place(), tc, sf.rd[src_rd.id as int])->Some_0,
+            )) by {
                 reveal(tc_sym_agrees);
                 let _ = sf.rd[src_rd.id as int];
             }
             let rar = placement::general_binding(&ctx.l, ctx.place(), g.arena_region)->Some_0;
             assert(rar.base as int == ctx.arena_base() && (rar.base as int) % 16 == 0);
-            assert(wg_id * (g.q_wg_bytes as int) == (if wg_id == 0 { 0 } else { g.q_wg_bytes as int })) by (nonlinear_arith)
-        requires wg_id == 0 || wg_id == 1;
-    assert(g.q_wg_bytes == 8192 || g.q_wg_bytes == 16384);
-    assert((g.q_bytes as int) == (if g.n_wgs == 1 { g.q_wg_bytes as int } else { 2 * (g.q_wg_bytes as int) })) by (nonlinear_arith)
-        requires g.q_bytes == g.n_wgs * g.q_wg_bytes, g.n_wgs == 1 || g.n_wgs == 2;
+            assert(wg_id * (g.q_wg_bytes as int) == (if wg_id == 0 {
+                0
+            } else {
+                g.q_wg_bytes as int
+            })) by (nonlinear_arith)
+                requires
+                    wg_id == 0 || wg_id == 1,
+            ;
+            assert(g.q_wg_bytes == 8192 || g.q_wg_bytes == 16384);
+            assert((g.q_bytes as int) == (if g.n_wgs == 1 {
+                g.q_wg_bytes as int
+            } else {
+                2 * (g.q_wg_bytes as int)
+            })) by (nonlinear_arith)
+                requires
+                    g.q_bytes == g.n_wgs * g.q_wg_bytes,
+                    g.n_wgs == 1 || g.n_wgs == 2,
+            ;
             assert((g.q_wg_bytes as int) % 16 == 0);
             let addr = match sf.rd[src_rd.id as int] {
-                TcSymU64::DescWideQWg { off } => (rar.base as int) + wg_id * (g.q_wg_bytes as int) + (off as int),
+                TcSymU64::DescWideQWg { off } => (rar.base as int) + wg_id * (g.q_wg_bytes as int)
+                    + (off as int),
                 TcSymU64::DescWideArena { off } => (rar.base as int) + (off as int),
                 _ => 0,
             };
@@ -378,11 +568,17 @@ proof fn lemma_sym_step_misc(
             lemma_div_denominator(addr, 16, 16384);
             lemma_fundamental_div_mod(addr, 262144);
             assert((addr / 16) % 16384 == (addr % 262144) / 16) by (nonlinear_arith)
-                requires addr >= 0, addr % 16 == 0, addr == 262144 * (addr / 262144) + (addr % 262144),
-                    0 <= addr % 262144 < 262144;
+                requires
+                    addr >= 0,
+                    addr % 16 == 0,
+                    addr == 262144 * (addr / 262144) + (addr % 262144),
+                    0 <= addr % 262144 < 262144,
+            ;
             lemma_gmma_desc_or(addr, SwizzleKind::Xor128B);
-            assert(crate::tiled::pipeline::sym_val::wgmma_desc_upper_imm(SwizzleKind::Xor128B) == WGMMA_XOR128B_UPPER) by (bit_vector);
-            assert(crate::tiled::pipeline::sym_val::swizzle_period_bytes(SwizzleKind::Xor128B) == 128);
+            assert(crate::tiled::pipeline::sym_val::wgmma_desc_upper_imm(SwizzleKind::Xor128B)
+                == WGMMA_XOR128B_UPPER) by (bit_vector);
+            assert(crate::tiled::pipeline::sym_val::swizzle_period_bytes(SwizzleKind::Xor128B)
+                == 128);
             let enc = encode_general_wgmma_desc(addr, 16, 1024, SwizzleKind::Xor128B);
             let post = lemma_exec_u64(env, pre, t, dst_rd, enc);
             lemma_sym_upd_other(ctx, t, sf, sf_next, pre, post);
@@ -397,7 +593,10 @@ proof fn lemma_sym_step_misc(
             lemma_sym_upd_other(ctx, t, sf, sf_next, pre, post);
             post
         },
-        _ => { assert(false); pre },
+        _ => {
+            assert(false);
+            pre
+        },
     }
 }
 
@@ -415,23 +614,47 @@ pub proof fn lemma_tc_sym_step_sound(
         0 <= t < ctx.n_threads(),
         pre.threads[t].pc < ctx.lines().len(),
         ctx.lines()[pre.threads[t].pc as int] is Inst,
-        wgmma_reg_hazard_free(pre.pending_wgmmas, t, ctx.lines()[pre.threads[t].pc as int]->Inst_inst),
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf, pre.threads[t], pre.ideal_regs[t]),
-        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(sf_next),
+        wgmma_reg_hazard_free(
+            pre.pending_wgmmas,
+            t,
+            ctx.lines()[pre.threads[t].pc as int]->Inst_inst,
+        ),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf,
+            pre.threads[t],
+            pre.ideal_regs[t],
+        ),
+        tc_sym_step_spec(ctx.geo(), sf, ctx.lines()[pre.threads[t].pc as int]->Inst_inst) == Some(
+            sf_next,
+        ),
     ensures
         tc_step_env(ctx).step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] tc_step_env(ctx).step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
         post.threads[t].pc == pre.threads[t].pc + 1,
-        tc_sym_agrees(ctx.geo(), &ctx.l, ctx.place(), ctx.members()[t], sf_next, post.threads[t], post.ideal_regs[t]),
+        tc_sym_agrees(
+            ctx.geo(),
+            &ctx.l,
+            ctx.place(),
+            ctx.members()[t],
+            sf_next,
+            post.threads[t],
+            post.ideal_regs[t],
+        ),
 {
     match ctx.lines()[pre.threads[t].pc as int]->Inst_inst {
         KernelInst::ShrU32 { .. } => lemma_sym_step_shr(ctx, pre, t, sf, sf_next),
         KernelInst::AndB32 { .. } => lemma_sym_step_and(ctx, pre, t, sf, sf_next),
         KernelInst::ShlB32 { .. } => lemma_sym_step_shl(ctx, pre, t, sf, sf_next),
-        KernelInst::SubU32 { .. } | KernelInst::MulLoU32 { .. }
-        | KernelInst::AddU32 { .. } | KernelInst::MadLoU32 { .. } | KernelInst::SetpU32 { .. } =>
-            lemma_sym_step_arith(ctx, pre, t, sf, sf_next),
+        KernelInst::SubU32 { .. }
+        | KernelInst::MulLoU32 { .. }
+        | KernelInst::AddU32 { .. }
+        | KernelInst::MadLoU32 { .. }
+        | KernelInst::SetpU32 { .. } => lemma_sym_step_arith(ctx, pre, t, sf, sf_next),
         _ => lemma_sym_step_misc(ctx, pre, t, sf, sf_next),
     }
 }

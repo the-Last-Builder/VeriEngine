@@ -164,7 +164,9 @@ pub open spec fn idx_4d_ok(
                 Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs: row_id, rhs: d_lit }) => {
                     &&& const_or_len_ok(nodes, d_lit, feat_dim as u64, buf, 3)
                     &&& match node_at(nodes, row_id) {
-                        Some(Expr::Binary { binary_op: BinaryOp::Add, lhs: mul_s, rhs: pos_id }) => {
+                        Some(
+                            Expr::Binary { binary_op: BinaryOp::Add, lhs: mul_s, rhs: pos_id },
+                        ) => {
                             &&& pos_ok(pos_id)
                             &&& match node_at(nodes, mul_s) {
                                 Some(

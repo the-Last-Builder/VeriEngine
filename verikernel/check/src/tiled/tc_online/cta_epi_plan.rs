@@ -28,6 +28,18 @@ pub open spec fn tc_epi_live(ctx: TcCtaCtx) -> bool {
     &&& (ctx.geo().n_wgs == 2 || ctx.geo().d_halves == 2 ==> e.src_tmp_r.id != e.warp_row_r.id)
 }
 
+/// Every well-formed plan establishes `tc_epi_live` via `tc_regs_disjoint`.
+pub proof fn lemma_epi_live(ctx: TcCtaCtx)
+    requires
+        ctx.wf(),
+    ensures
+        tc_epi_live(ctx),
+{
+    reveal(TcCtaCtx::wf);
+    reveal(tc_plan_valid);
+    reveal(tc_regs_disjoint);
+}
+
 /// A 64-element inner dimension with a 128-byte swizzle must use two-byte elements.
 pub proof fn lemma_epi_dtype(ctx: TcCtaCtx)
     requires

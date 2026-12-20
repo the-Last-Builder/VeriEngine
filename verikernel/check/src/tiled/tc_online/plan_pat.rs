@@ -104,11 +104,7 @@ pub open spec fn advance_slot_at(
         },
     })
     &&& lines[pc + 2] == (FlatPtxLine::Inst {
-        inst: KernelInst::XorB32 {
-            dst_r: flip_r,
-            lhs_r: par,
-            rhs_u32: U32Operand::Imm { val: 1 },
-        },
+        inst: KernelInst::XorB32 { dst_r: flip_r, lhs_r: par, rhs_u32: U32Operand::Imm { val: 1 } },
     })
     &&& lines[pc + 3] == (FlatPtxLine::Inst {
         inst: KernelInst::SelpU32 {
@@ -278,8 +274,12 @@ pub open spec fn tma_load_4d_at(
     0 <= pc < lines.len() && match lines[pc] {
         FlatPtxLine::Inst {
             inst: KernelInst::TmaLoadG2S { map_id: m, desc_rd: d, dst_smem: dst, coords, mbar: mb },
-        } => m == map_id && d == desc_rd && dst == dst_smem && mb == mbar
-            && coords@ == seq![c0, c1, c2, c3],
+        } => m == map_id && d == desc_rd && dst == dst_smem && mb == mbar && coords@ == seq![
+            c0,
+            c1,
+            c2,
+            c3,
+        ],
         _ => false,
     }
 }
@@ -413,7 +413,10 @@ pub fn match_mbar_wait_loop(
             FlatPtxLine::BranchIf { pred: bp, negated: true, target_label: l2 },
         ) => {
             let t_ok = match (t, &target) {
-                (MbarTarget::StaticRegion { region_id: a }, MbarTarget::StaticRegion { region_id: b }) => *a == *b,
+                (
+                    MbarTarget::StaticRegion { region_id: a },
+                    MbarTarget::StaticRegion { region_id: b },
+                ) => *a == *b,
                 (MbarTarget::AddrReg { addr: a }, MbarTarget::AddrReg { addr: b }) => a.id == b.id,
                 _ => false,
             };

@@ -11,8 +11,11 @@ verus! {
 
 /// Exact bit patterns of rounded reciprocal-sqrt and reciprocal-ln(2) constants.
 pub const TC_INV_SQRT_64: u32 = 0x3e00_0000;
+
 pub const TC_INV_SQRT_128: u32 = 0x3db5_04f3;
+
 pub const TC_INV_LOG2: u32 = 0x3fb8_aa3b;
+
 pub const TC_NEG_16: u32 = 0xc180_0000;
 
 /// Rounded `1/sqrt(D)` operand matching `geo.feat_dim`.
@@ -41,7 +44,14 @@ pub open spec fn tc_loop_bounds_valid(
     exit_pc: int,
 ) -> bool {
     &&& 0 <= hdr_pc && hdr_pc + 3 < latch_pc && latch_pc + 2 == exit_pc && exit_pc < lines.len()
-    &&& match (lines[hdr_pc], lines[hdr_pc + 1], lines[hdr_pc + 2], lines[latch_pc], lines[latch_pc + 1], lines[exit_pc]) {
+    &&& match (
+        lines[hdr_pc],
+        lines[hdr_pc + 1],
+        lines[hdr_pc + 2],
+        lines[latch_pc],
+        lines[latch_pc + 1],
+        lines[exit_pc],
+    ) {
         (
             FlatPtxLine::Label { id: hdr_lbl },
             FlatPtxLine::Inst {
@@ -63,8 +73,8 @@ pub open spec fn tc_loop_bounds_valid(
             FlatPtxLine::Branch { target_label: back_lbl },
             FlatPtxLine::Label { id: exit_lbl2 },
         ) => cp == lp.cond_pred && bp == lp.cond_pred && iv == regs.kv_j && lim == regs.kv_limit
-            && iv2 == regs.kv_j && iv3 == regs.kv_j && step == geo.bc
-            && back_lbl == hdr_lbl && exit_lbl2 == exit_lbl,
+            && iv2 == regs.kv_j && iv3 == regs.kv_j && step == geo.bc && back_lbl == hdr_lbl
+            && exit_lbl2 == exit_lbl,
         _ => false,
     }
 }
@@ -82,7 +92,11 @@ pub open spec fn tc_loop_prefetch_valid(
     let mb_pf = MbarTarget::AddrReg { addr: lsc[0] };
     let mb_pe = MbarTarget::AddrReg { addr: lsc[1] };
     let p_v0 = body_pc + 14;
-    let p_tx = if geo.d_halves == 1 { p_v0 } else { p_v0 + 4 };
+    let p_tx = if geo.d_halves == 1 {
+        p_v0
+    } else {
+        p_v0 + 4
+    };
     &&& lsc.len() == 16
     &&& 0 <= body_pc && p_tx + 2 == lp.pref_if_end as int
     &&& lp.pref_inner_end as int == p_tx + 1
@@ -97,8 +111,22 @@ pub open spec fn tc_loop_prefetch_valid(
     })
     &&& if_block_bounds(lines, body_pc + 1, lp.pref_if_end as int, regs.is_leader)
     &&& if_block_bounds(lines, body_pc + 2, lp.pref_inner_end as int, lp.loop_p)
-    &&& slot_bars_at(lines, body_pc + 3, lsc[0], lsc[1], regs.full_base, regs.empty_base, regs.p_slot)
-    &&& mbar_wait_loop_at(lines, body_pc + 6, mb_pe, ParityOperand::Reg { reg: regs.p_par }, lp.loop_p)
+    &&& slot_bars_at(
+        lines,
+        body_pc + 3,
+        lsc[0],
+        lsc[1],
+        regs.full_base,
+        regs.empty_base,
+        regs.p_slot,
+    )
+    &&& mbar_wait_loop_at(
+        lines,
+        body_pc + 6,
+        mb_pe,
+        ParityOperand::Reg { reg: regs.p_par },
+        lp.loop_p,
+    )
     &&& lines[body_pc + 9] == (FlatPtxLine::Inst {
         inst: KernelInst::AddU32 {
             dst_r: lsc[2],
@@ -121,8 +149,30 @@ pub open spec fn tc_loop_prefetch_valid(
             rhs_u32: U32Operand::Imm { val: geo.kv_tile_bytes },
         },
     })
-    &&& tma_load_4d_at(lines, body_pc + 12, geo.k_map_id, regs.desc_k, lsc[3], regs.d0, regs.k_prod, regs.kv_head, regs.batch, mb_pf)
-    &&& tma_load_4d_at(lines, body_pc + 13, geo.v_map_id, regs.desc_v, lsc[4], regs.d0, regs.k_prod, regs.kv_head, regs.batch, mb_pf)
+    &&& tma_load_4d_at(
+        lines,
+        body_pc + 12,
+        geo.k_map_id,
+        regs.desc_k,
+        lsc[3],
+        regs.d0,
+        regs.k_prod,
+        regs.kv_head,
+        regs.batch,
+        mb_pf,
+    )
+    &&& tma_load_4d_at(
+        lines,
+        body_pc + 13,
+        geo.v_map_id,
+        regs.desc_v,
+        lsc[4],
+        regs.d0,
+        regs.k_prod,
+        regs.kv_head,
+        regs.batch,
+        mb_pf,
+    )
     &&& (geo.d_halves == 2 ==> {
         let d64 = regs.d64->Some_0;
         &&& regs.d64 is Some
@@ -133,7 +183,18 @@ pub open spec fn tc_loop_prefetch_valid(
                 rhs_u32: U32Operand::Imm { val: geo.kv_half_bytes },
             },
         })
-        &&& tma_load_4d_at(lines, p_v0 + 1, geo.k_map_id, regs.desc_k, lsc[5], d64, regs.k_prod, regs.kv_head, regs.batch, mb_pf)
+        &&& tma_load_4d_at(
+            lines,
+            p_v0 + 1,
+            geo.k_map_id,
+            regs.desc_k,
+            lsc[5],
+            d64,
+            regs.k_prod,
+            regs.kv_head,
+            regs.batch,
+            mb_pf,
+        )
         &&& lines[p_v0 + 2] == (FlatPtxLine::Inst {
             inst: KernelInst::AddU32 {
                 dst_r: lsc[5],
@@ -141,7 +202,18 @@ pub open spec fn tc_loop_prefetch_valid(
                 rhs_u32: U32Operand::Imm { val: geo.kv_half_bytes },
             },
         })
-        &&& tma_load_4d_at(lines, p_v0 + 3, geo.v_map_id, regs.desc_v, lsc[5], d64, regs.k_prod, regs.kv_head, regs.batch, mb_pf)
+        &&& tma_load_4d_at(
+            lines,
+            p_v0 + 3,
+            geo.v_map_id,
+            regs.desc_v,
+            lsc[5],
+            d64,
+            regs.k_prod,
+            regs.kv_head,
+            regs.batch,
+            mb_pf,
+        )
     })
     &&& lines[p_tx] == (FlatPtxLine::Inst {
         inst: KernelInst::MbarrierArriveExpectTx {
@@ -218,7 +290,11 @@ pub open spec fn tc_local_max_valid(
     &&& (forall|i: int|
         #![trigger lines[pc + i]]
         3 <= i < n ==> {
-            let acc = if (i % 4) < 2 { f_sc[0] } else { f_sc[1] };
+            let acc = if (i % 4) < 2 {
+                f_sc[0]
+            } else {
+                f_sc[1]
+            };
             lines[pc + i] == (FlatPtxLine::Inst {
                 inst: KernelInst::MaxF32 { dst_f: acc, lhs_f: acc, rhs_f: s_regs[i] },
             })
@@ -292,7 +368,11 @@ pub open spec fn tc_max_and_rescale_valid(
         #![trigger lines[rescale_pc + 12 + oi]]
         0 <= oi < o_len ==> {
             let o_r = regs.o_regs@[oi];
-            let alpha_r = if (oi % 4) < 2 { f[2] } else { f[3] };
+            let alpha_r = if (oi % 4) < 2 {
+                f[2]
+            } else {
+                f[3]
+            };
             lines[rescale_pc + 12 + oi] == (FlatPtxLine::Inst {
                 inst: KernelInst::MulRnF32 {
                     dst_f: o_r,
@@ -358,8 +438,26 @@ pub open spec fn tc_loop_advance_valid(
     let lsc = lp.lsc@;
     &&& lsc.len() == 16
     &&& 0 <= adv_pc && adv_pc + 11 == latch_pc && latch_pc <= lines.len()
-    &&& advance_slot_at(lines, adv_pc, geo.stages, lsc[0], lsc[1], lp.loop_p, regs.c_slot, regs.c_par)
-    &&& advance_slot_at(lines, adv_pc + 5, geo.stages, lsc[0], lsc[1], lp.loop_p, regs.p_slot, regs.p_par)
+    &&& advance_slot_at(
+        lines,
+        adv_pc,
+        geo.stages,
+        lsc[0],
+        lsc[1],
+        lp.loop_p,
+        regs.c_slot,
+        regs.c_par,
+    )
+    &&& advance_slot_at(
+        lines,
+        adv_pc + 5,
+        geo.stages,
+        lsc[0],
+        lsc[1],
+        lp.loop_p,
+        regs.p_slot,
+        regs.p_par,
+    )
     &&& lines[adv_pc + 10] == (FlatPtxLine::Inst {
         inst: KernelInst::AddU32 {
             dst_r: regs.k_prod,

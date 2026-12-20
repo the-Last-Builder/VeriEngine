@@ -40,9 +40,18 @@ pub fn match_loop_bounds(
     exit_pc: usize,
 ) -> (ok: bool)
     ensures
-        ok ==> tc_loop_bounds_valid(lines@, geo, regs, lp, hdr_pc as int, latch_pc as int, exit_pc as int),
+        ok ==> tc_loop_bounds_valid(
+            lines@,
+            geo,
+            regs,
+            lp,
+            hdr_pc as int,
+            latch_pc as int,
+            exit_pc as int,
+        ),
 {
-    if exit_pc >= lines.len() || latch_pc > exit_pc || exit_pc - latch_pc != 2 || hdr_pc >= latch_pc || latch_pc - hdr_pc <= 3 {
+    if exit_pc >= lines.len() || latch_pc > exit_pc || exit_pc - latch_pc != 2 || hdr_pc >= latch_pc
+        || latch_pc - hdr_pc <= 3 {
         return false;
     }
     match (
@@ -73,15 +82,15 @@ pub fn match_loop_bounds(
             },
             FlatPtxLine::Branch { target_label: back_lbl },
             FlatPtxLine::Label { id: exit_lbl2 },
-        ) => cp.id == lp.cond_pred.id && bp.id == lp.cond_pred.id && iv.id == regs.kv_j.id
-            && lim.id == regs.kv_limit.id && iv2.id == regs.kv_j.id && iv3.id == regs.kv_j.id
-            && *step == geo.bc && *back_lbl == *hdr_lbl && *exit_lbl2 == *exit_lbl,
+        ) => cp.id == lp.cond_pred.id && bp.id == lp.cond_pred.id && iv.id == regs.kv_j.id && lim.id
+            == regs.kv_limit.id && iv2.id == regs.kv_j.id && iv3.id == regs.kv_j.id && *step
+            == geo.bc && *back_lbl == *hdr_lbl && *exit_lbl2 == *exit_lbl,
         _ => false,
     }
 }
 
 /// Certify `tc_loop_prefetch_valid`.
-pub fn match_loop_prefetch(
+pub(crate) fn match_loop_prefetch(
     lines: &Vec<FlatPtxLine>,
     geo: TcGeo,
     regs: &TcRegs,
@@ -98,61 +107,123 @@ pub fn match_loop_prefetch(
         return false;
     }
     let p_v0 = body_pc + 14;
-    let p_tx = if geo.d_halves == 1 { p_v0 } else { p_v0 + 4 };
-    if lp.pref_if_end >= lines.len() || lp.pref_inner_end != p_tx + 1 || lp.pref_if_end != p_tx + 2 {
+    let p_tx = if geo.d_halves == 1 {
+        p_v0
+    } else {
+        p_v0 + 4
+    };
+    if lp.pref_if_end >= lines.len() || lp.pref_inner_end != p_tx + 1 || lp.pref_if_end != p_tx
+        + 2 {
         return false;
     }
     let lsc = &lp.lsc;
     let mb_pf = MbarTarget::AddrReg { addr: lsc[0] };
     let mb_pe = MbarTarget::AddrReg { addr: lsc[1] };
-    let ok0 = matches!(
+    let ok0 =
+        matches!(
         &lines[body_pc],
         FlatPtxLine::Inst {
             inst: KernelInst::SetpU32 { dst_p, op: CmpOp::Lt, lhs_r, rhs_u32: U32Operand::Reg { reg } }
         } if dst_p.id == lp.loop_p.id && lhs_r.id == regs.k_prod.id && reg.id == regs.kv_limit.id
     );
-    if !ok0
-        || !match_if_block(lines, body_pc + 1, lp.pref_if_end, regs.is_leader)
-        || !match_if_block(lines, body_pc + 2, lp.pref_inner_end, lp.loop_p)
-        || !match_slot_bars(lines, body_pc + 3, lsc[0], lsc[1], regs.full_base, regs.empty_base, regs.p_slot)
-        || !match_mbar_wait_loop(lines, body_pc + 6, mb_pe, ParityOperand::Reg { reg: regs.p_par }, lp.loop_p)
-    {
+    if !ok0 || !match_if_block(lines, body_pc + 1, lp.pref_if_end, regs.is_leader)
+        || !match_if_block(lines, body_pc + 2, lp.pref_inner_end, lp.loop_p) || !match_slot_bars(
+        lines,
+        body_pc + 3,
+        lsc[0],
+        lsc[1],
+        regs.full_base,
+        regs.empty_base,
+        regs.p_slot,
+    ) || !match_mbar_wait_loop(
+        lines,
+        body_pc + 6,
+        mb_pe,
+        ParityOperand::Reg { reg: regs.p_par },
+        lp.loop_p,
+    ) {
         return false;
     }
-    let ok_mid = matches!(
+    let ok_mid =
+        matches!(
         &lines[body_pc + 9],
         FlatPtxLine::Inst { inst: KernelInst::AddU32 { dst_r, lhs_r, rhs_u32: U32Operand::Imm { val } } }
             if dst_r.id == lsc[2].id && lhs_r.id == regs.arena_base.id && *val == geo.kv_ring_off
-    ) && matches!(
+    )
+        && matches!(
         &lines[body_pc + 10],
         FlatPtxLine::Inst { inst: KernelInst::MadLoU32 { dst_r, a_r, b_u32: U32Operand::Imm { val }, c_r } }
             if dst_r.id == lsc[3].id && a_r.id == regs.p_slot.id && *val == geo.slot_stride && c_r.id == lsc[2].id
-    ) && matches!(
+    )
+        && matches!(
         &lines[body_pc + 11],
         FlatPtxLine::Inst { inst: KernelInst::AddU32 { dst_r, lhs_r, rhs_u32: U32Operand::Imm { val } } }
             if dst_r.id == lsc[4].id && lhs_r.id == lsc[3].id && *val == geo.kv_tile_bytes
     );
-    if !ok_mid
-        || !match_tma_load_4d(lines, body_pc + 12, geo.k_map_id, regs.desc_k, lsc[3], regs.d0, regs.k_prod, regs.kv_head, regs.batch, mb_pf)
-        || !match_tma_load_4d(lines, body_pc + 13, geo.v_map_id, regs.desc_v, lsc[4], regs.d0, regs.k_prod, regs.kv_head, regs.batch, mb_pf)
-    {
+    if !ok_mid || !match_tma_load_4d(
+        lines,
+        body_pc + 12,
+        geo.k_map_id,
+        regs.desc_k,
+        lsc[3],
+        regs.d0,
+        regs.k_prod,
+        regs.kv_head,
+        regs.batch,
+        mb_pf,
+    ) || !match_tma_load_4d(
+        lines,
+        body_pc + 13,
+        geo.v_map_id,
+        regs.desc_v,
+        lsc[4],
+        regs.d0,
+        regs.k_prod,
+        regs.kv_head,
+        regs.batch,
+        mb_pf,
+    ) {
         return false;
     }
     if geo.d_halves == 2 {
         let Some(d64) = regs.d64 else {
             return false;
         };
-        let ok_h1 = matches!(
+        let ok_h1 =
+            matches!(
             &lines[p_v0],
             FlatPtxLine::Inst { inst: KernelInst::AddU32 { dst_r, lhs_r, rhs_u32: U32Operand::Imm { val } } }
                 if dst_r.id == lsc[5].id && lhs_r.id == lsc[3].id && *val == geo.kv_half_bytes
-        ) && match_tma_load_4d(lines, p_v0 + 1, geo.k_map_id, regs.desc_k, lsc[5], d64, regs.k_prod, regs.kv_head, regs.batch, mb_pf)
+        )
+            && match_tma_load_4d(
+            lines,
+            p_v0 + 1,
+            geo.k_map_id,
+            regs.desc_k,
+            lsc[5],
+            d64,
+            regs.k_prod,
+            regs.kv_head,
+            regs.batch,
+            mb_pf,
+        )
             && matches!(
                 &lines[p_v0 + 2],
                 FlatPtxLine::Inst { inst: KernelInst::AddU32 { dst_r, lhs_r, rhs_u32: U32Operand::Imm { val } } }
                     if dst_r.id == lsc[5].id && lhs_r.id == lsc[4].id && *val == geo.kv_half_bytes
             )
-            && match_tma_load_4d(lines, p_v0 + 3, geo.v_map_id, regs.desc_v, lsc[5], d64, regs.k_prod, regs.kv_head, regs.batch, mb_pf);
+            && match_tma_load_4d(
+            lines,
+            p_v0 + 3,
+            geo.v_map_id,
+            regs.desc_v,
+            lsc[5],
+            d64,
+            regs.k_prod,
+            regs.kv_head,
+            regs.batch,
+            mb_pf,
+        );
         if !ok_h1 {
             return false;
         }
@@ -183,7 +254,13 @@ pub fn match_loop_wait_full(
     }
     let lsc = &lp.lsc;
     match_slot_bars(lines, wait_pc, lsc[0], lsc[15], regs.full_base, regs.empty_base, regs.c_slot)
-        && match_mbar_wait_loop(lines, wait_pc + 3, MbarTarget::AddrReg { addr: lsc[0] }, ParityOperand::Reg { reg: regs.c_par }, lp.loop_p)
+        && match_mbar_wait_loop(
+        lines,
+        wait_pc + 3,
+        MbarTarget::AddrReg { addr: lsc[0] },
+        ParityOperand::Reg { reg: regs.c_par },
+        lp.loop_p,
+    )
         && matches!(
             &lines[wait_pc + 6],
             FlatPtxLine::Inst { inst: KernelInst::AddU32 { dst_r, lhs_r, rhs_u32: U32Operand::Imm { val } } }
@@ -215,15 +292,18 @@ pub fn match_local_max(
     if n < 4 || pc > lines.len() || lines.len() - pc < n {
         return false;
     }
-    let ok0 = matches!(
+    let ok0 =
+        matches!(
         &lines[pc],
         FlatPtxLine::Inst { inst: KernelInst::MovF32 { dst_f, src_f32: F32Operand::Reg { reg } } }
             if dst_f.id == f_sc[0].id && reg.id == s_regs[0].id
-    ) && matches!(
+    )
+        && matches!(
         &lines[pc + 1],
         FlatPtxLine::Inst { inst: KernelInst::MovF32 { dst_f, src_f32: F32Operand::Reg { reg } } }
             if dst_f.id == f_sc[1].id && reg.id == s_regs[2].id
-    ) && matches!(
+    )
+        && matches!(
         &lines[pc + 2],
         FlatPtxLine::Inst { inst: KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } }
             if dst_f.id == f_sc[0].id && lhs_f.id == f_sc[0].id && rhs_f.id == s_regs[1].id
@@ -241,15 +321,24 @@ pub fn match_local_max(
             forall|k: int|
                 #![trigger lines@[pc as int + k]]
                 3 <= k < i as int ==> {
-                    let acc = if (k % 4) < 2 { f_sc[0] } else { f_sc[1] };
+                    let acc = if (k % 4) < 2 {
+                        f_sc[0]
+                    } else {
+                        f_sc[1]
+                    };
                     lines@[pc as int + k] == (FlatPtxLine::Inst {
                         inst: KernelInst::MaxF32 { dst_f: acc, lhs_f: acc, rhs_f: s_regs@[k] },
                     })
                 },
         decreases n - i,
     {
-        let acc = if (i % 4) < 2 { f_sc[0] } else { f_sc[1] };
-        let ok = matches!(
+        let acc = if (i % 4) < 2 {
+            f_sc[0]
+        } else {
+            f_sc[1]
+        };
+        let ok =
+            matches!(
             &lines[pc + i],
             FlatPtxLine::Inst { inst: KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } }
                 if dst_f.id == acc.id && lhs_f.id == acc.id && rhs_f.id == s_regs[i].id
@@ -282,19 +371,22 @@ pub fn match_max_and_rescale(
         ),
 {
     let o_len = regs.o_regs.len();
-    if max_shfl0_pc > lines.len() || lines.len() - max_shfl0_pc < 20
-        || max_shfl1_pc != max_shfl0_pc + 4 || rescale_pc != max_shfl0_pc + 8
-        || lines.len() - (rescale_pc + 12) < o_len
-    {
+    if max_shfl0_pc > lines.len() || lines.len() - max_shfl0_pc < 20 || max_shfl1_pc != max_shfl0_pc
+        + 4 || rescale_pc != max_shfl0_pc + 8 || lines.len() - (rescale_pc + 12) < o_len {
         return false;
     }
     let f = lp.f_sc;
-    if !match_shfl4_reduce(lines, max_shfl0_pc, true, f[0], f[2])
-        || !match_shfl4_reduce(lines, max_shfl1_pc, true, f[1], f[2])
-    {
+    if !match_shfl4_reduce(lines, max_shfl0_pc, true, f[0], f[2]) || !match_shfl4_reduce(
+        lines,
+        max_shfl1_pc,
+        true,
+        f[1],
+        f[2],
+    ) {
         return false;
     }
-    let ok_a = matches!(&lines[rescale_pc], FlatPtxLine::Inst { inst: KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } }
+    let ok_a =
+        matches!(&lines[rescale_pc], FlatPtxLine::Inst { inst: KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } }
             if dst_f.id == f[0].id && lhs_f.id == regs.m0.id && rhs_f.id == f[0].id)
         && matches!(&lines[rescale_pc + 1], FlatPtxLine::Inst { inst: KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } }
             if dst_f.id == f[1].id && lhs_f.id == regs.m1.id && rhs_f.id == f[1].id)
@@ -334,7 +426,11 @@ pub fn match_max_and_rescale(
                 #![trigger lines@[base as int + k]]
                 0 <= k < oi as int ==> {
                     let o_r = regs.o_regs@[k];
-                    let alpha_r = if (k % 4) < 2 { f[2] } else { f[3] };
+                    let alpha_r = if (k % 4) < 2 {
+                        f[2]
+                    } else {
+                        f[3]
+                    };
                     lines@[base as int + k] == (FlatPtxLine::Inst {
                         inst: KernelInst::MulRnF32 {
                             dst_f: o_r,
@@ -346,8 +442,13 @@ pub fn match_max_and_rescale(
         decreases o_len - oi,
     {
         let o_r = regs.o_regs[oi];
-        let alpha_r = if (oi % 4) < 2 { f[2] } else { f[3] };
-        let ok = matches!(
+        let alpha_r = if (oi % 4) < 2 {
+            f[2]
+        } else {
+            f[3]
+        };
+        let ok =
+            matches!(
             &lines[base + oi],
             FlatPtxLine::Inst { inst: KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32: F32Operand::Reg { reg } } }
                 if dst_f.id == o_r.id && lhs_f.id == o_r.id && reg.id == alpha_r.id
@@ -384,22 +485,27 @@ pub fn match_sum_and_pack(
     }
     let n_pack = lp.s_regs.len() / 2;
     if n_pack > lp.lsc.len() || sum_shfl0_pc > lines.len() || lines.len() - sum_shfl0_pc < 10
-        || sum_shfl1_pc != sum_shfl0_pc + 5 || pack_pc != sum_shfl0_pc + 10
-        || lines.len() - pack_pc < n_pack
-    {
+        || sum_shfl1_pc != sum_shfl0_pc + 5 || pack_pc != sum_shfl0_pc + 10 || lines.len() - pack_pc
+        < n_pack {
         return false;
     }
     let f = lp.f_sc;
-    if !match_shfl4_reduce(lines, sum_shfl0_pc, false, f[0], f[2])
-        || !match_shfl4_reduce(lines, sum_shfl1_pc, false, f[1], f[2])
-    {
+    if !match_shfl4_reduce(lines, sum_shfl0_pc, false, f[0], f[2]) || !match_shfl4_reduce(
+        lines,
+        sum_shfl1_pc,
+        false,
+        f[1],
+        f[2],
+    ) {
         return false;
     }
-    let ok_add = matches!(
+    let ok_add =
+        matches!(
         &lines[sum_shfl0_pc + 4],
         FlatPtxLine::Inst { inst: KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32: F32Operand::Reg { reg } } }
             if dst_f.id == regs.l0.id && lhs_f.id == regs.l0.id && reg.id == f[0].id
-    ) && matches!(
+    )
+        && matches!(
         &lines[sum_shfl1_pc + 4],
         FlatPtxLine::Inst { inst: KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32: F32Operand::Reg { reg } } }
             if dst_f.id == regs.l1.id && lhs_f.id == regs.l1.id && reg.id == f[1].id
@@ -427,7 +533,8 @@ pub fn match_sum_and_pack(
                 }),
         decreases n_pack - r,
     {
-        let ok = matches!(
+        let ok =
+            matches!(
             &lines[pack_pc + r],
             FlatPtxLine::Inst { inst: KernelInst::CvtRnBf16x2F32 { dst_r, hi_f, lo_f } }
                 if dst_r.id == lp.lsc[r].id && hi_f.id == lp.s_regs[2 * r + 1].id && lo_f.id == lp.s_regs[2 * r].id
@@ -452,12 +559,30 @@ pub fn match_loop_advance(
     ensures
         ok ==> tc_loop_advance_valid(lines@, geo, regs, lp, adv_pc as int, latch_pc as int),
 {
-    if lp.lsc.len() != 16 || latch_pc > lines.len() || adv_pc > latch_pc || latch_pc - adv_pc != 11 {
+    if lp.lsc.len() != 16 || latch_pc > lines.len() || adv_pc > latch_pc || latch_pc - adv_pc
+        != 11 {
         return false;
     }
     let lsc = &lp.lsc;
-    match_advance_slot(lines, adv_pc, geo.stages, lsc[0], lsc[1], lp.loop_p, regs.c_slot, regs.c_par)
-        && match_advance_slot(lines, adv_pc + 5, geo.stages, lsc[0], lsc[1], lp.loop_p, regs.p_slot, regs.p_par)
+    match_advance_slot(
+        lines,
+        adv_pc,
+        geo.stages,
+        lsc[0],
+        lsc[1],
+        lp.loop_p,
+        regs.c_slot,
+        regs.c_par,
+    ) && match_advance_slot(
+        lines,
+        adv_pc + 5,
+        geo.stages,
+        lsc[0],
+        lsc[1],
+        lp.loop_p,
+        regs.p_slot,
+        regs.p_par,
+    )
         && matches!(
             &lines[adv_pc + 10],
             FlatPtxLine::Inst { inst: KernelInst::AddU32 { dst_r, lhs_r, rhs_u32: U32Operand::Imm { val } } }

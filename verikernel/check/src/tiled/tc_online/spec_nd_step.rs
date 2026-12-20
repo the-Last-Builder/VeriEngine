@@ -3,9 +3,8 @@ use super::spec_nd_eval::*;
 use super::spec_nd_types::*;
 use crate::tiled::contraction_eval::*;
 use verimath_check::model_proofs::analysis::*;
-use verimath_check::model_proofs::opspec::*;
 use verimath_check::model_proofs::opspec::value::*;
-use verimath_model::CoreDy;
+use verimath_check::model_proofs::opspec::*;
 use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::weighted as expr_w;
@@ -15,6 +14,7 @@ use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::value::quantity::Quantity;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::{Expr, Sort, Storage, ValueId};
+use verimath_model::CoreDy;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
@@ -65,12 +65,7 @@ pub proof fn lemma_read_step(
 }
 
 /// Evaluate `Coord(1)` or `Coord(1) / per_group` for non-negative `ec.p[1]`.
-pub proof fn lemma_group_step(
-    ec: TcNdEvalCtx,
-    locals: Seq<Value>,
-    lsorts: Seq<Sort>,
-    id: ValueId,
-)
+pub proof fn lemma_group_step(ec: TcNdEvalCtx, locals: Seq<Value>, lsorts: Seq<Sort>, id: ValueId)
     requires
         ec.p.len() == 4 && 0 <= ec.p[1] && ec.sp.per_group > 0,
         group_head_ok(ec.s.math.nodes@, id, ec.sp.per_group),
@@ -97,8 +92,8 @@ pub proof fn lemma_group_step(
                 lemma_mod_bound(lv, rv);
                 let q = lv / rv;
                 let rem = lv % rv;
-                assert(((q as real) <= (lv as real) / (rv as real))
-                    && ((lv as real) / (rv as real) < ((q + 1) as real))) by (nonlinear_arith)
+                assert(((q as real) <= (lv as real) / (rv as real)) && ((lv as real) / (rv as real)
+                    < ((q + 1) as real))) by (nonlinear_arith)
                     requires
                         rv > 0,
                         lv == rv * q + rem,
@@ -144,10 +139,12 @@ proof fn lemma_exp_node_step(ec: TcNdEvalCtx, frame: Seq<Value>)
     assert(expr_sort(&ec.s, 4, os, &ec.ast.dim_id) == Some(Sort::Real));
     assert(expr_sort(&ec.s, 4, os, &ec.ast.div_id) == Some(Sort::Real));
     assert(expr_sort(&ec.s, 4, os, &ec.ast.score_id) == Some(Sort::Real));
-    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.feat_w)
-        == Value::Int(ec.sp.feat_dim as int));
-    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.dim_id)
-        == Value::Real(exact(ec.sp.feat_dim as real)));
+    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.feat_w) == Value::Int(
+        ec.sp.feat_dim as int,
+    ));
+    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.dim_id) == Value::Real(
+        exact(ec.sp.feat_dim as real),
+    ));
     assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.div_id) == div_v);
     assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.score_id) == sc_v);
 }
@@ -172,11 +169,15 @@ proof fn lemma_mask_node_step(ec: TcNdEvalCtx, frame: Seq<Value>, j: int)
     ensures
         ({
             let exp_v = eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.exp_id);
-            &&& expr_sort(&ec.s, 4, seq![Sort::Int, Sort::Real], &ec.ast.weight_id)
-                == Some(Sort::Real)
-            &&& eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.weight_id) == (
-                if j > ec.p[2] { Value::Real(exact(0real)) } else { exp_v }
+            &&& expr_sort(&ec.s, 4, seq![Sort::Int, Sort::Real], &ec.ast.weight_id) == Some(
+                Sort::Real,
             )
+            &&& eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.weight_id) == (if j
+                > ec.p[2] {
+                Value::Real(exact(0real))
+            } else {
+                exp_v
+            })
         }),
 {
     reveal(TcNdAst::shape);
@@ -185,15 +186,18 @@ proof fn lemma_mask_node_step(ec: TcNdEvalCtx, frame: Seq<Value>, j: int)
     assert(expr_sort(&ec.s, 4, os, &ec.ast.j_outer) == Some(Sort::Int));
     assert(expr_sort(&ec.s, 4, os, &ec.ast.mask_cond) == Some(Sort::Bool));
     assert(expr_sort(&ec.s, 4, os, &ec.ast.zero_w) == Some(Sort::Real));
-    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.i_coord)
-        == Value::Int(ec.p[2]));
-    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.j_outer)
-        == Value::Int(j));
+    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.i_coord) == Value::Int(
+        ec.p[2],
+    ));
+    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.j_outer) == Value::Int(
+        j,
+    ));
     assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.mask_cond)
         == Value::Bool(j > ec.p[2]));
     lemma_zero_dy();
-    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.zero_w)
-        == Value::Real(exact(0real)));
+    assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.zero_w) == Value::Real(
+        exact(0real),
+    ));
 }
 
 /// One-step inner `dot_id` `Fold` sort and `eval_steps` reduction lemma.
@@ -203,10 +207,18 @@ pub proof fn lemma_dot_fold_node_step(ec: TcNdEvalCtx, frame: Seq<Value>)
         ec.ast.shape(ec.s.math.nodes@, &ec.sp),
         ec.p.len() == 4,
         frame.len() == 2,
-        expr_sort(&ec.s, 4, seq![Sort::Int, Sort::Real] + seq![Sort::Int, Sort::Real], &ec.ast.q_read)
-            == Some(Sort::Real),
-        expr_sort(&ec.s, 4, seq![Sort::Int, Sort::Real] + seq![Sort::Int, Sort::Real], &ec.ast.k_read)
-            == Some(Sort::Real),
+        expr_sort(
+            &ec.s,
+            4,
+            seq![Sort::Int, Sort::Real] + seq![Sort::Int, Sort::Real],
+            &ec.ast.q_read,
+        ) == Some(Sort::Real),
+        expr_sort(
+            &ec.s,
+            4,
+            seq![Sort::Int, Sort::Real] + seq![Sort::Int, Sort::Real],
+            &ec.ast.k_read,
+        ) == Some(Sort::Real),
     ensures
         expr_sort(&ec.s, 4, seq![Sort::Int, Sort::Real], &ec.ast.dot_id) == Some(Sort::Real),
         eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.dot_id) == eval_steps(
@@ -231,11 +243,13 @@ pub proof fn lemma_dot_fold_node_step(ec: TcNdEvalCtx, frame: Seq<Value>)
     assert(expr_sort(&ec.s, 4, is, &ec.ast.dot_step) == Some(Sort::Real));
     match node_at(ec.s.math.nodes@, ec.ast.dot_id) {
         Some(Expr::Fold { init, lo, hi, .. }) => {
-            assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &init)
-                == Value::Real(exact(0real)));
+            assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &init) == Value::Real(
+                exact(0real),
+            ));
             assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &lo) == Value::Int(0));
-            assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &hi)
-                == Value::Int(ec.sp.feat_dim as int));
+            assert(eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &hi) == Value::Int(
+                ec.sp.feat_dim as int,
+            ));
             assert(expr_sort(&ec.s, 4, os, &init) == Some(Sort::Real));
             assert(expr_sort(&ec.s, 4, os, &lo) == Some(Sort::Int));
             assert(expr_sort(&ec.s, 4, os, &hi) == Some(Sort::Int));
@@ -264,8 +278,9 @@ pub proof fn lemma_weight_step(ec: TcNdEvalCtx, frame: Seq<Value>, j: int)
         ({
             let xs = tc_nd_row_samples(&ec.s, &ec.inp, &ec.sp, ec.p[0], ec.p[1], ec.p[2], ec.p[3]);
             let wv = eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, frame, &ec.ast.weight_id);
-            &&& expr_sort(&ec.s, 4, seq![Sort::Int, Sort::Real], &ec.ast.weight_id)
-                == Some(Sort::Real)
+            &&& expr_sort(&ec.s, 4, seq![Sort::Int, Sort::Real], &ec.ast.weight_id) == Some(
+                Sort::Real,
+            )
             &&& Quantity::read(wv) == Some(Quantity::exact(xs.term(j, Cut::point(0real)).mass))
             &&& expr_w::denotes(wv, xs.term(j, Cut::point(0real)).mass)
         }),
@@ -316,17 +331,26 @@ pub proof fn lemma_outer_folds_seeded(ec: TcNdEvalCtx)
     let es = Seq::<Sort>::empty();
     assert(os + es =~= os);
     assert(buffer_shape(&ec.s, &ec.inp, ec.sp.out_buf as int)[2] == ec.sp.seq_len as int);
-    assert(expr_sort(&ec.s, 4, os, &ec.ast.mass_step) == Some(Sort::Real)
-        && expr_sort(&ec.s, 4, os, &ec.ast.num_step) == Some(Sort::Real)) by {
+    assert(expr_sort(&ec.s, 4, os, &ec.ast.mass_step) == Some(Sort::Real) && expr_sort(
+        &ec.s,
+        4,
+        os,
+        &ec.ast.num_step,
+    ) == Some(Sort::Real)) by {
         reveal(expr_sort);
         assert(expr_sort(&ec.s, 4, os, &ec.ast.mass_acc) == Some(Sort::Real));
         assert(expr_sort(&ec.s, 4, os, &ec.ast.num_acc) == Some(Sort::Real));
         assert(expr_sort(&ec.s, 4, os, &ec.ast.num_term) == Some(Sort::Real));
     }
     lemma_zero_dy();
-    assert(expr_sort(&ec.s, 4, es, &ec.ast.mass_fold) == Some(Sort::Real)
-        && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, Seq::empty(), &ec.ast.s_hi_mass)
-            == Value::Int(ec.sp.seq_len as int)) by {
+    assert(expr_sort(&ec.s, 4, es, &ec.ast.mass_fold) == Some(Sort::Real) && eval_node(
+        &ec.s,
+        ec.s.math.nodes@,
+        &ec.inp,
+        ec.p,
+        Seq::empty(),
+        &ec.ast.s_hi_mass,
+    ) == Value::Int(ec.sp.seq_len as int)) by {
         reveal(eval_node);
         reveal(expr_sort);
         match node_at(ec.s.math.nodes@, ec.ast.mass_fold) {
@@ -342,9 +366,14 @@ pub proof fn lemma_outer_folds_seeded(ec: TcNdEvalCtx)
             _ => {},
         }
     }
-    assert(expr_sort(&ec.s, 4, es, &ec.ast.num_fold) == Some(Sort::Real)
-        && eval_node(&ec.s, ec.s.math.nodes@, &ec.inp, ec.p, Seq::empty(), &ec.ast.s_hi_num)
-            == Value::Int(ec.sp.seq_len as int)) by {
+    assert(expr_sort(&ec.s, 4, es, &ec.ast.num_fold) == Some(Sort::Real) && eval_node(
+        &ec.s,
+        ec.s.math.nodes@,
+        &ec.inp,
+        ec.p,
+        Seq::empty(),
+        &ec.ast.s_hi_num,
+    ) == Value::Int(ec.sp.seq_len as int)) by {
         reveal(eval_node);
         reveal(expr_sort);
         match node_at(ec.s.math.nodes@, ec.ast.num_fold) {

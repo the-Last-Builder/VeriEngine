@@ -20,7 +20,10 @@ pub proof fn lemma_xor128b_base_add(base: int, off: int)
         base >= 0 && base % 1024 == 0,
         off >= 0,
     ensures
-        tma_swizzle_addr(base + off, SwizzleKind::Xor128B) == base + tma_swizzle_addr(off, SwizzleKind::Xor128B),
+        tma_swizzle_addr(base + off, SwizzleKind::Xor128B) == base + tma_swizzle_addr(
+            off,
+            SwizzleKind::Xor128B,
+        ),
 {
     let q = base / 1024;
     lemma_fundamental_div_mod(base, 1024);
@@ -83,8 +86,8 @@ pub proof fn lemma_swz_step(
     pre: CtaState,
     t: int,
     pc0: int,
-    regs: [Reg32; 6], // [dst, lin, swz, base, row, col]
-    vals: (int, int, int), // (base_v, row_v, col_v)
+    regs: [Reg32; 6],  // [dst, lin, swz, base, row, col]
+    vals: (int, int, int),  // (base_v, row_v, col_v)
 ) -> (post: CtaState)
     requires
         cta_state_shapes(pre, env.contexts.len()),
@@ -102,15 +105,34 @@ pub proof fn lemma_swz_step(
         0 <= vals.0 && vals.0 % 1024 == 0,
         0 <= vals.1 * 128 + vals.2 < 1048576,
         vals.0 + vals.1 * 128 + vals.2 + 128 <= 4294967296,
-        swz_step_ok(pre.threads[t], regs[0], regs[1], regs[2], vals.0, vals.1, vals.2, pre.threads[t].pc as int - pc0),
+        swz_step_ok(
+            pre.threads[t],
+            regs[0],
+            regs[1],
+            regs[2],
+            vals.0,
+            vals.1,
+            vals.2,
+            pre.threads[t].pc as int - pc0,
+        ),
     ensures
         env.step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] env.step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
         post.threads[t].pc == pre.threads[t].pc + 1,
-        swz_step_ok(post.threads[t], regs[0], regs[1], regs[2], vals.0, vals.1, vals.2, post.threads[t].pc as int - pc0),
-        forall|id: u32| (id as int) < pre.threads[t].r.len() && id != regs[0].id && id != regs[1].id && id != regs[2].id
-            ==> post.threads[t].r[id as int] == pre.threads[t].r[id as int],
+        swz_step_ok(
+            post.threads[t],
+            regs[0],
+            regs[1],
+            regs[2],
+            vals.0,
+            vals.1,
+            vals.2,
+            post.threads[t].pc as int - pc0,
+        ),
+        forall|id: u32|
+            (id as int) < pre.threads[t].r.len() && id != regs[0].id && id != regs[1].id && id
+                != regs[2].id ==> post.threads[t].r[id as int] == pre.threads[t].r[id as int],
 {
     let k = pre.threads[t].pc as int - pc0;
     let off = vals.1 * 128 + vals.2;
@@ -152,8 +174,8 @@ pub proof fn lemma_slot_bars_step(
     pre: CtaState,
     t: int,
     pc0: int,
-    regs: [Reg32; 5], // [f_reg, e_reg, full_base, empty_base, slot]
-    vals: (int, int, int), // (full_v, empty_v, slot_v)
+    regs: [Reg32; 5],  // [f_reg, e_reg, full_base, empty_base, slot]
+    vals: (int, int, int),  // (full_v, empty_v, slot_v)
 ) -> (post: CtaState)
     requires
         cta_state_shapes(pre, env.contexts.len()),
@@ -162,26 +184,36 @@ pub proof fn lemma_slot_bars_step(
         pc0 <= pre.threads[t].pc < pc0 + 3,
         pre.pending_wgmmas.len() == 0,
         regs[0].id != regs[1].id,
-        (regs[0].id as int) < pre.threads[t].r.len() && (regs[1].id as int) < pre.threads[t].r.len(),
+        (regs[0].id as int) < pre.threads[t].r.len() && (regs[1].id as int)
+            < pre.threads[t].r.len(),
         spec_current_r(pre.threads[t], regs[2]) == Ok(vals.0),
         spec_current_r(pre.threads[t], regs[3]) == Ok(vals.1),
         spec_current_r(pre.threads[t], regs[4]) == Ok(vals.2),
-        0 <= vals.2 < 8 && 0 <= vals.0 && vals.0 + 64 <= 4294967296 && 0 <= vals.1 && vals.1 + 64 <= 4294967296,
-        pre.threads[t].pc as int == pc0 + 1 ==> spec_current_r(pre.threads[t], regs[0]) == Ok(8 * vals.2),
-        pre.threads[t].pc as int == pc0 + 2 ==> spec_current_r(pre.threads[t], regs[0]) == Ok(8 * vals.2)
-            && spec_current_r(pre.threads[t], regs[1]) == Ok(vals.1 + 8 * vals.2),
+        0 <= vals.2 < 8 && 0 <= vals.0 && vals.0 + 64 <= 4294967296 && 0 <= vals.1 && vals.1 + 64
+            <= 4294967296,
+        pre.threads[t].pc as int == pc0 + 1 ==> spec_current_r(pre.threads[t], regs[0]) == Ok(
+            8 * vals.2,
+        ),
+        pre.threads[t].pc as int == pc0 + 2 ==> spec_current_r(pre.threads[t], regs[0]) == Ok(
+            8 * vals.2,
+        ) && spec_current_r(pre.threads[t], regs[1]) == Ok(vals.1 + 8 * vals.2),
     ensures
         env.step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] env.step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
         post.threads[t].pc == pre.threads[t].pc + 1,
-        post.threads[t].pc as int == pc0 + 1 ==> spec_current_r(post.threads[t], regs[0]) == Ok(8 * vals.2),
-        post.threads[t].pc as int == pc0 + 2 ==> spec_current_r(post.threads[t], regs[0]) == Ok(8 * vals.2)
-            && spec_current_r(post.threads[t], regs[1]) == Ok(vals.1 + 8 * vals.2),
-        post.threads[t].pc as int == pc0 + 3 ==> spec_current_r(post.threads[t], regs[0]) == Ok(vals.0 + 8 * vals.2)
-            && spec_current_r(post.threads[t], regs[1]) == Ok(vals.1 + 8 * vals.2),
-        forall|id: u32| (id as int) < pre.threads[t].r.len() && id != regs[0].id && id != regs[1].id
-            ==> post.threads[t].r[id as int] == pre.threads[t].r[id as int],
+        post.threads[t].pc as int == pc0 + 1 ==> spec_current_r(post.threads[t], regs[0]) == Ok(
+            8 * vals.2,
+        ),
+        post.threads[t].pc as int == pc0 + 2 ==> spec_current_r(post.threads[t], regs[0]) == Ok(
+            8 * vals.2,
+        ) && spec_current_r(post.threads[t], regs[1]) == Ok(vals.1 + 8 * vals.2),
+        post.threads[t].pc as int == pc0 + 3 ==> spec_current_r(post.threads[t], regs[0]) == Ok(
+            vals.0 + 8 * vals.2,
+        ) && spec_current_r(post.threads[t], regs[1]) == Ok(vals.1 + 8 * vals.2),
+        forall|id: u32|
+            (id as int) < pre.threads[t].r.len() && id != regs[0].id && id != regs[1].id
+                ==> post.threads[t].r[id as int] == pre.threads[t].r[id as int],
 {
     let k = pre.threads[t].pc as int - pc0;
     lemma2_to64();
@@ -203,9 +235,9 @@ pub proof fn lemma_advance_slot_step(
     env: CtaStepEnv,
     pre: CtaState,
     t: int,
-    cfg: (int, u32), // (pc0, stages)
-    regs: (Reg32, Reg32, Pred, Reg32, Reg32), // (next_r, flip_r, wrap_p, slot, par)
-    vals: (int, int), // (slot_v, par_v)
+    cfg: (int, u32),  // (pc0, stages)
+    regs: (Reg32, Reg32, Pred, Reg32, Reg32),  // (next_r, flip_r, wrap_p, slot, par)
+    vals: (int, int),  // (slot_v, par_v)
 ) -> (post: CtaState)
     requires
         cta_state_shapes(pre, env.contexts.len()),
@@ -214,18 +246,32 @@ pub proof fn lemma_advance_slot_step(
         cfg.0 <= pre.threads[t].pc < cfg.0 + 5,
         pre.pending_wgmmas.len() == 0,
         2 <= cfg.1 <= 8 && 0 <= vals.0 < cfg.1 as int && (vals.1 == 0 || vals.1 == 1),
-        regs.0.id != regs.1.id && regs.0.id != regs.3.id && regs.0.id != regs.4.id
-            && regs.1.id != regs.3.id && regs.1.id != regs.4.id && regs.3.id != regs.4.id,
+        regs.0.id != regs.1.id && regs.0.id != regs.3.id && regs.0.id != regs.4.id && regs.1.id
+            != regs.3.id && regs.1.id != regs.4.id && regs.3.id != regs.4.id,
         (regs.0.id as int) < pre.threads[t].r.len() && (regs.1.id as int) < pre.threads[t].r.len()
-            && (regs.3.id as int) < pre.threads[t].r.len() && (regs.4.id as int) < pre.threads[t].r.len()
-            && (regs.2.id as int) < pre.threads[t].p.len(),
-        pre.threads[t].pc as int <= cfg.0 + 3 ==> spec_current_r(pre.threads[t], regs.4) == Ok(vals.1),
-        pre.threads[t].pc as int <= cfg.0 + 4 ==> spec_current_r(pre.threads[t], regs.3) == Ok(vals.0),
-        pre.threads[t].pc as int >= cfg.0 + 1 ==> spec_current_r(pre.threads[t], regs.0) == Ok(vals.0 + 1),
-        pre.threads[t].pc as int >= cfg.0 + 2 ==> spec_current_p(pre.threads[t], regs.2) == Ok(vals.0 + 1 == cfg.1 as int),
-        pre.threads[t].pc as int >= cfg.0 + 3 ==> spec_current_r(pre.threads[t], regs.1) == Ok(1 - vals.1),
+            && (regs.3.id as int) < pre.threads[t].r.len() && (regs.4.id as int)
+            < pre.threads[t].r.len() && (regs.2.id as int) < pre.threads[t].p.len(),
+        pre.threads[t].pc as int <= cfg.0 + 3 ==> spec_current_r(pre.threads[t], regs.4) == Ok(
+            vals.1,
+        ),
+        pre.threads[t].pc as int <= cfg.0 + 4 ==> spec_current_r(pre.threads[t], regs.3) == Ok(
+            vals.0,
+        ),
+        pre.threads[t].pc as int >= cfg.0 + 1 ==> spec_current_r(pre.threads[t], regs.0) == Ok(
+            vals.0 + 1,
+        ),
+        pre.threads[t].pc as int >= cfg.0 + 2 ==> spec_current_p(pre.threads[t], regs.2) == Ok(
+            vals.0 + 1 == cfg.1 as int,
+        ),
+        pre.threads[t].pc as int >= cfg.0 + 3 ==> spec_current_r(pre.threads[t], regs.1) == Ok(
+            1 - vals.1,
+        ),
         pre.threads[t].pc as int == cfg.0 + 4 ==> spec_current_r(pre.threads[t], regs.4) == Ok(
-            if vals.0 + 1 == cfg.1 as int { 1 - vals.1 } else { vals.1 }
+            if vals.0 + 1 == cfg.1 as int {
+                1 - vals.1
+            } else {
+                vals.1
+            },
         ),
     ensures
         env.step_single(pre, post, t),
@@ -234,11 +280,25 @@ pub proof fn lemma_advance_slot_step(
         post.threads[t].pc == pre.threads[t].pc + 1,
         post.threads[t].pc as int == cfg.0 + 5 ==> {
             let wrap = vals.0 + 1 == cfg.1 as int;
-            &&& spec_current_r(post.threads[t], regs.3) == Ok(if wrap { 0 } else { vals.0 + 1 })
-            &&& spec_current_r(post.threads[t], regs.4) == Ok(if wrap { 1 - vals.1 } else { vals.1 })
+            &&& spec_current_r(post.threads[t], regs.3) == Ok(
+                if wrap {
+                    0
+                } else {
+                    vals.0 + 1
+                },
+            )
+            &&& spec_current_r(post.threads[t], regs.4) == Ok(
+                if wrap {
+                    1 - vals.1
+                } else {
+                    vals.1
+                },
+            )
         },
-        forall|id: u32| (id as int) < pre.threads[t].r.len() && id != regs.0.id && id != regs.1.id
-            && id != regs.3.id && id != regs.4.id ==> post.threads[t].r[id as int] == pre.threads[t].r[id as int],
+        forall|id: u32|
+            (id as int) < pre.threads[t].r.len() && id != regs.0.id && id != regs.1.id && id
+                != regs.3.id && id != regs.4.id ==> post.threads[t].r[id as int]
+                == pre.threads[t].r[id as int],
 {
     let pc0 = cfg.0;
     let stages = cfg.1;
@@ -254,9 +314,29 @@ pub proof fn lemma_advance_slot_step(
         assert(((0u32 ^ 1u32) == 1u32) && ((1u32 ^ 1u32) == 0u32)) by (bit_vector);
         lemma_exec_u32_alu(env, pre, t, regs.1, 1 - vals.1)
     } else if k == 3 {
-        lemma_exec_u32_alu(env, pre, t, regs.4, if wrap { 1 - vals.1 } else { vals.1 })
+        lemma_exec_u32_alu(
+            env,
+            pre,
+            t,
+            regs.4,
+            if wrap {
+                1 - vals.1
+            } else {
+                vals.1
+            },
+        )
     } else {
-        lemma_exec_u32_alu(env, pre, t, regs.3, if wrap { 0 } else { vals.0 + 1 })
+        lemma_exec_u32_alu(
+            env,
+            pre,
+            t,
+            regs.3,
+            if wrap {
+                0
+            } else {
+                vals.0 + 1
+            },
+        )
     }
 }
 
@@ -266,7 +346,7 @@ pub proof fn lemma_gmma_desc_step(
     pre: CtaState,
     t: int,
     pc0: int,
-    regs: (Reg64, Reg32, Reg32), // (dst, tmp_r, smem_addr)
+    regs: (Reg64, Reg32, Reg32),  // (dst, tmp_r, smem_addr)
     addr_v: int,
 ) -> (post: CtaState)
     requires
@@ -278,19 +358,31 @@ pub proof fn lemma_gmma_desc_step(
         (regs.0.id as int) < pre.threads[t].rd.len() && (regs.1.id as int) < pre.threads[t].r.len(),
         0 <= addr_v < 4294967296 && addr_v % 16 == 0,
         pre.threads[t].pc as int == pc0 ==> spec_current_r(pre.threads[t], regs.2) == Ok(addr_v),
-        pre.threads[t].pc as int == pc0 + 1 ==> spec_current_r(pre.threads[t], regs.1) == Ok(addr_v / 16),
-        pre.threads[t].pc as int == pc0 + 2 ==> spec_current_r(pre.threads[t], regs.1) == Ok((addr_v / 16) % 16384),
-        pre.threads[t].pc as int == pc0 + 3 ==> spec_current_rd(pre.threads[t], regs.0) == Ok((addr_v / 16) % 16384),
+        pre.threads[t].pc as int == pc0 + 1 ==> spec_current_r(pre.threads[t], regs.1) == Ok(
+            addr_v / 16,
+        ),
+        pre.threads[t].pc as int == pc0 + 2 ==> spec_current_r(pre.threads[t], regs.1) == Ok(
+            (addr_v / 16) % 16384,
+        ),
+        pre.threads[t].pc as int == pc0 + 3 ==> spec_current_rd(pre.threads[t], regs.0) == Ok(
+            (addr_v / 16) % 16384,
+        ),
     ensures
         env.step_single(pre, post, t),
         forall|p2: CtaState| #[trigger] env.step_single(pre, p2, t) ==> p2 == post,
         cta_nonbranch_frame(pre, post, t),
         post.threads[t].pc == pre.threads[t].pc + 1,
-        post.threads[t].pc as int == pc0 + 1 ==> spec_current_r(post.threads[t], regs.1) == Ok(addr_v / 16),
-        post.threads[t].pc as int == pc0 + 2 ==> spec_current_r(post.threads[t], regs.1) == Ok((addr_v / 16) % 16384),
-        post.threads[t].pc as int == pc0 + 3 ==> spec_current_rd(post.threads[t], regs.0) == Ok((addr_v / 16) % 16384),
+        post.threads[t].pc as int == pc0 + 1 ==> spec_current_r(post.threads[t], regs.1) == Ok(
+            addr_v / 16,
+        ),
+        post.threads[t].pc as int == pc0 + 2 ==> spec_current_r(post.threads[t], regs.1) == Ok(
+            (addr_v / 16) % 16384,
+        ),
+        post.threads[t].pc as int == pc0 + 3 ==> spec_current_rd(post.threads[t], regs.0) == Ok(
+            (addr_v / 16) % 16384,
+        ),
         post.threads[t].pc as int == pc0 + 4 ==> spec_current_rd(post.threads[t], regs.0) == Ok(
-            encode_general_wgmma_desc(addr_v, 16, 1024, SwizzleKind::Xor128B)
+            encode_general_wgmma_desc(addr_v, 16, 1024, SwizzleKind::Xor128B),
         ),
 {
     let k = pre.threads[t].pc as int - pc0;
@@ -310,10 +402,15 @@ pub proof fn lemma_gmma_desc_step(
         lemma_div_denominator(addr_v, 16, 16384);
         lemma_fundamental_div_mod(addr_v, 262144);
         assert((addr_v / 16) % 16384 == (addr_v % 262144) / 16) by (nonlinear_arith)
-            requires addr_v >= 0, addr_v % 16 == 0, addr_v == 262144 * (addr_v / 262144) + (addr_v % 262144),
-                0 <= addr_v % 262144 < 262144;
+            requires
+                addr_v >= 0,
+                addr_v % 16 == 0,
+                addr_v == 262144 * (addr_v / 262144) + (addr_v % 262144),
+                0 <= addr_v % 262144 < 262144,
+        ;
         lemma_gmma_desc_or(addr_v, SwizzleKind::Xor128B);
-        assert(crate::tiled::pipeline::sym_val::wgmma_desc_upper_imm(SwizzleKind::Xor128B) == WGMMA_XOR128B_UPPER) by (bit_vector);
+        assert(crate::tiled::pipeline::sym_val::wgmma_desc_upper_imm(SwizzleKind::Xor128B)
+            == WGMMA_XOR128B_UPPER) by (bit_vector);
         assert(crate::tiled::pipeline::sym_val::swizzle_period_bytes(SwizzleKind::Xor128B) == 128);
         let enc = encode_general_wgmma_desc(addr_v, 16, 1024, SwizzleKind::Xor128B);
         lemma_exec_u64(env, pre, t, regs.0, enc)
