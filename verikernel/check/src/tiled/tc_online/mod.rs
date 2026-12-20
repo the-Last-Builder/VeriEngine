@@ -391,6 +391,7 @@ pub mod plan_wgmma_exec;
 pub mod plan_wgmma_s1_exec;
 pub mod plan_wgmma_vt;
 pub mod plan_wgmma_vt_exec;
+pub mod prefetch;
 pub mod shfl_aux;
 pub mod shfl_reduce;
 pub mod spec_nd;
@@ -408,6 +409,9 @@ pub mod v_transpose_addr;
 pub mod v_transpose_hopper;
 pub mod v_transpose_step;
 pub mod verify;
+
+pub use self::prefetch::prefetch_verify::check_prefetched_contraction;
+pub(crate) use self::prefetch::prefetch_verify::verify_prefetched_contraction;
 
 use self::cta_ctx::TcCtaCtx;
 use self::plan_extract::*;
