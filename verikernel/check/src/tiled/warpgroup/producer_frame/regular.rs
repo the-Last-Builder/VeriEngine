@@ -11,7 +11,7 @@ use super::*;
 use verikernel_model::ir::KernelProgram;
 use verikernel_model::launch::CoreLaunch;
 use verikernel_model::operational::*;
-use verikernel_model::satisfaction::kernel_lines;
+use verikernel_model::satisfaction::*;
 use verimath_model::opspec::OpSpec;
 
 verus! {

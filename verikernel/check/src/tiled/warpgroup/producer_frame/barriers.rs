@@ -2,7 +2,7 @@
 use super::super::plan_geo::*;
 use super::super::WgEpiloguePlan;
 use super::*;
-use crate::tiled::pipeline::sym_val::region_base_addr;
+use crate::tiled::pipeline::sym_val::*;
 use verikernel_model::launch::placement;
 
 verus! {

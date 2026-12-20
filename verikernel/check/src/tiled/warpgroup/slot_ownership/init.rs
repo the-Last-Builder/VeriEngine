@@ -8,10 +8,10 @@ use super::super::slot_inv_cons::*;
 use super::super::slot_inv_ring::*;
 use super::super::sym::*;
 use super::super::{WgCtx, WgEpiloguePlan, WgPlan};
-use crate::concurrency::reg_budget::spec_cta_reg_budget;
-use crate::tiled::pipeline::cta_wf::lemma_cta_initial_well_formed;
+use crate::concurrency::reg_budget::*;
+use crate::tiled::pipeline::cta_wf::*;
 use verikernel_model::satisfaction::general::*;
-use verikernel_model::spec_mem_well_formed;
+use verikernel_model::*;
 use verimath_model::analysis::Cut;
 use vstd::prelude::*;
 
@@ -104,7 +104,10 @@ proof fn lemma_init_prologue_and_reg(ctx: WgCtx, plan: WgPlan)
     };
     assert(st.barrier_phase_vclock =~= Map::<(int, nat), Seq<nat>>::empty());
     assert(st.barrier_phase_tma =~= Map::<(int, nat), Map<int, nat>>::empty());
-    assert(st.barriers =~= Map::<int, verikernel_model::satisfaction::grouped::barrier::transaction::phase::Phase>::empty());
+    assert(st.barriers =~= Map::<
+        int,
+        verikernel_model::satisfaction::grouped::barrier::transaction::phase::Phase,
+    >::empty());
     assert(st.smem =~= Map::<int, int>::empty());
     assert(st.smem_ideal =~= Map::<int, (verimath_model::opspec::Storage, Cut)>::empty());
     assert(st.smem_last_write =~= Map::<int, (nat, nat)>::empty());

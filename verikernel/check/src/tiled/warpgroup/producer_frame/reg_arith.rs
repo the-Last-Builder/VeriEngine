@@ -3,7 +3,7 @@
 use super::super::plan_valid::*;
 use super::super::slot_inv_ring::*;
 use super::super::{WgCtx, WgPlan};
-use crate::concurrency::reg_budget::spec_cta_reg_budget;
+use crate::concurrency::reg_budget::*;
 use verikernel_model::satisfaction::general::*;
 use vstd::prelude::*;
 

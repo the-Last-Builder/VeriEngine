@@ -11,7 +11,7 @@ use super::ring::*;
 use super::step::*;
 use super::*;
 use verikernel_model::launch::placement;
-use vstd::arithmetic::div_mod::lemma_mod_bound;
+use vstd::arithmetic::div_mod::*;
 
 verus! {
 

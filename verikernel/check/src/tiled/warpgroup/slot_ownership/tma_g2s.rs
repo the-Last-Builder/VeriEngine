@@ -14,8 +14,8 @@ use super::tma_g2s_slot_self::*;
 use super::tma_g2s_slots::*;
 use super::tma_g2s_witness::*;
 use super::tma_helpers::*;
-use crate::tiled::pipeline::ring_layout::slot_laps_done;
-use crate::tiled::pipeline::sym_val::region_base_addr;
+use crate::tiled::pipeline::ring_layout::*;
+use crate::tiled::pipeline::sym_val::*;
 use verikernel_model::launch::placement;
 use verikernel_model::operational::MemoryEvent;
 use verikernel_model::satisfaction::general::*;
@@ -41,8 +41,8 @@ proof fn lemma_g2s_epi_disjoint(ctx: WgCtx, plan: WgPlan, si: nat)
                 ctx.place(),
                 plan.epilogue->TmaStoreS2g_epi_bar_region,
             )->Some_0;
-            let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0
-                + (plan.epilogue->TmaStoreS2g_epi_off as int);
+            let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0 + (
+            plan.epilogue->TmaStoreS2g_epi_off as int);
             let ebytes = plan.epilogue->TmaStoreS2g_epi_bytes as int;
             &&& eb != fm
             &&& (eaddr + ebytes <= sa || sa + (lay.a_bytes as int) <= eaddr)
@@ -73,13 +73,12 @@ proof fn lemma_g2s_prod_frame(
     requires
         g.bar_done && g2.bar_done && g2.wg_reg_done == g.wg_reg_done && g2.prod_iter == g.prod_iter,
         wg_prod_inv(ctx, plan, pre, g),
-        post.threads == pre.threads && post.vclock == pre.vclock
-            && post.tma_acquired == pre.tma_acquired && post.consumer_cursor == pre.consumer_cursor
-            && post.warp_branch_history == pre.warp_branch_history
-            && post.wg_branch_history == pre.wg_branch_history
-            && post.wgmma_seen_fence == pre.wgmma_seen_fence
-            && post.pending_wgmmas == pre.pending_wgmmas
-            && post.barrier_phase_vclock == pre.barrier_phase_vclock,
+        post.threads == pre.threads && post.vclock == pre.vclock && post.tma_acquired
+            == pre.tma_acquired && post.consumer_cursor == pre.consumer_cursor
+            && post.warp_branch_history == pre.warp_branch_history && post.wg_branch_history
+            == pre.wg_branch_history && post.wgmma_seen_fence == pre.wgmma_seen_fence
+            && post.pending_wgmmas == pre.pending_wgmmas && post.barrier_phase_vclock
+            == pre.barrier_phase_vclock,
         ({
             let lay = plan.layout;
             let stgs = lay.stages as nat;
@@ -90,11 +89,10 @@ proof fn lemma_g2s_prod_frame(
             &&& (g.slots[si0 as int] is Empty ==> g2.slots[si0 as int] == g.slots[si0 as int])
             &&& (g.slots[si0 as int] is Filling && !g.slots[si0 as int]->Filling_tx_funded
                 ==> g2.slots[si0 as int] is Filling && g2.slots[si0 as int]->Filling_epoch
-                    == g.slots[si0 as int]->Filling_epoch && g2.slots[si0 as int]->Filling_a_issued
-                    == g.slots[si0 as int]->Filling_a_issued
-                    && g2.slots[si0 as int]->Filling_b_issued
-                    == g.slots[si0 as int]->Filling_b_issued
-                    && !g2.slots[si0 as int]->Filling_tx_funded)
+                == g.slots[si0 as int]->Filling_epoch && g2.slots[si0 as int]->Filling_a_issued
+                == g.slots[si0 as int]->Filling_a_issued && g2.slots[si0 as int]->Filling_b_issued
+                == g.slots[si0 as int]->Filling_b_issued
+                && !g2.slots[si0 as int]->Filling_tx_funded)
         }),
     ensures
         wg_prod_inv(ctx, plan, post, g2),
@@ -177,8 +175,13 @@ pub proof fn lemma_slot_tma_service_impl(
     assert forall|s: nat| s < stgs implies #[trigger] g2s_self_disjoint(ctx, plan, s) by {
         lemma_g2s_self_slot_disjoint(ctx, plan, s);
     };
-    assert forall|s1: nat, s2: nat| s1 < stgs && s2 < stgs && s2 != s1 implies
-        #[trigger] g2s_other_disjoint(ctx, plan, s1, s2) by {
+    assert forall|s1: nat, s2: nat|
+        s1 < stgs && s2 < stgs && s2 != s1 implies #[trigger] g2s_other_disjoint(
+        ctx,
+        plan,
+        s1,
+        s2,
+    ) by {
         lemma_g2s_other_slot_disjoint(ctx, plan, s1, s2);
     };
     assert(g2s_slots_step(pre, post, idx)) by {
@@ -194,8 +197,11 @@ pub proof fn lemma_slot_tma_service_impl(
             lemma_g2s_self_slot_disjoint(ctx, plan, si_f);
             let _ = is_a_f;
             assert forall|s0: nat|
-                s0 < stgs && ld.mbar_addr == #[trigger] lay.full_bar_addr(&ctx.l, ctx.place(), s0)
-                implies s0 == si_f by {
+                s0 < stgs && ld.mbar_addr == #[trigger] lay.full_bar_addr(
+                    &ctx.l,
+                    ctx.place(),
+                    s0,
+                ) implies s0 == si_f by {
                 if s0 != si_f {
                     assert(g2s_other_disjoint(ctx, plan, si_f, s0));
                 }
@@ -242,8 +248,8 @@ pub proof fn lemma_slot_tma_service_impl(
         };
         assert forall|s0: nat| s0 < stgs && g.slots[s0 as int] is Readable implies {
             let fm = lay.full_bar_addr(&ctx.l, ctx.place(), s0);
-            g2.slots[s0 as int] == g.slots[s0 as int]
-                && post.barriers[fm].observed == pre.barriers[fm].observed
+            g2.slots[s0 as int] == g.slots[s0 as int] && post.barriers[fm].observed
+                == pre.barriers[fm].observed
         } by {
             if s0 != si {
                 assert(g2s_other_disjoint(ctx, plan, si, s0));
@@ -265,8 +271,8 @@ pub proof fn lemma_slot_tma_service_impl(
             WgEpiloguePlan::TmaStoreS2g { epi_bar_region, epi_off, epi_bytes, .. } => {
                 lemma_g2s_epi_disjoint(ctx, plan, si);
                 let eb = region_base_addr(&ctx.l, ctx.place(), epi_bar_region)->Some_0;
-                let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0
-                    + (epi_off as int);
+                let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0 + (
+                epi_off as int);
                 assert(post.barriers[eb] == pre.barriers[eb]);
                 assert forall|a: int| eaddr <= a < eaddr + (epi_bytes as int) implies {
                     &&& post.smem.get(a) == pre.smem.get(a)

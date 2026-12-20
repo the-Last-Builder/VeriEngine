@@ -147,6 +147,7 @@ pub proof fn lemma_cons_setmaxnreg_inc_ready(
 
 /// Preservation of `wg_cta_inv` across Consumer WG `wg`'s `SetMaxNReg { regs: cons_regs, is_inc: true }`.
 #[verifier::rlimit(40)]
+#[verifier::rlimit(35)]
 pub proof fn lemma_cons_setmaxnreg_inc_step(
     ctx: WgCtx,
     plan: WgPlan,
@@ -210,6 +211,8 @@ pub proof fn lemma_cons_setmaxnreg_inc_step(
         reveal(cta_step_warpgroup);
         assert(128 + 128 * (wg - 1) == leader && pre.threads.subrange(leader, leader + 128)[0]
             == pre.threads[leader]);
+        assert(pre.threads[leader].pc == pcs.cons_inc_pc && (128 * (wg - 1)) / 128 == wg - 1
+            && !g.wg_reg_done[wg]);
         let _ = pre.threads[128 + 128 * (wg - 1)];
         assert forall|t: int| leader <= t < leader + 128 implies (#[trigger] pre.threads[t]).pc
             == pcs.cons_inc_pc && pre.wg_branch_history[t] == pre.wg_branch_history[leader] by {

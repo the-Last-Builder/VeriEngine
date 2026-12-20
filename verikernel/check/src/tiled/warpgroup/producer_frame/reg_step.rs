@@ -11,10 +11,10 @@ use super::super::slot_ownership::tma_helpers::*;
 use super::super::{WgCtx, WgPlan};
 use super::pcs_facts::*;
 use super::reg_arith::*;
-use crate::tiled::pipeline::cta_wf::cta_threads_well_formed;
+use crate::tiled::pipeline::cta_wf::*;
 use verikernel_model::ir::{FlatPtxLine, KernelInst};
 use verikernel_model::satisfaction::general::*;
-use verikernel_model::spec_with_pc;
+use verikernel_model::*;
 use vstd::prelude::*;
 
 verus! {

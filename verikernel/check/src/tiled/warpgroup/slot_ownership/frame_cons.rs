@@ -1,6 +1,6 @@
 //! Isolated `wg_cons_inv` frame preservation lemma (`lemma_wg_cons_frame_unchanged`,
 //! zero duplicate invariant trees; `<= 6` args/fn).
-use super::super::plan_geo::wg_eval_env;
+use super::super::plan_geo::*;
 use super::super::plan_valid::*;
 use super::super::slot_inv_base::*;
 use super::super::slot_inv_cons::*;
@@ -8,13 +8,13 @@ use super::super::slot_inv_ring::*;
 use super::super::sym::WgSymFile;
 use super::super::{WgCtx, WgLayout, WgPlan};
 use super::tma_helpers::*;
-use crate::tiled::pipeline::ring_layout::slot_laps_done;
-use verikernel_model::ideal::{ideal_reg, IdealValues};
+use crate::tiled::pipeline::ring_layout::*;
+use verikernel_model::ideal::*;
 use verikernel_model::ir::{F32Operand, FlatPtxLine, KernelInst, RegF32};
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::ThreadState;
 use verimath_model::analysis::Cut;
-use vstd::arithmetic::div_mod::lemma_mod_bound;
+use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
 verus! {

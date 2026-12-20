@@ -1,6 +1,6 @@
 //! Bind the producer's symbolic TMA operands and construct the actual load request.
 use super::super::plan_geo::*;
-use super::super::slot_ownership::tma_g2s_facts::lemma_g2s_static_facts;
+use super::super::slot_ownership::tma_g2s_facts::*;
 use super::super::slot_ownership::tma_helpers::*;
 use super::super::sym::*;
 use super::super::sym_eq::*;
@@ -11,8 +11,8 @@ use super::step::*;
 use super::*;
 use verikernel_model::ir::MbarTarget;
 use verikernel_model::operational::*;
-use verimath_model::opspec::expr::{buffer_dtype_at, readable_buffer};
-use verimath_model::opspec::semantics::buffer_shape;
+use verimath_model::opspec::expr::*;
+use verimath_model::opspec::semantics::*;
 
 verus! {
 

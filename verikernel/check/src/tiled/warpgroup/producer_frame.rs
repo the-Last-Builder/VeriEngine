@@ -15,7 +15,7 @@ pub mod reg_arith;
 pub mod reg_step;
 mod regular;
 mod ring;
-mod step;
+pub mod step;
 mod transfer;
 mod wait;
 

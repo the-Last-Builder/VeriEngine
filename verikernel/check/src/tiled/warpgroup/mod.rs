@@ -13,6 +13,7 @@ pub mod slot_inv_base;
 pub mod slot_inv_cons;
 pub mod slot_inv_ring;
 pub mod slot_ownership;
+mod stats_tests;
 pub mod sym;
 pub mod sym_alu_sound;
 pub mod sym_eq;

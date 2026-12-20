@@ -4,7 +4,7 @@ use super::super::slot_ownership::tma_helpers::*;
 use super::super::WgEpiloguePlan;
 use super::step::*;
 use super::*;
-use crate::tiled::pipeline::sym_val::region_base_addr;
+use crate::tiled::pipeline::sym_val::*;
 
 verus! {
 

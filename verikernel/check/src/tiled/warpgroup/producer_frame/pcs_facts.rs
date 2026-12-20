@@ -7,12 +7,12 @@ use super::super::plan_valid::*;
 use super::super::sym::*;
 use super::super::sym_step::*;
 use super::super::{WgEpiloguePlan, WgPlan};
-pub use super::regular::lemma_wg_prod_pure_line_at;
+pub use super::regular::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::CoreLaunch;
 use verikernel_model::satisfaction::general::*;
-use verikernel_model::satisfaction::kernel_lines;
-use verikernel_model::spec_find_label;
+use verikernel_model::satisfaction::*;
+use verikernel_model::*;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 

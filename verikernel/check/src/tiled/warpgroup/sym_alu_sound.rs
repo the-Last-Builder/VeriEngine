@@ -313,6 +313,7 @@ proof fn lemma_sub_mul_sound(
     }
 }
 
+#[verifier::rlimit(60)]
 proof fn lemma_mad_sound(
     env: WgEvalEnv,
     th: ThreadState,

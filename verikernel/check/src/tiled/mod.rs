@@ -18,6 +18,7 @@ pub mod warpgroup;
 
 use crate::scalar::verdict::*;
 use verikernel_format::emit::lower_and_encode_ptx;
+use verikernel_format::hint::Hints;
 use verikernel_format::launch::read_launch;
 use verikernel_format::operator::read_spec;
 use verikernel_format::program::read_program;
@@ -26,10 +27,10 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Attempt generalized tiled/online-reduce verification on the three canonical
-/// frames `(s, p, l)`. Strictly hint-erased: accepts no hints or guidance and
-/// never alters emitted PTX bytes.
-pub fn try_verify(s: &[u8], p: &[u8], l: &[u8]) -> (out: Option<Vec<u8>>)
+/// Attempt generalized tiled/online-reduce/warpgroup verification on the three
+/// canonical frames `(s, p, l)` with optional advisory `hints`. Strictly
+/// hint-erased: hints never alter `(s, p, l)`, obligations, or emitted PTX bytes.
+pub fn try_verify(s: &[u8], p: &[u8], l: &[u8], hints: Option<&Hints>) -> (out: Option<Vec<u8>>)
     ensures
         out is Some ==> certified(s@, p@, l@, out->Some_0@),
 {
@@ -48,8 +49,10 @@ pub fn try_verify(s: &[u8], p: &[u8], l: &[u8]) -> (out: Option<Vec<u8>>)
     proof {
         assert(ast.lines@ == kernel_lines(&prog));
     }
+    let advice_plan = crate::advice::plan(s, p, l, hints, &spec, &prog);
     if pipeline::verify_contraction_pipeline(&spec, &prog, &launch, &ast)
-        || online::verify_online_reduce(&spec, &prog, &launch, &ast.lines) {
+        || online::verify_online_reduce(&spec, &prog, &launch, &ast.lines)
+        || warpgroup::verify_warpgroup_pipeline(&spec, &prog, &launch, &ast, &advice_plan) {
         return Some(ptx);
     }
     None

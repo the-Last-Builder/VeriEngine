@@ -14,10 +14,10 @@ pub mod tma_helpers;
 pub mod tma_s2g_read;
 pub mod tma_s2g_retire;
 
+use super::plan_valid::*;
 pub use super::slot_inv_base::*;
 pub use super::slot_inv_cons::*;
 pub use super::slot_inv_ring::*;
-use super::plan_valid::*;
 use super::{WgCtx, WgPlan};
 use verikernel_model::operational::MemoryEvent;
 use verikernel_model::satisfaction::general::*;

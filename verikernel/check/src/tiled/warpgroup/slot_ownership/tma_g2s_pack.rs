@@ -3,16 +3,16 @@
 use super::super::WgCtx;
 use verikernel_model::effects::element;
 use verikernel_model::launch::CoreTensorMapDecl;
-use verikernel_model::operational::{MemoryEvent, ThreadContext, spec_bytes_initialized};
+use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::grouped::barrier::transaction::phase;
 use verimath_model::analysis::Cut;
-use verimath_model::opspec::expr::buffer_dtype_at;
-use verimath_model::opspec::semantics::{InputState, buffer_shape};
-use verimath_model::opspec::tensor::inside;
+use verimath_model::opspec::expr::*;
+use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
-use vstd::set_lib::set_int_range;
+use vstd::set_lib::*;
 
 verus! {
 
@@ -123,10 +123,9 @@ pub open spec fn g2s_service_raw_post(
         &&& post.wg_branch_history == pre.wg_branch_history
         &&& post.global_ideal == pre.global_ideal
         &&& post.wg_reg_cap == pre.wg_reg_cap
-        &&& (!rem_zero ==> (post.events == pre.events && post.smem == pre.smem
-            && post.smem_ideal == pre.smem_ideal && post.smem_last_write == pre.smem_last_write
-            && post.smem_last_reads == pre.smem_last_reads
-            && post.smem_tma_sync == pre.smem_tma_sync
+        &&& (!rem_zero ==> (post.events == pre.events && post.smem == pre.smem && post.smem_ideal
+            == pre.smem_ideal && post.smem_last_write == pre.smem_last_write && post.smem_last_reads
+            == pre.smem_last_reads && post.smem_tma_sync == pre.smem_tma_sync
             && post.smem_unpublished_generic == pre.smem_unpublished_generic))
         &&& (rem_zero ==> post.events == pre.events.update(
             ld.issuer as int,
@@ -191,26 +190,26 @@ pub proof fn lemma_unpack_tma_service_smem_meta(
             &&& (forall|a: int|
                 !(lo <= a < hi) && pre.smem_ideal.dom().contains(a) ==> (
                 #[trigger] post.smem_ideal[a]) == pre.smem_ideal[a])
-            &&& (forall|a: int|
-                #[trigger] post.smem_last_write.dom().contains(a) == (!(lo <= a < hi)
+            &&& (forall|a: int| #[trigger]
+                post.smem_last_write.dom().contains(a) == (!(lo <= a < hi)
                     && pre.smem_last_write.dom().contains(a)))
             &&& (forall|a: int|
                 !(lo <= a < hi) && pre.smem_last_write.dom().contains(a) ==> (
                 #[trigger] post.smem_last_write[a]) == pre.smem_last_write[a])
-            &&& (forall|a: int|
-                #[trigger] post.smem_last_reads.dom().contains(a) == (!(lo <= a < hi)
+            &&& (forall|a: int| #[trigger]
+                post.smem_last_reads.dom().contains(a) == (!(lo <= a < hi)
                     && pre.smem_last_reads.dom().contains(a)))
             &&& (forall|a: int|
                 !(lo <= a < hi) && pre.smem_last_reads.dom().contains(a) ==> (
                 #[trigger] post.smem_last_reads[a]) == pre.smem_last_reads[a])
-            &&& (forall|a: int|
-                #[trigger] post.smem_unpublished_generic.dom().contains(a) == (!(lo <= a < hi)
+            &&& (forall|a: int| #[trigger]
+                post.smem_unpublished_generic.dom().contains(a) == (!(lo <= a < hi)
                     && pre.smem_unpublished_generic.dom().contains(a)))
             &&& (forall|a: int|
                 !(lo <= a < hi) && pre.smem_unpublished_generic.dom().contains(a) ==> (
                 #[trigger] post.smem_unpublished_generic[a]) == pre.smem_unpublished_generic[a])
-            &&& (forall|a: int|
-                #[trigger] post.smem_tma_sync.dom().contains(a) == ((lo <= a < hi)
+            &&& (forall|a: int| #[trigger]
+                post.smem_tma_sync.dom().contains(a) == ((lo <= a < hi)
                     || pre.smem_tma_sync.dom().contains(a)))
             &&& (forall|a: int|
                 (lo <= a < hi || pre.smem_tma_sync.dom().contains(a)) ==> (
@@ -272,8 +271,10 @@ pub proof fn lemma_unpack_tma_service_rem0(
             reads,
         ),
         pre.pending_loads[idx].issuer == 0,
-        buffer_dtype_at(&ctx.s, ctx.l.tensor_maps@[pre.pending_loads[idx].map_id as int].buf_id as int)
-            == Storage::Bf16,
+        buffer_dtype_at(
+            &ctx.s,
+            ctx.l.tensor_maps@[pre.pending_loads[idx].map_id as int].buf_id as int,
+        ) == Storage::Bf16,
     ensures
         ({
             let ld = pre.pending_loads[idx];
@@ -285,7 +286,12 @@ pub proof fn lemma_unpack_tma_service_rem0(
             &&& post.events == pre.events.update(0, pre.events[0] + reads)
             &&& (forall|ei: int|
                 0 <= ei < elems ==> {
-                    let pos = #[trigger] tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
+                    let pos = #[trigger] tma_global_pos(
+                        m.box_dims@,
+                        m.elem_strides@,
+                        ld.coords,
+                        ei,
+                    );
                     let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, m.swizzle);
                     inside(sh, pos) ==> {
                         let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), b, pos);
@@ -332,6 +338,7 @@ pub proof fn lemma_unpack_tma_service_rem0(
 {
     hide(tma_global_pos);
     broadcast use super::tma_helpers::axiom_seq_new_2;
+
     reveal(cta_step_tma_service);
     assert(element::width(Storage::Bf16) == 2nat);
     let ld = pre.pending_loads[idx];
@@ -345,8 +352,8 @@ pub proof fn lemma_unpack_tma_service_rem0(
         let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, m.swizzle);
         inside(sh, pos) ==> {
             let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), b, pos);
-            post.smem.dom().contains(phys) && post.smem.dom().contains(phys + 1)
-                && post.smem[phys] == src_mem[ga] && post.smem[phys + 1] == src_mem[ga + 1]
+            post.smem.dom().contains(phys) && post.smem.dom().contains(phys + 1) && post.smem[phys]
+                == src_mem[ga] && post.smem[phys + 1] == src_mem[ga + 1]
         }
     } by {
         let pos = tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
@@ -364,10 +371,7 @@ pub open spec fn g2s_rem0_last_write(pre: CtaState, ld: PendingTmaLoad) -> Map<i
 }
 
 /// Post-service `smem_last_reads` map for a completed G2S load (`rem == 0`).
-pub open spec fn g2s_rem0_last_reads(
-    pre: CtaState,
-    ld: PendingTmaLoad,
-) -> Map<int, Map<nat, nat>> {
+pub open spec fn g2s_rem0_last_reads(pre: CtaState, ld: PendingTmaLoad) -> Map<int, Map<nat, nat>> {
     let span = set_int_range(ld.smem_addr, ld.smem_addr + (ld.total_bytes as int));
     Map::new(pre.smem_last_reads.dom().difference(span), |a: int| pre.smem_last_reads[a])
 }
@@ -377,7 +381,12 @@ pub open spec fn g2s_rem0_tma_sync(pre: CtaState, ld: PendingTmaLoad) -> Map<int
     let span = set_int_range(ld.smem_addr, ld.smem_addr + (ld.total_bytes as int));
     Map::new(
         pre.smem_tma_sync.dom().union(span),
-        |a: int| if span.contains(a) { (ld.mbar_addr, ld.generation) } else { pre.smem_tma_sync[a] },
+        |a: int|
+            if span.contains(a) {
+                (ld.mbar_addr, ld.generation)
+            } else {
+                pre.smem_tma_sync[a]
+            },
     )
 }
 
@@ -442,8 +451,10 @@ pub proof fn lemma_pack_tma_service_rem0(
         0 < pre.pending_loads[idx].remaining_bytes <= pre.pending_loads[idx].total_bytes,
         pre.pending_loads[idx].remaining_bytes <= 1048575,
         pre.threads[0].mem == ctx.mem,
-        buffer_dtype_at(&ctx.s, ctx.l.tensor_maps@[pre.pending_loads[idx].map_id as int].buf_id as int)
-            == Storage::Bf16,
+        buffer_dtype_at(
+            &ctx.s,
+            ctx.l.tensor_maps@[pre.pending_loads[idx].map_id as int].buf_id as int,
+        ) == Storage::Bf16,
         pre.barriers.dom().contains(pre.pending_loads[idx].mbar_addr),
         pre.barriers[pre.pending_loads[idx].mbar_addr].generation
             == pre.pending_loads[idx].generation,
@@ -499,8 +510,8 @@ pub proof fn lemma_pack_tma_service_rem0(
             forall|ri: int|
                 0 <= ri < reads.len() ==> {
                     let e = #[trigger] reads[ri];
-                    !e.is_write && e.bytes.len() == 2 && e.bytes[0] == ctx.mem[e.addr]
-                        && e.bytes[1] == ctx.mem[e.addr + 1] && exists|ei: int|
+                    !e.is_write && e.bytes.len() == 2 && e.bytes[0] == ctx.mem[e.addr] && e.bytes[1]
+                        == ctx.mem[e.addr + 1] && exists|ei: int|
                         #![trigger tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei)]
                         0 <= ei < elems && inside(
                             buffer_shape(&ctx.s, &ctx.inp, b as int),
@@ -548,7 +559,12 @@ pub proof fn lemma_pack_tma_service_rem0(
     ));
     assert(post.smem_tma_sync =~= Map::new(
         pre.smem_tma_sync.dom().union(span),
-        |a: int| if span.contains(a) { (ld.mbar_addr, ld.generation) } else { pre.smem_tma_sync[a] },
+        |a: int|
+            if span.contains(a) {
+                (ld.mbar_addr, ld.generation)
+            } else {
+                pre.smem_tma_sync[a]
+            },
     ));
     assert(post.smem_unpublished_generic =~= Map::new(
         pre.smem_unpublished_generic.dom().difference(span),

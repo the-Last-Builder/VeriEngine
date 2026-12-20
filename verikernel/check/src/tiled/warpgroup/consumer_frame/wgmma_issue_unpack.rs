@@ -57,8 +57,8 @@ proof fn lemma_wg_unpack_state_frame(d: WgWgmmaDesc, pre: CtaState, post: CtaSta
                     pre.threads[t]
                 }))
             &&& (forall|u: int|
-                0 <= u < n && !(leader <= u < leader + 128)
-                    ==> post.vclock[u] == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u])
+                0 <= u < n && !(leader <= u < leader + 128) ==> post.vclock[u] == pre.vclock[u]
+                    && post.tma_acquired[u] == pre.tma_acquired[u])
             &&& (forall|u: int, r: int|
                 0 <= u < n && 0 <= r < n ==> post.vclock[u][r] >= pre.vclock[u][r])
             &&& (forall|u: int, mb: int|
@@ -109,8 +109,8 @@ proof fn lemma_wg_unpack_state_frame(d: WgWgmmaDesc, pre: CtaState, post: CtaSta
         reveal(cta_step_warpgroup);
     }
     assert(post.pending_wgmmas =~= pre.pending_wgmmas.push(post.pending_wgmmas.last()));
-    assert forall|u: int| 0 <= u < n && !(leader <= u < leader + 128) implies
-        post.vclock[u] == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u] by {
+    assert forall|u: int| 0 <= u < n && !(leader <= u < leader + 128) implies post.vclock[u]
+        == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u] by {
         let _ = post.threads[u];
     }
     assert forall|u: int, r: int| 0 <= u < n && 0 <= r < n implies post.vclock[u][r]
@@ -371,8 +371,8 @@ pub proof fn lemma_wg_issue_unpack(d: WgWgmmaDesc, pre: CtaState, post: CtaState
                     pre.threads[t]
                 }))
             &&& (forall|u: int|
-                0 <= u < n && !(leader <= u < leader + 128)
-                    ==> post.vclock[u] == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u])
+                0 <= u < n && !(leader <= u < leader + 128) ==> post.vclock[u] == pre.vclock[u]
+                    && post.tma_acquired[u] == pre.tma_acquired[u])
             &&& (forall|u: int, r: int|
                 0 <= u < n && 0 <= r < n ==> post.vclock[u][r] >= pre.vclock[u][r])
             &&& (forall|u: int, mb: int|

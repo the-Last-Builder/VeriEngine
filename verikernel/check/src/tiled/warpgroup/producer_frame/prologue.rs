@@ -9,7 +9,7 @@ use super::frame::*;
 use super::pcs_facts::*;
 use super::step::*;
 use super::*;
-use crate::tiled::pipeline::sym_val::region_base_addr;
+use crate::tiled::pipeline::sym_val::*;
 use verikernel_model::ir::MbarTarget;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::grouped::barrier::transaction::phase;

@@ -1,6 +1,6 @@
 //! Issuing a tile and arriving at its full barrier share the same leader
 //! register frame. Only the arrival advances the logical issue count.
-use super::super::slot_ownership::tma_g2s_facts::lemma_g2s_load_facts;
+use super::super::slot_ownership::tma_g2s_facts::*;
 use super::super::slot_ownership::tma_g2s_slot_self::*;
 use super::super::slot_ownership::tma_helpers::*;
 use super::super::sym::*;

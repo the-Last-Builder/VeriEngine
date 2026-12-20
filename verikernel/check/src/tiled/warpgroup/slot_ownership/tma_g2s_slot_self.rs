@@ -7,7 +7,7 @@ use super::super::slot_inv_base::*;
 use super::super::slot_inv_ring::*;
 use super::super::{WgCtx, WgPlan};
 use super::tma_helpers::*;
-use crate::tiled::pipeline::ring_layout::slot_laps_done;
+use crate::tiled::pipeline::ring_layout::*;
 use verikernel_model::launch::placement;
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::grouped::barrier::transaction::phase;
@@ -920,7 +920,7 @@ pub proof fn lemma_empty_reads(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhos
 }
 
 /// Re-assemble `wg_slots_inv` from `wg_pending_loads_inv` and per-slot `wg_slot_clause`.
-#[verifier::rlimit(40)]
+#[verifier::rlimit(60)]
 pub proof fn lemma_assemble_slots_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost)
     requires
         g.bar_done,
@@ -1038,6 +1038,49 @@ pub proof fn lemma_assemble_slots_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g:
     if st.pending_loads.len() > 0 {
         let si = lemma_filling_witness(ctx, plan, st, g);
         assert(si < stgs && g.slots[si as int] is Filling);
+        assert forall|s2: nat|
+            #![trigger lay.full_bar_addr(&ctx.l, ctx.place(), s2)]
+            s2 < stgs implies {
+            let fm = lay.full_bar_addr(&ctx.l, ctx.place(), s2);
+            let sa = lay.slot_a_addr(&ctx.l, ctx.place(), s2);
+            let sb = lay.slot_b_addr(&ctx.l, ctx.place(), s2);
+            match g.slots[s2 as int] {
+                SlotPhase::Filling { a_issued, b_issued, a_done, b_done, tx_funded, .. } => {
+                    forall|ia: int, ib: int|
+                        #![trigger st.pending_loads[ia], st.pending_loads[ib]]
+                        ((a_issued && !a_done) ==> (0 <= ia < st.pending_loads.len()
+                            && st.pending_loads[ia].smem_addr == sa)) && ((b_issued && !b_done)
+                            ==> (0 <= ib < st.pending_loads.len() && st.pending_loads[ib].smem_addr
+                            == sb)) ==> {
+                            let rem_a: nat = if !a_issued {
+                                lay.a_bytes as nat
+                            } else if a_done {
+                                0nat
+                            } else {
+                                st.pending_loads[ia].remaining_bytes
+                            };
+                            let rem_b: nat = if !b_issued {
+                                lay.b_bytes as nat
+                            } else if b_done {
+                                0nat
+                            } else {
+                                st.pending_loads[ib].remaining_bytes
+                            };
+                            if !tx_funded {
+                                st.barriers[fm].observed && st.barriers[fm].pending == 1
+                                    && st.barriers[fm].debt == -(((lay.a_bytes as int) - (
+                                rem_a as int)) + ((lay.b_bytes as int) - (rem_b as int)))
+                            } else {
+                                st.barriers[fm].pending == 0 && st.barriers[fm].debt == (
+                                rem_a as int) + (rem_b as int) && st.barriers[fm].debt > 0
+                            }
+                        }
+                },
+                _ => true,
+            }
+        } by {
+            let _ = g.slots[s2 as int];
+        };
         assert(wg_slots_inv(ctx, plan, st, g));
     } else {
         assert(wg_slots_inv(ctx, plan, st, g));

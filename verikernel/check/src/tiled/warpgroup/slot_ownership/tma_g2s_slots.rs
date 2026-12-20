@@ -6,7 +6,7 @@ use super::super::slot_inv_ring::*;
 use super::super::{WgCtx, WgPlan};
 use super::tma_g2s_slot_self::*;
 use super::tma_helpers::*;
-use crate::tiled::pipeline::ring_layout::slot_laps_done;
+use crate::tiled::pipeline::ring_layout::*;
 use verikernel_model::satisfaction::general::*;
 use vstd::prelude::*;
 
@@ -23,8 +23,8 @@ proof fn lemma_tma_service_slot_self(ctx: WgCtx, plan: WgPlan, s: G2sStep)
         wg_slot_clause(ctx, plan, s.pre, s.g, s.si),
         s.pre.barriers.dom().contains(plan.layout.empty_bar_addr(&ctx.l, ctx.place(), s.si)),
         forall|i: int|
-            0 <= i < s.pre.pending_loads.len() ==> (#[trigger] s.pre.pending_loads[i]).remaining_bytes
-                > 0,
+            0 <= i < s.pre.pending_loads.len() ==> (
+            #[trigger] s.pre.pending_loads[i]).remaining_bytes > 0,
         forall|i: int, j: int|
             0 <= i < j < s.pre.pending_loads.len() ==> s.pre.pending_loads[i].smem_addr
                 != s.pre.pending_loads[j].smem_addr,
@@ -87,8 +87,8 @@ proof fn lemma_tma_service_slot_self(ctx: WgCtx, plan: WgPlan, s: G2sStep)
         reveal(wg_cons_done_k);
     };
     assert forall|a: int|
-        (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (lay.b_bytes as int)) implies !
-        #[trigger] post.smem_last_write.dom().contains(a)
+        (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (
+        lay.b_bytes as int)) implies !#[trigger] post.smem_last_write.dom().contains(a)
         && !post.smem_unpublished_generic.dom().contains(a) by {
         reveal(g2s_rem0_smem_meta);
         let _ = pre.smem_last_write.dom().contains(a);
@@ -131,12 +131,20 @@ proof fn lemma_tma_service_slot_self(ctx: WgCtx, plan: WgPlan, s: G2sStep)
             }
             if is_a && b_issued && !b_done {
                 let _ = (pre.pending_loads[old_ib], pre.pending_loads[idx]);
-                let new_ib = if !rem_zero || old_ib < idx { old_ib } else { old_ib - 1 };
+                let new_ib = if !rem_zero || old_ib < idx {
+                    old_ib
+                } else {
+                    old_ib - 1
+                };
                 assert(post.pending_loads[new_ib].smem_addr == sb);
             }
             if !is_a && a_issued && !a_done {
                 let _ = (pre.pending_loads[old_ia], pre.pending_loads[idx]);
-                let new_ia = if !rem_zero || old_ia < idx { old_ia } else { old_ia - 1 };
+                let new_ia = if !rem_zero || old_ia < idx {
+                    old_ia
+                } else {
+                    old_ia - 1
+                };
                 assert(post.pending_loads[new_ia].smem_addr == sa);
             }
             if g2.slots[si as int] is Readable {
@@ -147,8 +155,10 @@ proof fn lemma_tma_service_slot_self(ctx: WgCtx, plan: WgPlan, s: G2sStep)
                     wg_cons_done_k(pcs, g2, post, ct) == wg_cons_done_k(pcs, g, pre, ct)
                 } by {};
                 assert forall|a: int|
-                    (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (lay.b_bytes as int))
-                    implies !#[trigger] post.smem_last_reads.dom().contains(a) by {
+                    (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (
+                    lay.b_bytes as int)) implies !#[trigger] post.smem_last_reads.dom().contains(
+                    a,
+                ) by {
                     reveal(g2s_rem0_smem_meta);
                     let _ = pre.smem_last_reads.dom().contains(a);
                 };
@@ -158,55 +168,63 @@ proof fn lemma_tma_service_slot_self(ctx: WgCtx, plan: WgPlan, s: G2sStep)
                 assert forall|ia: int, ib: int|
                     #![trigger post.pending_loads[ia], post.pending_loads[ib]]
                     ((a_issued && !na) ==> (0 <= ia < post.pending_loads.len()
-                        && post.pending_loads[ia].smem_addr == sa)) && ((b_issued && !nb) ==> (
-                    0 <= ib < post.pending_loads.len() && post.pending_loads[ib].smem_addr == sb))
-                    implies {
-                        let rem_a: nat = if !a_issued {
-                            lay.a_bytes as nat
-                        } else if na {
-                            0nat
-                        } else {
-                            post.pending_loads[ia].remaining_bytes
-                        };
-                        let rem_b: nat = if !b_issued {
-                            lay.b_bytes as nat
-                        } else if nb {
-                            0nat
-                        } else {
-                            post.pending_loads[ib].remaining_bytes
-                        };
-                        if !tx_funded {
-                            post.barriers[fm].observed && post.barriers[fm].pending == 1
-                                && post.barriers[fm].debt == -(((lay.a_bytes as int)
-                                - (rem_a as int)) + ((lay.b_bytes as int) - (rem_b as int)))
-                        } else {
-                            post.barriers[fm].pending == 0 && post.barriers[fm].debt
-                                == (rem_a as int) + (rem_b as int) && post.barriers[fm].debt > 0
-                        }
-                    } by {
+                        && post.pending_loads[ia].smem_addr == sa)) && ((b_issued && !nb) ==> (0
+                        <= ib < post.pending_loads.len() && post.pending_loads[ib].smem_addr
+                        == sb)) implies {
+                    let rem_a: nat = if !a_issued {
+                        lay.a_bytes as nat
+                    } else if na {
+                        0nat
+                    } else {
+                        post.pending_loads[ia].remaining_bytes
+                    };
+                    let rem_b: nat = if !b_issued {
+                        lay.b_bytes as nat
+                    } else if nb {
+                        0nat
+                    } else {
+                        post.pending_loads[ib].remaining_bytes
+                    };
+                    if !tx_funded {
+                        post.barriers[fm].observed && post.barriers[fm].pending == 1
+                            && post.barriers[fm].debt == -(((lay.a_bytes as int) - (rem_a as int))
+                            + ((lay.b_bytes as int) - (rem_b as int)))
+                    } else {
+                        post.barriers[fm].pending == 0 && post.barriers[fm].debt == (rem_a as int)
+                            + (rem_b as int) && post.barriers[fm].debt > 0
+                    }
+                } by {
                     let _ = (pre.pending_loads[old_ia], pre.pending_loads[old_ib]);
                     if a_issued && !na {
-                        let oia = if !rem_zero || ia < idx { ia } else { ia + 1 };
+                        let oia = if !rem_zero || ia < idx {
+                            ia
+                        } else {
+                            ia + 1
+                        };
                         let _ = (pre.pending_loads[oia], pre.pending_loads[old_ia]);
                         assert(oia == old_ia);
                     }
                     if b_issued && !nb {
-                        let oib = if !rem_zero || ib < idx { ib } else { ib + 1 };
+                        let oib = if !rem_zero || ib < idx {
+                            ib
+                        } else {
+                            ib + 1
+                        };
                         let _ = (pre.pending_loads[oib], pre.pending_loads[old_ib]);
                         assert(oib == old_ib);
                     }
                 };
                 assert forall|a: int|
-                    sa <= a < sa + (lay.a_bytes as int) && #[trigger] post.smem_tma_sync.dom()
-                        .contains(a) && !na implies (epoch > 0 && post.smem_tma_sync[a].0 == fm
-                    && post.smem_tma_sync[a].1 < epoch) by {
+                    sa <= a < sa + (lay.a_bytes as int)
+                        && #[trigger] post.smem_tma_sync.dom().contains(a) && !na implies (epoch > 0
+                    && post.smem_tma_sync[a].0 == fm && post.smem_tma_sync[a].1 < epoch) by {
                     reveal(g2s_rem0_smem_meta);
                     let _ = pre.smem_last_reads.dom().contains(a);
                 };
                 assert forall|a: int|
-                    sb <= a < sb + (lay.b_bytes as int) && #[trigger] post.smem_tma_sync.dom()
-                        .contains(a) && !nb implies (epoch > 0 && post.smem_tma_sync[a].0 == fm
-                    && post.smem_tma_sync[a].1 < epoch) by {
+                    sb <= a < sb + (lay.b_bytes as int)
+                        && #[trigger] post.smem_tma_sync.dom().contains(a) && !nb implies (epoch > 0
+                    && post.smem_tma_sync[a].0 == fm && post.smem_tma_sync[a].1 < epoch) by {
                     reveal(g2s_rem0_smem_meta);
                     let _ = pre.smem_last_reads.dom().contains(a);
                 };
@@ -253,8 +271,8 @@ proof fn lemma_tma_service_slot_self(ctx: WgCtx, plan: WgPlan, s: G2sStep)
 /// Preserve `wg_slot_clause` for one untouched slot `s0 != s.si` (zero `forall|s0|` quantifiers!).
 proof fn lemma_tma_service_slot_other(ctx: WgCtx, plan: WgPlan, s: G2sStep, s0: nat)
     requires
-        s.g.bar_done && s.si < plan.layout.stages as nat && s0 < plan.layout.stages as nat
-            && s0 != s.si,
+        s.g.bar_done && s.si < plan.layout.stages as nat && s0 < plan.layout.stages as nat && s0
+            != s.si,
         s.g.slots.len() == plan.layout.stages as nat,
         g2s_slots_step(s.pre, s.post, s.idx),
         g2s_tiles_preserved(ctx, plan, s.pre, s.post, s.idx),
@@ -272,7 +290,8 @@ proof fn lemma_tma_service_slot_other(ctx: WgCtx, plan: WgPlan, s: G2sStep, s0: 
                 ctx.place(),
                 s.si,
             ) && ld.total_bytes == lay.b_bytes as nat))
-            &&& s.g2.slots.len() == lay.stages as nat && s.g2.slots[s0 as int] == s.g.slots[s0 as int]
+            &&& s.g2.slots.len() == lay.stages as nat && s.g2.slots[s0 as int]
+                == s.g.slots[s0 as int]
             &&& s.g2.prod_iter == s.g.prod_iter && s.g2.cons_iter == s.g.cons_iter
         }),
     ensures
@@ -303,24 +322,25 @@ proof fn lemma_tma_service_slot_other(ctx: WgCtx, plan: WgPlan, s: G2sStep, s0: 
     };
     assert(post.barriers[fm] == pre.barriers[fm] && post.barriers[em] == pre.barriers[em]);
     assert forall|a: int|
-        (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (lay.b_bytes as int)) implies !
-        #[trigger] post.smem_last_write.dom().contains(a)
+        (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (
+        lay.b_bytes as int)) implies !#[trigger] post.smem_last_write.dom().contains(a)
         && !post.smem_unpublished_generic.dom().contains(a) by {
         reveal(g2s_rem0_smem_meta);
         let _ = pre.smem_last_write.dom().contains(a);
     };
     assert forall|a: int|
-        (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (lay.b_bytes as int)) implies
-        #[trigger] post.smem_last_reads.dom().contains(a) == pre.smem_last_reads.dom().contains(a)
-        && (pre.smem_last_reads.dom().contains(a) ==> post.smem_last_reads[a]
-            == pre.smem_last_reads[a]) by {
+        (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (
+        lay.b_bytes as int)) implies #[trigger] post.smem_last_reads.dom().contains(a)
+        == pre.smem_last_reads.dom().contains(a) && (pre.smem_last_reads.dom().contains(a)
+        ==> post.smem_last_reads[a] == pre.smem_last_reads[a]) by {
         reveal(g2s_rem0_smem_meta);
         let _ = pre.smem_last_reads.dom().contains(a);
     };
     assert forall|a: int|
-        (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (lay.b_bytes as int)) implies
-        #[trigger] post.smem_tma_sync.dom().contains(a) == pre.smem_tma_sync.dom().contains(a) && (
-        pre.smem_tma_sync.dom().contains(a) ==> post.smem_tma_sync[a] == pre.smem_tma_sync[a]) by {
+        (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (
+        lay.b_bytes as int)) implies #[trigger] post.smem_tma_sync.dom().contains(a)
+        == pre.smem_tma_sync.dom().contains(a) && (pre.smem_tma_sync.dom().contains(a)
+        ==> post.smem_tma_sync[a] == pre.smem_tma_sync[a]) by {
         reveal(g2s_rem0_smem_meta);
         let _ = pre.smem_tma_sync.dom().contains(a);
     };
@@ -345,14 +365,22 @@ proof fn lemma_tma_service_slot_other(ctx: WgCtx, plan: WgPlan, s: G2sStep, s0: 
                 let oia0 = choose|ia: int|
                     0 <= ia < pre.pending_loads.len() && (
                     #[trigger] pre.pending_loads[ia]).smem_addr == sa;
-                let nia = if !rem_zero || oia0 < idx { oia0 } else { oia0 - 1 };
+                let nia = if !rem_zero || oia0 < idx {
+                    oia0
+                } else {
+                    oia0 - 1
+                };
                 assert(post.pending_loads[nia].smem_addr == sa);
             }
             if b_issued && !b_done {
                 let oib0 = choose|ib: int|
                     0 <= ib < pre.pending_loads.len() && (
                     #[trigger] pre.pending_loads[ib]).smem_addr == sb;
-                let nib = if !rem_zero || oib0 < idx { oib0 } else { oib0 - 1 };
+                let nib = if !rem_zero || oib0 < idx {
+                    oib0
+                } else {
+                    oib0 - 1
+                };
                 assert(post.pending_loads[nib].smem_addr == sb);
             }
             if !tx_funded && (!a_issued || a_done) && (!b_issued || b_done) {
@@ -362,72 +390,96 @@ proof fn lemma_tma_service_slot_other(ctx: WgCtx, plan: WgPlan, s: G2sStep, s0: 
                 0 <= ia < post.pending_loads.len() && (#[trigger] post.pending_loads[ia]).smem_addr
                     == sa && a_issued && !a_done && (!b_issued || b_done) implies {
                 let ra = post.pending_loads[ia].remaining_bytes as int;
-                let rb: int = if !b_issued { lay.b_bytes as int } else { 0 };
+                let rb: int = if !b_issued {
+                    lay.b_bytes as int
+                } else {
+                    0
+                };
                 if !tx_funded {
                     post.barriers[fm].observed && post.barriers[fm].pending == 1
-                        && post.barriers[fm].debt == -(((lay.a_bytes as int) - ra) + ((lay.b_bytes
-                        as int) - rb))
+                        && post.barriers[fm].debt == -(((lay.a_bytes as int) - ra) + ((
+                    lay.b_bytes as int) - rb))
                 } else {
                     post.barriers[fm].pending == 0 && post.barriers[fm].debt == ra
                         && post.barriers[fm].debt > 0
                 }
             } by {
-                let oia = if !rem_zero || ia < idx { ia } else { ia + 1 };
+                let oia = if !rem_zero || ia < idx {
+                    ia
+                } else {
+                    ia + 1
+                };
                 let _ = (pre.pending_loads[oia], pre.pending_loads[0]);
             };
             assert forall|ib: int|
                 0 <= ib < post.pending_loads.len() && (#[trigger] post.pending_loads[ib]).smem_addr
                     == sb && (!a_issued || a_done) && b_issued && !b_done implies {
-                let ra: int = if !a_issued { lay.a_bytes as int } else { 0 };
+                let ra: int = if !a_issued {
+                    lay.a_bytes as int
+                } else {
+                    0
+                };
                 let rb = post.pending_loads[ib].remaining_bytes as int;
                 if !tx_funded {
                     post.barriers[fm].observed && post.barriers[fm].pending == 1
-                        && post.barriers[fm].debt == -(((lay.a_bytes as int) - ra) + ((lay.b_bytes
-                        as int) - rb))
+                        && post.barriers[fm].debt == -(((lay.a_bytes as int) - ra) + ((
+                    lay.b_bytes as int) - rb))
                 } else {
                     post.barriers[fm].pending == 0 && post.barriers[fm].debt == rb
                         && post.barriers[fm].debt > 0
                 }
             } by {
-                let oib = if !rem_zero || ib < idx { ib } else { ib + 1 };
+                let oib = if !rem_zero || ib < idx {
+                    ib
+                } else {
+                    ib + 1
+                };
                 let _ = (pre.pending_loads[0], pre.pending_loads[oib]);
             };
             assert forall|ia: int, ib: int|
                 #![trigger post.pending_loads[ia], post.pending_loads[ib]]
                 ((a_issued && !a_done) ==> (0 <= ia < post.pending_loads.len()
                     && post.pending_loads[ia].smem_addr == sa)) && ((b_issued && !b_done) ==> (0
-                    <= ib < post.pending_loads.len() && post.pending_loads[ib].smem_addr == sb))
-                implies {
-                    let rem_a: nat = if !a_issued {
-                        lay.a_bytes as nat
-                    } else if a_done {
-                        0nat
-                    } else {
-                        post.pending_loads[ia].remaining_bytes
-                    };
-                    let rem_b: nat = if !b_issued {
-                        lay.b_bytes as nat
-                    } else if b_done {
-                        0nat
-                    } else {
-                        post.pending_loads[ib].remaining_bytes
-                    };
-                    if !tx_funded {
-                        post.barriers[fm].observed && post.barriers[fm].pending == 1
-                            && post.barriers[fm].debt == -(((lay.a_bytes as int) - (rem_a as int))
-                            + ((lay.b_bytes as int) - (rem_b as int)))
-                    } else {
-                        post.barriers[fm].pending == 0 && post.barriers[fm].debt == (rem_a as int)
-                            + (rem_b as int) && post.barriers[fm].debt > 0
-                    }
-                } by {
+                    <= ib < post.pending_loads.len() && post.pending_loads[ib].smem_addr
+                    == sb)) implies {
+                let rem_a: nat = if !a_issued {
+                    lay.a_bytes as nat
+                } else if a_done {
+                    0nat
+                } else {
+                    post.pending_loads[ia].remaining_bytes
+                };
+                let rem_b: nat = if !b_issued {
+                    lay.b_bytes as nat
+                } else if b_done {
+                    0nat
+                } else {
+                    post.pending_loads[ib].remaining_bytes
+                };
+                if !tx_funded {
+                    post.barriers[fm].observed && post.barriers[fm].pending == 1
+                        && post.barriers[fm].debt == -(((lay.a_bytes as int) - (rem_a as int)) + ((
+                    lay.b_bytes as int) - (rem_b as int)))
+                } else {
+                    post.barriers[fm].pending == 0 && post.barriers[fm].debt == (rem_a as int) + (
+                    rem_b as int) && post.barriers[fm].debt > 0
+                }
+            } by {
                 let oia = if a_issued && !a_done {
-                    if !rem_zero || ia < idx { ia } else { ia + 1 }
+                    if !rem_zero || ia < idx {
+                        ia
+                    } else {
+                        ia + 1
+                    }
                 } else {
                     0int
                 };
                 let oib = if b_issued && !b_done {
-                    if !rem_zero || ib < idx { ib } else { ib + 1 }
+                    if !rem_zero || ib < idx {
+                        ib
+                    } else {
+                        ib + 1
+                    }
                 } else {
                     0int
                 };
@@ -447,12 +499,16 @@ proof fn lemma_tma_service_slot_other(ctx: WgCtx, plan: WgPlan, s: G2sStep, s0: 
                 && post.smem_tma_sync[a].1 < epoch) by {
                 let _ = pre.smem_last_reads.dom().contains(a);
             };
-            assert forall|a: int| sa <= a < sa + (lay.a_bytes as int) implies #[trigger]
-                post.smem_last_reads.dom().contains(a) == pre.smem_last_reads.dom().contains(a) by {
+            assert forall|a: int|
+                sa <= a < sa + (
+                lay.a_bytes as int) implies #[trigger] post.smem_last_reads.dom().contains(a)
+                == pre.smem_last_reads.dom().contains(a) by {
                 let _ = post.smem_last_write.dom().contains(a);
             };
-            assert forall|a: int| sb <= a < sb + (lay.b_bytes as int) implies #[trigger]
-                post.smem_last_reads.dom().contains(a) == pre.smem_last_reads.dom().contains(a) by {
+            assert forall|a: int|
+                sb <= a < sb + (
+                lay.b_bytes as int) implies #[trigger] post.smem_last_reads.dom().contains(a)
+                == pre.smem_last_reads.dom().contains(a) by {
                 let _ = post.smem_last_write.dom().contains(a);
             };
             let _ = em;
@@ -478,9 +534,10 @@ proof fn lemma_tma_service_slot_other(ctx: WgCtx, plan: WgPlan, s: G2sStep, s0: 
             } by {};
             assert forall|a: int|
                 (sa <= a < sa + (lay.a_bytes as int) || sb <= a < sb + (lay.b_bytes as int))
-                    && #[trigger] post.smem_last_reads.dom().contains(a) implies
-                pre.smem_last_reads.dom().contains(a) && post.smem_last_reads[a]
-                    == pre.smem_last_reads[a] by {};
+                    && #[trigger] post.smem_last_reads.dom().contains(
+                    a,
+                ) implies pre.smem_last_reads.dom().contains(a) && post.smem_last_reads[a]
+                == pre.smem_last_reads[a] by {};
         },
     }
 }
@@ -552,7 +609,11 @@ pub proof fn lemma_tma_service_slots(
         })
         &&& match g.slots[si as int] {
             SlotPhase::Filling { epoch, a_issued, b_issued, a_done, b_done, .. } => {
-                ld.generation == epoch && if is_a { a_issued && !a_done } else { b_issued && !b_done }
+                ld.generation == epoch && if is_a {
+                    a_issued && !a_done
+                } else {
+                    b_issued && !b_done
+                }
             },
             _ => false,
         }

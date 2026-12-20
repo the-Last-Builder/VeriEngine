@@ -8,17 +8,17 @@ use super::super::slot_inv_ring::*;
 use super::super::{WgCtx, WgPlan};
 use super::tma_g2s_facts::*;
 use super::tma_g2s_pack::*;
-use super::tma_g2s_slot_self::{lemma_g2s_other_slot_disjoint, lemma_g2s_self_slot_disjoint};
+use super::tma_g2s_slot_self::*;
 use super::tma_helpers::*;
 use verikernel_model::effects::element;
-use verikernel_model::global_effects::valid_event_data;
+use verikernel_model::global_effects::*;
 use verikernel_model::launch::placement;
-use verikernel_model::operational::{MemoryEvent, spec_bytes_initialized};
+use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
 use verimath_model::analysis::Cut;
-use verimath_model::opspec::expr::readable_buffer;
-use verimath_model::opspec::semantics::buffer_shape;
-use verimath_model::opspec::tensor::{Shape, inside};
+use verimath_model::opspec::expr::*;
+use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::Storage;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
@@ -91,10 +91,26 @@ proof fn lemma_rem0_span_in_dom(
         );
     lemma_unpack_tma_service_smem_meta(ctx, pre, post, idx, reads);
     lemma_unpack_tma_service_rem0(ctx, pre, post, idx, reads);
-    let rows: u32 = if is_a { lay.tile_m } else { lay.tile_n };
-    let sw = if is_a { lay.swizzle_a } else { lay.swizzle_b };
-    let buf = if is_a { lay.lhs_buf } else { lay.rhs_buf };
-    let dim0: int = if is_a { lay.m_val as int } else { lay.n_val as int };
+    let rows: u32 = if is_a {
+        lay.tile_m
+    } else {
+        lay.tile_n
+    };
+    let sw = if is_a {
+        lay.swizzle_a
+    } else {
+        lay.swizzle_b
+    };
+    let buf = if is_a {
+        lay.lhs_buf
+    } else {
+        lay.rhs_buf
+    };
+    let dim0: int = if is_a {
+        lay.m_val as int
+    } else {
+        lay.n_val as int
+    };
     let row_c: int = if is_a {
         (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int)
     } else {
@@ -235,10 +251,26 @@ proof fn lemma_rem0_loaded_tile(
         reveal(wg_prologue_inv);
     };
     let k = ep * stgs + si;
-    let rows: u32 = if is_a { lay.tile_m } else { lay.tile_n };
-    let sw = if is_a { lay.swizzle_a } else { lay.swizzle_b };
-    let buf = if is_a { lay.lhs_buf } else { lay.rhs_buf };
-    let dim0: int = if is_a { lay.m_val as int } else { lay.n_val as int };
+    let rows: u32 = if is_a {
+        lay.tile_m
+    } else {
+        lay.tile_n
+    };
+    let sw = if is_a {
+        lay.swizzle_a
+    } else {
+        lay.swizzle_b
+    };
+    let buf = if is_a {
+        lay.lhs_buf
+    } else {
+        lay.rhs_buf
+    };
+    let dim0: int = if is_a {
+        lay.m_val as int
+    } else {
+        lay.n_val as int
+    };
     let row_c: int = if is_a {
         (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int)
     } else {
@@ -396,8 +428,9 @@ proof fn lemma_rem0_disjoint_tiles(
                 lay.slot_a_addr(&ctx.l, ctx.place(), so) + (r * (lay.tile_k as int) + kk) * 2,
                 lay.swizzle_a,
             );
-            post.smem.get(phys) == pre.smem.get(phys) && post.smem.get(phys + 1)
-                == pre.smem.get(phys + 1) && post.smem_ideal.get(phys) == pre.smem_ideal.get(phys)
+            post.smem.get(phys) == pre.smem.get(phys) && post.smem.get(phys + 1) == pre.smem.get(
+                phys + 1,
+            ) && post.smem_ideal.get(phys) == pre.smem_ideal.get(phys)
         } by {
             let phys = tma_swizzle_addr(
                 lay.slot_a_addr(&ctx.l, ctx.place(), so) + (r * (lay.tile_k as int) + kk) * 2,
@@ -447,8 +480,9 @@ proof fn lemma_rem0_disjoint_tiles(
                 lay.slot_b_addr(&ctx.l, ctx.place(), so) + (c * (lay.tile_k as int) + kk) * 2,
                 lay.swizzle_b,
             );
-            post.smem.get(phys) == pre.smem.get(phys) && post.smem.get(phys + 1)
-                == pre.smem.get(phys + 1) && post.smem_ideal.get(phys) == pre.smem_ideal.get(phys)
+            post.smem.get(phys) == pre.smem.get(phys) && post.smem.get(phys + 1) == pre.smem.get(
+                phys + 1,
+            ) && post.smem_ideal.get(phys) == pre.smem_ideal.get(phys)
         } by {
             let phys = tma_swizzle_addr(
                 lay.slot_b_addr(&ctx.l, ctx.place(), so) + (c * (lay.tile_k as int) + kk) * 2,
@@ -519,7 +553,11 @@ proof fn lemma_rem0_events_valid(
         reveal(wg_cta_inv);
         reveal(wg_prologue_inv);
     };
-    let buf = if is_a { lay.lhs_buf } else { lay.rhs_buf };
+    let buf = if is_a {
+        lay.lhs_buf
+    } else {
+        lay.rhs_buf
+    };
     let m = ctx.l.tensor_maps@[ld.map_id as int];
     let elems = tma_box_elements(m.box_dims@, m.elem_strides@);
     let sh = buffer_shape(&ctx.s, &ctx.inp, buf as int);
@@ -528,8 +566,14 @@ proof fn lemma_rem0_events_valid(
         let e = #[trigger] post.events[0][i];
         &&& valid_event_data(e) && !e.is_write
         &&& exists|rb: u32, rp: Shape|
-            rb != lay.out_buf && readable_buffer(&ctx.s, rb as int)
-                && #[trigger] event_at(&ctx.s, &ctx.inp, ctx.ctx0(), e, rb, rp)
+            rb != lay.out_buf && readable_buffer(&ctx.s, rb as int) && #[trigger] event_at(
+                &ctx.s,
+                &ctx.inp,
+                ctx.ctx0(),
+                e,
+                rb,
+                rp,
+            )
     } by {
         if i < pre.events[0].len() {
             reveal(wg_cta_inv);

@@ -8,16 +8,16 @@ use super::super::slot_inv_ring::*;
 use super::super::{WgCtx, WgPlan};
 use super::frame_helpers::*;
 use super::tma_helpers::*;
-use super::tma_s2g_read::lemma_s2g_issued_all_warps_done;
-use crate::swizzle::lemma_flatten_2d_injective;
-use crate::tiled::contraction_eval::contraction_exact_cut;
+use super::tma_s2g_read::*;
+use crate::swizzle::*;
+use crate::tiled::contraction_eval::*;
 use verikernel_model::launch::CoreLaunch;
-use verikernel_model::operational::{MemoryEvent, ThreadContext, ThreadState, spec_mem_well_formed};
+use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
 use verimath_model::analysis::Cut;
-use verimath_model::opspec::expr::buffer_dtype_at;
-use verimath_model::opspec::semantics::{InputState, buffer_shape};
-use verimath_model::opspec::tensor::{offset, size};
+use verimath_model::opspec::expr::*;
+use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
@@ -48,8 +48,8 @@ proof fn lemma_retire_gi_prefix_props(written: Seq<MemoryEvent>, ideals: Seq<Cut
     ensures
         ({
             let m = retire_gi_prefix(written, ideals, k);
-            &&& (forall|a: int|
-                #[trigger] m.dom().contains(a) <==> exists|j: int|
+            &&& (forall|a: int| #[trigger]
+                m.dom().contains(a) <==> exists|j: int|
                     0 <= j < k && (#[trigger] written[j]).addr == a)
             &&& (forall|j: int|
                 0 <= j < k ==> m.get((#[trigger] written[j]).addr) == Some(ideals[j]))
@@ -61,8 +61,9 @@ proof fn lemma_retire_gi_prefix_props(written: Seq<MemoryEvent>, ideals: Seq<Cut
         let prev = retire_gi_prefix(written, ideals, (k - 1) as nat);
         let m = retire_gi_prefix(written, ideals, k);
         let last = (k - 1) as int;
-        assert forall|a: int| #[trigger] m.dom().contains(a) <==> exists|j: int|
-            0 <= j < k && (#[trigger] written[j]).addr == a by {
+        assert forall|a: int| #[trigger]
+            m.dom().contains(a) <==> exists|j: int|
+                0 <= j < k && (#[trigger] written[j]).addr == a by {
             if a == written[last].addr {
                 assert(0 <= last < k);
             } else if m.dom().contains(a) {
@@ -102,8 +103,7 @@ proof fn lemma_apply_events_mem_wf(mem: Map<int, int>, events: Seq<MemoryEvent>)
 {
     if events.len() > 0 {
         let prev = events.drop_last();
-        assert forall|k: int|
-            0 <= k < prev.len() && (#[trigger] prev[k]).is_write implies {
+        assert forall|k: int| 0 <= k < prev.len() && (#[trigger] prev[k]).is_write implies {
             &&& 0 <= prev[k].addr && prev[k].addr + (prev[k].width as int) <= 18446744073709551616
             &&& prev[k].bytes.len() == prev[k].width
             &&& forall|j: int| 0 <= j < prev[k].width ==> 0 <= #[trigger] prev[k].bytes[j] < 256
@@ -116,8 +116,8 @@ proof fn lemma_apply_events_mem_wf(mem: Map<int, int>, events: Seq<MemoryEvent>)
         assert(e == events[events.len() - 1]);
         if e.is_write {
             let m1 = apply_event_to_mem(m0, e);
-            assert forall|a: int| #[trigger] m1.dom().contains(a) implies 0 <= a
-                && a < 18446744073709551616 && 0 <= m1[a] && m1[a] < 256 by {
+            assert forall|a: int| #[trigger] m1.dom().contains(a) implies 0 <= a && a
+                < 18446744073709551616 && 0 <= m1[a] && m1[a] < 256 by {
                 if e.addr <= a < e.addr + (e.width as int) {
                     let _ = e.bytes[a - e.addr];
                 }
@@ -166,8 +166,8 @@ proof fn lemma_unpack_s2g_retire(
                     &&& post.global_ideal.get(ga) == Some(st.snapshot_ideals[k])
                 })
             &&& (forall|a: int|
-                (forall|k: int| 0 <= k < written.len() ==> (#[trigger] written[k]).addr != a)
-                    ==> (#[trigger] post.global_ideal.get(a)) == pre.global_ideal.get(a))
+                (forall|k: int| 0 <= k < written.len() ==> (#[trigger] written[k]).addr != a) ==> (
+                #[trigger] post.global_ideal.get(a)) == pre.global_ideal.get(a))
             &&& post == (CtaState {
                 threads: pre.threads.update(
                     issuer,
@@ -248,10 +248,10 @@ proof fn lemma_s2g_retire_static_facts(ctx: WgCtx, plan: WgPlan)
             &&& ctx.members[128].params_u64 == ctx.ctx0().params_u64
             &&& 0 <= c1 && c1 + tm <= (lay.m_val as int)
             &&& 0 <= c0 && c0 + tn <= (lay.n_val as int)
-            &&& (ctx.ctx0().params_u64[lay.out_buf] as int) + 2 * (lay.m_val as int) * (lay.n_val
-                as int) <= 18446744073709551616
-            &&& tma_box_elements(m.box_dims@, m.elem_strides@) == (lay.tile_m as nat) * (lay.tile_n
-                as nat)
+            &&& (ctx.ctx0().params_u64[lay.out_buf] as int) + 2 * (lay.m_val as int) * (
+            lay.n_val as int) <= 18446744073709551616
+            &&& tma_box_elements(m.box_dims@, m.elem_strides@) == (lay.tile_m as nat) * (
+            lay.tile_n as nat)
             &&& (forall|k: int|
                 0 <= k < tm * tn ==> {
                     let pos = #[trigger] tma_global_pos(
@@ -309,8 +309,9 @@ proof fn lemma_s2g_retire_static_facts(ctx: WgCtx, plan: WgPlan)
     assert((ctx.ctx0().params_u64[lay.out_buf] as int) + 2 * (lay.m_val as int) * (lay.n_val as int)
         <= 18446744073709551616) by (nonlinear_arith)
         requires
-            (ctx.ctx0().params_u64[lay.out_buf] as int) + (verimath_model::opspec::tensor::size(sh)
-                as int) * 2 <= 18446744073709551616,
+            (ctx.ctx0().params_u64[lay.out_buf] as int) + (verimath_model::opspec::tensor::size(
+                sh,
+            ) as int) * 2 <= 18446744073709551616,
             verimath_model::opspec::tensor::size(sh) == (lay.m_val as nat) * (lay.n_val as nat),
     ;
     assert forall|k: int| 0 <= k < tm * tn implies {
@@ -323,12 +324,20 @@ proof fn lemma_s2g_retire_static_facts(ctx: WgCtx, plan: WgPlan)
         lemma_fundamental_div_mod(k, tn);
         lemma_mod_bound(k, tn);
         assert(0 <= r < tm) by (nonlinear_arith)
-            requires 0 <= k < tm * tn, k == tn * r + c, 0 <= c < tn, tn > 0;
+            requires
+                0 <= k < tm * tn,
+                k == tn * r + c,
+                0 <= c < tn,
+                tn > 0,
+        ;
         let _ = tma_global_pos(seq![lay.tile_n, lay.tile_m], seq![1u32, 1u32], seq![c0, c1], k);
         lemma_offset_2d(lay.m_val as int, lay.n_val as int, c1 + r, c0 + c);
-        assert(0 <= (c1 + r) * (lay.n_val as int) + (c0 + c) < (lay.m_val as int) * (lay.n_val
-            as int)) by (nonlinear_arith)
-            requires 0 <= c1 + r < lay.m_val as int, 0 <= c0 + c < lay.n_val as int;
+        assert(0 <= (c1 + r) * (lay.n_val as int) + (c0 + c) < (lay.m_val as int) * (
+        lay.n_val as int)) by (nonlinear_arith)
+            requires
+                0 <= c1 + r < lay.m_val as int,
+                0 <= c0 + c < lay.n_val as int,
+        ;
     };
 }
 
@@ -409,8 +418,11 @@ proof fn lemma_s2g_retire_epi_inv(
     let (tm, tn) = (lay.tile_m as int, lay.tile_n as int);
     let elems = (lay.tile_m as nat) * (lay.tile_n as nat);
     let (c0, c1) = ((ctx.ctx0().coords.cta_x as int) * tn, (ctx.ctx0().coords.cta_y as int) * tm);
-    let eaddr = crate::tiled::pipeline::sym_val::region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0
-        + (plan.epilogue->TmaStoreS2g_epi_off as int);
+    let eaddr = crate::tiled::pipeline::sym_val::region_base_addr(
+        &ctx.l,
+        ctx.place(),
+        lay.arena_region,
+    )->Some_0 + (plan.epilogue->TmaStoreS2g_epi_off as int);
     let epi_bytes = plan.epilogue->TmaStoreS2g_epi_bytes;
     assert forall|a: int|
         eaddr <= a < eaddr + (epi_bytes as int)
@@ -448,7 +460,12 @@ proof fn lemma_s2g_retire_epi_inv(
         lemma_fundamental_div_mod(k, tn);
         lemma_mod_bound(k, tn);
         assert(0 <= r_loc < tm) by (nonlinear_arith)
-            requires 0 <= k < tm * tn, k == tn * r_loc + c_loc, 0 <= c_loc < tn, tn > 0;
+            requires
+                0 <= k < tm * tn,
+                k == tn * r_loc + c_loc,
+                0 <= c_loc < tn,
+                tn > 0,
+        ;
         assert(a == wg_out_cell_addr(ctx, plan, r_loc, c_loc));
     };
     assert forall|k: int| 0 <= k < elems implies {
@@ -472,18 +489,16 @@ proof fn lemma_s2g_retire_epi_inv(
     } by {
         assert(post.events[128][k] == written[k]);
     };
-    assert forall|ct: int|
-        #![trigger post.threads[128 + ct]]
-        0 <= ct < lay.cons_threads() implies {
+    assert forall|ct: int| #![trigger post.threads[128 + ct]] 0 <= ct < lay.cons_threads() implies {
         let th = post.threads[128 + ct];
-        th.pc == pre.threads[128 + ct].pc && th.r == pre.threads[128 + ct].r
-            && th.p == pre.threads[128 + ct].p
+        th.pc == pre.threads[128 + ct].pc && th.r == pre.threads[128 + ct].r && th.p
+            == pre.threads[128 + ct].p
     } by {
         let _ = pre.threads[128 + ct];
     };
     assert forall|cw: int, lane: int|
-        0 <= cw < 4 * (lay.cons_wgs as int) && 0 <= lane < 32 implies (
-    #[trigger] post.threads[128 + 32 * cw + lane]).pc == pre.threads[128 + 32 * cw + lane].pc by {
+        0 <= cw < 4 * (lay.cons_wgs as int) && 0 <= lane < 32 implies (#[trigger] post.threads[128
+        + 32 * cw + lane]).pc == pre.threads[128 + 32 * cw + lane].pc by {
         assert(0 <= 128 + 32 * cw + lane < ctx.n_threads()) by (nonlinear_arith)
             requires
                 0 <= cw < 4 * (lay.cons_wgs as int),
@@ -531,8 +546,10 @@ pub proof fn lemma_epi_tma_retire_impl(
     };
     assert(pre.pending_stores[0].issuer == 128 && pre.pending_stores[0].map_id
         == plan.epilogue->TmaStoreS2g_c_map_id && pre.pending_stores[0].coords == seq![c0, c1]
-        && pre.events[128].len() == 0 && pre.global_ideal == Map::<int, Cut>::empty()
-        && forall|k: int| 0 <= k < elems ==> {
+        && pre.events[128].len() == 0 && pre.global_ideal == Map::<int, Cut>::empty() && forall|
+        k: int,
+    |
+        0 <= k < elems ==> {
             let e = #[trigger] written[k];
             let (r_loc, c_loc) = (k / tn, k % tn);
             let (row, col) = (c1 + r_loc, c0 + c_loc);
@@ -596,15 +613,18 @@ pub proof fn lemma_epi_tma_retire_impl(
             };
         };
         lemma_apply_events_mem_wf(pre.threads[128].mem, written);
-        assert forall|t: int| 0 <= t < post.threads.len() implies
-            #[trigger] verikernel_model::spec_state_well_formed(post.threads[t]) by {
+        assert forall|t: int|
+            0 <= t < post.threads.len() implies #[trigger] verikernel_model::spec_state_well_formed(
+            post.threads[t],
+        ) by {
             assert(verikernel_model::spec_state_well_formed(pre.threads[t]));
         };
         assert forall|t: int| 0 <= t < ctx.n_threads() implies {
             let th = #[trigger] post.threads[t];
             th.pc < ctx.lines().len() && th.pc > plan.pcs.bar_sync_pc && (t < 128 ==> th.mem
-                == ctx.mem) && post.bar_epoch[t] == 1nat && post.block_branch_history[t]
-                == Seq::<(nat, bool)>::empty()
+                == ctx.mem) && post.bar_epoch[t] == 1nat && post.block_branch_history[t] == Seq::<
+                (nat, bool),
+            >::empty()
         } by {
             let _ = pre.threads[t];
         };
@@ -629,7 +649,8 @@ pub proof fn lemma_epi_tma_retire_impl(
     assert(wg_prod_inv(ctx, plan, post, g2)) by {
         reveal(wg_prologue_inv);
         reveal(wg_prod_inv);
-        assert forall|t: int| 0 <= t < 128 implies (#[trigger] post.threads[t]) == pre.threads[t] by {
+        assert forall|t: int| 0 <= t < 128 implies (#[trigger] post.threads[t])
+            == pre.threads[t] by {
             let _ = pre.threads[t];
         };
         let _ = (pre.threads[0], post.threads[0]);
@@ -669,7 +690,18 @@ pub proof fn lemma_pending_store_can_retire_impl(
         pre.pending_stores[idx].smem_read_done,
         pre.pending_stores[idx].group_id is Some,
     ensures
-        cta_step(&ctx.s, &ctx.l, &ctx.inp, ctx.svc, ctx.c, ctx.place(), ctx.lines(), ctx.members, pre, res.0),
+        cta_step(
+            &ctx.s,
+            &ctx.l,
+            &ctx.inp,
+            ctx.svc,
+            ctx.c,
+            ctx.place(),
+            ctx.lines(),
+            ctx.members,
+            pre,
+            res.0,
+        ),
         wg_cta_inv(ctx, plan, res.0, res.1),
         res.0.pending_stores.len() < pre.pending_stores.len(),
 {
@@ -687,18 +719,19 @@ pub proof fn lemma_pending_store_can_retire_impl(
     };
     let written = Seq::new(
         elems,
-        |k: int| {
-            let pos = seq![c1 + k / tn, c0 + k % tn];
-            let ga = cell_address(&ctx.s, &ctx.inp, ctx.members[128], lay.out_buf, pos);
-            MemoryEvent {
-                step_index: pre.events[128].len() + k as nat,
-                pc: ps.issue_pc,
-                is_write: true,
-                addr: ga,
-                width: 2,
-                bytes: ps.snapshot_bytes[k],
-            }
-        },
+        |k: int|
+            {
+                let pos = seq![c1 + k / tn, c0 + k % tn];
+                let ga = cell_address(&ctx.s, &ctx.inp, ctx.members[128], lay.out_buf, pos);
+                MemoryEvent {
+                    step_index: pre.events[128].len() + k as nat,
+                    pc: ps.issue_pc,
+                    is_write: true,
+                    addr: ga,
+                    width: 2,
+                    bytes: ps.snapshot_bytes[k],
+                }
+            },
     );
     let next_gi = retire_gi_prefix(written, ps.snapshot_ideals, elems);
     let post = CtaState {
@@ -732,10 +765,10 @@ pub proof fn lemma_pending_store_can_retire_impl(
             let p2 = seq![c1 + r2, c0 + cl2];
             lemma_offset_2d(lay.m_val as int, lay.n_val as int, c1 + r1, c0 + cl1);
             lemma_offset_2d(lay.m_val as int, lay.n_val as int, c1 + r2, c0 + cl2);
-            assert(written[k1].addr == (ctx.members[128].params_u64[lay.out_buf] as int)
-                + 2 * offset(sh, p1));
-            assert(written[k2].addr == (ctx.members[128].params_u64[lay.out_buf] as int)
-                + 2 * offset(sh, p2));
+            assert(written[k1].addr == (ctx.members[128].params_u64[lay.out_buf] as int) + 2
+                * offset(sh, p1));
+            assert(written[k2].addr == (ctx.members[128].params_u64[lay.out_buf] as int) + 2
+                * offset(sh, p2));
             lemma_flatten_2d_injective(c1 + r1, c0 + cl1, c1 + r2, c0 + cl2, lay.n_val as int);
         };
         lemma_retire_gi_prefix_props(written, ps.snapshot_ideals, elems);
@@ -753,8 +786,18 @@ pub proof fn lemma_pending_store_can_retire_impl(
         };
     };
     let g2 = lemma_epi_tma_retire_impl(ctx, plan, pre, post, g, 0);
-    assert(cta_step(&ctx.s, &ctx.l, &ctx.inp, ctx.svc, ctx.c, ctx.place(), ctx.lines(), ctx.members, pre, post))
-        by {
+    assert(cta_step(
+        &ctx.s,
+        &ctx.l,
+        &ctx.inp,
+        ctx.svc,
+        ctx.c,
+        ctx.place(),
+        ctx.lines(),
+        ctx.members,
+        pre,
+        post,
+    )) by {
         reveal(cta_step);
         reveal(wg_cta_inv);
         reveal(wg_prologue_inv);

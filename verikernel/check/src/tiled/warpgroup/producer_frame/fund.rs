@@ -1,6 +1,6 @@
 //! Expect-tx pays exactly the bytes of the two issued loads, including
 //! any bytes which the TMA engine already completed before the arrival.
-use super::super::slot_ownership::tma_g2s_facts::lemma_g2s_static_facts;
+use super::super::slot_ownership::tma_g2s_facts::*;
 use super::super::slot_ownership::tma_g2s_slot_self::*;
 use super::super::sym_eq::*;
 use super::barriers::*;

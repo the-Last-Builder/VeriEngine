@@ -9,13 +9,13 @@ use super::super::slot_inv_ring::*;
 use super::super::slot_ownership::tma_helpers::*;
 use super::super::{WgCtx, WgEpiloguePlan, WgPlan};
 use super::pcs_facts::*;
-use crate::tiled::pipeline::cta_wf::{cta_threads_well_formed, lemma_cta_step_preserves_well_formed};
-use crate::tiled::pipeline::ring_layout::slot_laps_done;
-use crate::tiled::pipeline::sym_val::region_base_addr;
+use crate::tiled::pipeline::cta_wf::*;
+use crate::tiled::pipeline::ring_layout::*;
+use crate::tiled::pipeline::sym_val::*;
 use verikernel_model::ir::{FlatPtxLine, KernelInst};
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::grouped::barrier::transaction::phase;
-use verikernel_model::spec_with_pc;
+use verikernel_model::*;
 use vstd::prelude::*;
 
 verus! {
@@ -161,21 +161,15 @@ proof fn lemma_unpack_prologue_bar_sync(
 }
 
 /// Establish `wg_prologue_inv` right after prologue `BarSync`.
-proof fn lemma_barsync_prologue(
-    ctx: WgCtx,
-    plan: WgPlan,
-    pre: CtaState,
-    post: CtaState,
-    g: WgGhost,
-)
+proof fn lemma_barsync_prologue(ctx: WgCtx, plan: WgPlan, pre: CtaState, post: CtaState, g: WgGhost)
     requires
         ctx.wf(),
         wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
         wg_cta_inv(ctx, plan, pre, g),
         !g.bar_done,
         forall|t: int|
-            0 <= t < ctx.n_threads() ==> (#[trigger] pre.threads[t]).pc == plan.pcs.bar_sync_pc
-                as nat,
+            0 <= t < ctx.n_threads() ==> (#[trigger] pre.threads[t]).pc
+                == plan.pcs.bar_sync_pc as nat,
         is_barsync_post(ctx, plan, pre, post),
         cta_threads_well_formed(post),
     ensures
@@ -231,67 +225,65 @@ proof fn lemma_barsync_prologue(
             let eb = region_base_addr(&ctx.l, ctx.place(), epi_bar_region)->Some_0;
             assert(post.barriers.dom().contains(eb) && post.barrier_init_owner.get(eb) == Some(0nat)
                 && post.barrier_released.get(eb) == Some(true)
-                && post.barrier_release_clock.dom().contains(eb)
-                && post.barrier_release_clock[eb] <= pre.vclock[0][0]);
+                && post.barrier_release_clock.dom().contains(eb) && post.barrier_release_clock[eb]
+                <= pre.vclock[0][0]);
         },
     }
-    assert forall|addr: int| #[trigger] post.barriers.dom().contains(addr) <==> (
-        (exists|si: nat|
+    assert forall|addr: int| #[trigger]
+        post.barriers.dom().contains(addr) <==> ((exists|si: nat|
             #![trigger lay.full_bar_addr(&ctx.l, ctx.place(), si)]
             #![trigger lay.empty_bar_addr(&ctx.l, ctx.place(), si)]
-            si < stgs && (addr == lay.full_bar_addr(&ctx.l, ctx.place(), si)
-                || addr == lay.empty_bar_addr(&ctx.l, ctx.place(), si)))
-        || match plan.epilogue {
-            WgEpiloguePlan::TmaStoreS2g { epi_bar_region, .. } =>
-                addr == region_base_addr(&ctx.l, ctx.place(), epi_bar_region)->Some_0,
+            si < stgs && (addr == lay.full_bar_addr(&ctx.l, ctx.place(), si) || addr
+                == lay.empty_bar_addr(&ctx.l, ctx.place(), si))) || match plan.epilogue {
+            WgEpiloguePlan::TmaStoreS2g { epi_bar_region, .. } => addr == region_base_addr(
+                &ctx.l,
+                ctx.place(),
+                epi_bar_region,
+            )->Some_0,
             WgEpiloguePlan::GlobalStore { .. } => false,
         }) by {
         if exists|si: nat|
             #![trigger lay.full_bar_addr(&ctx.l, ctx.place(), si)]
             #![trigger lay.empty_bar_addr(&ctx.l, ctx.place(), si)]
-            si < stgs && (addr == lay.full_bar_addr(&ctx.l, ctx.place(), si)
-                || addr == lay.empty_bar_addr(&ctx.l, ctx.place(), si))
-        {
+            si < stgs && (addr == lay.full_bar_addr(&ctx.l, ctx.place(), si) || addr
+                == lay.empty_bar_addr(&ctx.l, ctx.place(), si)) {
             let si = choose|si: nat|
-                si < stgs && (addr == lay.full_bar_addr(&ctx.l, ctx.place(), si)
-                    || addr == lay.empty_bar_addr(&ctx.l, ctx.place(), si));
+                si < stgs && (addr == lay.full_bar_addr(&ctx.l, ctx.place(), si) || addr
+                    == lay.empty_bar_addr(&ctx.l, ctx.place(), si));
             let _ = lay.full_bar_addr(&ctx.l, ctx.place(), si);
         }
     };
-    assert forall|t: int, addr: int| 0 <= t < n && post.barriers.dom().contains(addr) implies
-        #[trigger] barrier_visible_to(post, t, addr) by {
+    assert forall|t: int, addr: int|
+        0 <= t < n && post.barriers.dom().contains(addr) implies #[trigger] barrier_visible_to(
+        post,
+        t,
+        addr,
+    ) by {
         lemma_vclock_join_range_ge_elem(pre.vclock, n, 0, 0);
         assert(post.vclock[t][0] >= merged_vc[0] && merged_vc[0] >= pre.vclock[0][0]);
         if exists|si: nat|
             #![trigger lay.full_bar_addr(&ctx.l, ctx.place(), si)]
             #![trigger lay.empty_bar_addr(&ctx.l, ctx.place(), si)]
-            si < stgs && (addr == lay.full_bar_addr(&ctx.l, ctx.place(), si)
-                || addr == lay.empty_bar_addr(&ctx.l, ctx.place(), si))
-        {
+            si < stgs && (addr == lay.full_bar_addr(&ctx.l, ctx.place(), si) || addr
+                == lay.empty_bar_addr(&ctx.l, ctx.place(), si)) {
             let si = choose|si: nat|
-                si < stgs && (addr == lay.full_bar_addr(&ctx.l, ctx.place(), si)
-                    || addr == lay.empty_bar_addr(&ctx.l, ctx.place(), si));
+                si < stgs && (addr == lay.full_bar_addr(&ctx.l, ctx.place(), si) || addr
+                    == lay.empty_bar_addr(&ctx.l, ctx.place(), si));
             let _ = lay.full_bar_addr(&ctx.l, ctx.place(), si);
         }
     };
 }
 
 /// Establish `wg_slots_inv` right after prologue `BarSync`.
-proof fn lemma_barsync_slots(
-    ctx: WgCtx,
-    plan: WgPlan,
-    pre: CtaState,
-    post: CtaState,
-    g: WgGhost,
-)
+proof fn lemma_barsync_slots(ctx: WgCtx, plan: WgPlan, pre: CtaState, post: CtaState, g: WgGhost)
     requires
         ctx.wf(),
         wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
         wg_cta_inv(ctx, plan, pre, g),
         !g.bar_done,
         forall|t: int|
-            0 <= t < ctx.n_threads() ==> (#[trigger] pre.threads[t]).pc == plan.pcs.bar_sync_pc
-                as nat,
+            0 <= t < ctx.n_threads() ==> (#[trigger] pre.threads[t]).pc
+                == plan.pcs.bar_sync_pc as nat,
         is_barsync_post(ctx, plan, pre, post),
     ensures
         wg_slots_inv(ctx, plan, post, WgGhost { bar_done: true, ..g }),
@@ -316,8 +308,9 @@ proof fn lemma_barsync_slots(
     assert forall|si: nat| si < stgs implies {
         let fm = #[trigger] lay.full_bar_addr(&ctx.l, ctx.place(), si);
         let em = lay.empty_bar_addr(&ctx.l, ctx.place(), si);
-        post.barriers.get(fm) == Some(phase::start(fm, 1nat)) && post.barriers.get(em)
-            == Some(phase::start(em, lay.cons_threads())) && slot_laps_done(0nat, stgs, si) == 0nat
+        post.barriers.get(fm) == Some(phase::start(fm, 1nat)) && post.barriers.get(em) == Some(
+            phase::start(em, lay.cons_threads()),
+        ) && slot_laps_done(0nat, stgs, si) == 0nat
     } by {
         lemma_wg_init_site_at(&ctx.s, &ctx.p, &ctx.l, plan, 2 * (si as int));
         lemma_wg_init_site_at(&ctx.s, &ctx.p, &ctx.l, plan, 2 * (si as int) + 1);
@@ -327,21 +320,15 @@ proof fn lemma_barsync_slots(
 }
 
 /// Establish `wg_reg_inv` and `wg_prod_inv` right after `BarSync`.
-proof fn lemma_barsync_reg_prod(
-    ctx: WgCtx,
-    plan: WgPlan,
-    pre: CtaState,
-    post: CtaState,
-    g: WgGhost,
-)
+proof fn lemma_barsync_reg_prod(ctx: WgCtx, plan: WgPlan, pre: CtaState, post: CtaState, g: WgGhost)
     requires
         ctx.wf(),
         wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
         wg_cta_inv(ctx, plan, pre, g),
         !g.bar_done,
         forall|t: int|
-            0 <= t < ctx.n_threads() ==> (#[trigger] pre.threads[t]).pc == plan.pcs.bar_sync_pc
-                as nat,
+            0 <= t < ctx.n_threads() ==> (#[trigger] pre.threads[t]).pc
+                == plan.pcs.bar_sync_pc as nat,
         is_barsync_post(ctx, plan, pre, post),
     ensures
         wg_reg_inv(ctx, plan, post, WgGhost { bar_done: true, ..g }),
@@ -369,21 +356,15 @@ proof fn lemma_barsync_reg_prod(
 }
 
 /// Establish `wg_cons_inv` and `wg_epi_inv` right after `BarSync`.
-proof fn lemma_barsync_cons_epi(
-    ctx: WgCtx,
-    plan: WgPlan,
-    pre: CtaState,
-    post: CtaState,
-    g: WgGhost,
-)
+proof fn lemma_barsync_cons_epi(ctx: WgCtx, plan: WgPlan, pre: CtaState, post: CtaState, g: WgGhost)
     requires
         ctx.wf(),
         wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
         wg_cta_inv(ctx, plan, pre, g),
         !g.bar_done,
         forall|t: int|
-            0 <= t < ctx.n_threads() ==> (#[trigger] pre.threads[t]).pc == plan.pcs.bar_sync_pc
-                as nat,
+            0 <= t < ctx.n_threads() ==> (#[trigger] pre.threads[t]).pc
+                == plan.pcs.bar_sync_pc as nat,
         is_barsync_post(ctx, plan, pre, post),
     ensures
         wg_cons_inv(ctx, plan, post, WgGhost { bar_done: true, ..g }),
@@ -413,9 +394,8 @@ proof fn lemma_barsync_cons_epi(
             post.pending_wgmmas.filter(|pw: PendingWgmma| pw.warpgroup == (1 + cwg) as nat).len()
                 == 0
         } by {
-            assert(post.pending_wgmmas.filter(
-                |pw: PendingWgmma| pw.warpgroup == (1 + cwg) as nat,
-            ) =~= Seq::<PendingWgmma>::empty());
+            assert(post.pending_wgmmas.filter(|pw: PendingWgmma| pw.warpgroup == (1 + cwg) as nat)
+                =~= Seq::<PendingWgmma>::empty());
         };
     };
     assert(wg_epi_inv(ctx, plan, post, g2)) by {
@@ -426,14 +406,16 @@ proof fn lemma_barsync_cons_epi(
         assert(post.smem_unpublished_generic =~= Map::<int, nat>::empty());
         assert forall|ct: int| 0 <= ct < cth implies {
             let th = #[trigger] post.threads[128 + ct];
-            th.pc == pcs.bar_sync_pc + 1 && post.consumer_cursor[128 + ct] == Map::<int, nat>::empty()
+            th.pc == pcs.bar_sync_pc + 1 && post.consumer_cursor[128 + ct] == Map::<
+                int,
+                nat,
+            >::empty()
         } by {
             let _ = pre.threads[128 + ct];
         };
         match plan.epilogue {
             WgEpiloguePlan::GlobalStore { stores } => {
-                assert forall|ct: int, k: int|
-                    0 <= ct < cth && 0 <= k < stores@.len() implies !((
+                assert forall|ct: int, k: int| 0 <= ct < cth && 0 <= k < stores@.len() implies !((
                 #[trigger] post.threads[128 + ct]).pc > (#[trigger] stores@[k]).pc) by {
                     let _ = g.epi.stores_done[ct];
                     let _ = post.threads[128 + ct];
@@ -448,10 +430,9 @@ proof fn lemma_barsync_cons_epi(
                 assert(post.barriers.get(eb) == Some(phase::start(eb, cth)));
                 assert(post.barriers[eb] == phase::start(eb, cth));
                 assert forall|cw: int, lane: int, ch: int|
-                    0 <= cw < 4 * (lay.cons_wgs as int) && 0 <= lane < 32
-                        && 0 <= ch < stmatrix_sites@.len() implies !((
-                #[trigger] post.threads[128 + 32 * cw + lane]).pc > (
-                #[trigger] stmatrix_sites@[ch]).pc) by {
+                    0 <= cw < 4 * (lay.cons_wgs as int) && 0 <= lane < 32 && 0 <= ch
+                        < stmatrix_sites@.len() implies !((#[trigger] post.threads[128 + 32 * cw
+                    + lane]).pc > (#[trigger] stmatrix_sites@[ch]).pc) by {
                     let _ = pre.threads[128 + 32 * cw + lane];
                     let _ = stmatrix_sites@[ch];
                 };
@@ -466,8 +447,8 @@ proof fn lemma_barsync_cons_epi(
                     let _ = pre.threads[128 + ct];
                 };
                 assert(post.threads[128] == post.threads[128 + 0int]);
-                let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0
-                    + (plan.epilogue->TmaStoreS2g_epi_off as int);
+                let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0 + (
+                plan.epilogue->TmaStoreS2g_epi_off as int);
                 let esw = plan.epilogue->TmaStoreS2g_epi_swizzle;
                 assert forall|r_loc: int, c_loc: int|
                     0 <= r_loc < (lay.tile_m as int) && 0 <= c_loc < (lay.tile_n as int) implies {

@@ -5,7 +5,7 @@ use super::super::sym::*;
 use super::super::sym_sound::*;
 use super::pcs_facts::*;
 use super::*;
-use crate::model_proofs::operational_step::lemma_step_result_well_formed;
+use crate::model_proofs::operational_step::*;
 use crate::tiled::pipeline::cta_wf::*;
 use verikernel_model::operational::*;
 

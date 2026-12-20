@@ -1430,6 +1430,7 @@ proof fn lemma_wgmma_dot_cell_ok(
 
 /// Isolated per-`(lt, ai)` cell proof turning opaque `wgmma_cell_dot_ok` + `wgmma_half_elem_ok`
 /// into the exact word/ideal/error bounds needed by `wgmma_pending_entry_ok`.
+#[verifier::rlimit(25)]
 proof fn lemma_wgmma_issue_cell_ok(
     pc: PipelineStepCtx,
     pre: CtaState,

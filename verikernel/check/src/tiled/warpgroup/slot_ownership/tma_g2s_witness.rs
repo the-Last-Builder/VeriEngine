@@ -8,20 +8,20 @@ use super::super::slot_inv_ring::*;
 use super::super::{WgCtx, WgPlan};
 use super::tma_g2s_facts::*;
 use super::tma_g2s_pack::*;
-use super::tma_g2s_slot_self::{lemma_g2s_other_slot_disjoint, lemma_g2s_self_slot_disjoint};
+use super::tma_g2s_slot_self::*;
 use super::tma_helpers::*;
 use crate::tiled::contraction_eval::ContractionSpec;
-use crate::tiled::pipeline::ring_layout::slot_laps_done;
+use crate::tiled::pipeline::ring_layout::*;
 use verikernel_model::launch::placement;
-use verikernel_model::operational::{MemoryEvent, spec_bytes_initialized};
+use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::grouped::barrier::transaction::phase;
-use verimath_model::opspec::semantics::buffer_shape;
-use verimath_model::opspec::tensor::inside;
+use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::Storage;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
-use vstd::set_lib::set_int_range;
+use vstd::set_lib::*;
 
 verus! {
 
@@ -62,9 +62,8 @@ proof fn lemma_g2s_complete_phase_ok(
                 SlotPhase::Filling { epoch, a_issued, b_issued, a_done, b_done, .. } => {
                     &&& ld.generation == epoch
                     &&& ((ld.smem_addr == sa && a_issued && !a_done && ld.total_bytes
-                        == lay.a_bytes as nat)
-                        || (ld.smem_addr == sb && b_issued && !b_done && ld.total_bytes
-                            == lay.b_bytes as nat))
+                        == lay.a_bytes as nat) || (ld.smem_addr == sb && b_issued && !b_done
+                        && ld.total_bytes == lay.b_bytes as nat))
                 },
                 _ => false,
             }
@@ -96,8 +95,8 @@ proof fn lemma_g2s_complete_phase_ok(
                 idx
             } else if a_issued && !a_done {
                 choose|i: int|
-                    0 <= i < pre.pending_loads.len() && (
-                    #[trigger] pre.pending_loads[i]).smem_addr == sa
+                    0 <= i < pre.pending_loads.len() && (#[trigger] pre.pending_loads[i]).smem_addr
+                        == sa
             } else {
                 0int
             };
@@ -105,8 +104,8 @@ proof fn lemma_g2s_complete_phase_ok(
                 idx
             } else if b_issued && !b_done {
                 choose|i: int|
-                    0 <= i < pre.pending_loads.len() && (
-                    #[trigger] pre.pending_loads[i]).smem_addr == sb
+                    0 <= i < pre.pending_loads.len() && (#[trigger] pre.pending_loads[i]).smem_addr
+                        == sb
             } else {
                 0int
             };
@@ -115,13 +114,25 @@ proof fn lemma_g2s_complete_phase_ok(
                 let s0 = choose|s0: nat|
                     #![trigger g.slots[s0 as int]]
                     s0 < lay.stages as nat && match g.slots[s0 as int] {
-                        SlotPhase::Filling { a_issued: ai, b_issued: bi, a_done: ad, b_done: bd, .. } => {
+                        SlotPhase::Filling {
+                            a_issued: ai,
+                            b_issued: bi,
+                            a_done: ad,
+                            b_done: bd,
+                            ..
+                        } => {
                             0 < pre.pending_loads[ia].remaining_bytes
-                                <= pre.pending_loads[ia].total_bytes
-                                && ((ai && !ad && pre.pending_loads[ia].smem_addr == lay.slot_a_addr(&ctx.l, ctx.place(), s0)
-                                    && pre.pending_loads[ia].total_bytes == lay.a_bytes as nat)
-                                    || (bi && !bd && pre.pending_loads[ia].smem_addr == lay.slot_b_addr(&ctx.l, ctx.place(), s0)
-                                        && pre.pending_loads[ia].total_bytes == lay.b_bytes as nat))
+                                <= pre.pending_loads[ia].total_bytes && ((ai && !ad
+                                && pre.pending_loads[ia].smem_addr == lay.slot_a_addr(
+                                &ctx.l,
+                                ctx.place(),
+                                s0,
+                            ) && pre.pending_loads[ia].total_bytes == lay.a_bytes as nat) || (bi
+                                && !bd && pre.pending_loads[ia].smem_addr == lay.slot_b_addr(
+                                &ctx.l,
+                                ctx.place(),
+                                s0,
+                            ) && pre.pending_loads[ia].total_bytes == lay.b_bytes as nat))
                         },
                         _ => false,
                     };
@@ -132,13 +143,25 @@ proof fn lemma_g2s_complete_phase_ok(
                 let s0 = choose|s0: nat|
                     #![trigger g.slots[s0 as int]]
                     s0 < lay.stages as nat && match g.slots[s0 as int] {
-                        SlotPhase::Filling { a_issued: ai, b_issued: bi, a_done: ad, b_done: bd, .. } => {
+                        SlotPhase::Filling {
+                            a_issued: ai,
+                            b_issued: bi,
+                            a_done: ad,
+                            b_done: bd,
+                            ..
+                        } => {
                             0 < pre.pending_loads[ib].remaining_bytes
-                                <= pre.pending_loads[ib].total_bytes
-                                && ((ai && !ad && pre.pending_loads[ib].smem_addr == lay.slot_a_addr(&ctx.l, ctx.place(), s0)
-                                    && pre.pending_loads[ib].total_bytes == lay.a_bytes as nat)
-                                    || (bi && !bd && pre.pending_loads[ib].smem_addr == lay.slot_b_addr(&ctx.l, ctx.place(), s0)
-                                        && pre.pending_loads[ib].total_bytes == lay.b_bytes as nat))
+                                <= pre.pending_loads[ib].total_bytes && ((ai && !ad
+                                && pre.pending_loads[ib].smem_addr == lay.slot_a_addr(
+                                &ctx.l,
+                                ctx.place(),
+                                s0,
+                            ) && pre.pending_loads[ib].total_bytes == lay.a_bytes as nat) || (bi
+                                && !bd && pre.pending_loads[ib].smem_addr == lay.slot_b_addr(
+                                &ctx.l,
+                                ctx.place(),
+                                s0,
+                            ) && pre.pending_loads[ib].total_bytes == lay.b_bytes as nat))
                         },
                         _ => false,
                     };
@@ -152,13 +175,7 @@ proof fn lemma_g2s_complete_phase_ok(
 }
 
 /// Element-wise verification for the constructive G2S `rem == 0` witness maps (`g2s_next_smem*`).
-proof fn lemma_g2s_witness_elems(
-    ctx: WgCtx,
-    plan: WgPlan,
-    pre: CtaState,
-    g: WgGhost,
-    idx: int,
-)
+proof fn lemma_g2s_witness_elems(ctx: WgCtx, plan: WgPlan, pre: CtaState, g: WgGhost, idx: int)
     requires
         ctx.wf(),
         wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
@@ -193,7 +210,12 @@ proof fn lemma_g2s_witness_elems(
                     )) ==> (#[trigger] ni.get(a)) is None)
             &&& (forall|ei: int|
                 0 <= ei < elems ==> {
-                    let pos = #[trigger] tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
+                    let pos = #[trigger] tma_global_pos(
+                        m.box_dims@,
+                        m.elem_strides@,
+                        ld.coords,
+                        ei,
+                    );
                     let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, m.swizzle);
                     let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), b, pos);
                     &&& ld.smem_addr <= phys && phys + 2 <= ld.smem_addr + ld.total_bytes
@@ -229,10 +251,26 @@ proof fn lemma_g2s_witness_elems(
     let stgs = lay.stages as nat;
     let ld = pre.pending_loads[idx];
     let m = ctx.l.tensor_maps@[ld.map_id as int];
-    let rows: u32 = if is_a { lay.tile_m } else { lay.tile_n };
-    let sw = if is_a { lay.swizzle_a } else { lay.swizzle_b };
-    let buf = if is_a { lay.lhs_buf } else { lay.rhs_buf };
-    let dim0: int = if is_a { lay.m_val as int } else { lay.n_val as int };
+    let rows: u32 = if is_a {
+        lay.tile_m
+    } else {
+        lay.tile_n
+    };
+    let sw = if is_a {
+        lay.swizzle_a
+    } else {
+        lay.swizzle_b
+    };
+    let buf = if is_a {
+        lay.lhs_buf
+    } else {
+        lay.rhs_buf
+    };
+    let dim0: int = if is_a {
+        lay.m_val as int
+    } else {
+        lay.n_val as int
+    };
     let row_c: int = if is_a {
         (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int)
     } else {
@@ -272,8 +310,10 @@ proof fn lemma_g2s_witness_elems(
     };
     assert forall|a: int|
         ld.smem_addr <= a < ld.smem_addr + ld.total_bytes && (forall|ei: int|
-            0 <= ei < elems ==> a != #[trigger] tma_swizzle_addr(ld.smem_addr + ei * 2, sw)) implies
-        (#[trigger] ni.get(a)) is None by {
+            0 <= ei < elems ==> a != #[trigger] tma_swizzle_addr(
+                ld.smem_addr + ei * 2,
+                sw,
+            )) implies (#[trigger] ni.get(a)) is None by {
         reveal(g2s_next_smem_ideal);
         lemma_tma_swizzle_block128_bijection(sw, ld.smem_addr, ld.total_bytes as int, a);
         if a % 2 == 0 {
@@ -296,22 +336,19 @@ proof fn lemma_g2s_witness_elems(
         let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, sw);
         let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), buf, pos);
         &&& ld.smem_addr <= phys && phys + 2 <= ld.smem_addr + ld.total_bytes
-        &&& inside(buffer_shape(&ctx.s, &ctx.inp, buf as int), pos) && cell(&ctx.s, &ctx.inp, buf, pos)
+        &&& inside(buffer_shape(&ctx.s, &ctx.inp, buf as int), pos) && cell(
+            &ctx.s,
+            &ctx.inp,
+            buf,
+            pos,
+        )
         &&& spec_bytes_initialized(ctx.mem, ga, 2)
         &&& (forall|a: int|
             phys <= a < phys + 2 ==> (#[trigger] ns.get(a)) == Some(ctx.mem[ga + (a - phys)]))
         &&& ni.get(phys) == Some(
             (
                 Storage::Bf16,
-                cell_ideal_value(
-                    &ctx.s,
-                    &ctx.inp,
-                    ctx.ctx0(),
-                    ctx.mem,
-                    pre.global_ideal,
-                    buf,
-                    pos,
-                ),
+                cell_ideal_value(&ctx.s, &ctx.inp, ctx.ctx0(), ctx.mem, pre.global_ideal, buf, pos),
             ),
         )
     } by {
@@ -367,6 +404,7 @@ pub proof fn lemma_tma_service_build_witness(
     hide(tma_global_pos);
     hide(buffer_shape);
     broadcast use super::tma_helpers::axiom_seq_new_2;
+
     let (si, is_a, ep) = lemma_g2s_load_facts(ctx, plan, pre, g, idx);
     lemma_wg_n_threads(ctx, plan);
     lemma_g2s_self_slot_disjoint(ctx, plan, si);
@@ -381,35 +419,43 @@ pub proof fn lemma_tma_service_build_witness(
         reveal(wg_prologue_inv);
         reveal(wg_slots_inv);
     };
-    assert forall|s0: nat| s0 < lay.stages as nat && s0 != si implies (
-    #[trigger] lay.slot_a_addr(&ctx.l, ctx.place(), s0)) != lay.slot_a_addr(&ctx.l, ctx.place(), si)
-        && lay.slot_a_addr(&ctx.l, ctx.place(), s0) != lay.slot_b_addr(&ctx.l, ctx.place(), si)
-        && lay.slot_b_addr(&ctx.l, ctx.place(), s0) != lay.slot_a_addr(&ctx.l, ctx.place(), si)
-        && lay.slot_b_addr(&ctx.l, ctx.place(), s0) != lay.slot_b_addr(&ctx.l, ctx.place(), si) by {
+    assert forall|s0: nat| s0 < lay.stages as nat && s0 != si implies (#[trigger] lay.slot_a_addr(
+        &ctx.l,
+        ctx.place(),
+        s0,
+    )) != lay.slot_a_addr(&ctx.l, ctx.place(), si) && lay.slot_a_addr(&ctx.l, ctx.place(), s0)
+        != lay.slot_b_addr(&ctx.l, ctx.place(), si) && lay.slot_b_addr(&ctx.l, ctx.place(), s0)
+        != lay.slot_a_addr(&ctx.l, ctx.place(), si) && lay.slot_b_addr(&ctx.l, ctx.place(), s0)
+        != lay.slot_b_addr(&ctx.l, ctx.place(), si) by {
         lemma_g2s_other_slot_disjoint(ctx, plan, si, s0);
     };
     lemma_g2s_complete_phase_ok(ctx, plan, pre, g, idx, si);
     lemma_g2s_witness_elems(ctx, plan, pre, g, idx);
     let m = ctx.l.tensor_maps@[ld.map_id as int];
-    let buf = if is_a { lay.lhs_buf } else { lay.rhs_buf };
+    let buf = if is_a {
+        lay.lhs_buf
+    } else {
+        lay.rhs_buf
+    };
     let elems = tma_box_elements(m.box_dims@, m.elem_strides@);
     let chunk = ld.remaining_bytes as u32;
     let next_b = phase::change(pre.barriers[fm], phase::Change::Complete(chunk))->Some_0;
     let span = set_int_range(ld.smem_addr, ld.smem_addr + (ld.total_bytes as int));
     let reads = Seq::new(
         elems,
-        |ei: int| {
-            let pos = tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
-            let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), buf, pos);
-            MemoryEvent {
-                step_index: pre.events[0].len() + ei as nat,
-                pc: ld.issue_pc,
-                is_write: false,
-                addr: ga,
-                width: 2,
-                bytes: Seq::new(2, |j: int| ctx.mem[ga + j]),
-            }
-        },
+        |ei: int|
+            {
+                let pos = tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
+                let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), buf, pos);
+                MemoryEvent {
+                    step_index: pre.events[0].len() + ei as nat,
+                    pc: ld.issue_pc,
+                    is_write: false,
+                    addr: ga,
+                    width: 2,
+                    bytes: Seq::new(2, |j: int| ctx.mem[ga + j]),
+                }
+            },
     );
     let post = CtaState {
         events: pre.events.update(0, pre.events[0] + reads),
@@ -443,9 +489,9 @@ pub proof fn lemma_tma_service_build_witness(
         let pos = tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
         let ga = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), buf, pos);
         let e = reads[ei];
-        assert(e.step_index == pre.events[0].len() + ei as nat && e.pc == ld.issue_pc
-            && !e.is_write && e.addr == ga && e.width == 2 && e.bytes.len() == 2 && e.bytes[0]
-            == ctx.mem[ga] && e.bytes[1] == ctx.mem[ga + 1]);
+        assert(e.step_index == pre.events[0].len() + ei as nat && e.pc == ld.issue_pc && !e.is_write
+            && e.addr == ga && e.width == 2 && e.bytes.len() == 2 && e.bytes[0] == ctx.mem[ga]
+            && e.bytes[1] == ctx.mem[ga + 1]);
     };
     let b = m.buf_id;
     assert forall|ri: int| 0 <= ri < reads.len() implies {

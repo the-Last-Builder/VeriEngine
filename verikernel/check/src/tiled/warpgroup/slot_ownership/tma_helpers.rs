@@ -1,18 +1,18 @@
 //! Shared pure helpers for `slot_ownership` and `producer_frame`:
 //! `wg_count_false` properties, TMA swizzle pair bounds/involution, 2D TMA box
 //! in-bounds facts, and backward wait-loop branch-scope non-interference.
-use super::super::plan_geo::lemma_wg_plan_env_valid;
-use super::super::plan_valid::{wg_layout_valid, wg_plan_valid};
+use super::super::plan_geo::*;
+use super::super::plan_valid::*;
 use super::super::slot_inv_base::*;
 use super::super::{WgCtx, WgPlan};
 use crate::swizzle::*;
-use crate::tiled::pipeline::ring_layout::lemma_tma_box_2d_3d;
+use crate::tiled::pipeline::ring_layout::*;
 use crate::tiled::pipeline_ring::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::*;
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::guards;
-use verikernel_model::spec_find_label;
+use verikernel_model::*;
 use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::Storage;
 use vstd::arithmetic::div_mod::*;
@@ -219,12 +219,7 @@ pub proof fn lemma_backward_branch_never_controls_scope(
 }
 
 /// `vclock_join_range` is coordinate-wise `>=` every constituent thread's vector clock.
-pub proof fn lemma_vclock_join_range_ge_elem(
-    vc: Seq<Seq<nat>>,
-    n: nat,
-    t: int,
-    u: int,
-)
+pub proof fn lemma_vclock_join_range_ge_elem(vc: Seq<Seq<nat>>, n: nat, t: int, u: int)
     requires
         vc.len() == n,
         forall|i: int| 0 <= i < n ==> (#[trigger] vc[i]).len() == n,
@@ -278,7 +273,8 @@ pub proof fn lemma_wg_n_threads(ctx: WgCtx, plan: WgPlan)
     reveal(wg_layout_valid);
     lemma_wg_plan_env_valid(ctx, plan, 0, 0);
     let lay = plan.layout;
-    assert(ctx.n_threads() == (1 + lay.cons_wgs as nat) * 128 && ctx.n_threads() >= 256) by (nonlinear_arith)
+    assert(ctx.n_threads() == (1 + lay.cons_wgs as nat) * 128 && ctx.n_threads() >= 256)
+        by (nonlinear_arith)
         requires
             ctx.n_threads() == lay.num_threads as nat,
             lay.num_threads == (1 + lay.cons_wgs) * 128,
@@ -308,8 +304,12 @@ pub proof fn lemma_wg_barrier_vis_frame(pre: CtaState, post: CtaState, n: nat)
                 addr,
             ),
 {
-    assert forall|t: int, addr: int| 0 <= t < n && post.barriers.dom().contains(addr) implies
-        #[trigger] barrier_visible_to(post, t, addr) by {
+    assert forall|t: int, addr: int|
+        0 <= t < n && post.barriers.dom().contains(addr) implies #[trigger] barrier_visible_to(
+        post,
+        t,
+        addr,
+    ) by {
         assert(barrier_visible_to(pre, t, addr));
     };
 }

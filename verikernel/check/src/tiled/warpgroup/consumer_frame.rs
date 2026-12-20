@@ -210,6 +210,7 @@ pub proof fn lemma_consumer_warp_step(
         wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
         wg_cta_inv(ctx, plan, pre, g),
         g.bar_done,
+        cta_state_shapes(post, ctx.n_threads()),
         4 <= w && 32 * w + 32 <= ctx.n_threads(),
         exists|pc: nat|
             cta_step_warp(

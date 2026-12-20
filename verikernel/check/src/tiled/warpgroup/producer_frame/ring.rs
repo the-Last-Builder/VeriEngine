@@ -9,7 +9,7 @@ use super::pcs_facts::*;
 use super::step::*;
 use super::*;
 use crate::tiled::pipeline::ring_layout::*;
-use crate::tiled::pipeline::sym_val::region_base_addr;
+use crate::tiled::pipeline::sym_val::*;
 use verikernel_model::launch::placement;
 use verikernel_model::operational::*;
 use vstd::arithmetic::div_mod::*;

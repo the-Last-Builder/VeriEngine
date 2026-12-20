@@ -85,8 +85,8 @@ pub proof fn lemma_wg_model_fence(d: WgWgmmaDesc, pre: CtaState) -> (post: CtaSt
         post.wgmma_unfenced_f == pre.wgmma_unfenced_f.update(d.g, Set::empty()),
         post.wgmma_unfenced_r == pre.wgmma_unfenced_r.update(d.g, Set::empty()),
         forall|u: int|
-            0 <= u < pre.threads.len() && !(128 * d.g <= u < 128 * d.g + 128)
-                ==> post.vclock[u] == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u],
+            0 <= u < pre.threads.len() && !(128 * d.g <= u < 128 * d.g + 128) ==> post.vclock[u]
+                == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u],
         forall|t: int|
             0 <= t < pre.threads.len() ==> post.threads[t] == (if 128 * d.g <= t < 128 * d.g + 128 {
                 spec_with_pc(pre.threads[t], d.spc + 1)
@@ -192,12 +192,12 @@ pub proof fn lemma_wg_model_commit(d: WgWgmmaDesc, pre: CtaState) -> (post: CtaS
         cta_state_shapes(post, pre.threads.len()),
         wg_collective_frame_unchanged(pre, post),
         post.ideal_regs == pre.ideal_regs && post.smem_last_reads == pre.smem_last_reads,
-        post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f == pre.wgmma_unfenced_f
-            && post.wgmma_unfenced_r == pre.wgmma_unfenced_r,
+        post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f
+            == pre.wgmma_unfenced_f && post.wgmma_unfenced_r == pre.wgmma_unfenced_r,
         post.next_wgmma_group == pre.next_wgmma_group.update(d.g, pre.next_wgmma_group[d.g] + 1),
         forall|u: int|
-            0 <= u < pre.threads.len() && !(128 * d.g <= u < 128 * d.g + 128)
-                ==> post.vclock[u] == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u],
+            0 <= u < pre.threads.len() && !(128 * d.g <= u < 128 * d.g + 128) ==> post.vclock[u]
+                == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u],
         post.pending_wgmmas == Seq::new(
             pre.pending_wgmmas.len(),
             |i: int|
@@ -340,11 +340,12 @@ pub proof fn lemma_wg_model_wait_zero(d: WgWgmmaDesc, pre: CtaState) -> (res: (C
                     == post)
             &&& cta_state_shapes(post, n)
             &&& wg_collective_frame_unchanged(pre, post)
-            &&& post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f == pre.wgmma_unfenced_f
-                && post.wgmma_unfenced_r == pre.wgmma_unfenced_r && post.next_wgmma_group == pre.next_wgmma_group
+            &&& post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f
+                == pre.wgmma_unfenced_f && post.wgmma_unfenced_r == pre.wgmma_unfenced_r
+                && post.next_wgmma_group == pre.next_wgmma_group
             &&& (forall|u: int|
-                0 <= u < n && !(leader <= u < leader + 128)
-                    ==> post.vclock[u] == pre.vclock[u] && post.tma_acquired[u] == pre.tma_acquired[u])
+                0 <= u < n && !(leader <= u < leader + 128) ==> post.vclock[u] == pre.vclock[u]
+                    && post.tma_acquired[u] == pre.tma_acquired[u])
             &&& post.ideal_regs == ri
             &&& post.pending_wgmmas == pre.pending_wgmmas.filter(
                 |p: PendingWgmma| !wgmma_is_retired(p, d.g, cutoff),
