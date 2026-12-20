@@ -1,25 +1,14 @@
 //! Thread and warpgroup invariants at empty barrier arrival.
 use super::cta_ctx::*;
-use super::cta_ctx_math::*;
-use super::cta_exec_ctrl::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
 use super::cta_wgmma_arrive::*;
 use super::cta_wgmma_clocks::*;
 use super::cta_wgmma_frame::*;
 use super::cta_wgmma_inv::*;
-use super::cta_wgmma_model::*;
-use super::cta_wgmma_s1_ctrl::*;
 use super::cta_wgmma_s1_desc::*;
-use super::cta_wgmma_smem_reads::*;
-use super::cta_wgmma_spec::*;
-use super::cta_wgmma_vt_addr::*;
-use super::cta_wgmma_vt_model::*;
 use super::cta_wgmma_wg_util::*;
-use super::error_s1::*;
 use super::plan_types::*;
-use super::spec_nd_types::*;
-use super::types::*;
 use crate::tiled::contraction_eval::*;
 use crate::tiled::pipeline::cta_wgmma_model::*;
 use crate::tiled::pipeline_ring::*;
@@ -27,23 +16,33 @@ use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
-use verikernel_model::satisfaction::grouped::barrier::transaction::phase;
 use verimath_check::model_proofs::analysis::*;
-use verimath_model::analysis::Cut;
-use verimath_model::opspec::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::value::*;
+use verimath_model::opspec::*;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
 verus! {
 
-pub proof fn lemma_arrival_threads(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: TcCtaGhost, g2: TcCtaGhost, t: int)
+pub proof fn lemma_arrival_threads(
+    ctx: TcCtaCtx,
+    pre: CtaState,
+    post: CtaState,
+    g: TcCtaGhost,
+    g2: TcCtaGhost,
+    t: int,
+)
     requires
-        ctx.wf(), ctx.geo().backend == TcBackend::Wgmma, 0 <= t < ctx.n_threads(),
-        tc_cta_inv(ctx, pre, g), tc_wgmma_local_inv(ctx, pre, g), tc_inv_shapes(ctx, post, g2),
+        ctx.wf(),
+        ctx.geo().backend == TcBackend::Wgmma,
+        0 <= t < ctx.n_threads(),
+        tc_cta_inv(ctx, pre, g),
+        tc_wgmma_local_inv(ctx, pre, g),
+        tc_inv_shapes(ctx, post, g2),
         pre.threads[t].pc == ctx.plan.pcs.arrive_ce_pc as nat,
-        hopper_arrival(ctx, pre, post, g, g2, t), hopper_phase_clocks(pre, ctx.n_threads()),
+        hopper_arrival(ctx, pre, post, g, g2, t),
+        hopper_phase_clocks(pre, ctx.n_threads()),
     ensures
         tc_inv_threads(ctx, post, g2) && tc_wgmma_local_inv(ctx, post, g2),
 {
@@ -63,25 +62,39 @@ pub proof fn lemma_arrival_threads(ctx: TcCtaCtx, pre: CtaState, post: CtaState,
     let arrived = g.slots[cs as int]->Readable_arrived;
     let last_arr = pre.barriers[em].pending == 1;
     touch(pre.barrier_phase_vclock.dom().contains((em, ep)));
-    assert(pre.barriers.dom().contains(em)) by { reveal(tc_inv_barriers); touch(ctx.full_bar_addr(cs)); }
+    assert(pre.barriers.dom().contains(em)) by {
+        reveal(tc_inv_barriers);
+        touch(ctx.full_bar_addr(cs));
+    }
     assert(post.barriers.dom() =~= pre.barriers.dom());
-    assert(cta_state_shapes(pre, n) && cta_state_shapes(post, n) && g.slots.len() == geo.stages) by { reveal(tc_inv_shapes); }
+    assert(cta_state_shapes(pre, n) && cta_state_shapes(post, n) && g.slots.len() == geo.stages)
+        by {
+        reveal(tc_inv_shapes);
+    }
     assert(cs < geo.stages && g.slots[cs as int] is Readable);
-    assert forall|u: int, v: int| 0 <= u < n && 0 <= v < n implies post.vclock[u][v] >= pre.vclock[u][v] by {}
+    assert forall|u: int, v: int| 0 <= u < n && 0 <= v < n implies post.vclock[u][v]
+        >= pre.vclock[u][v] by {}
     assert(tc_inv_threads(ctx, post, g2)) by {
         reveal(tc_inv_threads);
 
         assert forall|u: int| 0 <= u < n implies {
             let upc = (#[trigger] post.threads[u]).pc;
-            if upc < ctx.plan.pcs.loop_hdr_pc as nat { tc_th_prologue_ok(ctx, post, g2, u) }
-            else if upc < ctx.plan.pcs.loop_exit_pc as nat { tc_th_persist_ok(ctx, post, g2, u) && tc_th_loop_ok(ctx, post, g2, u) }
-            else { tc_th_persist_ok(ctx, post, g2, u) && tc_th_epi_ok(ctx, post, g2, u) }
+            if upc < ctx.plan.pcs.loop_hdr_pc as nat {
+                tc_th_prologue_ok(ctx, post, g2, u)
+            } else if upc < ctx.plan.pcs.loop_exit_pc as nat {
+                tc_th_persist_ok(ctx, post, g2, u) && tc_th_loop_ok(ctx, post, g2, u)
+            } else {
+                tc_th_persist_ok(ctx, post, g2, u) && tc_th_epi_ok(ctx, post, g2, u)
+            }
         } by {
             touch(pre.threads[u]);
             if u != t {
-                if ctx.plan.pcs.stage1_pc as nat <= pre.threads[u].pc < ctx.plan.pcs.arrive_ce_pc as nat {
+                if ctx.plan.pcs.stage1_pc as nat <= pre.threads[u].pc
+                    < ctx.plan.pcs.arrive_ce_pc as nat {
                     let cs_u = tc_c_slot(geo.stages as nat, g.th[u].iter);
-                    if cs_u == cs { assert(!arrived[u] && !last_arr); }
+                    if cs_u == cs {
+                        assert(!arrived[u] && !last_arr);
+                    }
                 }
             }
         }
@@ -89,12 +102,24 @@ pub proof fn lemma_arrival_threads(ctx: TcCtaCtx, pre: CtaState, post: CtaState,
     lemma_arrival_local(ctx, pre, post, g, g2, t);
 }
 
-proof fn lemma_arrival_local(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: TcCtaGhost, g2: TcCtaGhost, t: int)
+proof fn lemma_arrival_local(
+    ctx: TcCtaCtx,
+    pre: CtaState,
+    post: CtaState,
+    g: TcCtaGhost,
+    g2: TcCtaGhost,
+    t: int,
+)
     requires
-        ctx.wf(), ctx.geo().backend == TcBackend::Wgmma, 0 <= t < ctx.n_threads(),
-        tc_cta_inv(ctx, pre, g), tc_wgmma_local_inv(ctx, pre, g), tc_inv_shapes(ctx, post, g2),
+        ctx.wf(),
+        ctx.geo().backend == TcBackend::Wgmma,
+        0 <= t < ctx.n_threads(),
+        tc_cta_inv(ctx, pre, g),
+        tc_wgmma_local_inv(ctx, pre, g),
+        tc_inv_shapes(ctx, post, g2),
         pre.threads[t].pc == ctx.plan.pcs.arrive_ce_pc as nat,
-        hopper_arrival(ctx, pre, post, g, g2, t), hopper_phase_clocks(pre, ctx.n_threads()),
+        hopper_arrival(ctx, pre, post, g, g2, t),
+        hopper_phase_clocks(pre, ctx.n_threads()),
     ensures
         tc_wgmma_local_inv(ctx, post, g2),
 {
@@ -117,11 +142,18 @@ proof fn lemma_arrival_local(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: Tc
     let arrived = g.slots[cs as int]->Readable_arrived;
     let last_arr = pre.barriers[em].pending == 1;
     touch(pre.barrier_phase_vclock.dom().contains((em, ep)));
-    assert(pre.barriers.dom().contains(em)) by { reveal(tc_inv_barriers); touch(ctx.full_bar_addr(cs)); }
+    assert(pre.barriers.dom().contains(em)) by {
+        reveal(tc_inv_barriers);
+        touch(ctx.full_bar_addr(cs));
+    }
     assert(post.barriers.dom() =~= pre.barriers.dom());
-    assert(cta_state_shapes(pre, n) && cta_state_shapes(post, n) && g.slots.len() == geo.stages) by { reveal(tc_inv_shapes); }
+    assert(cta_state_shapes(pre, n) && cta_state_shapes(post, n) && g.slots.len() == geo.stages)
+        by {
+        reveal(tc_inv_shapes);
+    }
     assert(cs < geo.stages && g.slots[cs as int] is Readable);
-    assert forall|u: int, v: int| 0 <= u < n && 0 <= v < n implies post.vclock[u][v] >= pre.vclock[u][v] by {}
+    assert forall|u: int, v: int| 0 <= u < n && 0 <= v < n implies post.vclock[u][v]
+        >= pre.vclock[u][v] by {}
     reveal(tc_wgmma_local_inv);
     assert(tc_hopper_global_ok(ctx, post, g2)) by {
         assert(g.q_phase is Ready) by {
@@ -129,8 +161,11 @@ proof fn lemma_arrival_local(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: Tc
             assert(tc_th_persist_ok(ctx, pre, g, t));
         }
         touch(post.threads[t]);
-        assert forall|si: nat| si < geo.stages && (#[trigger] g2.slots[si as int]) is Readable implies
-            post.barriers[ctx.empty_bar_addr(si)].observed by {
+        assert forall|si: nat|
+            si < geo.stages && (
+            #[trigger] g2.slots[si as int]) is Readable implies post.barriers[ctx.empty_bar_addr(
+            si,
+        )].observed by {
             touch(g.slots[si as int]);
         }
     }
@@ -142,7 +177,12 @@ proof fn lemma_arrival_local(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: Tc
     let pcs = ctx.plan.pcs;
     let n_s = (4 * geo.d_halves) as nat;
     let wgc = tc_wgmma_ops_per_iter(geo);
-    assert forall|wg: int| 0 <= wg < geo.n_wgs as int implies #[trigger] tc_hopper_wg_ok(ctx, post, g2, wg) by {
+    assert forall|wg: int| 0 <= wg < geo.n_wgs as int implies #[trigger] tc_hopper_wg_ok(
+        ctx,
+        post,
+        g2,
+        wg,
+    ) by {
         let leader = 128 * wg;
         assert(tc_hopper_wg_ok(ctx, pre, g, wg));
         touch(pre.threads[leader + 0]);
@@ -156,7 +196,9 @@ proof fn lemma_arrival_local(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: Tc
             &&& tc_wg_epoch_of(ctx, g2.th[u].iter, p) == epoch
             &&& (pcs.stage1_pc <= p <= s1_commit_pc(ctx) ==> tc_s1_desc_regs_ok(ctx, post, g2, u))
             &&& (p == pc ==> match g2.slots[tc_c_slot(geo.stages as nat, g2.th[u].iter) as int] {
-                TcSlotPhase::Readable { iter: sit, arrived: ar, .. } => sit == g2.th[u].iter && !ar[u], _ => false
+                TcSlotPhase::Readable { iter: sit, arrived: ar, .. } => sit == g2.th[u].iter
+                    && !ar[u],
+                _ => false,
             })
             &&& (pcs.stage2_pc <= p < pcs.advance_pc ==> tc_hopper_s2_entry_ok(ctx, post, g2, u))
         } by {
@@ -174,7 +216,8 @@ proof fn lemma_arrival_local(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: Tc
         }
         if wg == t / 128 {
             touch(pre.threads[leader + (t - leader)]);
-            assert((iter as int) * (wgc as int) == (wgc as int) * (iter as int)) by (nonlinear_arith);
+            assert((iter as int) * (wgc as int) == (wgc as int) * (iter as int))
+                by (nonlinear_arith);
             lemma_mod_multiples_vanish(iter as int, (n_s + 3) as int, wgc as int);
             lemma_small_mod(n_s + 3, wgc);
             assert(sub == n_s + 3);
@@ -187,39 +230,61 @@ proof fn lemma_arrival_local(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: Tc
 }
 
 /// Consumer cursors are stable when only the barrier state or publication changes.
-pub(super) proof fn lemma_barrier_cursors(ctx: TcCtaCtx, pre: CtaState, post: CtaState, g: TcCtaGhost)
+pub(super) proof fn lemma_barrier_cursors(
+    ctx: TcCtaCtx,
+    pre: CtaState,
+    post: CtaState,
+    g: TcCtaGhost,
+)
     requires
         tc_inv_barriers(ctx, pre, g),
         post.consumer_cursor == pre.consumer_cursor && post.tma_acquired == pre.tma_acquired,
-        forall|u: int| 0 <= u < ctx.n_threads() && (#[trigger] post.threads[u]).pc > ctx.plan.pcs.bar0_pc ==>
-            pre.threads[u].pc > ctx.plan.pcs.bar0_pc,
-        forall|u: int, mb: int| 0 <= u < ctx.n_threads() && barrier_visible_to(pre, u, mb) ==> #[trigger] barrier_visible_to(post, u, mb),
-    ensures ({
-        let qb = ctx.q_bar_addr();
-        let n = ctx.n_threads();
-        let geo = ctx.geo();
-        forall|t: int| #![trigger g.th[t]] #![trigger post.threads[t]] 0 <= t < n ==> {
-            let gt = g.th[t];
-            &&& (post.threads[t].pc > ctx.plan.pcs.bar0_pc as nat ==> barrier_visible_to(post, t, qb)
-                && (forall|si: nat| si < geo.stages ==> barrier_visible_to(post, t, #[trigger] ctx.full_bar_addr(si))
-                    && barrier_visible_to(post, t, ctx.empty_bar_addr(si))))
-            &&& (gt.q_waited ==> post.consumer_cursor[t].get(qb) == Some(1nat) && tma_has_acquired(post.tma_acquired[t], qb, 0nat))
-            &&& (!gt.q_waited ==> !post.consumer_cursor[t].dom().contains(qb))
-            &&& (forall|si: nat| si < geo.stages ==> {
-                let fm = #[trigger] ctx.full_bar_addr(si);
-                let lap = gt.slot_laps[si as int];
-                &&& (lap == 0 ==> !post.consumer_cursor[t].dom().contains(fm))
-                &&& (lap > 0 ==> post.consumer_cursor[t].get(fm) == Some(lap)
-                    && tma_has_acquired(post.tma_acquired[t], fm, (lap - 1) as nat))
-            })
-            &&& (t == 0 ==> forall|si: nat| si < geo.stages ==> {
-                let em = #[trigger] ctx.empty_bar_addr(si);
-                let lap = gt.empty_laps[si as int];
-                &&& (lap == 0 ==> !post.consumer_cursor[0].dom().contains(em))
-                &&& (lap > 0 ==> post.consumer_cursor[0].get(em) == Some(lap))
-            })
-        }
-    }),
+        forall|u: int|
+            0 <= u < ctx.n_threads() && (#[trigger] post.threads[u]).pc > ctx.plan.pcs.bar0_pc
+                ==> pre.threads[u].pc > ctx.plan.pcs.bar0_pc,
+        forall|u: int, mb: int|
+            0 <= u < ctx.n_threads() && barrier_visible_to(pre, u, mb)
+                ==> #[trigger] barrier_visible_to(post, u, mb),
+    ensures
+        ({
+            let qb = ctx.q_bar_addr();
+            let n = ctx.n_threads();
+            let geo = ctx.geo();
+            forall|t: int|
+                #![trigger g.th[t]]
+                #![trigger post.threads[t]]
+                0 <= t < n ==> {
+                    let gt = g.th[t];
+                    &&& (post.threads[t].pc > ctx.plan.pcs.bar0_pc as nat ==> barrier_visible_to(
+                        post,
+                        t,
+                        qb,
+                    ) && (forall|si: nat|
+                        si < geo.stages ==> barrier_visible_to(
+                            post,
+                            t,
+                            #[trigger] ctx.full_bar_addr(si),
+                        ) && barrier_visible_to(post, t, ctx.empty_bar_addr(si))))
+                    &&& (gt.q_waited ==> post.consumer_cursor[t].get(qb) == Some(1nat)
+                        && tma_has_acquired(post.tma_acquired[t], qb, 0nat))
+                    &&& (!gt.q_waited ==> !post.consumer_cursor[t].dom().contains(qb))
+                    &&& (forall|si: nat|
+                        si < geo.stages ==> {
+                            let fm = #[trigger] ctx.full_bar_addr(si);
+                            let lap = gt.slot_laps[si as int];
+                            &&& (lap == 0 ==> !post.consumer_cursor[t].dom().contains(fm))
+                            &&& (lap > 0 ==> post.consumer_cursor[t].get(fm) == Some(lap)
+                                && tma_has_acquired(post.tma_acquired[t], fm, (lap - 1) as nat))
+                        })
+                    &&& (t == 0 ==> forall|si: nat|
+                        si < geo.stages ==> {
+                            let em = #[trigger] ctx.empty_bar_addr(si);
+                            let lap = gt.empty_laps[si as int];
+                            &&& (lap == 0 ==> !post.consumer_cursor[0].dom().contains(em))
+                            &&& (lap > 0 ==> post.consumer_cursor[0].get(em) == Some(lap))
+                        })
+                }
+        }),
 {
     hide(barrier_visible_to);
     hide(tma_has_acquired);
@@ -231,23 +296,33 @@ pub(super) proof fn lemma_barrier_cursors(ctx: TcCtaCtx, pre: CtaState, post: Ct
     assert forall|t: int| #![trigger g.th[t]] #![trigger post.threads[t]] 0 <= t < n implies {
         let gt = g.th[t];
         &&& (post.threads[t].pc > ctx.plan.pcs.bar0_pc as nat ==> barrier_visible_to(post, t, qb)
-            && (forall|si: nat| si < geo.stages ==> barrier_visible_to(post, t, #[trigger] ctx.full_bar_addr(si))
+            && (forall|si: nat|
+            si < geo.stages ==> barrier_visible_to(post, t, #[trigger] ctx.full_bar_addr(si))
                 && barrier_visible_to(post, t, ctx.empty_bar_addr(si))))
-        &&& (gt.q_waited ==> post.consumer_cursor[t].get(qb) == Some(1nat) && tma_has_acquired(post.tma_acquired[t], qb, 0nat))
+        &&& (gt.q_waited ==> post.consumer_cursor[t].get(qb) == Some(1nat) && tma_has_acquired(
+            post.tma_acquired[t],
+            qb,
+            0nat,
+        ))
         &&& (!gt.q_waited ==> !post.consumer_cursor[t].dom().contains(qb))
-        &&& (forall|si: nat| si < geo.stages ==> {
-            let fm = #[trigger] ctx.full_bar_addr(si);
-            let lap = gt.slot_laps[si as int];
-            &&& (lap == 0 ==> !post.consumer_cursor[t].dom().contains(fm))
-            &&& (lap > 0 ==> post.consumer_cursor[t].get(fm) == Some(lap)
-                && tma_has_acquired(post.tma_acquired[t], fm, (lap - 1) as nat))
-        })
-        &&& (t == 0 ==> forall|si: nat| si < geo.stages ==> {
-            let em = #[trigger] ctx.empty_bar_addr(si);
-            let lap = gt.empty_laps[si as int];
-            &&& (lap == 0 ==> !post.consumer_cursor[0].dom().contains(em))
-            &&& (lap > 0 ==> post.consumer_cursor[0].get(em) == Some(lap))
-        })
+        &&& (forall|si: nat|
+            si < geo.stages ==> {
+                let fm = #[trigger] ctx.full_bar_addr(si);
+                let lap = gt.slot_laps[si as int];
+                &&& (lap == 0 ==> !post.consumer_cursor[t].dom().contains(fm))
+                &&& (lap > 0 ==> post.consumer_cursor[t].get(fm) == Some(lap) && tma_has_acquired(
+                    post.tma_acquired[t],
+                    fm,
+                    (lap - 1) as nat,
+                ))
+            })
+        &&& (t == 0 ==> forall|si: nat|
+            si < geo.stages ==> {
+                let em = #[trigger] ctx.empty_bar_addr(si);
+                let lap = gt.empty_laps[si as int];
+                &&& (lap == 0 ==> !post.consumer_cursor[0].dom().contains(em))
+                &&& (lap > 0 ==> post.consumer_cursor[0].get(em) == Some(lap))
+            })
     } by {
         touch(g.th[t]);
         touch(post.threads[t]);
@@ -258,22 +333,33 @@ pub(super) proof fn lemma_barrier_cursors(ctx: TcCtaCtx, pre: CtaState, post: Ct
             let fm = #[trigger] ctx.full_bar_addr(si);
             let em = ctx.empty_bar_addr(si);
             let lap = g.th[t].slot_laps[si as int];
-            &&& (post.threads[t].pc > ctx.plan.pcs.bar0_pc ==> barrier_visible_to(post, t, fm) && barrier_visible_to(post, t, em))
+            &&& (post.threads[t].pc > ctx.plan.pcs.bar0_pc ==> barrier_visible_to(post, t, fm)
+                && barrier_visible_to(post, t, em))
             &&& (lap == 0 ==> !post.consumer_cursor[t].dom().contains(fm))
-            &&& (lap > 0 ==> post.consumer_cursor[t].get(fm) == Some(lap) && tma_has_acquired(post.tma_acquired[t], fm, (lap - 1) as nat))
+            &&& (lap > 0 ==> post.consumer_cursor[t].get(fm) == Some(lap) && tma_has_acquired(
+                post.tma_acquired[t],
+                fm,
+                (lap - 1) as nat,
+            ))
         } by {
             touch(ctx.full_bar_addr(si));
             if post.threads[t].pc > ctx.plan.pcs.bar0_pc {
-                assert(barrier_visible_to(pre, t, ctx.full_bar_addr(si)) && barrier_visible_to(pre, t, ctx.empty_bar_addr(si)));
+                assert(barrier_visible_to(pre, t, ctx.full_bar_addr(si)) && barrier_visible_to(
+                    pre,
+                    t,
+                    ctx.empty_bar_addr(si),
+                ));
             }
         }
         if t == 0 {
             assert forall|si: nat| si < geo.stages implies {
                 let em = #[trigger] ctx.empty_bar_addr(si);
                 let lap = g.th[0].empty_laps[si as int];
-                (lap == 0 ==> !post.consumer_cursor[0].dom().contains(em))
-                    && (lap > 0 ==> post.consumer_cursor[0].get(em) == Some(lap))
-            } by { touch(ctx.empty_bar_addr(si)); }
+                (lap == 0 ==> !post.consumer_cursor[0].dom().contains(em)) && (lap > 0
+                    ==> post.consumer_cursor[0].get(em) == Some(lap))
+            } by {
+                touch(ctx.empty_bar_addr(si));
+            }
         }
     }
 }

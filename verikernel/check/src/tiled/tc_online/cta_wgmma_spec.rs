@@ -3,7 +3,7 @@
 use super::cta_ctx::*;
 use super::cta_inv::*;
 use super::cta_pat_sound::*;
-use super::plan_types::*;
+pub use super::cta_wgmma_epochs::*;
 use super::plan_wgmma::*;
 use super::types::*;
 use super::v_transpose_hopper::*;
@@ -14,7 +14,7 @@ use verikernel_model::ir::*;
 use verikernel_model::launch::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
-use verimath_model::analysis::Cut;
+use verimath_model::analysis::*;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::*;
 use vstd::prelude::*;
@@ -42,7 +42,11 @@ pub open spec fn s1_issue_pc(ctx: TcCtaCtx, step: int) -> int {
 
 /// Stage-1 `WgmmaCommitGroup` PC (`after_s1_pc - 1`).
 pub open spec fn s1_commit_pc(ctx: TcCtaCtx) -> int {
-    s1_fence_pc(ctx) + (if ctx.geo().d_halves == 1 { 11int } else { 21int })
+    s1_fence_pc(ctx) + (if ctx.geo().d_halves == 1 {
+        11int
+    } else {
+        21int
+    })
 }
 
 /// Stage-2 `WgmmaMmaAsyncRsBf16` PC for `kb in 0..4`.
@@ -69,12 +73,20 @@ pub open spec fn vt_jtile_pc(ctx: TcCtaCtx, s_loc: int, j: int) -> int {
 
 /// `LdMatrixX4B16` PC for `(s_loc, j)`.
 pub open spec fn vt_ld_pc(ctx: TcCtaCtx, s_loc: int, j: int) -> int {
-    vt_jtile_pc(ctx, s_loc, j) + (if j == 0 { 6int } else { 7int })
+    vt_jtile_pc(ctx, s_loc, j) + (if j == 0 {
+        6int
+    } else {
+        7int
+    })
 }
 
 /// `StMatrixX4B16` PC for `(s_loc, j)`.
 pub open spec fn vt_st_pc(ctx: TcCtaCtx, s_loc: int, j: int) -> int {
-    vt_jtile_pc(ctx, s_loc, j) + (if j == 0 { 13int } else { 15int })
+    vt_jtile_pc(ctx, s_loc, j) + (if j == 0 {
+        13int
+    } else {
+        15int
+    })
 }
 
 /// Whether `pc` lies in Hopper Stage-1 / `V -> V_T` / `arrive_ce` range.
@@ -92,117 +104,16 @@ pub open spec fn hopper_pc(ctx: TcCtaCtx, pc: nat) -> bool {
     hopper_s1_pc(ctx, pc) || hopper_s2_pc(ctx, pc)
 }
 
-/// Number of `Wgmma*` warpgroup collectives per KV loop iteration (`14` or `18`).
-pub open spec fn tc_wgmma_ops_per_iter(geo: TcGeo) -> nat {
-    (4 * geo.d_halves + 10) as nat
-}
-
-/// Count of Stage-1 `WgmmaMmaAsyncSsBf16` PCs strictly `< pc`.
-pub open spec fn s1_issued_before(ctx: TcCtaCtx, pc: int) -> nat {
-    let n_s = (4 * ctx.geo().d_halves) as int;
-    if pc <= s1_issue_pc(ctx, 0) {
-        0nat
-    } else if pc <= s1_issue_pc(ctx, 1) {
-        1nat
-    } else if pc <= s1_issue_pc(ctx, 2) {
-        2nat
-    } else if pc <= s1_issue_pc(ctx, 3) {
-        3nat
-    } else if n_s == 4 || pc <= s1_issue_pc(ctx, 4) {
-        4nat
-    } else if pc <= s1_issue_pc(ctx, 5) {
-        5nat
-    } else if pc <= s1_issue_pc(ctx, 6) {
-        6nat
-    } else if pc <= s1_issue_pc(ctx, 7) {
-        7nat
-    } else {
-        8nat
-    }
-}
-
-/// Count of Stage-2 `WgmmaMmaAsyncRsBf16` PCs strictly `< pc`.
-pub open spec fn s2_issued_before(ctx: TcCtaCtx, pc: int) -> nat {
-    if pc <= s2_issue_pc(ctx, 0) {
-        0nat
-    } else if pc <= s2_issue_pc(ctx, 1) {
-        1nat
-    } else if pc <= s2_issue_pc(ctx, 2) {
-        2nat
-    } else if pc <= s2_issue_pc(ctx, 3) {
-        3nat
-    } else {
-        4nat
-    }
-}
-
-/// Closed-form count of `Wgmma*` collectives crossed within the current loop iteration.
-pub open spec fn tc_wg_sub_epoch(ctx: TcCtaCtx, pc: nat) -> nat {
-    let p = pc as int;
-    let ns = (4 * ctx.geo().d_halves) as nat;
-    let s2 = ctx.plan.pcs.stage2_pc as int;
-    if p <= s1_fence_pc(ctx) {
-        0nat
-    } else if p <= s1_commit_pc(ctx) {
-        1nat + s1_issued_before(ctx, p)
-    } else if p <= ctx.plan.lp.wgmma_wait_s1_pc as int {
-        ns + 2nat
-    } else if p <= s2 {
-        ns + 3nat
-    } else if p <= s2 + 8 {
-        ns + 4nat + s2_issued_before(ctx, p)
-    } else if p <= ctx.plan.lp.wgmma_wait_s2_pc as int {
-        ns + 9nat
-    } else {
-        ns + 10nat
-    }
-}
-
-/// Closed-form total `Wgmma*` warpgroup collective epoch of `(iter, pc)`.
-pub open spec fn tc_wg_epoch_of(ctx: TcCtaCtx, iter: nat, pc: nat) -> nat {
-    let wgc = tc_wgmma_ops_per_iter(ctx.geo());
-    if pc < ctx.plan.pcs.loop_hdr_pc as nat {
-        0nat
-    } else if pc < ctx.plan.pcs.loop_exit_pc as nat {
-        iter * wgc + tc_wg_sub_epoch(ctx, pc)
-    } else {
-        ctx.num_iters() * wgc
-    }
-}
-
-/// Count of `LdMatrix`/`StMatrix` warp collectives crossed inside one `vt_strip_valid`.
-pub open spec fn vt_strip_warp_ops(ctx: TcCtaCtx, s_loc: int, pc: int) -> nat {
-    if pc <= vt_ld_pc(ctx, s_loc, 0) {
-        0nat
-    } else if pc <= vt_st_pc(ctx, s_loc, 0) {
-        1nat
-    } else if pc <= vt_ld_pc(ctx, s_loc, 1) {
-        2nat
-    } else if pc <= vt_st_pc(ctx, s_loc, 1) {
-        3nat
-    } else if pc <= vt_ld_pc(ctx, s_loc, 2) {
-        4nat
-    } else if pc <= vt_st_pc(ctx, s_loc, 2) {
-        5nat
-    } else if pc <= vt_ld_pc(ctx, s_loc, 3) {
-        6nat
-    } else if pc <= vt_st_pc(ctx, s_loc, 3) {
-        7nat
-    } else {
-        8nat
-    }
-}
-
-/// Closed-form `LdMatrix`/`StMatrix` warp collective epoch inside `[vt_start_pc ..= vt_bar_post_pc]`.
-pub open spec fn tc_vt_warp_epoch_of(ctx: TcCtaCtx, pc: nat) -> nat {
-    let p = pc as int;
-    if tc_vt_spw(ctx.geo()) == 1 {
-        vt_strip_warp_ops(ctx, 0, p)
-    } else if p <= vt_st_pc(ctx, 0, 3) {
-        vt_strip_warp_ops(ctx, 0, p)
-    } else {
-        8nat + vt_strip_warp_ops(ctx, 1, p)
-    }
+/// One instruction advances exactly its participating lanes and leaves both transfer queues intact.
+pub open spec fn hopper_advance(pre: CtaState, post: CtaState, start: int, width: int) -> bool {
+    &&& post.pending_loads == pre.pending_loads && post.pending_stores == pre.pending_stores
+    &&& forall|u: int|
+        0 <= u < pre.threads.len() ==> (#[trigger] post.threads[u]).pc == pre.threads[u].pc + (
+        if start <= u < start + width {
+            1nat
+        } else {
+            0nat
+        })
 }
 
 /// Subsequence of `pending_wgmmas` belonging to warpgroup `wg`.
@@ -231,15 +142,14 @@ pub open spec fn hopper_vt_spec(ctx: TcCtaCtx, cs: nat, strip: int, j: int) -> T
 /// Universal self-dominance of vector clocks over `smem_last_write` and `smem_last_reads`.
 pub open spec fn tc_hopper_vclock_wf(ctx: TcCtaCtx, st: CtaState) -> bool {
     let n = ctx.n_threads();
-    &&& (forall|a: int|
-        #[trigger] st.smem_last_write.dom().contains(a) ==> {
+    &&& (forall|a: int| #[trigger]
+        st.smem_last_write.dom().contains(a) ==> {
             let (w, clk) = st.smem_last_write[a];
             (w as int) < n && clk <= st.vclock[w as int][w as int]
         })
-    &&& (forall|a: int, r: nat|
-        #[trigger] st.smem_last_reads.dom().contains(a)
-            && #[trigger] st.smem_last_reads[a].dom().contains(r) ==> (r as int) < n
-            && st.smem_last_reads[a][r] <= st.vclock[r as int][r as int])
+    &&& (forall|a: int, r: nat| #[trigger]
+        st.smem_last_reads.dom().contains(a) && #[trigger] st.smem_last_reads[a].dom().contains(r)
+            ==> (r as int) < n && st.smem_last_reads[a][r] <= st.vclock[r as int][r as int])
 }
 
 /// Thread `t` attains the CTA-wide lexicographic minimum `(g.th[t].iter, st.threads[t].pc)`.
@@ -339,19 +249,41 @@ pub open spec fn tc_vt_strip_lane_ok(
             #![trigger vt_jtile_pc(ctx, s_loc, j)]
             0 <= j < 4 ==> {
                 let pj = vt_jtile_pc(ctx, s_loc, j);
-                let swz0 = if j == 0 { pj } else { pj + 1 };
+                let swz0 = if j == 0 {
+                    pj
+                } else {
+                    pj + 1
+                };
                 let ld = vt_ld_pc(ctx, s_loc, j);
-                let swz1 = if j == 0 { swz0 + 7 } else { swz0 + 8 };
+                let swz1 = if j == 0 {
+                    swz0 + 7
+                } else {
+                    swz0 + 8
+                };
                 let stp = vt_st_pc(ctx, s_loc, j);
                 let src_row = 16 * j + (lane % 16);
                 let dst_col = 32 * j + ((lane / 8) % 2) * 16;
                 &&& (j > 0 && swz0 <= pc <= ld ==> spec_current_r(th, lsc[8]) == Ok(src_row))
                 &&& (swz0 <= pc <= ld ==> swz_step_ok(
-                    th, lsc[7], lsc[9], lsc[10], v_base, src_row, src_col, pc - swz0,
+                    th,
+                    lsc[7],
+                    lsc[9],
+                    lsc[10],
+                    v_base,
+                    src_row,
+                    src_col,
+                    pc - swz0,
                 ))
                 &&& (j > 0 && swz1 <= pc <= stp ==> spec_current_r(th, lsc[8]) == Ok(dst_col))
                 &&& (swz1 <= pc <= stp ==> swz_step_ok(
-                    th, lsc[7], lsc[9], lsc[10], ctx.vt_base(), dst_row, dst_col, pc - swz1,
+                    th,
+                    lsc[7],
+                    lsc[9],
+                    lsc[10],
+                    ctx.vt_base(),
+                    dst_row,
+                    dst_col,
+                    pc - swz1,
                 ))
             })
     }
@@ -400,26 +332,42 @@ pub open spec fn tc_hopper_s2_entry_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhos
             let tile = #[trigger] gt.o_tile[oi];
             let acc = gt.o_acc[oi];
             &&& spec_current_f(th, regs.o_regs@[oi]) == Ok(tile.num_rescaled)
-            &&& ideal_reg(th, iv, regs.o_regs@[oi]) == Some(rv.samples().fold(0, tile.lo, tile.m_new_ideal).numerator)
-            &&& ((acc.mass_ge_one && Storage::F32.decode(acc.m_word) == Storage::F32.decode(tile.m_new))
-                || exists|j: int|
-                    tile.lo <= j < tile.hi && j <= row
-                        && Storage::F32.decode(#[trigger] g.row_scores[row - q_cta][j]) == Storage::F32.decode(tile.m_new))
+            &&& ideal_reg(th, iv, regs.o_regs@[oi]) == Some(
+                rv.samples().fold(0, tile.lo, tile.m_new_ideal).numerator,
+            )
+            &&& ((acc.mass_ge_one && Storage::F32.decode(acc.m_word) == Storage::F32.decode(
+                tile.m_new,
+            )) || exists|j: int|
+                tile.lo <= j < tile.hi && j <= row && Storage::F32.decode(
+                    #[trigger] g.row_scores[row - q_cta][j],
+                ) == Storage::F32.decode(tile.m_new))
             &&& (forall|u: int, si: int|
-                0 <= u < 128 && 0 <= si < 32
-                    && st.threads[leader + u].pc >= ctx.plan.pcs.stage2_pc as nat
-                    && st.threads[leader + u].pc < ctx.plan.pcs.advance_pc as nat
-                    && g.th[leader + u].iter == gt.iter
+                0 <= u < 128 && 0 <= si < 32 && st.threads[leader + u].pc
+                    >= ctx.plan.pcs.stage2_pc as nat && st.threads[leader + u].pc
+                    < ctx.plan.pcs.advance_pc as nat && g.th[leader + u].iter == gt.iter
                     && tc_o_row(ctx, leader + u, si) == row ==> {
-                    let mi_u = if (si % 4) < 2 { g.th[leader + u].o_tile[0].m_new_ideal } else { g.th[leader + u].o_tile[2].m_new_ideal };
-                    (#[trigger] g.th[leader + u].p_bf16[si]) == tile.p_bf16[tc_s_col(ctx, leader + u, si)]
-                        && mi_u == tile.m_new_ideal
+                    let mi_u = if (si % 4) < 2 {
+                        g.th[leader + u].o_tile[0].m_new_ideal
+                    } else {
+                        g.th[leader + u].o_tile[2].m_new_ideal
+                    };
+                    (#[trigger] g.th[leader + u].p_bf16[si]) == tile.p_bf16[tc_s_col(
+                        ctx,
+                        leader + u,
+                        si,
+                    )] && mi_u == tile.m_new_ideal
                 })
         }
 }
 
 /// Per-cell unpublished-generic tracking for `V_T[d, j]` during cooperative transpose.
-pub open spec fn vt_unpub_cell_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, d: int, j: int) -> bool {
+pub open spec fn vt_unpub_cell_ok(
+    ctx: TcCtaCtx,
+    st: CtaState,
+    g: TcCtaGhost,
+    d: int,
+    j: int,
+) -> bool {
     let phys = tc_swz_half_addr(ctx.vt_base(), d, j);
     let strip = d / 16;
     let gw = strip / tc_vt_spw(ctx.geo());
@@ -427,15 +375,17 @@ pub open spec fn vt_unpub_cell_ok(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, d:
     let any_fenced = exists|l: int| 0 <= l < 32 && #[trigger] g.vt.fenced[32 * gw + l];
     if step_ord < g.vt.warps_done[gw] as int {
         if any_fenced {
-            !st.smem_unpublished_generic.dom().contains(phys) && !st.smem_unpublished_generic.dom().contains(phys + 1)
+            !st.smem_unpublished_generic.dom().contains(phys)
+                && !st.smem_unpublished_generic.dom().contains(phys + 1)
         } else {
-            (st.smem_unpublished_generic.dom().contains(phys) ==>
-                forall|l: int| 0 <= l < 32 ==> #[trigger] spec_smem_write_observed(st, 32 * gw + l, phys))
-            && (st.smem_unpublished_generic.dom().contains(phys + 1) ==>
-                forall|l: int| 0 <= l < 32 ==> #[trigger] spec_smem_write_observed(st, 32 * gw + l, phys + 1))
+            (st.smem_unpublished_generic.dom().contains(phys) ==> forall|l: int|
+                0 <= l < 32 ==> #[trigger] spec_smem_write_observed(st, 32 * gw + l, phys)) && (
+            st.smem_unpublished_generic.dom().contains(phys + 1) ==> forall|l: int|
+                0 <= l < 32 ==> #[trigger] spec_smem_write_observed(st, 32 * gw + l, phys + 1))
         }
     } else {
-        !st.smem_unpublished_generic.dom().contains(phys) && !st.smem_unpublished_generic.dom().contains(phys + 1)
+        !st.smem_unpublished_generic.dom().contains(phys)
+            && !st.smem_unpublished_generic.dom().contains(phys + 1)
     }
 }
 
