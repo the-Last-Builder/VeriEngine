@@ -375,8 +375,11 @@ proof fn lemma_fma_ideal_store(
     assert(ideal_reg(pre, empty, X) == Some(Cut::point(t.decode(x))));
     assert(ideal_reg(pre, empty, FACTOR) == Some(Cut::point(t.decode(0x3f800000))));
     assert(ideal_reg(pre, empty, ADDEND) == Some(Cut::point(t.decode(addend as int))));
-    verimath_model::analysis::ring::lemma_mul_points(t.decode(x), t.decode(0x3f800000));
-    verimath_model::analysis::addition::lemma_add_points(
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(
+        t.decode(x),
+        t.decode(0x3f800000),
+    );
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(
         t.decode(x) * t.decode(0x3f800000),
         t.decode(addend as int),
     );

@@ -3,6 +3,8 @@ pub mod tensor {
     use verikernel_model::hardware::tensor::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::opspec::value::*;
     use verimath_model::analysis::logarithm;
     use verimath_model::analysis::Cut;
     use verimath_model::number::*;
@@ -113,8 +115,8 @@ pub(crate) proof fn dy_order(a: CoreDy, b: CoreDy)
         rat_lt(dy_to_rat(a), dy_to_rat(b)) == (real_dy(a) < real_dy(b)),
 {
     reveal(rat_lt);
-    verimath_model::lemma_dy_to_rat_def(a);
-    verimath_model::lemma_dy_to_rat_def(b);
+    verimath_check::model_proofs::number::lemma_dy_to_rat_def(a);
+    verimath_check::model_proofs::number::lemma_dy_to_rat_def(b);
 }
 
 /// Every participating bit pattern is finite and lies in the interval used for alignment.
@@ -156,6 +158,9 @@ pub mod feasibility {
     use verikernel_model::hardware::tensor::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::opspec::value::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis::logarithm;
     use verimath_model::analysis::Cut;
     use verimath_model::number::*;

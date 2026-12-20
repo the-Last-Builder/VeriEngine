@@ -658,7 +658,10 @@ proof fn lemma_assemble_graph_satisfied(
         graph_satisfied(ref_spec, graph),
 {
     lemma_assemble_ideal_satisfied(ref_spec, graph, layout, composed);
+    assert(graph_well_formed(ref_spec, graph));
+    assert(graph_ideal_satisfied(ref_spec, graph));
     assert forall|inp: InputState, execs: Seq<Execution>|
+        #![trigger input_valid(ref_spec, &inp), execs.len()]
         input_valid(ref_spec, &inp) && execs.len() == graph.calls@.len() && (forall|k: int|
             #![trigger graph.calls@[k], execs[k]]
             0 <= k < graph.calls@.len() ==> {
@@ -682,6 +685,12 @@ proof fn lemma_assemble_graph_satisfied(
         )
     } by {
         assert(execs_valid_prefix(ref_spec, graph, &inp, execs, graph.calls@.len() as int));
+        assert(graph_final_obligations(
+            ref_spec,
+            graph,
+            &inp,
+            &exec_graph_mem(ref_spec, graph, &inp, execs, graph.calls@.len() as int),
+        ));
     };
 }
 

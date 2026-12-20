@@ -1,5 +1,6 @@
 //! Static, independently sized F32 and BF16 vectors. Old-value ranges require readable
 //! access; other effects, output definitions and policies are checked separately.
+use crate::model_proofs::rounding as rounding_proofs;
 use crate::numerics::*;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::*;
@@ -92,9 +93,9 @@ pub fn vector_domain(s: &OpSpec) -> (out: VectorDomain)
             proof {
                 lemma_dy_nonneg_iff(r.lo);
                 lemma_dy_nonneg_iff(r.hi);
-                lemma_rat_abs(rat_zero());
-                lemma_rat_compare(dy_to_rat(r.lo), rat_zero());
-                lemma_rat_compare(rat_zero(), dy_to_rat(r.hi));
+                rounding_proofs::lemma_rat_abs(rat_zero());
+                rounding_proofs::lemma_rat_compare(dy_to_rat(r.lo), rat_zero());
+                rounding_proofs::lemma_rat_compare(rat_zero(), dy_to_rat(r.hi));
             }
             if r.lo.m > 0 || r.hi.m < 0 || i >= s.effects.access.len()
                 || !matches!(s.effects.access[i], Access::In | Access::InOut) {

@@ -304,13 +304,18 @@ shard_4() {
 }
 
 shard_5() {
-  # Even disconnected, hidden and cfg-disabled files must be scanned.
+  # Even disconnected, hidden and cfg-disabled files must be scanned, and both
+  # declarative models must reject proof functions as well as executable code.
   echo '#[cfg(test)] mod inject { fn run() {} }' >../verimath/model/src/.hidden.rs
   reject 'spec-purity'
   echo 'verus! { #[cfg(verus_only)] pub exec fn hidden() {} }' >../verimath/model/src/.hidden.rs
   reject 'spec-purity'
+  echo 'verus! { pub proof fn lemma_injected() {} }' >../verimath/model/src/.hidden.rs
+  reject 'spec-purity'
   rm ../verimath/model/src/.hidden.rs
   echo 'verus! { pub fn hidden() {} }' >model/src/.hidden.rs
+  reject 'spec-purity'
+  echo 'verus! { pub proof fn lemma_injected() {} }' >model/src/.hidden.rs
   reject 'spec-purity'
   rm model/src/.hidden.rs
   for dir in ../verimath/check format check; do
@@ -408,11 +413,13 @@ RS
 shard_8() {
   reject_private_suite_impls \
     ../verimath/check/src/opspec_proof_tests.rs \
+    ../verimath/check/src/opspec_proof_tests/{cancel,const_out,empty_undef,multi_exec,multi_wf}.rs \
     check/src/{effects_tests,effects_tests/copy,effects_tests/copy/execution,effects_tests/copy/formation,effects_tests/copy/grid}.rs
 }
 
 shard_9() {
   reject_private_suite_impls \
+    ../verimath/check/src/opspec_proof_tests/{protected_inout,quantize_cast,quantized_ids,shared}.rs \
     check/src/{effects_tests/copy/math,effects_tests/copy/vector,effects_tests/fma,effects_tests/fma/execution,effects_tests/fma/math,effects_tests/shared}.rs
 }
 
@@ -425,6 +432,13 @@ shard_10() {
 
   mv ../verimath/check/src/opspec_proof_tests.rs "$tmp/original"
   reject 'missing private proof suite file'
+  mv "$tmp/original" ../verimath/check/src/opspec_proof_tests.rs
+  mv ../verimath/check/src/opspec_proof_tests/shared.rs "$tmp/original"
+  reject 'missing private proof suite file: ../verimath/check/src/opspec_proof_tests/shared.rs'
+  mv "$tmp/original" ../verimath/check/src/opspec_proof_tests/shared.rs
+  cp ../verimath/check/src/opspec_proof_tests.rs "$tmp/original"
+  sed -i '/^mod shared;$/d' ../verimath/check/src/opspec_proof_tests.rs
+  reject 'unexpected or missing private proof suite module declaration'
   mv "$tmp/original" ../verimath/check/src/opspec_proof_tests.rs
   mv check/src/effects_tests/copy/vector.rs "$tmp/original"
   reject 'missing private proof suite file: check/src/effects_tests/copy/vector.rs'

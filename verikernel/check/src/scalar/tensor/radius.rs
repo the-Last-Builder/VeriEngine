@@ -4,6 +4,8 @@ use super::*;
 use crate::model_proofs::hardware_tensor::tensor::*;
 use crate::profile::hw_profile;
 use verikernel_model::hardware::*;
+use verimath_check::model_proofs::number::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::*;
 
 verus! {

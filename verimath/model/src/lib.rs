@@ -8,10 +8,11 @@
 //! Finally, `semantics::run_obligations` compares an observation against the original
 //! input, checking writes, accumulator precision and numeric results separately.
 //!
-//! These are mathematical predicates, not a runtime checker. A `spec fn` defines
-//! meaning; a `proof fn` establishes its `ensures` under its `requires`. Neither
-//! establishes that the supplied data matches a source file. `number` gives exact
-//! meanings to bounds; `rounding` interprets storage codes and rounding cells.
+//! These are pure declarative mathematical predicates, not a runtime checker.
+//! Every item here is data or a `spec fn` defining meaning (proof laws live in
+//! the separate verifier crate); nothing here establishes that supplied data
+//! matches a source file. `number` gives exact meanings to bounds; `rounding`
+//! interprets storage codes and rounding cells.
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg_attr(

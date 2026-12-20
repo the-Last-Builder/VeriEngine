@@ -8,6 +8,7 @@ pub mod shift {
     use verikernel_model::ir::FlatPtxLine;
     use verikernel_model::launch::TargetArch;
     use verikernel_model::operational::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::limits;
     use verimath_model::analysis::logarithm;
@@ -207,6 +208,7 @@ pub mod drift {
     use verikernel_model::ir::FlatPtxLine;
     use verikernel_model::launch::TargetArch;
     use verikernel_model::operational::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::addition;
     use verimath_model::analysis::exponential;
@@ -235,7 +237,7 @@ pub(crate) proof fn scale_cell()
         Storage::F32.decode(log2_e_word()) == coefficient(),
         completed::nearest(Cut::point(2real).log().reciprocal()) == log2_e_word(),
 {
-    completed::lemma_inverse_log_nearest();
+    verimath_check::model_proofs::rounding::completed::lemma_inverse_log_nearest();
     reveal(vstd::arithmetic::power::pow);
     assert(Storage::F32.decode(log2_e_word()) == coefficient()) by (compute);
 }
@@ -377,16 +379,16 @@ pub(crate) proof fn log_bounds()
         }),
 {
     let x = Cut::point(2real);
-    analysis::lemma_point(2real);
-    exponential::lemma_exp_zero();
-    limits::lemma_point_order(2real, 1real);
-    logarithm::lemma_log_wf(x);
-    logarithm::lemma_log_above(x, 0real);
-    logarithm::lemma_inverse_log_cell();
-    positive::lemma_inverse_order(x.log(), lo());
-    positive::lemma_inverse_order(x.log(), hi());
-    limits::lemma_endpoints(x.log(), lo());
-    limits::lemma_endpoints(x.log(), hi());
+    verimath_check::model_proofs::analysis::lemma_point(2real);
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_zero();
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(2real, 1real);
+    verimath_check::model_proofs::analysis::logarithm::lemma_log_wf(x);
+    verimath_check::model_proofs::analysis::logarithm::lemma_log_above(x, 0real);
+    verimath_check::model_proofs::analysis::logarithm::lemma_inverse_log_cell();
+    verimath_check::model_proofs::analysis::positive::lemma_inverse_order(x.log(), lo());
+    verimath_check::model_proofs::analysis::positive::lemma_inverse_order(x.log(), hi());
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(x.log(), lo());
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(x.log(), hi());
 }
 
 // Multiply by a nonnegative magnitude, then restore the argument sign.
@@ -407,30 +409,30 @@ pub(crate) proof fn change_base(f: real, d: real)
     let m = Cut::point(-f);
     let p = m.mul(l);
     log_bounds();
-    analysis::lemma_point(-f);
-    analysis::lemma_point(lo());
-    analysis::lemma_point(hi());
-    limits::lemma_point_order(0real, -f);
-    ring::lemma_mul_order(Cut::point(lo()), l, m);
-    ring::lemma_mul_order(l, Cut::point(hi()), m);
-    ring::lemma_mul_points(lo(), -f);
-    ring::lemma_mul_points(hi(), -f);
-    ring::lemma_mul(m, l);
+    verimath_check::model_proofs::analysis::lemma_point(-f);
+    verimath_check::model_proofs::analysis::lemma_point(lo());
+    verimath_check::model_proofs::analysis::lemma_point(hi());
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(0real, -f);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(Cut::point(lo()), l, m);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(l, Cut::point(hi()), m);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(lo(), -f);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(hi(), -f);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(m, l);
     assert(Cut::point(lo() * (-f)).le(p));
     assert(p.le(Cut::point(hi() * (-f))));
     assert(abs(f - d * (12102203real / 8388608real)) < 1real / 65536real);
     assert(-d - allowance() < (16777216real / 24204407real) * (-f));
     assert((16777216real / 24204405real) * (-f) < -d + allowance());
-    analysis::lemma_point(lo() * (-f));
-    analysis::lemma_point(hi() * (-f));
+    verimath_check::model_proofs::analysis::lemma_point(lo() * (-f));
+    verimath_check::model_proofs::analysis::lemma_point(hi() * (-f));
     assert(p.above(-d - allowance()));
     assert(!p.above(hi() * (-f)));
     assert(p.below(-d + allowance()));
-    addition::lemma_neg_order(p, d - allowance());
-    addition::lemma_neg_order(p, d + allowance());
-    addition::lemma_neg(p);
-    addition::lemma_add_points(-f, 0real);
-    ring::lemma_mul_neg(m, l);
+    verimath_check::model_proofs::analysis::addition::lemma_neg_order(p, d - allowance());
+    verimath_check::model_proofs::analysis::addition::lemma_neg_order(p, d + allowance());
+    verimath_check::model_proofs::analysis::addition::lemma_neg(p);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(-f, 0real);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_neg(m, l);
 }
 
 /// Includes masked keys (whose physical source is the maximum) and both zeros.
@@ -469,6 +471,7 @@ pub mod weight_precision {
     use verikernel_model::launch::TargetArch;
     use verikernel_model::operational::scalar as op;
     use verikernel_model::operational::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::addition;
     use verimath_model::analysis::exponential;
@@ -526,18 +529,18 @@ pub(crate) proof fn unit_interval(x: SpecRat)
     let l = Cut::point(2real).log();
     let t = Cut::point(rat_real(x));
     let zero = Cut::point(0real);
-    analysis::lemma_point(2real);
-    analysis::lemma_point(0real);
-    analysis::lemma_point(rat_real(x));
-    logarithm::lemma_exp_log(Cut::point(2real));
-    exponential::lemma_exp_zero();
-    exponential::lemma_exp_order(zero, l);
-    limits::lemma_point_order(1real, 2real);
-    limits::lemma_point_order(rat_real(x), 0real);
-    ring::lemma_mul_order(t, zero, l);
-    ring::lemma_mul_zero(l);
-    ring::lemma_mul(t, l);
-    exponential::lemma_exp_order(t.mul(l), zero);
+    verimath_check::model_proofs::analysis::lemma_point(2real);
+    verimath_check::model_proofs::analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::lemma_point(rat_real(x));
+    verimath_check::model_proofs::analysis::logarithm::lemma_exp_log(Cut::point(2real));
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_zero();
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_order(zero, l);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(1real, 2real);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(rat_real(x), 0real);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(t, zero, l);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_zero(l);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(t, l);
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_order(t.mul(l), zero);
 }
 
 // Compare the two proposed endpoints after scaling by the positive factors
@@ -588,38 +591,50 @@ pub(crate) proof fn charge(z: Cut, y: real, r: real, a: real)
     let m = 1real - r;
     let p = 1real + r;
     endpoints(y, r, a);
-    analysis::lemma_point(m);
-    analysis::lemma_point(p);
-    analysis::lemma_point(1real);
-    limits::lemma_point_order(0real, m);
-    limits::lemma_point_order(0real, p);
-    ring::lemma_mul_order(z, Cut::point(1real), Cut::point(p));
-    ring::lemma_mul_points(1real, p);
+    verimath_check::model_proofs::analysis::lemma_point(m);
+    verimath_check::model_proofs::analysis::lemma_point(p);
+    verimath_check::model_proofs::analysis::lemma_point(1real);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(0real, m);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(0real, p);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(
+        z,
+        Cut::point(1real),
+        Cut::point(p),
+    );
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(1real, p);
     assert(Cut::point(y - a).le(Cut::point(p)));
-    limits::lemma_point_order(y - a, p);
-    analysis::lemma_point(lo);
-    analysis::lemma_point(hi);
-    limits::lemma_point_order(lo * p, y - a);
-    limits::lemma_point_order(y + a, hi * m);
-    ring::lemma_mul_points(lo, p);
-    ring::lemma_mul_points(hi, m);
-    ring::lemma_mul_order(Cut::point(lo), z, Cut::point(p));
-    ring::lemma_mul_order(z, Cut::point(hi), Cut::point(m));
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(y - a, p);
+    verimath_check::model_proofs::analysis::lemma_point(lo);
+    verimath_check::model_proofs::analysis::lemma_point(hi);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(lo * p, y - a);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(y + a, hi * m);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(lo, p);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(hi, m);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(Cut::point(lo), z, Cut::point(p));
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(z, Cut::point(hi), Cut::point(m));
     assert(Cut::point(lo).le(z));
     assert(z.le(Cut::point(hi)));
     let e = z.sub(Cut::point(y));
-    analysis::lemma_point(y);
-    analysis::lemma_point(d);
-    analysis::lemma_point(-d);
-    addition::lemma_sub(z, Cut::point(y));
-    addition::lemma_add_points(-d, y);
-    addition::lemma_add_points(d, y);
-    addition::lemma_add_order(Cut::point(-d), e, Cut::point(y));
-    addition::lemma_add_order(e, Cut::point(d), Cut::point(y));
-    addition::lemma_neg(e);
-    addition::lemma_neg_order(e, d);
-    limits::lemma_endpoints(e, -d);
-    limits::lemma_endpoints(e.neg(), d);
+    verimath_check::model_proofs::analysis::lemma_point(y);
+    verimath_check::model_proofs::analysis::lemma_point(d);
+    verimath_check::model_proofs::analysis::lemma_point(-d);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(z, Cut::point(y));
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(-d, y);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(d, y);
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(
+        Cut::point(-d),
+        e,
+        Cut::point(y),
+    );
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(
+        e,
+        Cut::point(d),
+        Cut::point(y),
+    );
+    verimath_check::model_proofs::analysis::addition::lemma_neg(e);
+    verimath_check::model_proofs::analysis::addition::lemma_neg_order(e, d);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(e, -d);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(e.neg(), d);
 }
 
 /// For any allowed result of a nonpositive flushed argument. The additive

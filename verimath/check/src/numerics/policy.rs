@@ -1,5 +1,6 @@
 //! Resolve tolerance entries and validate the numerical part of an operator contract.
 use super::dyadic::*;
+use crate::model_proofs::rounding as rounding_proofs;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
@@ -31,8 +32,8 @@ fn nonnegative(d: &CoreDy) -> (ok: bool)
 {
     proof {
         lemma_dy_nonneg_iff(*d);
-        lemma_rat_abs(rat_zero());
-        lemma_rat_compare(rat_zero(), dy_to_rat(*d));
+        rounding_proofs::lemma_rat_abs(rat_zero());
+        rounding_proofs::lemma_rat_compare(rat_zero(), dy_to_rat(*d));
     }
     d.m >= 0
 }

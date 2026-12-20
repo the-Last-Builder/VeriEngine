@@ -2,6 +2,7 @@
 //! for every index. The stored value must independently establish that ideal.
 use super::*;
 use crate::scalar::float::symbolic::{SymCell, SymFloat, SymRun};
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::{exact as dy_exact, *};
 use verimath_model::number::*;
 use verimath_model::opspec::value::*;
@@ -176,8 +177,8 @@ pub proof fn lemma_proved(
     assert forall|at: spec_fn(Cell) -> real, bits: int, ideal: Option<Cut>| #[trigger]
         float::stored(v, at, d, bits, ideal) implies d.castable(affine::eval(v.ideal, at)) by {
         assert(d.decode(bits) == affine::eval(v.ideal, at));
-        verimath_model::rounding::lemma_f32_range(bits);
-        verimath_model::rounding::lemma_scale(103);
+        verimath_check::model_proofs::rounding::lemma_f32_range(bits);
+        verimath_check::model_proofs::rounding::lemma_scale(103);
     }
 }
 
@@ -584,7 +585,7 @@ fn sym_spec_add(a: SymSpec, b: SymSpec) -> (out: Option<SymSpec>)
                 let s = dy_exact::add(a.scale, b.scale)?;
                 if s.m == 0 {
                     proof {
-                        verimath_model::opspec::value::lemma_dy_scale(s);
+                        verimath_check::model_proofs::opspec::value::lemma_dy_scale(s);
                         assert(real_dy(s) == 0real) by (nonlinear_arith)
                             requires
                                 s.m == 0,
@@ -655,7 +656,7 @@ fn sym_spec_mul(a: SymSpec, b: SymSpec) -> (out: Option<SymSpec>)
         (Some(c), None) => {
             if b.bias.m == 0 {
                 proof {
-                    verimath_model::opspec::value::lemma_dy_scale(b.bias);
+                    verimath_check::model_proofs::opspec::value::lemma_dy_scale(b.bias);
                     assert(real_dy(b.bias) == 0real) by (nonlinear_arith)
                         requires
                             b.bias.m == 0,
@@ -670,7 +671,7 @@ fn sym_spec_mul(a: SymSpec, b: SymSpec) -> (out: Option<SymSpec>)
         (None, Some(c)) => {
             if a.bias.m == 0 {
                 proof {
-                    verimath_model::opspec::value::lemma_dy_scale(a.bias);
+                    verimath_check::model_proofs::opspec::value::lemma_dy_scale(a.bias);
                     assert(real_dy(a.bias) == 0real) by (nonlinear_arith)
                         requires
                             a.bias.m == 0,
@@ -688,8 +689,8 @@ fn sym_spec_mul(a: SymSpec, b: SymSpec) -> (out: Option<SymSpec>)
                 return None;
             }
             proof {
-                verimath_model::opspec::value::lemma_dy_scale(a.bias);
-                verimath_model::opspec::value::lemma_dy_scale(b.bias);
+                verimath_check::model_proofs::opspec::value::lemma_dy_scale(a.bias);
+                verimath_check::model_proofs::opspec::value::lemma_dy_scale(b.bias);
                 assert(real_dy(a.bias) == 0real && real_dy(b.bias) == 0real) by (nonlinear_arith)
                     requires
                         a.bias.m == 0 && b.bias.m == 0,
@@ -1944,7 +1945,7 @@ fn sym_equivalent(expected: SymSpec, val: SymFloat) -> (ok: bool)
     proof {
         if ok {
             if expected.scale.m == 0 {
-                verimath_model::opspec::value::lemma_dy_scale(expected.scale);
+                verimath_check::model_proofs::opspec::value::lemma_dy_scale(expected.scale);
                 assert(real_dy(expected.scale) == 0real) by (nonlinear_arith)
                     requires
                         expected.scale.m == 0,
@@ -1954,7 +1955,7 @@ fn sym_equivalent(expected: SymSpec, val: SymFloat) -> (ok: bool)
                 ;
             }
             if val.scale.m == 0 {
-                verimath_model::opspec::value::lemma_dy_scale(val.scale);
+                verimath_check::model_proofs::opspec::value::lemma_dy_scale(val.scale);
                 assert(real_dy(val.scale) == 0real) by (nonlinear_arith)
                     requires
                         val.scale.m == 0,

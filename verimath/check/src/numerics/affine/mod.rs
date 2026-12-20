@@ -3,6 +3,7 @@
 use super::dyadic::*;
 use super::exact;
 use super::rat::*;
+use crate::model_proofs::rounding as rounding_proofs;
 use verimath_model::opspec::value::*;
 use verimath_model::rounding::*;
 use vstd::prelude::*;
@@ -372,8 +373,8 @@ fn neg(d: CoreDy) -> (out: Option<CoreDy>)
         lemma_dy_to_rat_wf(d);
         lemma_rat_wf_ops(x, x);
         lemma_rat_order_props(dy_to_rat(r), rat_neg(x));
-        lemma_rat_compare(dy_to_rat(r), rat_neg(x));
-        lemma_rat_compare(rat_neg(x), dy_to_rat(r));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(r), rat_neg(x));
+        rounding_proofs::lemma_rat_compare(rat_neg(x), dy_to_rat(r));
         reveal(rat_neg);
         assert((-x.num) as real / x.den as real == -(x.num as real / x.den as real))
             by (nonlinear_arith)

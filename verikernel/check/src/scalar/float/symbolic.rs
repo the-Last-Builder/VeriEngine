@@ -1,6 +1,8 @@
 //! Thread-parametric affine float abstractions and O(1) inductive loop accumulation.
 //! Each symbolic transfer proves the pointwise `Float` relation for every thread `t`.
 use super::*;
+use verimath_check::model_proofs::opspec::value::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::affine::{self, Affine, Cell, Run};
 use verimath_model::analysis::Cut;
 use verimath_model::opspec::value::*;

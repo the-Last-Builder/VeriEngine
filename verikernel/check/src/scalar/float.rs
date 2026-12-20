@@ -4,6 +4,8 @@ use super::rounding::*;
 use crate::model_proofs::hardware::scalar::*;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::launch::TargetArch;
+use verimath_check::model_proofs::opspec::value::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::affine::{self, Affine, Cell};
 use verimath_check::numerics::*;
 use verimath_model::analysis::Cut;

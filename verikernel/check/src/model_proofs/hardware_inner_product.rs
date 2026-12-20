@@ -4,6 +4,7 @@ pub mod inner_product {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis::logarithm;
     use verimath_model::analysis::Cut;
     use verimath_model::number::*;
@@ -167,6 +168,7 @@ pub mod scale {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::addition;
     use verimath_model::analysis::limits;
@@ -199,18 +201,18 @@ pub(crate) proof fn positive(x: real, v: real)
     let r = Cut::point(128real).sqrt().reciprocal();
     let lo = 23726565real / 268435456real;
     let hi = 23726567real / 268435456real;
-    analysis::multiplication::lemma_inverse_sqrt_cell();
-    limits::lemma_endpoints(r, lo);
-    limits::lemma_endpoints(r, hi);
-    analysis::lemma_point(lo);
-    analysis::lemma_point(hi);
-    analysis::lemma_point(x);
-    limits::lemma_point_order(0real, x);
-    ring::lemma_mul(Cut::point(x), r);
-    ring::lemma_mul_order(Cut::point(lo), r, Cut::point(x));
-    ring::lemma_mul_order(r, Cut::point(hi), Cut::point(x));
-    ring::lemma_mul_points(lo, x);
-    ring::lemma_mul_points(hi, x);
+    verimath_check::model_proofs::analysis::multiplication::lemma_inverse_sqrt_cell();
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(r, lo);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(r, hi);
+    verimath_check::model_proofs::analysis::lemma_point(lo);
+    verimath_check::model_proofs::analysis::lemma_point(hi);
+    verimath_check::model_proofs::analysis::lemma_point(x);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(0real, x);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(Cut::point(x), r);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(Cut::point(lo), r, Cut::point(x));
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(r, Cut::point(hi), Cut::point(x));
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(lo, x);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(hi, x);
     assert(Cut::point(lo * x).le(ideal(x)));
     assert(ideal(x).le(Cut::point(hi * x)));
     assert(Cut::point(lo * x).above(v - 1real / 4096real));
@@ -232,14 +234,20 @@ pub(crate) proof fn signed(x: real, v: real)
     } else {
         positive(-x, -v);
         let r = Cut::point(128real).sqrt().reciprocal();
-        analysis::multiplication::lemma_inverse_sqrt_cell();
-        analysis::lemma_point(-x);
-        addition::lemma_add_points(-x, 0real);
-        ring::lemma_mul_neg(Cut::point(-x), r);
+        verimath_check::model_proofs::analysis::multiplication::lemma_inverse_sqrt_cell();
+        verimath_check::model_proofs::analysis::lemma_point(-x);
+        verimath_check::model_proofs::analysis::addition::lemma_add_points(-x, 0real);
+        verimath_check::model_proofs::analysis::ring::lemma_mul_neg(Cut::point(-x), r);
         assert(ideal(x) == ideal(-x).neg());
-        addition::lemma_neg(ideal(-x));
-        addition::lemma_neg_order(ideal(-x), v - 1real / 4096real);
-        addition::lemma_neg_order(ideal(-x), v + 1real / 4096real);
+        verimath_check::model_proofs::analysis::addition::lemma_neg(ideal(-x));
+        verimath_check::model_proofs::analysis::addition::lemma_neg_order(
+            ideal(-x),
+            v - 1real / 4096real,
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_neg_order(
+            ideal(-x),
+            v + 1real / 4096real,
+        );
     }
 }
 
@@ -257,7 +265,7 @@ pub proof fn lemma_scale(arch: TargetArch, w: Operands, xs: Factors, lo: int, h:
         scaled(xs.prefix(lo, lo + 128).x, y),
 {
     lemma_prefix(arch, w, xs, lo, lo + 128, h);
-    completed::lemma_inverse_root_nearest();
+    verimath_check::model_proofs::rounding::completed::lemma_inverse_root_nearest();
     let t = Storage::F32;
     let a = h.last();
     let b = 0x3db504f3int;

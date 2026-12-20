@@ -6,6 +6,7 @@ use crate::model_proofs::geometry::core::*;
 use verikernel_model::geometry::*;
 use verikernel_model::launch::{CoreLaunch, DimExpr};
 use verikernel_model::operational::*;
+use verimath_check::model_proofs::opspec::grouped::*;
 use verimath_model::opspec::expr::weighted::application::grouped::*;
 use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;

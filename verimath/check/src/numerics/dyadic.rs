@@ -1,6 +1,7 @@
 //! Verified outward-rounded dyadic rational arithmetic (`CoreDy`) without bit-vector shifts.
 use super::bit_mask_u128;
 use super::rat::*;
+use crate::model_proofs::number as number_proofs;
 use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;
 use vstd::arithmetic::power2::*;
@@ -117,8 +118,8 @@ proof fn lemma_dy_from_int_rat(v: i64)
         rat_eq(dy_to_rat(CoreDy { m: v as i128, e: 0 }), rat_from_int(v as int)),
 {
     let d = CoreDy { m: v as i128, e: 0 };
-    lemma_dy_to_rat_def(d);
-    lemma_rat_defs(dy_to_rat(d), rat_from_int(v as int));
+    number_proofs::lemma_dy_to_rat_def(d);
+    number_proofs::lemma_rat_defs(dy_to_rat(d), rat_from_int(v as int));
     lemma2_to64();
     assert(pow2(0) == 1);
     assert((v as i128) as int == v as int);

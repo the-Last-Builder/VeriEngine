@@ -8,8 +8,12 @@ use crate::scalar::guidance::Guide;
 use verikernel_model::geometry::*;
 use verikernel_model::launch::CoreLaunch;
 use verimath_check::graph::domain::*;
+use verimath_check::model_proofs::analysis::cut::*;
+use verimath_check::model_proofs::number::*;
+use verimath_check::model_proofs::opspec::grouped::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::*;
-use verimath_model::analysis::exponential::weighted::{range, *};
+use verimath_model::analysis::exponential::weighted::*;
 use verimath_model::analysis::{addition, limits, ring, *};
 use verimath_model::opspec::expr::inner_product::{indexed, *};
 use verimath_model::opspec::expr::weighted::application::grouped::{self, score, *};
@@ -730,7 +734,15 @@ pub(super) proof fn lemma_row_defined(
     assert(score::input(e, ms.k_buf, r.groups * r.time * r.width));
     assert(score::input(e, ms.v_buf, r.groups * r.time * r.width));
     lemma_point(0real);
-    score::lemma_reference(s, inp, 0, r, inp_b, ms.graph@, Cut::point(0real));
+    verimath_check::model_proofs::opspec::score::lemma_reference(
+        s,
+        inp,
+        0,
+        r,
+        inp_b,
+        ms.graph@,
+        Cut::point(0real),
+    );
 }
 
 proof fn lemma_bf16_unit_castable(y: Cut, ref_v: Value)
@@ -759,8 +771,8 @@ proof fn lemma_bf16_unit_castable(y: Cut, ref_v: Value)
             p119 > 1024real,
             hi == two(128) - two(119),
     ;
-    ring::quotient::lemma_abs(y);
-    addition::lemma_neg(y);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(y);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(y);
     lemma_point(1real);
     lemma_point(-1real);
     assert(y.le(Cut::point(1real))) by {
@@ -777,7 +789,7 @@ proof fn lemma_bf16_unit_castable(y: Cut, ref_v: Value)
     assert(y.above(-hi)) by {
         assert(!Cut::point(1real).above(1real));
         assert(!y.neg().above(1real));
-        addition::lemma_neg_order(y, 1real);
+        verimath_check::model_proofs::analysis::addition::lemma_neg_order(y, 1real);
         assert(!y.below(-1real));
         if !y.above(-hi) {
             assert(-hi < -1real);
@@ -787,8 +799,8 @@ proof fn lemma_bf16_unit_castable(y: Cut, ref_v: Value)
     assert(codes::castable(Storage::Bf16, y));
     match ref_v {
         Value::Real(n) => {
-            ring::quotient::lemma_abs_point(n.x);
-            limits::lemma_point_order(abs(n.x), 1real);
+            verimath_check::model_proofs::analysis::quotient::lemma_abs_point(n.x);
+            verimath_check::model_proofs::analysis::limits::lemma_point_order(abs(n.x), 1real);
             assert(Storage::Bf16.castable(n.x));
         },
         Value::Completed(q) => {},
@@ -817,23 +829,31 @@ proof fn lemma_value_within_bounded(
         ToleranceScale::Exact => q.x.abs(),
         ToleranceScale::Magnitude => q.mag,
     };
-    ring::quotient::lemma_abs(q.x);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(q.x);
     assert(sc.wf() && sc.nonnegative());
     lemma_point(0real);
     lemma_point(real_dy(abs_tol));
     lemma_point(real_dy(rel_tol));
-    limits::lemma_point_order(0real, real_dy(rel_tol));
-    ring::lemma_mul(Cut::point(real_dy(rel_tol)), sc);
-    ring::lemma_mul_zero(sc);
-    ring::lemma_mul_order(Cut::point(0real), Cut::point(real_dy(rel_tol)), sc);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(0real, real_dy(rel_tol));
+    verimath_check::model_proofs::analysis::ring::lemma_mul(Cut::point(real_dy(rel_tol)), sc);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_zero(sc);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(
+        Cut::point(0real),
+        Cut::point(real_dy(rel_tol)),
+        sc,
+    );
     let rel_term = Cut::point(real_dy(rel_tol)).mul(sc);
     assert(rel_term.nonnegative());
     let abs_c = Cut::point(real_dy(abs_tol));
-    addition::lemma_add_zero(abs_c);
-    addition::lemma_add(abs_c, rel_term);
-    addition::lemma_add_order(Cut::point(0real), rel_term, abs_c);
-    addition::lemma_add(Cut::point(0real), abs_c);
-    addition::lemma_add(rel_term, abs_c);
+    verimath_check::model_proofs::analysis::addition::lemma_add_zero(abs_c);
+    verimath_check::model_proofs::analysis::addition::lemma_add(abs_c, rel_term);
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(
+        Cut::point(0real),
+        rel_term,
+        abs_c,
+    );
+    verimath_check::model_proofs::analysis::addition::lemma_add(Cut::point(0real), abs_c);
+    verimath_check::model_proofs::analysis::addition::lemma_add(rel_term, abs_c);
     assert(abs_c.le(abs_c.add(rel_term)));
     match ref_v {
         Value::Completed(qc) => {
@@ -850,11 +870,14 @@ proof fn lemma_value_within_bounded(
                     0real <= real_dy(rel_tol),
                     0real <= s_real,
             ;
-            addition::lemma_add_points(n.x, 0real);
-            addition::lemma_add_points(obs, -n.x);
+            verimath_check::model_proofs::analysis::addition::lemma_add_points(n.x, 0real);
+            verimath_check::model_proofs::analysis::addition::lemma_add_points(obs, -n.x);
             assert(Cut::point(obs).sub(Cut::point(n.x)) == Cut::point(obs - n.x));
-            ring::quotient::lemma_abs_point(obs - n.x);
-            limits::lemma_point_order(abs(obs - n.x), real_dy(abs_tol));
+            verimath_check::model_proofs::analysis::quotient::lemma_abs_point(obs - n.x);
+            verimath_check::model_proofs::analysis::limits::lemma_point_order(
+                abs(obs - n.x),
+                real_dy(abs_tol),
+            );
             assert(tolerance_holds(&policy, obs, n));
         },
         _ => {},
@@ -917,7 +940,15 @@ pub(super) proof fn lemma_row_satisfied(
 
     lemma_point(0real);
     lemma_point(1real);
-    score::lemma_reference(s, inp, 0, r, inp_b, ms.graph@, Cut::point(0real));
+    verimath_check::model_proofs::opspec::score::lemma_reference(
+        s,
+        inp,
+        0,
+        r,
+        inp_b,
+        ms.graph@,
+        Cut::point(0real),
+    );
 
     let xs = inp_b.samples(e, r);
     let exact0 = xs.fold(0, ms.geom.time as int, Cut::point(0real));
@@ -941,10 +972,16 @@ pub(super) proof fn lemma_row_satisfied(
         lemma_vector_range(s, inp, ms.v_buf as int, pos);
         let vv = Storage::Bf16.decode(semantics::old_bits(inp, ms.v_buf as int, seq![pos]));
         assert(-1real <= vv <= 1real);
-        ring::quotient::lemma_abs_point(vv);
-        limits::lemma_point_order(abs(vv), 1real);
+        verimath_check::model_proofs::analysis::quotient::lemma_abs_point(vv);
+        verimath_check::model_proofs::analysis::limits::lemma_point_order(abs(vv), 1real);
     }
-    range::lemma_fold_bound(xs, 0, ms.geom.time as int, Cut::point(0real), Cut::point(1real));
+    verimath_check::model_proofs::analysis::weighted_range::lemma_fold_bound(
+        xs,
+        0,
+        ms.geom.time as int,
+        Cut::point(0real),
+        Cut::point(1real),
+    );
     assert(y.abs().le(Cut::point(1real)));
 
     lemma_bf16_unit_castable(y, ref_v);

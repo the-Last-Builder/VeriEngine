@@ -1,7 +1,11 @@
 //! Exact positive F32 midpoint cells and sufficient tests for rounding a whole interval.
 use super::dyadic::*;
 use super::exponential::exp_reciprocal_bound;
-use verimath_model::analysis::{logarithm, multiplication, positive, root, Cut};
+use crate::model_proofs::analysis::{logarithm, multiplication, positive, root};
+use crate::model_proofs::opspec::value as value_proofs;
+use crate::model_proofs::rounding as rounding_proofs;
+use crate::model_proofs::rounding::completed as completed_proofs;
+use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::value::*;
@@ -47,7 +51,7 @@ proof fn lemma_decode(b: int)
     } else {
         e - 150
     };
-    lemma_two_shift(k, 23);
+    value_proofs::lemma_two_shift(k, 23);
     assert(two(k + 23) == 8388608real * two(k));
     let a = if e == 0 {
         f / 8388608real
@@ -102,14 +106,14 @@ fn midpoint(b: u32) -> (d: CoreDy)
         let t = Storage::F32;
         lemma_decode(b as int);
         lemma_decode(b + 1);
-        lemma_dy_scale(d);
-        lemma_two_shift(d.e as int, 1);
+        value_proofs::lemma_dy_scale(d);
+        value_proofs::lemma_two_shift(d.e as int, 1);
         lemma2_to64();
         assert(t.decode(b as int) == s as real * two(k));
         if f == 8388607 {
             assert((b + 1) % 8388608 == 0 && (b + 1) / 8388608 == e + 1);
             if e != 0 {
-                lemma_two_shift(k, 1);
+                value_proofs::lemma_two_shift(k, 1);
                 assert(t.decode(b + 1) == 8388608real * two(k + 1));
                 assert(two(k + 1) == 2real * two(k));
                 assert((s + 1) as real == 16777216real);
@@ -168,9 +172,9 @@ proof fn lemma_mul_bound(a: CoreDy, b: CoreDy, c: CoreDy)
     lemma_dy_to_rat_wf(a);
     lemma_dy_to_rat_wf(b);
     lemma_dy_to_rat_wf(c);
-    lemma_rat_mul(dy_to_rat(a), dy_to_rat(b));
-    lemma_rat_compare(rat_mul(dy_to_rat(a), dy_to_rat(b)), dy_to_rat(c));
-    lemma_rat_compare(dy_to_rat(c), rat_mul(dy_to_rat(a), dy_to_rat(b)));
+    rounding_proofs::lemma_rat_mul(dy_to_rat(a), dy_to_rat(b));
+    rounding_proofs::lemma_rat_compare(rat_mul(dy_to_rat(a), dy_to_rat(b)), dy_to_rat(c));
+    rounding_proofs::lemma_rat_compare(dy_to_rat(c), rat_mul(dy_to_rat(a), dy_to_rat(b)));
 }
 
 proof fn lemma_inverse_bounds(x: Cut, lo: real, hi: real, a: real, b: real)
@@ -251,14 +255,14 @@ pub fn inverse_sqrt_rounds_to(input: CoreValueRange, word: u32) -> (ok: bool)
     proof {
         lemma_dy_nonneg_iff(input.lo);
         lemma_dy_to_rat_wf(input.hi);
-        lemma_rat_compare(rat_zero(), dy_to_rat(input.lo));
-        lemma_rat_compare(dy_to_rat(input.lo), dy_to_rat(input.hi));
+        rounding_proofs::lemma_rat_compare(rat_zero(), dy_to_rat(input.lo));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(input.lo), dy_to_rat(input.hi));
         lemma_mul_bound(cell.lo, cell.lo, aa);
         lemma_mul_bound(cell.hi, cell.hi, bb);
         lemma_mul_bound(input.hi, aa, upper);
         lemma_mul_bound(input.lo, bb, lower);
-        lemma_rat_compare(dy_to_rat(upper), dy_to_rat(one));
-        lemma_rat_compare(dy_to_rat(one), dy_to_rat(lower));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(upper), dy_to_rat(one));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(one), dy_to_rat(lower));
         assert(0real / 1real == 0real && 1real / 1real == 1real) by (nonlinear_arith);
         let lo = real_dy(input.lo);
         let hi = real_dy(input.hi);
@@ -288,7 +292,7 @@ pub fn inverse_sqrt_rounds_to(input: CoreValueRange, word: u32) -> (ok: bool)
             &&& completed::nearest(y) == word as int
         } by {
             lemma_inverse_bounds(x, lo, hi, a, b);
-            completed::lemma_completed_cell(word as int, a, b, x.sqrt().reciprocal());
+            completed_proofs::lemma_completed_cell(word as int, a, b, x.sqrt().reciprocal());
         }
     }
     true
@@ -341,10 +345,10 @@ pub fn inverse_log_rounds_to(input: CoreValueRange, word: u32, degree: u32) -> (
         lemma_dy_to_rat_wf(input.hi);
         lemma_dy_to_rat_wf(left);
         lemma_dy_to_rat_wf(right);
-        lemma_rat_compare(dy_to_rat(one), dy_to_rat(input.lo));
-        lemma_rat_compare(dy_to_rat(input.lo), dy_to_rat(input.hi));
-        lemma_rat_compare(dy_to_rat(left), dy_to_rat(input.lo));
-        lemma_rat_compare(dy_to_rat(input.hi), dy_to_rat(right));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(one), dy_to_rat(input.lo));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(input.lo), dy_to_rat(input.hi));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(left), dy_to_rat(input.lo));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(input.hi), dy_to_rat(right));
         let lo = real_dy(input.lo);
         let hi = real_dy(input.hi);
         let a = real_dy(cell.lo);
@@ -372,7 +376,7 @@ pub fn inverse_log_rounds_to(input: CoreValueRange, word: u32, degree: u32) -> (
         } by {
             assert(x.above(real_dy(left)));
             logarithm::lemma_inverse_log_order(x, 1real / b, 1real / a);
-            completed::lemma_completed_cell(word as int, a, b, x.log().reciprocal());
+            completed_proofs::lemma_completed_cell(word as int, a, b, x.log().reciprocal());
         }
     }
     true

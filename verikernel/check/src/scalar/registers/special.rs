@@ -48,7 +48,7 @@ proof fn outputs(
     let e = choose|e: int| constant_sfu::at_exponent(a, r, inverse, at, e);
     let x = affine::eval(a.ideal, at);
     let z = affine::eval(r.ideal, at);
-    verimath_model::rounding::lemma_scale(
+    verimath_check::model_proofs::rounding::lemma_scale(
         if inverse {
             -e
         } else {
@@ -72,7 +72,7 @@ proof fn outputs(
             assert(abs(t.decode(y)) <= real_dy(r.bound));
         }
     } else {
-        analysis::lemma_point(x);
+        verimath_check::model_proofs::analysis::lemma_point(x);
         crate::model_proofs::hardware_ex2::integer::lemma_integer(arch, word, e);
         if e == 0 {
             reveal(vstd::arithmetic::power::pow);

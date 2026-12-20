@@ -376,7 +376,9 @@ PY
 # Scan the roots and both complete subtrees, not just the linked files.
 # A verification-only impl could change method resolution in production code.
 suites=(check/src/effects_tests.rs ../verimath/check/src/opspec_proof_tests.rs)
-for file in "${suites[@]}" check/src/effects_tests/{copy,copy/execution,copy/formation,copy/grid,copy/math,copy/vector,fma,fma/execution,fma/math,shared}.rs; do
+for file in "${suites[@]}" \
+  check/src/effects_tests/{copy,copy/execution,copy/formation,copy/grid,copy/math,copy/vector,fma,fma/execution,fma/math,shared}.rs \
+  ../verimath/check/src/opspec_proof_tests/{cancel,const_out,empty_undef,multi_exec,multi_wf,protected_inout,quantize_cast,quantized_ids,shared}.rs; do
   [[ -f $file ]] || { echo "TCB AUDIT FAILED: missing private proof suite file: $file" >&2; exit 1; }
 done
 for dir in "${suites[@]%.rs}"; do
@@ -447,7 +449,7 @@ check_verus_only() {
   fi
 }
 
-# Only the ten private out-of-line declarations may link suite modules.
+# Only the nineteen private out-of-line declarations may link suite modules.
 # Check the declaring file as well as the text. Both copy and fma declare
 # a module named math; two occurrences alone would not establish both links.
 suite_modules='
@@ -461,6 +463,15 @@ rule:
 check_suite_modules() {
   if ! ast-grep scan "${scan_args[@]}" --inline-rules "$suite_modules" --json=compact "${suites[@]}" |
     jq -e 'map([.file, .text]) | sort == [
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod cancel;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod const_out;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod empty_undef;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod multi_exec;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod multi_wf;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod protected_inout;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod quantize_cast;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod quantized_ids;"],
+      ["../verimath/check/src/opspec_proof_tests.rs", "mod shared;"],
       ["check/src/effects_tests.rs", "mod copy;"],
       ["check/src/effects_tests.rs", "mod fma;"],
       ["check/src/effects_tests.rs", "mod shared;"],
@@ -524,7 +535,20 @@ python3 dsl/gen_dsl_api.py check ..
 # or that the numerical profiles describe the device.
 printf '\nHuman-Auditable TCB Summary (Rust source lines, including comments and blanks)\n'
 for dir in "${specs[@]/%//src}"; do
-  lines="$(find "$dir" -type f -name '*.rs' -exec cat {} + | wc -l)"
-  printf '  Specification   %-28s %6d\n' "$dir" "$lines"
+  read -r lines files digest < <(python3 - "$dir" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rs_files = sorted(root.rglob("*.rs"), key=lambda p: p.relative_to(root).as_posix())
+h = hashlib.sha256()
+lines = 0
+for p in rs_files:
+    rel = p.relative_to(root).as_posix().encode("utf-8")
+    data = p.read_bytes()
+    lines += data.count(b"\n")
+    h.update(rel + b"\0" + str(len(data)).encode("ascii") + b"\0" + data + b"\0")
+print(lines, len(rs_files), h.hexdigest())
+PY
+  )
+  printf '  Specification   %-28s %6d lines  %3d files  sha256:%s\n' "$dir" "$lines" "$files" "$digest"
 done
 echo 'TCB audit OK: five verified roots, two declarative models, isolated authors, CLI and simulator.'

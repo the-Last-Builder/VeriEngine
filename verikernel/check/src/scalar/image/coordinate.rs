@@ -4,6 +4,8 @@ use super::*;
 use crate::scalar::float::symbolic::{SymCell, SymFloat, SymRun};
 use crate::scalar::replay::ThreadImage;
 use verikernel_model::hardware::scalar;
+use verimath_check::model_proofs::opspec::value::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::affine::{self, Affine, Run};
 use verimath_model::{opspec::value::*, rounding::*, CoreDy};
 

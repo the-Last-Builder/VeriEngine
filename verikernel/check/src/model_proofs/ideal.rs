@@ -307,11 +307,11 @@ pub proof fn lemma_reciprocal(pre: ThreadState, v: IdealValues, src: RegF32, dst
 {
     hide(Storage::finite);
     hide(Storage::decode);
-    analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::lemma_point(0real);
     assert(x != Cut::point(0real));
-    positive::lemma_reciprocal(x);
-    limits::lemma_endpoints(x, 0real);
-    ring::lemma_mul_one(x.reciprocal());
+    verimath_check::model_proofs::analysis::positive::lemma_reciprocal(x);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(x, 0real);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_one(x.reciprocal());
     reveal(Cut::div);
     reveal(Cut::abs);
 }

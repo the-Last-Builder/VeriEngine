@@ -6,6 +6,7 @@ use verikernel_model::hardware::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, CoreTensorMapDecl};
 use verikernel_model::machine::*;
+use verimath_check::model_proofs::analysis::cut::*;
 use verimath_check::numerics::rounding::{inverse_log_rounds_to, inverse_sqrt_rounds_to};
 use verimath_model::{analysis::*, number::*, opspec::value::*};
 use vstd::prelude::*;

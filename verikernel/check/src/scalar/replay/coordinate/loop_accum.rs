@@ -1929,15 +1929,21 @@ proof fn lemma_loop_arith_step(
         let da = Storage::F32.decode(word_a);
         match info.load_b {
             None => {
-                verimath_model::analysis::addition::lemma_add_points(exact_prev, da);
-                verimath_model::analysis::addition::lemma_add_points(da, exact_prev);
+                verimath_check::model_proofs::analysis::addition::lemma_add_points(exact_prev, da);
+                verimath_check::model_proofs::analysis::addition::lemma_add_points(da, exact_prev);
             },
             Some(_) => {
                 let db = Storage::F32.decode(word_b);
-                verimath_model::analysis::ring::lemma_mul_points(da, db);
-                verimath_model::analysis::ring::lemma_mul_points(db, da);
-                verimath_model::analysis::addition::lemma_add_points(da * db, exact_prev);
-                verimath_model::analysis::addition::lemma_add_points(db * da, exact_prev);
+                verimath_check::model_proofs::analysis::ring::lemma_mul_points(da, db);
+                verimath_check::model_proofs::analysis::ring::lemma_mul_points(db, da);
+                verimath_check::model_proofs::analysis::addition::lemma_add_points(
+                    da * db,
+                    exact_prev,
+                );
+                verimath_check::model_proofs::analysis::addition::lemma_add_points(
+                    db * da,
+                    exact_prev,
+                );
                 assert(db * da == da * db) by (nonlinear_arith);
             },
         }

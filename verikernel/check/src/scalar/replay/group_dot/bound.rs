@@ -201,7 +201,7 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
         )
     } by {
         crate::model_proofs::warp_descriptor::issue::lemma_term(l, p, x, op, row, col, k);
-        verimath_model::analysis::ring::lemma_mul_points(
+        verimath_check::model_proofs::analysis::ring::lemma_mul_points(
             affine::eval(u[k].ideal, at),
             affine::eval(v[k].ideal, at),
         );
@@ -215,7 +215,7 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
         }
     }
     assert(tensor::operands(u, v, c, at, words));
-    quantity::lemma_sum_points(
+    verimath_check::model_proofs::opspec::quantity::lemma_sum_points(
         affine::eval(c.ideal, at),
         16,
         |k: int| exact(affine::eval(u[k].ideal, at)).times(exact(affine::eval(v[k].ideal, at))),

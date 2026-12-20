@@ -4,6 +4,8 @@ pub mod rounding {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis::logarithm;
     use verimath_model::analysis::Cut;
     use verimath_model::number::*;
@@ -221,6 +223,8 @@ pub mod binary {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis::logarithm;
     use verimath_model::analysis::Cut;
     use verimath_model::number::*;
@@ -534,6 +538,8 @@ pub mod fused {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis::logarithm;
     use verimath_model::analysis::Cut;
     use verimath_model::number::*;

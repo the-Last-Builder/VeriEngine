@@ -1,6 +1,7 @@
 //! Verified structural well-formedness checking for arbitrary-rank `OpSpec` and `GraphSpec`.
 use super::types::*;
 use crate::graph::*;
+use crate::model_proofs::rounding as rounding_proofs;
 use crate::numerics::policy::valid_policies;
 use crate::numerics::*;
 use verimath_model::graph::*;
@@ -126,7 +127,7 @@ pub(crate) fn check_range_wf(r: CoreValueRange) -> (ok: bool)
     proof {
         lemma_dy_to_rat_wf(r.lo);
         lemma_dy_to_rat_wf(r.hi);
-        lemma_rat_compare(dy_to_rat(r.lo), dy_to_rat(r.hi));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(r.lo), dy_to_rat(r.hi));
     }
     dy_le(r.lo, r.hi)
 }
@@ -1004,8 +1005,8 @@ fn check_range_covers(call_r: Option<CoreValueRange>, ref_r: Option<CoreValueRan
                     lemma_dy_to_rat_wf(rr.lo);
                     lemma_dy_to_rat_wf(rr.hi);
                     lemma_dy_to_rat_wf(cr.hi);
-                    lemma_rat_compare(dy_to_rat(cr.lo), dy_to_rat(rr.lo));
-                    lemma_rat_compare(dy_to_rat(rr.hi), dy_to_rat(cr.hi));
+                    rounding_proofs::lemma_rat_compare(dy_to_rat(cr.lo), dy_to_rat(rr.lo));
+                    rounding_proofs::lemma_rat_compare(dy_to_rat(rr.hi), dy_to_rat(cr.hi));
                 }
                 dy_le(cr.lo, rr.lo) && dy_le(rr.hi, cr.hi)
             },

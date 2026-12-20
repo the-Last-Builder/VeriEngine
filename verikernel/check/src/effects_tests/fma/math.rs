@@ -4,6 +4,7 @@ use crate::model_proofs::hardware_rounding::rounding::*;
 use verikernel_model::hardware::scalar::fma_rn_f32;
 use verikernel_model::hardware::scalar::rounding::*;
 use verikernel_model::launch::TargetArch;
+use verimath_check::model_proofs::rounding::*;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;

@@ -8,6 +8,7 @@ use verikernel_model::launch::TargetArch;
 use verikernel_model::operational::*;
 use verikernel_model::warp::rounds::*;
 use verikernel_model::warp::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_model::analysis::logarithm;
 use verimath_model::analysis::Cut;
 use verimath_model::number::*;
@@ -397,6 +398,8 @@ pub proof fn lemma_exact(arch: TargetArch, a: int, b: int, witness: int)
         }
         distance_to(b - 1, x);
         lemma_rat_compare(err(b, x), err(b - 1, x));
+        assert(mag(c) <= mag(b - 1) && mag(b - 1) < mag(b));
+        assert(rat_real(err(b - 1, x)) < rat_real(err(b, x)));
         assert(false);
     }
     lemma_binary_value(Storage::Bf16, b);

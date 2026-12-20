@@ -7,6 +7,9 @@ pub mod envelope {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::opspec::value::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::limits;
     use verimath_model::analysis::logarithm;
@@ -58,14 +61,14 @@ pub(crate) proof fn scale(lo: real, z: Cut, hi: real, k: real)
         Cut::point(lo * k).le(z.mul(Cut::point(k))),
         z.mul(Cut::point(k)).le(Cut::point(hi * k)),
 {
-    analysis::lemma_point(lo);
-    analysis::lemma_point(hi);
-    analysis::lemma_point(k);
-    limits::lemma_point_order(0real, k);
-    ring::lemma_mul_order(Cut::point(lo), z, Cut::point(k));
-    ring::lemma_mul_order(z, Cut::point(hi), Cut::point(k));
-    ring::lemma_mul_points(lo, k);
-    ring::lemma_mul_points(hi, k);
+    verimath_check::model_proofs::analysis::lemma_point(lo);
+    verimath_check::model_proofs::analysis::lemma_point(hi);
+    verimath_check::model_proofs::analysis::lemma_point(k);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(0real, k);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(Cut::point(lo), z, Cut::point(k));
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(z, Cut::point(hi), Cut::point(k));
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(lo, k);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(hi, k);
 }
 
 pub(crate) proof fn output(b: RationalRange, z: Cut, rel: CoreDy, add: CoreDy, word: int)
@@ -96,8 +99,8 @@ pub(crate) proof fn output(b: RationalRange, z: Cut, rel: CoreDy, add: CoreDy, w
     scale(lo, z, hi, 1real + r);
     assert(Cut::point(lo * (1real - r)).le(Cut::point(v + a)));
     assert(Cut::point(v - a).le(Cut::point(hi * (1real + r))));
-    limits::lemma_point_order(lo * (1real - r), v + a);
-    limits::lemma_point_order(v - a, hi * (1real + r));
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(lo * (1real - r), v + a);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(v - a, hi * (1real + r));
     lemma_dy_to_rat_def(rel);
     lemma_dy_to_rat_def(add);
     assert(rat_real(rat_one()) == 1real && rat_real(rat_zero()) == 0real) by (compute);
@@ -232,11 +235,11 @@ pub proof fn lemma_budget_point(z: SpecRat, y: SpecRat, rel: CoreDy, add: CoreDy
     let c = rat_real(r);
     let w = rat_real(y);
     let h = rat_real(s);
-    analysis::lemma_point(v);
-    ring::lemma_mul_points(v, 1real - c);
-    ring::lemma_mul_points(v, 1real + c);
-    limits::lemma_point_order(v * (1real - c), w + h);
-    limits::lemma_point_order(w - h, v * (1real + c));
+    verimath_check::model_proofs::analysis::lemma_point(v);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(v, 1real - c);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(v, 1real + c);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(v * (1real - c), w + h);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(w - h, v * (1real + c));
     assert(v * (1real - c) == v - c * v && v * (1real + c) == v + c * v) by (nonlinear_arith);
 }
 
@@ -249,12 +252,14 @@ pub mod bin {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::opspec::value::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::addition;
     use verimath_model::analysis::exponential;
     use verimath_model::analysis::limits;
     use verimath_model::analysis::logarithm;
-    use verimath_model::analysis::multiplication;
     use verimath_model::analysis::ring;
     use verimath_model::analysis::Cut;
     use verimath_model::number::*;
@@ -284,18 +289,18 @@ pub(crate) proof fn double(e: int)
     let x = Cut::point(e as real);
     let t = Cut::point(2real);
     let l = t.log();
-    analysis::lemma_point(2real);
-    analysis::lemma_point(e as real);
-    analysis::lemma_point(1real);
-    logarithm::lemma_exp_log(t);
-    ring::lemma_mul(x, l);
-    addition::lemma_add_points(e as real, 1real);
-    analysis::lemma_point(e as real + 1real);
-    ring::lemma_mul(x.add(Cut::point(1real)), l);
-    ring::lemma_distributive(l, x, Cut::point(1real));
-    ring::lemma_mul_one(l);
-    exponential::lemma_exp(x.mul(l));
-    exponential::lemma_exp_add(x.mul(l), l);
+    verimath_check::model_proofs::analysis::lemma_point(2real);
+    verimath_check::model_proofs::analysis::lemma_point(e as real);
+    verimath_check::model_proofs::analysis::lemma_point(1real);
+    verimath_check::model_proofs::analysis::logarithm::lemma_exp_log(t);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(x, l);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(e as real, 1real);
+    verimath_check::model_proofs::analysis::lemma_point(e as real + 1real);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(x.add(Cut::point(1real)), l);
+    verimath_check::model_proofs::analysis::ring::lemma_distributive(l, x, Cut::point(1real));
+    verimath_check::model_proofs::analysis::ring::lemma_mul_one(l);
+    verimath_check::model_proofs::analysis::exponential::lemma_exp(x.mul(l));
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_add(x.mul(l), l);
     lemma_two_shift(e, 1);
     reveal(vstd::arithmetic::power::pow);
     assert(vstd::arithmetic::power2::pow2(1) == 2) by (compute);
@@ -305,7 +310,7 @@ pub(crate) proof fn double(e: int)
         requires
             k == 2real,
     ;
-    multiplication::lemma_product_points(two(e), 2real);
+    verimath_check::model_proofs::analysis::multiplication::lemma_product_points(two(e), 2real);
 }
 
 // Induct in both directions. For negative exponents cancel a positive
@@ -321,10 +326,10 @@ pub(crate) proof fn integer_power(e: int)
             },
 {
     if e == 0 {
-        analysis::lemma_point(2real);
-        logarithm::lemma_exp_log(Cut::point(2real));
-        ring::lemma_mul_zero(Cut::point(2real).log());
-        exponential::lemma_exp_zero();
+        verimath_check::model_proofs::analysis::lemma_point(2real);
+        verimath_check::model_proofs::analysis::logarithm::lemma_exp_log(Cut::point(2real));
+        verimath_check::model_proofs::analysis::ring::lemma_mul_zero(Cut::point(2real).log());
+        verimath_check::model_proofs::analysis::exponential::lemma_exp_zero();
         reveal(vstd::arithmetic::power::pow);
         assert(two(0) == 1real) by (compute);
     } else if e > 0 {
@@ -333,10 +338,10 @@ pub(crate) proof fn integer_power(e: int)
     } else {
         integer_power(e + 1);
         double(e);
-        analysis::lemma_point(two(e));
-        analysis::lemma_point(2real);
-        limits::lemma_point_order(0real, two(e));
-        multiplication::lemma_product_cancel(
+        verimath_check::model_proofs::analysis::lemma_point(two(e));
+        verimath_check::model_proofs::analysis::lemma_point(2real);
+        verimath_check::model_proofs::analysis::limits::lemma_point_order(0real, two(e));
+        verimath_check::model_proofs::analysis::multiplication::lemma_product_cancel(
             power(e as real),
             Cut::point(two(e)),
             Cut::point(2real),
@@ -351,19 +356,22 @@ pub(crate) proof fn increasing(a: real, b: real)
         power(a).le(power(b)),
 {
     let l = Cut::point(2real).log();
-    analysis::lemma_point(2real);
-    logarithm::lemma_exp_log(Cut::point(2real));
-    exponential::lemma_exp_zero();
-    analysis::lemma_point(0real);
-    exponential::lemma_exp_order(Cut::point(0real), l);
-    limits::lemma_point_order(1real, 2real);
-    analysis::lemma_point(a);
-    analysis::lemma_point(b);
-    limits::lemma_point_order(a, b);
-    ring::lemma_mul_order(Cut::point(a), Cut::point(b), l);
-    ring::lemma_mul(Cut::point(a), l);
-    ring::lemma_mul(Cut::point(b), l);
-    exponential::lemma_exp_order(Cut::point(a).mul(l), Cut::point(b).mul(l));
+    verimath_check::model_proofs::analysis::lemma_point(2real);
+    verimath_check::model_proofs::analysis::logarithm::lemma_exp_log(Cut::point(2real));
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_zero();
+    verimath_check::model_proofs::analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_order(Cut::point(0real), l);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(1real, 2real);
+    verimath_check::model_proofs::analysis::lemma_point(a);
+    verimath_check::model_proofs::analysis::lemma_point(b);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(a, b);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(Cut::point(a), Cut::point(b), l);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(Cut::point(a), l);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(Cut::point(b), l);
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_order(
+        Cut::point(a).mul(l),
+        Cut::point(b).mul(l),
+    );
 }
 
 pub proof fn lemma_floor(x: SpecRat)

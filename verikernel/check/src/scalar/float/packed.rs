@@ -303,7 +303,7 @@ proof fn inherited_error_control() {
     reveal(dy_to_rat);
     reveal(dy_int_to_rat);
     reveal(vstd::arithmetic::power::pow);
-    verimath_model::analysis::limits::lemma_point_order(-two(-133), 0real);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(-two(-133), 0real);
     assert({
         &&& -two(-133) < 0real && 2real * two(-134) == two(-133)
         &&& real_dy(CoreDy { m: -1i128, e: -133i64 }) == -two(-133)

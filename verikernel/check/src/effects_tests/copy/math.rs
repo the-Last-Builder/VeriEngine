@@ -66,7 +66,7 @@ proof fn lemma_zero_dyadic()
         real_dy(CoreDy { m: 0, e: 0 }) == 0real,
 {
     let zero = CoreDy { m: 0, e: 0 };
-    verimath_model::lemma_dy_to_rat_def(zero);
+    verimath_check::model_proofs::number::lemma_dy_to_rat_def(zero);
     vstd::arithmetic::mul::lemma_mul_basics(pow2(0) as int);
     let r = verimath_model::dy_to_rat(zero);
     assert(r.num as real / r.den as real == 0real) by (nonlinear_arith)
