@@ -24,6 +24,7 @@ pub fn extract_warpgroup_plan(
     guided_only: bool,
 ) -> (res: (Option<WgPlan>, WgExtractStats))
     requires
+        verikernel_model::spec_ast_refines_program(*l, *p, *ast),
         ast.lines@ == kernel_lines(p),
     ensures
         res.0 is Some ==> wg_plan_valid(s, p, l, res.0->Some_0),

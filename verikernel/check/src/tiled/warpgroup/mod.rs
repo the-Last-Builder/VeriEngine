@@ -4,12 +4,21 @@
 //! canonical finite drain schedule.
 pub mod canonical_drain;
 pub mod consumer_frame;
+pub mod plan_cons_valid;
 pub mod plan_extract;
+pub mod plan_geo;
 pub mod plan_valid;
 pub mod producer_frame;
+pub mod slot_inv_base;
+pub mod slot_inv_cons;
+pub mod slot_inv_ring;
 pub mod slot_ownership;
 pub mod sym;
+pub mod sym_alu_sound;
+pub mod sym_eq;
+pub mod sym_exec;
 pub mod sym_sound;
+pub mod sym_step;
 
 use crate::advice;
 use crate::concurrency::reg_budget::WarpgroupRegSplit;
@@ -329,9 +338,10 @@ pub fn verify_warpgroup_pipeline(
     advice_plan: &advice::Plan,
 ) -> (ok: bool)
     requires
+        verikernel_model::spec_ast_refines_program(*l, *p, *ast),
         ast.lines@ == kernel_lines(p),
     ensures
-        ok ==> general::kernel_satisfies_spec(s, p, l),
+        ok ==> verikernel_model::satisfaction::kernel_satisfies_spec(s, p, l),
 {
     let (ok, _) = verify_warpgroup_pipeline_with_stats(s, p, l, ast, advice_plan, false);
     ok
@@ -348,9 +358,10 @@ pub fn verify_warpgroup_pipeline_with_stats(
     guided_only: bool,
 ) -> (res: (bool, WgExtractStats))
     requires
+        verikernel_model::spec_ast_refines_program(*l, *p, *ast),
         ast.lines@ == kernel_lines(p),
     ensures
-        res.0 ==> general::kernel_satisfies_spec(s, p, l),
+        res.0 ==> verikernel_model::satisfaction::kernel_satisfies_spec(s, p, l),
 {
     let (plan_opt, stats) = plan_extract::extract_warpgroup_plan(
         s,

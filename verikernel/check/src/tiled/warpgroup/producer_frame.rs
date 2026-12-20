@@ -80,6 +80,16 @@ pub proof fn lemma_producer_or_prologue_safe(ctx: WgCtx, plan: WgPlan, st: CtaSt
                 0 <= t < ctx.n_threads() ==> (#[trigger] st.bar_epoch[t]) == st.bar_epoch[0]
                     && st.block_branch_history[t] == st.block_branch_history[0]
         }),
+        forall|w: int|
+            0 <= w && 32 * w + 32 <= ctx.n_threads() && (!g.bar_done || w < 4) ==> {
+                let pc = (#[trigger] st.threads[32 * w]).pc;
+                pc < ctx.lines().len() && !line_in_scope(ctx.lines()[pc as int], CollectiveScope::Warp)
+            },
+        forall|wg: int|
+            1 <= wg < plan.layout.n_wgs() && !g.bar_done ==> {
+                let pc = (#[trigger] st.threads[128 * wg]).pc;
+                pc < ctx.lines().len() && !line_in_scope(ctx.lines()[pc as int], CollectiveScope::Warpgroup)
+            },
 {
     arbitrary()
 }

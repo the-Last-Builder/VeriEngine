@@ -68,7 +68,7 @@ pub proof fn lemma_wg_plan_satisfies_spec(
     requires
         wg_plan_valid(s, p, l, plan),
     ensures
-        kernel_satisfies_spec(s, p, l),
+        verikernel_model::satisfaction::kernel_satisfies_spec(s, p, l),
 {
     arbitrary()
 }
