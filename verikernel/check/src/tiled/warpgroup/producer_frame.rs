@@ -1,6 +1,11 @@
 //! $O(|PC_P|)$ step preservation and local safety for prologue (all CTA threads
 //! before `BarSync` and `warpgroup_specialize` split) and Producer WG 0 (`t in 0..128`),
 //! framing consumer and epilogue invariants untouched.
+pub mod bar_sync;
+pub mod pcs_facts;
+pub mod reg_arith;
+pub mod reg_step;
+
 use super::plan_valid::*;
 use super::slot_ownership::*;
 use super::{WgCtx, WgPlan};
@@ -159,7 +164,7 @@ pub proof fn lemma_prologue_bar_sync_step(
         wg_cta_inv(ctx, plan, post, g2),
         g2.bar_done,
 {
-    arbitrary()
+    bar_sync::lemma_prologue_bar_sync_step_impl(ctx, plan, pre, post, g, pc)
 }
 
 /// Producer WG 0 `SetMaxNReg { is_inc: false }` warpgroup step preserves `wg_cta_inv`.
@@ -179,7 +184,7 @@ pub proof fn lemma_producer_wg_step(
     ensures
         wg_cta_inv(ctx, plan, post, g2),
 {
-    arbitrary()
+    reg_step::lemma_producer_wg_step_impl(ctx, plan, pre, post, g, pc)
 }
 
 } // verus!
