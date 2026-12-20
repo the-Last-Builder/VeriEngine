@@ -132,48 +132,36 @@ fn find_unhinted_split_stmt(p: &KernelProgram, scans: &mut u64) -> Option<usize>
     None
 }
 
-/// Extract and validate a `WgPlan` from `(s, p, l, ast, advice_plan)`.
-/// Returns deterministic extraction work counters for Concurrency Hint Ablation v2.
-pub(crate) fn extract_warpgroup_plan(
+/// Core extraction and symbolic verification pipeline parameterized by optional
+/// consumer IV register hint `cons_iv_hint`.
+fn extract_with_iv_hint(
     s: &OpSpec,
     p: &KernelProgram,
     l: &CoreLaunch,
     ast: &VerifiedPtxModule,
-    advice_plan: &advice::Plan,
-    guided_only: bool,
-) -> (res: (Option<WgPlan>, WgExtractStats))
+    cons_iv_hint: Option<u32>,
+    scans: &mut u64,
+) -> (out: Option<WgPlan>)
     requires
         verikernel_model::spec_ast_refines_program(*l, *p, *ast),
         ast.lines@ == kernel_lines(p),
     ensures
-        res.0 is Some ==> wg_plan_valid(s, p, l, res.0->Some_0),
+        out is Some ==> wg_plan_valid(s, p, l, out->Some_0),
 {
-    let (mut stats, cons_iv_hint) = inspect_hints(p, advice_plan);
-    let hints_complete = stats.used_hint_split && stats.used_hint_reads_from
-        && stats.used_hint_scoped && stats.used_hint_track;
-    if !hints_complete {
-        if guided_only {
-            return (None, stats);
-        }
-        stats.fallback_scans = 1;
-        if find_unhinted_split_stmt(p, &mut stats.stmt_scans).is_none() {
-            return (None, stats);
-        }
-    }
     let cs = match match_contraction_spec(s) {
         Some(v) => v,
-        None => return (None, stats),
+        None => return None,
     };
-    let skel = match prescan_skeleton(p, l, &cs, &ast.lines, cons_iv_hint, &mut stats.stmt_scans) {
+    let skel = match prescan_skeleton(p, l, &cs, &ast.lines, cons_iv_hint, scans) {
         Some(v) => v,
-        None => return (None, stats),
+        None => return None,
     };
     let err = match check_prelude_and_err(s, p, l, ast, &cs, &skel.layout) {
         Some(v) => v,
-        None => return (None, stats),
+        None => return None,
     };
     if !check_layout_valid(l, &skel) {
-        return (None, stats);
+        return None;
     }
     let (epi_off, c_pid) = match skel.epi_tma {
         Some(et) => (et.epi_off, Some(et.c_param_id)),
@@ -182,16 +170,16 @@ pub(crate) fn extract_warpgroup_plan(
     let sctx = ScanCtx { lay: skel.layout, epi_off, c_pid };
     let (init_sites, mut syms, at_split) = match verify_prologue(sctx, p, &ast.lines, &skel) {
         Some(v) => v,
-        None => return (None, stats),
+        None => return None,
     };
     let ghost s_prol = sym_vec_view(syms@);
     if !verify_producer_loop(sctx, p, &ast.lines, &skel, &mut syms, &at_split) {
-        return (None, stats);
+        return None;
     }
     let ghost s_prod = sym_vec_view(syms@);
     let cmain = match verify_consumer_mainloop(sctx, p, &ast.lines, &skel, &mut syms, at_split) {
         Some(v) => v,
-        None => return (None, stats),
+        None => return None,
     };
     let ghost s_cons = sym_vec_view(syms@);
     let epilogue = match verify_consumer_epilogue(
@@ -203,7 +191,7 @@ pub(crate) fn extract_warpgroup_plan(
         &cmain.acc_regs,
     ) {
         Some(v) => v,
-        None => return (None, stats),
+        None => return None,
     };
     let pcs = WgPcs {
         init_bra_pc: skel.init_bra_pc,
@@ -276,7 +264,58 @@ pub(crate) fn extract_warpgroup_plan(
         lemma_assemble_wg_epi(sctx, (s, p, l), skel, plan);
         reveal(wg_plan_valid);
     }
-    (Some(plan), stats)
+    Some(plan)
+}
+
+/// Extract and validate a `WgPlan` from `(s, p, l, ast, advice_plan)`.
+/// Returns deterministic extraction work counters for Concurrency Hint Ablation v2,
+/// falling back cleanly to unhinted extraction on `!guided_only` whenever any
+/// advisory hint is absent, rejected, or fails to validate (Strong Hint Erasure).
+pub(crate) fn extract_warpgroup_plan(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    ast: &VerifiedPtxModule,
+    advice_plan: &advice::Plan,
+    guided_only: bool,
+) -> (res: (Option<WgPlan>, WgExtractStats))
+    requires
+        verikernel_model::spec_ast_refines_program(*l, *p, *ast),
+        ast.lines@ == kernel_lines(p),
+    ensures
+        res.0 is Some ==> wg_plan_valid(s, p, l, res.0->Some_0),
+{
+    let (mut stats, cons_iv_hint) = inspect_hints(p, advice_plan);
+    let hints_complete = stats.used_hint_split && stats.used_hint_reads_from
+        && stats.used_hint_scoped && stats.used_hint_track;
+    if hints_complete {
+        if let Some(plan) = extract_with_iv_hint(
+            s,
+            p,
+            l,
+            ast,
+            cons_iv_hint,
+            &mut stats.stmt_scans,
+        ) {
+            return (Some(plan), stats);
+        }
+        if guided_only {
+            return (None, stats);
+        }
+        stats.fallback_scans = 1;
+        if find_unhinted_split_stmt(p, &mut stats.stmt_scans).is_none() {
+            return (None, stats);
+        }
+        return (extract_with_iv_hint(s, p, l, ast, None, &mut stats.stmt_scans), stats);
+    }
+    if guided_only {
+        return (None, stats);
+    }
+    stats.fallback_scans = 1;
+    if find_unhinted_split_stmt(p, &mut stats.stmt_scans).is_none() {
+        return (None, stats);
+    }
+    (extract_with_iv_hint(s, p, l, ast, None, &mut stats.stmt_scans), stats)
 }
 
 } // verus!

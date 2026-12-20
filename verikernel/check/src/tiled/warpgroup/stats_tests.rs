@@ -331,6 +331,7 @@ mod tests {
         prog: KernelProgram,
         launch: CoreLaunch,
         top_wg_stmt: u32,
+        prod_iv: Reg32,
         cons_iv: Reg32,
         acc0: RegF32,
     }
@@ -1481,6 +1482,7 @@ mod tests {
             prog,
             launch,
             top_wg_stmt,
+            prod_iv: pk,
             cons_iv: ck,
             acc0: accs[0],
         }
@@ -1653,11 +1655,37 @@ mod tests {
                 reads_from: &rf_wrong_stmt,
                 ..h_valid
             };
+            let scoped_wrong_iv = [ScopedRepresents {
+                slice: TargetSlice::RecurrencePrefix { iv: f.prod_iv },
+                ..scoped[0]
+            }];
+            let h_wrong_iv = Hints {
+                scoped: &scoped_wrong_iv,
+                ..h_valid
+            };
             let p_valid = advice::plan(s_tag, p_tag, l_tag, Some(&h_valid), &f.spec, &f.prog);
             let p_none = advice::plan(s_tag, p_tag, l_tag, None, &f.spec, &f.prog);
             let p_n4 = advice::plan(s_tag, p_tag, l_tag, Some(&h_bad), &f.spec, &f.prog);
             let p_for = advice::plan(s_tag, p_tag, l_tag, Some(&h_foreign), &f.spec, &f.prog);
             let p_wrong = advice::plan(s_tag, p_tag, l_tag, Some(&h_wrong_stmt), &f.spec, &f.prog);
+            let p_wrong_iv = advice::plan(s_tag, p_tag, l_tag, Some(&h_wrong_iv), &f.spec, &f.prog);
+            assert!(
+                p_wrong_iv.issue.is_some(),
+                "{}: cross-branch IV hint is rejected by advice::plan",
+                pr.label
+            );
+            let p_poison_iv = advice::Plan {
+                observations: Vec::new(),
+                scoped: scoped_wrong_iv.to_vec(),
+                reads_from: rf_good.to_vec(),
+                tracks: vec![advice::TrackPlan {
+                    loop_statement: f.top_wg_stmt,
+                    bindings: bindings.to_vec(),
+                    nodes: nodes.to_vec(),
+                    root: vid(2),
+                }],
+                issue: None,
+            };
             let (body_n, flat_n) = (f.prog.body.len() as u64, ast.lines.len() as u64);
             assert!(pr.exp_valid_scans > flat_n);
 
@@ -1683,6 +1711,7 @@ mod tests {
                 ("N4", &p_n4, 3u64),
                 ("foreign", &p_for, 0u64),
                 ("wrong_stmt", &p_wrong, 0u64),
+                ("wrong_iv", &p_wrong_iv, 0u64),
             ] {
                 let (ok_g, st_g) = verify_warpgroup_pipeline_with_stats(
                     &f.spec, &f.prog, &f.launch, &ast, plan, true,
@@ -1705,6 +1734,7 @@ mod tests {
                 ("N4", &p_n4, pr.exp_n4_scans),
                 ("foreign", &p_for, pr.exp_none_scans),
                 ("wrong_stmt", &p_wrong, pr.exp_none_scans),
+                ("wrong_iv", &p_wrong_iv, pr.exp_none_scans),
             ] {
                 let (ok_f, st_f) = verify_warpgroup_pipeline_with_stats(
                     &f.spec, &f.prog, &f.launch, &ast, plan, false,
@@ -1725,6 +1755,48 @@ mod tests {
                     st_vf.stmt_scans
                 );
             }
+
+            // Poisoned RecurrencePrefix { iv } on an issue-free Plan: inspect_hints accepts,
+            // guided extraction fails cleanly on guided_only=true, and guided_only=false
+            // recovers via unhinted fallback (Strong Hint Erasure).
+            let (ok_pg, st_pg) = verify_warpgroup_pipeline_with_stats(
+                &f.spec,
+                &f.prog,
+                &f.launch,
+                &ast,
+                &p_poison_iv,
+                true,
+            );
+            assert!(
+                !ok_pg,
+                "{}: poisoned IV must fail guided_only=true",
+                pr.label
+            );
+            assert!(
+                st_pg.used_hint_split
+                    && st_pg.used_hint_reads_from
+                    && st_pg.used_hint_scoped
+                    && st_pg.used_hint_track
+                    && st_pg.fallback_scans == 0
+                    && st_pg.stmt_scans > 3,
+                "{}: poisoned IV should have entered guided extraction before failing ({st_pg:?})",
+                pr.label
+            );
+            let (ok_pf, st_pf) = verify_warpgroup_pipeline_with_stats(
+                &f.spec,
+                &f.prog,
+                &f.launch,
+                &ast,
+                &p_poison_iv,
+                false,
+            );
+            assert!(
+                ok_pf,
+                "{}: poisoned IV must pass via fallback under Strong Hint Erasure",
+                pr.label
+            );
+            assert_eq!(st_pf.fallback_scans, 1);
+            assert!(st_pf.stmt_scans > st_pg.stmt_scans && st_pf.stmt_scans > st_vf.stmt_scans);
         }
     }
 }
