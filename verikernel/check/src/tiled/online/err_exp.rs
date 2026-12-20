@@ -121,6 +121,149 @@ proof fn lemma_exp_variation_tight(x: Cut, y: Cut)
     lemma_order(a.sub(b), zero);
 }
 
+proof fn lemma_rescale_factor_one_alpha(
+    arch: TargetArch,
+    m_prev: int,
+    m_new: int,
+    a: int,
+    alpha: int,
+    z: Cut,
+    e_scale: Cut,
+)
+    requires
+        Storage::F32.finite(a),
+        Storage::F32.decode(a) <= 0real,
+        rat_wf(flushed(a)),
+        flushed(a).num <= 0,
+        Storage::F32.decode(m_prev) == Storage::F32.decode(m_new) ==> flushed(a) == rat_zero(),
+        ex2_approx_ftz_f32(arch, a).allows(alpha),
+        z == Cut::point(rat_real(flushed(a))).mul(Cut::point(2real).log()),
+        z.wf() && e_scale.wf() && z.exp().wf() && z.exp().above(0real) && z.exp().le(
+            Cut::point(1real),
+        ),
+        z.exp().sub(e_scale).abs().le(z.exp().mul(Cut::point(1real / 32768real))),
+    ensures
+        ({
+            let t = Storage::F32;
+            let av = t.decode(alpha);
+            &&& t.finite(alpha)
+            &&& 0real <= av <= 1real + 1real / 1048576real
+            &&& (t.decode(m_prev) == t.decode(m_new) ==> alpha == 0x3f80_0000 && av == 1real)
+            &&& Cut::point(av).sub(e_scale).abs().le(Cut::point(av / 16384real + two(-123)))
+        }),
+{
+    broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
+
+    let t = Storage::F32;
+    lemma_f32_overflow_margin();
+    drift::flush_error(a);
+    let fl = flushed(a);
+    lemma_point(1real);
+    lemma_hw_bounds(arch);
+    crate::model_proofs::hardware_ex2::ex2::lemma_ideal(fl);
+    unit_interval(fl);
+    lemma_ex2_bin(arch, a, alpha);
+    lemma_binary_value(t, a);
+    lemma_binary_value(t, alpha);
+    let p_hw = spec_hw_profile(arch);
+    let y_rat = binary_value(t, alpha);
+    if fl.num % (fl.den as int) == 0 {
+        crate::model_proofs::hardware_envelope::bin::integral(fl);
+        crate::model_proofs::hardware_ex2::ex2::lemma_enclosure_point(
+            p_hw,
+            fl,
+            dy_int_to_rat(1, fl.num / (fl.den as int)),
+            y_rat,
+        );
+    }
+    assert(ex2::enclosure(p_hw, fl, ex2::ideal(fl), y_rat));
+    lemma_rat_compare(rat_zero(), y_rat);
+    assert(rat_real(rat_zero()) == 0real) by (compute);
+    let av = t.decode(alpha);
+    let r_hw = real_dy(p_hw.ex2_approx_rel);
+    let a_hw = real_dy(p_hw.ex2_approx_abs);
+    let ze = z.exp();
+    assert(ze == ex2::ideal(fl));
+    let dh = av / 1048576real + 2real * two(-125);
+    assert(av <= 1real + 1real / 1048576real) by {
+        let p1 = 1real + r_hw;
+        lemma_point(p1);
+        limits::lemma_point_order(0real, p1);
+        ring::lemma_mul_order(ze, Cut::point(1real), Cut::point(p1));
+        ring::lemma_mul_points(1real, p1);
+        limits::lemma_point_order(av - a_hw, p1);
+    }
+    assert(ze.sub(Cut::point(av)).abs().le(Cut::point(dh))) by {
+        let lo = av - dh;
+        let hi = av + dh;
+        let m1 = 1real - r_hw;
+        let p1 = 1real + r_hw;
+        assert(av + a_hw <= hi * m1 && lo * p1 <= av - a_hw) by (nonlinear_arith)
+            requires
+                av >= 0real,
+                0real <= r_hw <= 1real / 2097152real,
+                0real <= a_hw <= two(-125),
+                two(-125) > 0real,
+                dh == av / 1048576real + 2real * two(-125),
+                lo == av - dh,
+                hi == av + dh,
+                m1 == 1real - r_hw,
+                p1 == 1real + r_hw,
+        ;
+        lemma_point(m1);
+        lemma_point(p1);
+        lemma_point(lo);
+        lemma_point(hi);
+        limits::lemma_point_order(0real, m1);
+        limits::lemma_point_order(0real, p1);
+        limits::lemma_point_order(lo * p1, av - a_hw);
+        limits::lemma_point_order(av + a_hw, hi * m1);
+        ring::lemma_mul_points(lo, p1);
+        ring::lemma_mul_points(hi, m1);
+        ring::lemma_mul_order(Cut::point(lo), ze, Cut::point(p1));
+        ring::lemma_mul_order(ze, Cut::point(hi), Cut::point(m1));
+        let err = ze.sub(Cut::point(av));
+        lemma_point(av);
+        lemma_point(dh);
+        lemma_point(-dh);
+        addition::lemma_sub(ze, Cut::point(av));
+        addition::lemma_add_points(-dh, av);
+        addition::lemma_add_points(dh, av);
+        addition::lemma_add_order(Cut::point(-dh), err, Cut::point(av));
+        addition::lemma_add_order(err, Cut::point(dh), Cut::point(av));
+        addition::lemma_neg(err);
+        addition::lemma_neg_order(err, dh);
+        limits::lemma_endpoints(err, -dh);
+        limits::lemma_endpoints(err.neg(), dh);
+    }
+    lemma_point(av);
+    lemma_point(dh);
+    lemma_point(av + dh);
+    lemma_point(1real / 32768real);
+    lemma_point((av + dh) / 32768real);
+    addition::lemma_sub(ze, Cut::point(av));
+    ring::quotient::lemma_abs(ze.sub(Cut::point(av)));
+    lemma_point(0real);
+    lemma_order(ze.sub(Cut::point(av)), Cut::point(0real));
+    addition::lemma_add_order(ze.sub(Cut::point(av)), Cut::point(dh), Cut::point(av));
+    addition::lemma_add_points(dh, av);
+    limits::lemma_point_order(0real, 1real / 32768real);
+    ring::lemma_mul_order(ze, Cut::point(av + dh), Cut::point(1real / 32768real));
+    ring::lemma_mul_points(av + dh, 1real / 32768real);
+    lemma_cut_abs_symmetric(ze, Cut::point(av));
+    lemma_cut_triangle(
+        Cut::point(av),
+        ze,
+        e_scale,
+        Cut::point(dh),
+        Cut::point((av + dh) / 32768real),
+    );
+    addition::lemma_add_points(dh, (av + dh) / 32768real);
+    let tot = av / 16384real + two(-123);
+    lemma_point(tot);
+    limits::lemma_point_order(dh + (av + dh) / 32768real, tot);
+}
+
 /// Tight error bound on a single once-per-tile rescale factor
 /// `alpha = ex2.approx.ftz(mul.rn(sub.rn(m_prev, m_new), log2_e))`
 /// relative to exact `exp(m_prev - m_new)`.
@@ -272,107 +415,7 @@ pub proof fn lemma_rescale_factor_error(arch: TargetArch, m_prev: int, m_new: in
         &&& (t.decode(m_prev) == t.decode(m_new) ==> alpha == 0x3f80_0000 && av == 1real)
         &&& Cut::point(av).sub(e_scale).abs().le(Cut::point(av / 16384real + two(-123)))
     } by {
-        broadcast use crate::model_proofs::hardware::scalar::lemma_from_codes;
-
-        lemma_ex2_bin(arch, a, alpha);
-        lemma_binary_value(t, a);
-        lemma_binary_value(t, alpha);
-        let p_hw = spec_hw_profile(arch);
-        let y_rat = binary_value(t, alpha);
-        if fl.num % (fl.den as int) == 0 {
-            crate::model_proofs::hardware_envelope::bin::integral(fl);
-            crate::model_proofs::hardware_ex2::ex2::lemma_enclosure_point(
-                p_hw,
-                fl,
-                dy_int_to_rat(1, fl.num / (fl.den as int)),
-                y_rat,
-            );
-        }
-        assert(ex2::enclosure(p_hw, fl, ex2::ideal(fl), y_rat));
-        lemma_rat_compare(rat_zero(), y_rat);
-        assert(rat_real(rat_zero()) == 0real) by (compute);
-        let av = t.decode(alpha);
-        let r_hw = real_dy(p_hw.ex2_approx_rel);
-        let a_hw = real_dy(p_hw.ex2_approx_abs);
-        let ze = z.exp();
-        assert(ze == ex2::ideal(fl));
-        let dh = av / 1048576real + 2real * two(-125);
-        assert(av <= 1real + 1real / 1048576real) by {
-            let p1 = 1real + r_hw;
-            lemma_point(p1);
-            limits::lemma_point_order(0real, p1);
-            ring::lemma_mul_order(ze, Cut::point(1real), Cut::point(p1));
-            ring::lemma_mul_points(1real, p1);
-            limits::lemma_point_order(av - a_hw, p1);
-        }
-        assert(ze.sub(Cut::point(av)).abs().le(Cut::point(dh))) by {
-            let lo = av - dh;
-            let hi = av + dh;
-            let m1 = 1real - r_hw;
-            let p1 = 1real + r_hw;
-            assert(av + a_hw <= hi * m1 && lo * p1 <= av - a_hw) by (nonlinear_arith)
-                requires
-                    av >= 0real,
-                    0real <= r_hw <= 1real / 2097152real,
-                    0real <= a_hw <= two(-125),
-                    two(-125) > 0real,
-                    dh == av / 1048576real + 2real * two(-125),
-                    lo == av - dh,
-                    hi == av + dh,
-                    m1 == 1real - r_hw,
-                    p1 == 1real + r_hw,
-            ;
-            lemma_point(m1);
-            lemma_point(p1);
-            lemma_point(lo);
-            lemma_point(hi);
-            limits::lemma_point_order(0real, m1);
-            limits::lemma_point_order(0real, p1);
-            limits::lemma_point_order(lo * p1, av - a_hw);
-            limits::lemma_point_order(av + a_hw, hi * m1);
-            ring::lemma_mul_points(lo, p1);
-            ring::lemma_mul_points(hi, m1);
-            ring::lemma_mul_order(Cut::point(lo), ze, Cut::point(p1));
-            ring::lemma_mul_order(ze, Cut::point(hi), Cut::point(m1));
-            let err = ze.sub(Cut::point(av));
-            lemma_point(av);
-            lemma_point(dh);
-            lemma_point(-dh);
-            addition::lemma_sub(ze, Cut::point(av));
-            addition::lemma_add_points(-dh, av);
-            addition::lemma_add_points(dh, av);
-            addition::lemma_add_order(Cut::point(-dh), err, Cut::point(av));
-            addition::lemma_add_order(err, Cut::point(dh), Cut::point(av));
-            addition::lemma_neg(err);
-            addition::lemma_neg_order(err, dh);
-            limits::lemma_endpoints(err, -dh);
-            limits::lemma_endpoints(err.neg(), dh);
-        }
-        lemma_point(av);
-        lemma_point(dh);
-        lemma_point(av + dh);
-        lemma_point(1real / 32768real);
-        lemma_point((av + dh) / 32768real);
-        addition::lemma_sub(ze, Cut::point(av));
-        ring::quotient::lemma_abs(ze.sub(Cut::point(av)));
-        lemma_order(ze.sub(Cut::point(av)), Cut::point(0real));
-        addition::lemma_add_order(ze.sub(Cut::point(av)), Cut::point(dh), Cut::point(av));
-        addition::lemma_add_points(dh, av);
-        limits::lemma_point_order(0real, 1real / 32768real);
-        ring::lemma_mul_order(ze, Cut::point(av + dh), Cut::point(1real / 32768real));
-        ring::lemma_mul_points(av + dh, 1real / 32768real);
-        lemma_cut_abs_symmetric(ze, Cut::point(av));
-        lemma_cut_triangle(
-            Cut::point(av),
-            ze,
-            e_scale,
-            Cut::point(dh),
-            Cut::point((av + dh) / 32768real),
-        );
-        addition::lemma_add_points(dh, (av + dh) / 32768real);
-        let tot = av / 16384real + two(-123);
-        lemma_point(tot);
-        limits::lemma_point_order(dh + (av + dh) / 32768real, tot);
+        lemma_rescale_factor_one_alpha(arch, m_prev, m_new, a, alpha, z, e_scale);
     }
     (d, a)
 }

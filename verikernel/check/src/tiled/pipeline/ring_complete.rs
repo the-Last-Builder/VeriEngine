@@ -327,6 +327,42 @@ proof fn lemma_tma_complete_outside(
     reveal(complete_next_smem_ideal);
 }
 
+spec fn tma_complete_elem_ok(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    inp: &InputState,
+    ctx0: ThreadContext,
+    mem: Map<int, int>,
+    pre: CtaState,
+    post: CtaState,
+    reads: Seq<MemoryEvent>,
+    ei: int,
+) -> bool {
+    let ld = pre.pending_loads[0];
+    let m = l.tensor_maps@[ld.map_id as int];
+    let buf = m.buf_id;
+    let pos = tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
+    let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, m.swizzle);
+    let ga = cell_address(s, inp, ctx0, buf, pos);
+    &&& ld.smem_addr <= phys && phys + 2 <= ld.smem_addr + ld.total_bytes
+    &&& inside(buffer_shape(s, inp, buf as int), pos)
+    &&& spec_bytes_initialized(mem, ga, 2)
+    &&& (forall|a: int|
+        phys <= a < phys + 2 ==> (#[trigger] post.smem.get(a)) == Some(mem[ga + (a - phys)]))
+    &&& post.smem_ideal.get(phys) == Some(
+        (Storage::Bf16, cell_ideal_value(s, inp, ctx0, mem, pre.global_ideal, buf, pos)),
+    )
+    &&& exists|ri: int|
+        0 <= ri < reads.len() && (#[trigger] reads[ri]) == (MemoryEvent {
+            step_index: pre.events[0].len() + ri as nat,
+            pc: ld.issue_pc,
+            is_write: false,
+            addr: ga,
+            width: 2,
+            bytes: Seq::new(2, |j: int| mem[ga + j]),
+        })
+}
+
 /// Pure `cta_step_tma_service` packaging lemma (zero `Map::new` or `swz_byte` inside).
 proof fn lemma_tma_service_cta_pack(
     s: &OpSpec,
@@ -388,72 +424,80 @@ proof fn lemma_tma_service_cta_pack(
                 pending_loads: pre.pending_loads.remove(0),
                 ..pre
             })
-            &&& (forall|a: int|
-                !(ld.smem_addr <= a < ld.smem_addr + ld.total_bytes) ==> (
-                #[trigger] post.smem.get(a)) == pre.smem.get(a) && post.smem_ideal.get(a)
-                    == pre.smem_ideal.get(a))
-            &&& (forall|a: int|
-                ld.smem_addr <= a < ld.smem_addr + ld.total_bytes && (forall|ei: int|
-                    0 <= ei < elems ==> a != #[trigger] tma_swizzle_addr(
-                        ld.smem_addr + ei * 2,
-                        m.swizzle,
-                    )) ==> (#[trigger] post.smem_ideal.get(a)) is None)
-            &&& (forall|ei: int|
-                0 <= ei < elems ==> {
-                    let pos = #[trigger] tma_global_pos(
-                        m.box_dims@,
-                        m.elem_strides@,
-                        ld.coords,
-                        ei,
-                    );
-                    let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, m.swizzle);
-                    let ga = cell_address(s, inp, contexts[0], buf, pos);
-                    &&& ld.smem_addr <= phys && phys + 2 <= ld.smem_addr + ld.total_bytes
-                    &&& inside(buffer_shape(s, inp, buf as int), pos)
-                    &&& spec_bytes_initialized(mem, ga, 2)
-                    &&& (forall|a: int|
-                        phys <= a < phys + 2 ==> (#[trigger] post.smem.get(a)) == Some(
-                            mem[ga + (a - phys)],
-                        ))
-                    &&& post.smem_ideal.get(phys) == Some(
-                        (
-                            Storage::Bf16,
-                            cell_ideal_value(s, inp, contexts[0], mem, pre.global_ideal, buf, pos),
-                        ),
-                    )
-                    &&& exists|ri: int|
-                        0 <= ri < reads.len() && (#[trigger] reads[ri]) == (MemoryEvent {
-                            step_index: pre.events[0].len() + ri as nat,
-                            pc: ld.issue_pc,
-                            is_write: false,
-                            addr: ga,
-                            width: 2,
-                            bytes: Seq::new(2, |j: int| mem[ga + j]),
-                        })
-                })
-            &&& (forall|ri: int|
-                0 <= ri < reads.len() ==> {
-                    let e = #[trigger] reads[ri];
-                    !e.is_write && e.bytes == Seq::new(2, |j: int| mem[e.addr + j]) && exists|
-                        ei: int,
-                    |
-                        0 <= ei < elems && inside(
-                            buffer_shape(s, inp, buf as int),
-                            #[trigger] tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei),
-                        ) && event_at(
-                            s,
-                            inp,
-                            contexts[0],
-                            e,
-                            buf,
-                            tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei),
-                        )
-                })
         }),
+        forall|a: int|
+            !(pre.pending_loads[0].smem_addr <= a < pre.pending_loads[0].smem_addr
+                + pre.pending_loads[0].total_bytes) ==> (#[trigger] post.smem.get(a))
+                == pre.smem.get(a) && post.smem_ideal.get(a) == pre.smem_ideal.get(a),
+        forall|a: int|
+            pre.pending_loads[0].smem_addr <= a < pre.pending_loads[0].smem_addr
+                + pre.pending_loads[0].total_bytes && (forall|ei: int|
+                0 <= ei < elems ==> a != #[trigger] tma_swizzle_addr(
+                    pre.pending_loads[0].smem_addr + ei * 2,
+                    l.tensor_maps@[pre.pending_loads[0].map_id as int].swizzle,
+                )) ==> (#[trigger] post.smem_ideal.get(a)) is None,
+        forall|ei: int|
+            0 <= ei < elems ==> #[trigger] tma_complete_elem_ok(
+                s, l, inp, contexts[0], mem, pre, post, reads, ei,
+            ),
+        forall|ri: int|
+            0 <= ri < reads.len() ==> {
+                let ld = pre.pending_loads[0];
+                let m = l.tensor_maps@[ld.map_id as int];
+                let buf = m.buf_id;
+                let e = #[trigger] reads[ri];
+                !e.is_write && e.bytes == Seq::new(2, |j: int| mem[e.addr + j]) && exists|
+                    ei: int,
+                |
+                    #![trigger tma_global_pos(l.tensor_maps@[pre.pending_loads[0].map_id as int].box_dims@, l.tensor_maps@[pre.pending_loads[0].map_id as int].elem_strides@, pre.pending_loads[0].coords, ei)]
+                    0 <= ei < elems && inside(
+                        buffer_shape(s, inp, buf as int),
+                        tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei),
+                    ) && event_at(
+                        s,
+                        inp,
+                        contexts[0],
+                        e,
+                        buf,
+                        tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei),
+                    )
+            },
     ensures
         cta_step_tma_service(s, l, inp, contexts, pre, post, 0, chunk, reads),
 {
     reveal(cta_step_tma_service);
+    let ld = pre.pending_loads[0];
+    let m = l.tensor_maps@[ld.map_id as int];
+    assert forall|ei: int|
+        0 <= ei < elems implies {
+            let pos = #[trigger] tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
+            let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, m.swizzle);
+            let ga = cell_address(s, inp, contexts[0], m.buf_id, pos);
+            &&& ld.smem_addr <= phys && phys + 2 <= ld.smem_addr + ld.total_bytes
+            &&& inside(buffer_shape(s, inp, m.buf_id as int), pos)
+            &&& spec_bytes_initialized(mem, ga, 2)
+            &&& (forall|a: int|
+                phys <= a < phys + 2 ==> (#[trigger] post.smem.get(a)) == Some(
+                    mem[ga + (a - phys)],
+                ))
+            &&& post.smem_ideal.get(phys) == Some(
+                (
+                    Storage::Bf16,
+                    cell_ideal_value(s, inp, contexts[0], mem, pre.global_ideal, m.buf_id, pos),
+                ),
+            )
+            &&& exists|ri: int|
+                0 <= ri < reads.len() && (#[trigger] reads[ri]) == (MemoryEvent {
+                    step_index: pre.events[0].len() + ri as nat,
+                    pc: ld.issue_pc,
+                    is_write: false,
+                    addr: ga,
+                    width: 2,
+                    bytes: Seq::new(2, |j: int| mem[ga + j]),
+                })
+        } by {
+        assert(tma_complete_elem_ok(s, l, inp, contexts[0], mem, pre, post, reads, ei));
+    }
 }
 
 /// Constructive one-chunk completion of `pre.pending_loads[0]` for `cta_extension` progress.
@@ -649,8 +693,36 @@ proof fn lemma_tma_service_complete_build(
             &&& post.pending_loads.len() + 1 == pre.pending_loads.len()
         }),
 {
+    hide(binding);
+    hide(ContractionSpec::valid);
+    hide(RingLayout::valid);
+    hide(tma_swizzle_addr);
+    hide(cell_ideal_value);
+    hide(tma_global_pos);
+    hide(buffer_shape);
     let ld = pre.pending_loads[0];
     let m = l.tensor_maps@[ld.map_id as int];
+    assert(rl.num_threads > 0 && (ld.map_id as int) < l.tensor_maps@.len() && m.buf_id == buf
+        && buffer_dtype_at(s, buf as int) == Storage::Bf16
+        && !matches!(m.swizzle, SwizzleKind::Pad16B)
+        && rows > 0 && rl.tile_k >= 16
+        && tma_box_row_bytes_valid(m.swizzle, 2 * (rl.tile_k as int))
+        && tma_box_elements(m.box_dims@, m.elem_strides@) == elems) by {
+        reveal(RingLayout::valid);
+        reveal(ContractionSpec::valid);
+        let is_3d = rl.batch_dim is Some;
+        assert(m.box_dims@ =~= if is_3d {
+            seq![rl.tile_k, rows, 1u32]
+        } else {
+            seq![rl.tile_k, rows]
+        });
+        assert(m.elem_strides@ =~= if is_3d {
+            seq![1u32, 1u32, 1u32]
+        } else {
+            seq![1u32, 1u32]
+        });
+        lemma_tma_box_2d_3d(is_3d, rows, rl.tile_k, batch_c, row_c, k_c, 0, 0);
+    }
     let span = set_int_range(ld.smem_addr, ld.smem_addr + (ld.total_bytes as int));
     let next_smem = complete_next_smem(s, m, inp, contexts[0], mem, pre.smem, ld);
     let next_smem_ideal = complete_next_smem_ideal(
@@ -708,28 +780,9 @@ proof fn lemma_tma_service_complete_build(
         s, m, inp, contexts[0], mem, pre.smem_ideal, pre.global_ideal, ld, rows as int,
         rl.tile_k as int, elems,
     );
-    assert forall|ei: int| 0 <= ei < elems implies {
-        let pos = #[trigger] tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
-        let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, m.swizzle);
-        let ga = cell_address(s, inp, contexts[0], buf, pos);
-        &&& ld.smem_addr <= phys && phys + 2 <= ld.smem_addr + ld.total_bytes
-        &&& inside(buffer_shape(s, inp, buf as int), pos)
-        &&& spec_bytes_initialized(mem, ga, 2)
-        &&& (forall|a: int|
-            phys <= a < phys + 2 ==> (#[trigger] post.smem.get(a)) == Some(mem[ga + (a - phys)]))
-        &&& post.smem_ideal.get(phys) == Some(
-            (Storage::Bf16, cell_ideal_value(s, inp, contexts[0], mem, pre.global_ideal, buf, pos)),
-        )
-        &&& exists|ri: int|
-            0 <= ri < reads.len() && (#[trigger] reads[ri]) == (MemoryEvent {
-                step_index: pre.events[0].len() + ri as nat,
-                pc: ld.issue_pc,
-                is_write: false,
-                addr: ga,
-                width: 2,
-                bytes: Seq::new(2, |j: int| mem[ga + j]),
-            })
-    } by {
+    assert forall|ei: int| 0 <= ei < elems implies #[trigger] tma_complete_elem_ok(
+        s, l, inp, contexts[0], mem, pre, post, reads, ei,
+    ) by {
         lemma_tma_complete_pos(
             s, l, cs, inp, contexts[0], mem, rl, is_a, rows, buf, batch_c, row_c, k_c, ld.coords,
             ei,
@@ -761,6 +814,7 @@ proof fn lemma_tma_service_complete_build(
             )
     } by {
         let ei = ri;
+        assert(tma_complete_elem_ok(s, l, inp, contexts[0], mem, pre, post, reads, ei));
         let pos = tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
         assert(inside(buffer_shape(s, inp, buf as int), pos));
         assert(event_at(s, inp, contexts[0], reads[ri], buf, pos));

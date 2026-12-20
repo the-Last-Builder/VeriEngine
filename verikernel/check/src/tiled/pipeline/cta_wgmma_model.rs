@@ -813,6 +813,8 @@ proof fn lemma_wgmma_pack_pw_props(
     hide(wgmma_desc::coordinate);
     hide(smem_halves);
     hide(general_wgmma_tile_readable);
+    hide(wg::d_slot);
+    hide(wg::d_coord);
     reveal(wgmma_pack_pw);
     let pw = wgmma_pack_pw(l, svc, c, place, pre, d_regs, desc_a, desc_b, n_dim);
     let d_id_set = regf32_seq_set(d_regs);
@@ -823,6 +825,7 @@ proof fn lemma_wgmma_pack_pw_props(
         assert(wgmma_cell_ready(l, svc, c, place, pre, d_regs, desc_a, desc_b, n_dim, row, col));
         reveal(wgmma_cell_ready);
         reveal(wgmma_cell_dot_ok);
+        lemma_d_slot_bounds(row, col, n_dim);
         let (lt, ai) = wg::d_slot(row, col);
         assert(0 <= lt < 128 && 0 <= ai < d_regs.len() && wg::d_coord(lt, ai) == (row, col));
         lemma_regf32_seq_set_contains(d_regs, ai);

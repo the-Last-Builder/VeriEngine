@@ -119,6 +119,270 @@ pub(super) open spec fn acc_iter_pre(
     &&& view.all_reads_valid(ev0)
 }
 
+proof fn lemma_exec_acc_iter_weight_exp(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    init: ThreadState,
+    view: ThreadMemView,
+    al: AccLoopProg,
+    mask_kind: MaskKind,
+    q_row: int,
+    kv_head: int,
+    i_val: int,
+    comp: int,
+    j_val: int,
+    hi: int,
+    m_word: int,
+    m_ideal: Cut,
+    num0: int,
+    mass0: int,
+    v_bits: int,
+    k6: nat,
+    s6: ThreadState,
+    v6: IdealValues,
+    ev6: Seq<MemoryEvent>,
+) -> (out: (nat, ThreadState, IdealValues, int, Cut))
+    requires
+        spec_labels_unique(lines),
+        al.valid_in(lines, mask_kind),
+        view.valid(),
+        mask_kind.well_formed(),
+        0 <= q_row < (view.batch_prod * view.heads * view.seq_len) as int,
+        0 <= kv_head < (view.batch_prod * view.kv_heads) as int,
+        0 <= i_val < view.seq_len as int && 0 <= comp < 128,
+        0 <= j_val < hi <= view.seq_len as int,
+        Storage::F32.finite(m_word) && -16real <= Storage::F32.decode(m_word) <= 16real,
+        mask_kind.active(i_val, j_val) ==> Storage::F32.decode(
+            view_scores(view, ctx.target_arch, q_row, kv_head)[j_val],
+        ) <= Storage::F32.decode(m_word),
+        m_ideal.wf(),
+        spec_state_well_formed(s6),
+        s6.pc == al.dot.end_pc() + 4 && s6.mem == view.mem,
+        v6.words == Map::<int, Cut>::empty(),
+        al.j_r.id < s6.r.len() && al.end_r.id < s6.r.len(),
+        al.m_f.id < s6.f.len() && al.num_f.id < s6.f.len() && al.mass_f.id < s6.f.len()
+            && al.v_f.id < s6.f.len() && al.diff_f.id < s6.f.len() && al.arg_f.id < s6.f.len()
+            && al.exp_f.id < s6.f.len() && al.dot.score_f.id < s6.f.len(),
+        match al.selp_present {
+            Some(sf) => sf.id < s6.f.len(),
+            None => true,
+        },
+        match al.selp_zero {
+            Some(sf) => sf.id < s6.f.len(),
+            None => true,
+        },
+        match al.dot.mask {
+            MaskProg::Full => mask_kind.active(i_val, j_val),
+            MaskProg::CausalGt { mask_p } | MaskProg::CausalLt { mask_p }
+            | MaskProg::WindowGe { mask_p, .. } | MaskProg::WindowGt { mask_p, .. } => mask_p.id
+                < s6.p.len() && s6.p[mask_p.id as int] == Some(!mask_kind.active(i_val, j_val)),
+        },
+        s6.r[al.j_r.id as int] == Some(j_val),
+        s6.r[al.end_r.id as int] == Some(hi),
+        s6.f[al.m_f.id as int] == Some(m_word),
+        s6.f[al.num_f.id as int] == Some(num0),
+        s6.f[al.mass_f.id as int] == Some(mass0),
+        s6.f[al.v_f.id as int] == Some(v_bits * 65536),
+        s6.f[al.dot.score_f.id as int] == Some(
+            view_scores(view, ctx.target_arch, q_row, kv_head)[j_val],
+        ),
+        ideal_reg(s6, v6, al.m_f) == Some(m_ideal),
+        ideal_reg(s6, v6, al.dot.score_f) == Some(scale::ideal(view_dots(view, q_row, kv_head)[j_val])),
+        v6.regs.get(al.v_f.id) == None,
+        next_prefix(lines, ctx, init, k6, s6),
+        ideal_after(lines, ctx, init, k6) == Some(v6),
+        spec_collect_trace_events(lines, ctx, init, k6) == ev6,
+    ensures
+        ({
+            let (dk, s11, v11, ww, wi) = out;
+            let w_f = match al.selp_zero {
+                Some(sf) => sf,
+                None => al.exp_f,
+            };
+            let dot = view_dots(view, q_row, kv_head)[j_val];
+            let sc = view_scores(view, ctx.target_arch, q_row, kv_head)[j_val];
+            let act = mask_kind.active(i_val, j_val);
+            &&& next_prefix(lines, ctx, init, k6 + dk, s11)
+            &&& spec_trace_state_after(lines, ctx, init, k6 + dk) == s11
+            &&& ideal_after(lines, ctx, init, k6 + dk) == Some(v11)
+            &&& spec_collect_trace_events(lines, ctx, init, k6 + dk) == ev6
+            &&& spec_state_well_formed(s11)
+            &&& s11.pc == al.w_pc() && s11.mem == view.mem && s11.h.len() == s6.h.len()
+            &&& v11.words == Map::<int, Cut>::empty()
+            &&& s11.r.len() == s6.r.len() && s11.rd.len() == s6.rd.len() && s11.f.len()
+                == s6.f.len() && s11.p.len() == s6.p.len()
+            &&& s11.r == s6.r && s11.rd == s6.rd && s11.p == s6.p && s11.h == s6.h
+            &&& s11.f[al.m_f.id as int] == Some(m_word)
+            &&& s11.f[al.num_f.id as int] == Some(num0)
+            &&& s11.f[al.mass_f.id as int] == Some(mass0)
+            &&& s11.f[al.v_f.id as int] == Some(v_bits * 65536)
+            &&& s11.f[w_f.id as int] == Some(ww)
+            &&& ideal_reg(s11, v11, al.m_f) == Some(m_ideal)
+            &&& ideal_reg(s11, v11, al.num_f) == ideal_reg(s6, v6, al.num_f)
+            &&& ideal_reg(s11, v11, al.mass_f) == ideal_reg(s6, v6, al.mass_f)
+            &&& v11.regs.get(al.v_f.id) == None
+            &&& ideal_reg(s11, v11, w_f) == Some(wi)
+            &&& (act ==> {
+                let e = scale::ideal(dot).sub(Cut::point(Storage::F32.decode(m_word))).exp();
+                &&& wi == scale::ideal(dot).sub(m_ideal).exp()
+                &&& Storage::F32.finite(ww)
+                &&& 0real <= Storage::F32.decode(ww) <= 129real / 128real
+                &&& (Storage::F32.decode(sc) == Storage::F32.decode(m_word) ==> ww == 0x3f80_0000
+                    && Storage::F32.decode(ww) == 1real)
+                &&& Cut::point(Storage::F32.decode(ww)).sub(e).abs().le(
+                    Cut::point((3real / 1024real) * Storage::F32.decode(ww) + 1real / 4194304real),
+                )
+            })
+            &&& (!act ==> ww == 0 && wi == Cut::point(0real))
+            &&& (forall|id: int|
+                0 <= id < s6.f.len() && !al.clobbers_f(id as u32) ==> s11.f[id] == s6.f[id])
+            &&& (forall|id: u32|
+                !al.clobbers_f(id) ==> #[trigger] v11.regs.get(id) == v6.regs.get(id))
+        }),
+{
+    hide(spec_trace_state_after);
+    hide(spec_collect_trace_events);
+    hide(ideal_after);
+    hide(ideal_step);
+    hide(ideal_transfer);
+    hide(next_prefix);
+    hide(spec_state_well_formed);
+    hide(sub_rn_f32);
+    hide(mul_rn_f32);
+    hide(ex2_approx_ftz_f32);
+    hide(ThreadMemView::valid);
+    let arch = ctx.target_arch;
+    let p_pc = al.dot.end_pc() + 4;
+    let sub_pc = p_pc + (if al.masked() {
+        1nat
+    } else {
+        0nat
+    });
+    let w_pc = al.w_pc();
+    let dots = view_dots(view, q_row, kv_head);
+    let scores = view_scores(view, arch, q_row, kv_head);
+    let active = view_active(view, mask_kind, i_val);
+    lemma_view_row_ready(view, arch, mask_kind, q_row, kv_head, i_val, comp);
+    let sc = scores[j_val];
+    let sc_ideal = scale::ideal(dots[j_val]);
+    let act = active[j_val];
+    assert(scale::scaled(dots[j_val], sc));
+    let (dp, s7, v7, pres_w, pres_i) = match al.selp_present {
+        Some(sp) => {
+            let mp = al.dot.mask.mask_pred()->Some_0;
+            lemma_step_selp_reg(
+                lines, ctx, init, k6, s6, v6, ev6, sp, al.m_f, al.dot.score_f, mp, !act, m_word,
+                sc, m_ideal, sc_ideal,
+            );
+            let pw = if !act { m_word } else { sc };
+            let pi = if !act { m_ideal } else { sc_ideal };
+            let sn = spec_with_pc(spec_set_f(s6, sp.id, pw), p_pc + 1);
+            let vn = ideal_step(lines, ctx, s6, v6)->Some_0;
+            (1nat, sn, vn, pw, pi)
+        },
+        None => (0nat, s6, v6, sc, sc_ideal),
+    };
+    let k7 = k6 + dp;
+    let (dw, aw) = if act {
+        lemma_weight_error_at_max(arch, m_word, dots[j_val], sc)
+    } else {
+        lemma_rescale_factor_error(arch, m_word, m_word)
+    };
+    let sub_inst = lines[sub_pc as int]->Inst_inst;
+    let sub_res = sub_rn_f32(arch, pres_w, m_word);
+    assert(sub_res.allows(dw));
+    assert(spec_scalar_result(sub_inst, arch, s7) == Ok(sub_res)) by {
+        reveal(spec_scalar_result);
+    }
+    let diff_cut = pres_i.sub(m_ideal);
+    assert(ideal_transfer(sub_inst, s7, v7) == Some(write_ideal_reg(v7, al.diff_f, Some(diff_cut))))
+        by {
+        reveal(ideal_transfer);
+    }
+    lemma_step_scalar_arith(
+        lines, ctx, init, k7, s7, v7, ev6, sub_inst, al.diff_f, sub_res, diff_cut,
+    );
+    assert(spec_scalar_word(sub_inst, ctx, s7)->Ok_0 == dw);
+    let s8 = spec_with_pc(
+        ThreadState { scalar_ordinal: s7.scalar_ordinal + 1, ..spec_set_f(s7, al.diff_f.id, dw) },
+        sub_pc + 1,
+    );
+    let v8 = write_ideal_reg(v7, al.diff_f, Some(diff_cut));
+    assert(Storage::F32.finite(0x3fb8_aa3b)) by {
+        reveal(vstd::arithmetic::power::pow);
+        assert(Storage::F32.finite(0x3fb8_aa3b)) by (compute);
+    }
+    let mul_inst = lines[sub_pc as int + 1]->Inst_inst;
+    let mul_res = mul_rn_f32(arch, dw, 0x3fb8_aa3b);
+    assert(mul_res.allows(aw));
+    assert(spec_scalar_result(mul_inst, arch, s8) == Ok(mul_res)) by {
+        reveal(spec_scalar_result);
+    }
+    let s9 = spec_with_pc(
+        ThreadState { scalar_ordinal: s8.scalar_ordinal + 1, ..spec_set_f(s8, al.arg_f.id, aw) },
+        sub_pc + 2,
+    );
+    lemma_scaled_exponent(s8, s9, v8, al.diff_f, al.arg_f, al.exp_f, 0x3fb8_aa3b, pres_i, m_ideal);
+    let arg_cut = diff_cut.mul(Constant::InvLog { n: 2 }.exact());
+    lemma_step_scalar_arith(
+        lines, ctx, init, k7 + 1, s8, v8, ev6, mul_inst, al.arg_f, mul_res, arg_cut,
+    );
+    assert(spec_scalar_word(mul_inst, ctx, s8)->Ok_0 == aw);
+    let v9 = write_ideal_reg(v8, al.arg_f, Some(arg_cut));
+    let ex2_inst = lines[sub_pc as int + 2]->Inst_inst;
+    let ex2_res = ex2_approx_ftz_f32(arch, aw);
+    assert(spec_scalar_result(ex2_inst, arch, s9) == Ok(ex2_res)) by {
+        reveal(spec_scalar_result);
+    }
+    let exp_cut = diff_cut.exp();
+    lemma_step_scalar_arith(
+        lines, ctx, init, k7 + 2, s9, v9, ev6, ex2_inst, al.exp_f, ex2_res, exp_cut,
+    );
+    let ew = spec_scalar_word(ex2_inst, ctx, s9)->Ok_0;
+    let s10 = spec_with_pc(
+        ThreadState { scalar_ordinal: s9.scalar_ordinal + 1, ..spec_set_f(s9, al.exp_f.id, ew) },
+        sub_pc + 3,
+    );
+    let v10 = write_ideal_reg(v9, al.exp_f, Some(exp_cut));
+    let (dz, s11, v11, ww, wi) = match al.selp_zero {
+        Some(sz) => {
+            let mp = al.dot.mask.mask_pred()->Some_0;
+            lemma_step_selp_zero(
+                lines, ctx, init, k7 + 3, s10, v10, ev6, sz, al.exp_f, mp, !act, ew, exp_cut,
+            );
+            let w_out = if !act { 0int } else { ew };
+            let wi_out = if !act { Cut::point(0real) } else { exp_cut };
+            let sn = spec_with_pc(spec_set_f(s10, sz.id, w_out), w_pc);
+            let vn = ideal_step(lines, ctx, s10, v10)->Some_0;
+            (1nat, sn, vn, w_out, wi_out)
+        },
+        None => (0nat, s10, v10, ew, exp_cut),
+    };
+    let k11 = k7 + 3 + dz;
+    assert forall|id: u32| !al.clobbers_f(id) implies #[trigger] v11.regs.get(id) == v6.regs.get(
+        id,
+    ) by {
+        assert(v7.regs.get(id) == v6.regs.get(id));
+        assert(v8.regs.get(id) == v7.regs.get(id));
+        assert(v9.regs.get(id) == v8.regs.get(id));
+        assert(v10.regs.get(id) == v9.regs.get(id));
+    }
+    assert(v11.regs.get(al.num_f.id) == v6.regs.get(al.num_f.id) && v11.regs.get(al.mass_f.id)
+        == v6.regs.get(al.mass_f.id) && v11.regs.get(al.m_f.id) == v6.regs.get(al.m_f.id)
+        && v11.regs.get(al.v_f.id) == None) by {
+        assert(v7.regs.get(al.num_f.id) == v6.regs.get(al.num_f.id));
+        assert(v7.regs.get(al.mass_f.id) == v6.regs.get(al.mass_f.id));
+        assert(v7.regs.get(al.m_f.id) == v6.regs.get(al.m_f.id));
+        assert(v7.regs.get(al.v_f.id) == None);
+        assert(v8.regs.get(al.v_f.id) == None && v9.regs.get(al.v_f.id) == None);
+        assert(v10.regs.get(al.num_f.id) == v7.regs.get(al.num_f.id));
+        assert(v10.regs.get(al.mass_f.id) == v7.regs.get(al.mass_f.id));
+        assert(v10.regs.get(al.m_f.id) == v7.regs.get(al.m_f.id));
+        assert(v10.regs.get(al.v_f.id) == None);
+    }
+    ((k11 - k6) as nat, s11, v11, ww, wi)
+}
+
 pub(super) proof fn lemma_exec_acc_iter_weight(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -222,7 +486,6 @@ pub(super) proof fn lemma_exec_acc_iter_weight(
             &&& view.all_reads_valid(ev6)
         }),
 {
-    hide(spec_step);
     hide(spec_trace_state_after);
     hide(spec_collect_trace_events);
     hide(ideal_after);
@@ -233,17 +496,10 @@ pub(super) proof fn lemma_exec_acc_iter_weight(
     hide(sub_rn_f32);
     hide(mul_rn_f32);
     hide(ex2_approx_ftz_f32);
-    hide(DotBlock::valid_in);
     hide(ThreadMemView::valid);
-    let arch = ctx.target_arch;
     let pc = al.start_pc as nat;
     let d_end = al.dot.end_pc();
     let p_pc = d_end + 4;
-    let sub_pc = p_pc + (if al.masked() {
-        1nat
-    } else {
-        0nat
-    });
     let w_pc = al.w_pc();
     let cl = CountedLoop {
         header: pc,
@@ -414,215 +670,28 @@ pub(super) proof fn lemma_exec_acc_iter_weight(
         assert(view.read_event_valid(ev6.last()));
     }
 
-    let dots = view_dots(view, q_row, kv_head);
-    let scores = view_scores(view, arch, q_row, kv_head);
-    let active = view_active(view, mask_kind, i_val);
-    lemma_view_row_ready(view, arch, mask_kind, q_row, kv_head, i_val, comp);
-    let sc = scores[j_val];
-    let sc_ideal = scale::ideal(dots[j_val]);
-    let act = active[j_val];
-
     assert(!al.dot.clobbers_f(al.m_f.id));
     assert(v2.regs.get(al.m_f.id) == v0.regs.get(al.m_f.id));
     assert(v6.regs.get(al.m_f.id) == v0.regs.get(al.m_f.id) && s6.f[al.m_f.id as int]
         == pre.f[al.m_f.id as int]);
     assert(ideal_reg(s6, v6, al.m_f) == Some(m_ideal));
-    let (dp, s7, v7, pres_w, pres_i) = match al.selp_present {
-        Some(sp) => {
-            let mp = al.dot.mask.mask_pred()->Some_0;
-            lemma_step_selp_reg(
-                lines,
-                ctx,
-                init,
-                k2 + 4,
-                s6,
-                v6,
-                ev6,
-                sp,
-                al.m_f,
-                al.dot.score_f,
-                mp,
-                !act,
-                m_word,
-                sc,
-                m_ideal,
-                sc_ideal,
-            );
-            let pw = if !act {
-                m_word
-            } else {
-                sc
-            };
-            let pi = if !act {
-                m_ideal
-            } else {
-                sc_ideal
-            };
-            let sn = spec_with_pc(spec_set_f(s6, sp.id, pw), p_pc + 1);
-            let vn = ideal_step(lines, ctx, s6, v6)->Some_0;
-            (1nat, sn, vn, pw, pi)
-        },
-        None => (0nat, s6, v6, sc, sc_ideal),
-    };
-    let k7 = k2 + 4 + dp;
-    let (dw, aw) = if act {
-        lemma_weight_error_at_max(arch, m_word, dots[j_val], sc)
-    } else {
-        lemma_rescale_factor_error(arch, m_word, m_word)
-    };
-    let sub_inst = lines[sub_pc as int]->Inst_inst;
-    let sub_res = sub_rn_f32(arch, pres_w, m_word);
-    assert(sub_res.allows(dw));
-    assert(spec_scalar_result(sub_inst, arch, s7) == Ok(sub_res)) by {
-        reveal(spec_scalar_result);
-    }
-    let diff_cut = pres_i.sub(m_ideal);
-    assert(ideal_transfer(sub_inst, s7, v7) == Some(write_ideal_reg(v7, al.diff_f, Some(diff_cut))))
-        by {
-        reveal(ideal_transfer);
-    }
-    lemma_step_scalar_arith(
-        lines,
-        ctx,
-        init,
-        k7,
-        s7,
-        v7,
-        ev6,
-        sub_inst,
-        al.diff_f,
-        sub_res,
-        diff_cut,
+    assert(v6.regs.get(al.dot.score_f.id) == v2.regs.get(al.dot.score_f.id));
+    assert(v2.regs.get(al.num_f.id) == v0.regs.get(al.num_f.id) && v2.regs.get(al.mass_f.id)
+        == v0.regs.get(al.mass_f.id));
+    assert(v6.regs.get(al.num_f.id) == v0.regs.get(al.num_f.id) && v6.regs.get(al.mass_f.id)
+        == v0.regs.get(al.mass_f.id));
+    let (d_exp, s11, v11, ww, wi) = lemma_exec_acc_iter_weight_exp(
+        lines, ctx, init, view, al, mask_kind, q_row, kv_head, i_val, comp, j_val, hi, m_word,
+        m_ideal, num0, mass0, v_bits, k2 + 4, s6, v6, ev6,
     );
-    assert(spec_scalar_word(sub_inst, ctx, s7)->Ok_0 == dw);
-    let s8 = spec_with_pc(
-        ThreadState { scalar_ordinal: s7.scalar_ordinal + 1, ..spec_set_f(s7, al.diff_f.id, dw) },
-        sub_pc + 1,
-    );
-    let v8 = write_ideal_reg(v7, al.diff_f, Some(diff_cut));
-
-    assert(Storage::F32.finite(0x3fb8_aa3b)) by {
-        reveal(vstd::arithmetic::power::pow);
-        assert(Storage::F32.finite(0x3fb8_aa3b)) by (compute);
-    }
-    let mul_inst = lines[sub_pc as int + 1]->Inst_inst;
-    let mul_res = mul_rn_f32(arch, dw, 0x3fb8_aa3b);
-    assert(mul_res.allows(aw));
-    assert(spec_scalar_result(mul_inst, arch, s8) == Ok(mul_res)) by {
-        reveal(spec_scalar_result);
-    }
-    let s9 = spec_with_pc(
-        ThreadState { scalar_ordinal: s8.scalar_ordinal + 1, ..spec_set_f(s8, al.arg_f.id, aw) },
-        sub_pc + 2,
-    );
-    lemma_scaled_exponent(s8, s9, v8, al.diff_f, al.arg_f, al.exp_f, 0x3fb8_aa3b, pres_i, m_ideal);
-    let arg_cut = diff_cut.mul(Constant::InvLog { n: 2 }.exact());
-    lemma_step_scalar_arith(
-        lines,
-        ctx,
-        init,
-        k7 + 1,
-        s8,
-        v8,
-        ev6,
-        mul_inst,
-        al.arg_f,
-        mul_res,
-        arg_cut,
-    );
-    assert(spec_scalar_word(mul_inst, ctx, s8)->Ok_0 == aw);
-    let v9 = write_ideal_reg(v8, al.arg_f, Some(arg_cut));
-
-    let ex2_inst = lines[sub_pc as int + 2]->Inst_inst;
-    let ex2_res = ex2_approx_ftz_f32(arch, aw);
-    assert(spec_scalar_result(ex2_inst, arch, s9) == Ok(ex2_res)) by {
-        reveal(spec_scalar_result);
-    }
-    let exp_cut = diff_cut.exp();
-    lemma_step_scalar_arith(
-        lines,
-        ctx,
-        init,
-        k7 + 2,
-        s9,
-        v9,
-        ev6,
-        ex2_inst,
-        al.exp_f,
-        ex2_res,
-        exp_cut,
-    );
-    let ew = spec_scalar_word(ex2_inst, ctx, s9)->Ok_0;
-    let s10 = spec_with_pc(
-        ThreadState { scalar_ordinal: s9.scalar_ordinal + 1, ..spec_set_f(s9, al.exp_f.id, ew) },
-        sub_pc + 3,
-    );
-    let v10 = write_ideal_reg(v9, al.exp_f, Some(exp_cut));
-
-    let (dz, s11, v11, ww, wi) = match al.selp_zero {
-        Some(sz) => {
-            let mp = al.dot.mask.mask_pred()->Some_0;
-            lemma_step_selp_zero(
-                lines,
-                ctx,
-                init,
-                k7 + 3,
-                s10,
-                v10,
-                ev6,
-                sz,
-                al.exp_f,
-                mp,
-                !act,
-                ew,
-                exp_cut,
-            );
-            let w_out = if !act {
-                0int
-            } else {
-                ew
-            };
-            let wi_out = if !act {
-                Cut::point(0real)
-            } else {
-                exp_cut
-            };
-            let sn = spec_with_pc(spec_set_f(s10, sz.id, w_out), w_pc);
-            let vn = ideal_step(lines, ctx, s10, v10)->Some_0;
-            (1nat, sn, vn, w_out, wi_out)
-        },
-        None => (0nat, s10, v10, ew, exp_cut),
-    };
-    let k11 = k7 + 3 + dz;
     assert forall|id: u32| !al.clobbers_f(id) implies #[trigger] v11.regs.get(id) == v0.regs.get(
         id,
     ) by {
         assert(v2.regs.get(id) == v0.regs.get(id));
         assert(v6.regs.get(id) == v2.regs.get(id));
-        assert(v7.regs.get(id) == v6.regs.get(id));
-        assert(v8.regs.get(id) == v7.regs.get(id));
-        assert(v9.regs.get(id) == v8.regs.get(id));
-        assert(v10.regs.get(id) == v9.regs.get(id));
     }
-    assert(v11.regs.get(al.num_f.id) == v0.regs.get(al.num_f.id) && v11.regs.get(al.mass_f.id)
-        == v0.regs.get(al.mass_f.id) && v11.regs.get(al.m_f.id) == v0.regs.get(al.m_f.id)
-        && v11.regs.get(al.v_f.id) == None) by {
-        assert(v2.regs.get(al.num_f.id) == v0.regs.get(al.num_f.id));
-        assert(v2.regs.get(al.mass_f.id) == v0.regs.get(al.mass_f.id));
-        assert(v6.regs.get(al.num_f.id) == v2.regs.get(al.num_f.id));
-        assert(v6.regs.get(al.mass_f.id) == v2.regs.get(al.mass_f.id));
-        assert(v6.regs.get(al.v_f.id) == None);
-        assert(v7.regs.get(al.num_f.id) == v6.regs.get(al.num_f.id));
-        assert(v7.regs.get(al.mass_f.id) == v6.regs.get(al.mass_f.id));
-        assert(v7.regs.get(al.m_f.id) == v6.regs.get(al.m_f.id));
-        assert(v7.regs.get(al.v_f.id) == None);
-        assert(v8.regs.get(al.v_f.id) == None && v9.regs.get(al.v_f.id) == None);
-        assert(v10.regs.get(al.num_f.id) == v7.regs.get(al.num_f.id));
-        assert(v10.regs.get(al.mass_f.id) == v7.regs.get(al.mass_f.id));
-        assert(v10.regs.get(al.m_f.id) == v7.regs.get(al.m_f.id));
-        assert(v10.regs.get(al.v_f.id) == None);
-    }
-    ((k11 - k0) as nat, s11, v11, ev6, v_bits, ww, wi)
+    assert(v11.regs.get(al.v_f.id) == None);
+    ((3 + dd + 4 + d_exp) as nat, s11, v11, ev6, v_bits, ww, wi)
 }
 
 } // verus!

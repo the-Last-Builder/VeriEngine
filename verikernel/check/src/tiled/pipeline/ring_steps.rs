@@ -197,6 +197,97 @@ proof fn lemma_mbar_arrive_cta(
     reveal(cta_step_single_thread);
 }
 
+/// Pure `ring_empty_bars` preservation across producer's `MbarrierWaitParity` on `empty[s_cur]`.
+proof fn lemma_ring_empty_bars_wait_preserve(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    cs: &ContractionSpec,
+    place: Placement,
+    rl: RingLayout,
+    num_iters: nat,
+    k_col: nat,
+    rem_arrive: nat,
+    pre: CtaState,
+    post_ready: CtaState,
+    init_empty_poll: bool,
+)
+    requires
+        rl.valid(s, l, cs),
+        placement::general_admissible(l, place),
+        k_col < num_iters,
+        ring_empty_bars(l, place, rl, num_iters, k_col, tma_active_idle(), rem_arrive, pre),
+        post_ready.barrier_phase_vclock == pre.barrier_phase_vclock,
+        post_ready.barrier_phase_tma == pre.barrier_phase_tma,
+        ({
+            let stgs = rl.stages as nat;
+            let s_cur = k_col % stgs;
+            let me = empty_bar_addr(l, place, rl, s_cur);
+            let b = pre.barriers[me];
+            &&& (init_empty_poll ==> k_col / stgs == 0)
+            &&& post_ready.barriers == (if init_empty_poll {
+                pre.barriers
+            } else {
+                pre.barriers.insert(me, phase::Phase { observed: true, ..b })
+            })
+        }),
+    ensures
+        ring_empty_bars(
+            l,
+            place,
+            rl,
+            num_iters,
+            k_col,
+            TmaActive { waited_empty: true, a_state: 0, b_state: 0, expect_done: false },
+            rem_arrive,
+            post_ready,
+        ),
+{
+    reveal(ring_empty_bars);
+    let stgs = rl.stages as nat;
+    let s_cur = k_col % stgs;
+    let me = empty_bar_addr(l, place, rl, s_cur);
+    let b = pre.barriers[me];
+    lemma_mod_bound(k_col as int, stgs as int);
+    lemma_slot_laps_step(k_col, stgs, s_cur);
+    if k_col > 0 {
+        lemma_cur_ne_prev_slot(k_col, stgs);
+    }
+    assert forall|si: nat| si < stgs implies
+        si == s_cur || post_ready.barriers[#[trigger] empty_bar_addr(l, place, rl, si)]
+            == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
+        if si != s_cur {
+            lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, si, s_cur);
+        }
+    }
+    if init_empty_poll {
+        assert(slot_laps_done(k_col, stgs, s_cur) == 0);
+        assert(b.observed);
+    }
+    assert(post_ready.barriers[me].observed);
+    assert forall|si: nat, g: nat|
+        #![trigger post_ready.barrier_phase_vclock.dom().contains((empty_bar_addr(l, place, rl, si), g))]
+        #![trigger post_ready.barrier_phase_vclock[(empty_bar_addr(l, place, rl, si), g)]]
+        #![trigger post_ready.barrier_phase_tma.dom().contains((empty_bar_addr(l, place, rl, si), g))]
+        #![trigger post_ready.barrier_phase_tma[(empty_bar_addr(l, place, rl, si), g)]]
+        si < stgs && g < post_ready.barriers[empty_bar_addr(l, place, rl, si)].generation implies {
+        let mb = empty_bar_addr(l, place, rl, si);
+        let key = (mb, g);
+        &&& post_ready.barrier_phase_vclock.dom().contains(key)
+        &&& post_ready.barrier_phase_vclock[key].len() == rl.num_threads as nat
+        &&& post_ready.barrier_phase_tma.dom().contains(key)
+        &&& tma_has_acquired(
+            post_ready.barrier_phase_tma[key],
+            full_bar_addr(l, place, rl, si),
+            g,
+        )
+    } by {
+        let mb = empty_bar_addr(l, place, rl, si);
+        let key = (mb, g);
+        let _ = pre.barrier_phase_vclock.dom().contains(key);
+        let _ = pre.barrier_phase_tma.dom().contains(key);
+    }
+}
+
 /// Producer thread 0 executes `MbarrierWaitParity(empty[s_cur], empty_par)`.
 pub proof fn lemma_mbar_wait_empty_step(
     s: &OpSpec,
@@ -411,14 +502,9 @@ pub proof fn lemma_mbar_wait_empty_step(
     assert(ring_full_bars(l, place, rl, num_iters, k_col, ta_ready, post_ready)) by {
         reveal(ring_full_bars);
     }
-    assert(ring_empty_bars(l, place, rl, num_iters, k_col, ta_ready, rem_arrive, post_ready)) by {
-        reveal(ring_empty_bars);
-        assert forall|si: nat| si < stgs && si != s_cur implies
-            post_ready.barriers[#[trigger] empty_bar_addr(l, place, rl, si)]
-                == pre.barriers[empty_bar_addr(l, place, rl, si)] by {
-            lemma_ring_bar_addrs_distinct(s, l, cs, place, rl, si, s_cur);
-        }
-    }
+    lemma_ring_empty_bars_wait_preserve(
+        s, l, cs, place, rl, num_iters, k_col, rem_arrive, pre, post_ready, init_empty_poll,
+    );
     assert(ring_active_tiles(
         s, l, inp, place, contexts[0], mem, rl, num_iters, k_col, ta_ready, post_ready,
     )) by {
@@ -855,7 +941,9 @@ pub proof fn lemma_mbar_arrive_empty_step(
         }
         assert forall|si: nat, g: nat|
             #![trigger post.barrier_phase_vclock.dom().contains((empty_bar_addr(l, place, rl, si), g))]
+            #![trigger post.barrier_phase_vclock[(empty_bar_addr(l, place, rl, si), g)]]
             #![trigger post.barrier_phase_tma.dom().contains((empty_bar_addr(l, place, rl, si), g))]
+            #![trigger post.barrier_phase_tma[(empty_bar_addr(l, place, rl, si), g)]]
             si < stgs && g < post.barriers[empty_bar_addr(l, place, rl, si)].generation implies {
             let mb = empty_bar_addr(l, place, rl, si);
             let k2 = (mb, g);

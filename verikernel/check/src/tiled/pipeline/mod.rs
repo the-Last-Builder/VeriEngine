@@ -31,3 +31,6 @@ pub mod sym_arith;
 pub mod sym_step;
 pub mod sym_step_u32;
 pub mod sym_val;
+pub mod verify;
+
+pub use verify::verify_contraction_pipeline;

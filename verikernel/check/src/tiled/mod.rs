@@ -1,6 +1,5 @@
 //! Generalized multi-stage tensor-core pipeline and online rescaled-monoid
-//! verifiers proving `verikernel_model::satisfaction::general::kernel_satisfies_spec`
-//! (and `bridge::lemma_general_kernel_satisfies_spec`).
+//! verifiers proving `verikernel_model::satisfaction::kernel_satisfies_spec`.
 //!
 //! All modules are operator-agnostic algebraic mechanisms (contraction reduction,
 //! `Bf16Dot` affine error envelopes, N-stage TMA + `MbarrierRing` + swizzle
@@ -15,36 +14,42 @@ pub mod pipeline;
 pub mod pipeline_ring;
 pub mod prelude;
 
-use crate::scalar::guidance::Work;
 use crate::scalar::verdict::*;
-use verikernel_format::hint::{Guidance, Hints};
+use verikernel_format::emit::lower_and_encode_ptx;
+use verikernel_format::launch::read_launch;
+use verikernel_format::operator::read_spec;
+use verikernel_format::program::read_program;
+use verikernel_model::satisfaction::*;
 use vstd::prelude::*;
 
 verus! {
 
-/// Attempt generalized verification with legacy `Hints` (strictly erasable).
-pub fn try_verify_hints(
-    s: &[u8],
-    p: &[u8],
-    l: &[u8],
-    _hints: Option<&Hints>,
-) -> (out: Option<(Vec<u8>, Work)>)
+/// Attempt generalized tiled/online-reduce verification on the three canonical
+/// frames `(s, p, l)`. Strictly hint-erased: accepts no hints or guidance and
+/// never alters emitted PTX bytes.
+pub fn try_verify(s: &[u8], p: &[u8], l: &[u8]) -> (out: Option<Vec<u8>>)
     ensures
-        out is Some ==> certified(s@, p@, l@, out->Some_0.0@),
+        out is Some ==> certified(s@, p@, l@, out->Some_0@),
 {
-    None
-}
-
-/// Attempt generalized verification with 3-primitive `Guidance` (strictly erasable).
-pub fn try_verify_guided(
-    s: &[u8],
-    p: &[u8],
-    l: &[u8],
-    _guidance: Option<&Guidance>,
-) -> (out: Option<(Vec<u8>, Work)>)
-    ensures
-        out is Some ==> certified(s@, p@, l@, out->Some_0.0@),
-{
+    let Ok(spec) = read_spec(s) else {
+        return None;
+    };
+    let Ok(prog) = read_program(p) else {
+        return None;
+    };
+    let Ok(launch) = read_launch(l) else {
+        return None;
+    };
+    let Ok((ast, ptx)) = lower_and_encode_ptx(&launch, &prog) else {
+        return None;
+    };
+    proof {
+        assert(ast.lines@ == kernel_lines(&prog));
+    }
+    if pipeline::verify_contraction_pipeline(&spec, &prog, &launch, &ast)
+        || online::verify_online_reduce(&spec, &prog, &launch, &ast.lines) {
+        return Some(ptx);
+    }
     None
 }
 

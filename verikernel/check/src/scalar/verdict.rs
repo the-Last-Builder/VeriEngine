@@ -539,6 +539,17 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
     accept(s, p, l, k)
 }
 
+fn try_tiled<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], v: Verdict<'a>) -> (out: Verdict<'a>)
+    requires v.justified(s@, p@, l@),
+    ensures out.justified(s@, p@, l@),
+{
+    if !matches!(v, Verdict::Inconclusive(_)) { return v; }
+    match crate::tiled::try_verify(s, p, l) {
+        Some(ptx) => Verdict::Pass(CheckedKernel { s, p, l, ptx }),
+        None => v,
+    }
+}
+
 /// Check the three authoritative frames. Suggestions borrow independently:
 /// removing or dropping them never changes the bytes bound into a success.
 pub fn verify<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], hints: Option<&Hints>) -> (report: Report<
@@ -555,12 +566,12 @@ pub fn verify<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], hints: Option<&Hints>) 
             } else {
                 Verdict::Invalid(e)
             };
-            return Report { verdict, work: Work::empty() };
+            return Report { verdict: try_tiled(s, p, l, verdict), work: Work::empty() };
         },
     };
     let plan = advice::plan(s, p, l, hints, &k.contract, &k.program);
     let mut guide = Guide::new(plan);
-    let verdict = decide(s, p, l, k, &mut guide);
+    let verdict = try_tiled(s, p, l, decide(s, p, l, k, &mut guide));
     Report { verdict, work: guide.finish() }
 }
 
@@ -583,12 +594,12 @@ pub fn verify_guided<'a>(
             } else {
                 Verdict::Invalid(e)
             };
-            return Report { verdict, work: Work::empty() };
+            return Report { verdict: try_tiled(s, p, l, verdict), work: Work::empty() };
         },
     };
     let plan = advice::plan_guided(s, p, l, guidance, &k.contract, &k.program);
     let mut guide = Guide::new_guided(plan);
-    let verdict = decide(s, p, l, k, &mut guide);
+    let verdict = try_tiled(s, p, l, decide(s, p, l, k, &mut guide));
     Report { verdict, work: guide.finish() }
 }
 

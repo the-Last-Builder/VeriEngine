@@ -455,6 +455,7 @@ proof fn lemma_tma_swizzle_row_bounds(
             &&& tile_base <= phys && phys + 16 <= tile_base + rows * sw_period
         }),
 {
+    hide(tma_swizzle_addr);
     lemma_tma_tile_swizzle_match(kind, tile_base, line, col_bytes, rows, sw_period);
     let lin_row = tile_base + line * sw_period + col_bytes;
     let phys = tma_swizzle_addr(lin_row, kind);

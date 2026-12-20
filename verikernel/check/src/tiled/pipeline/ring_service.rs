@@ -511,6 +511,9 @@ proof fn lemma_tma_rem0_one_cell(
     hide(input_valid);
     hide(ContractionSpec::valid);
     hide(RingLayout::valid);
+    hide(cell_ideal_value);
+    hide(smem_ideal_typed);
+    hide(tma_global_pos);
     let is_3d = rl.batch_dim is Some;
     let m = l.tensor_maps@[map_id as int];
     assert(m.box_dims@ =~= if is_3d { seq![rl.tile_k, rows, 1u32] } else { seq![rl.tile_k, rows] }
@@ -536,7 +539,10 @@ proof fn lemma_tma_rem0_one_cell(
     assert(post.smem.get(phys + 1) == Some(mem[ga + 1]));
     assert(smem_ideal_typed(Storage::Bf16, post.smem_ideal, phys) == Some(
         Cut::point(Storage::Bf16.decode(element::load(Storage::Bf16, mem, ga))),
-    ));
+    )) by {
+        reveal(cell_ideal_value);
+        reveal(smem_ideal_typed);
+    }
 }
 
 /// Pure `tile_a_loaded` / `tile_b_loaded` proof from the unpacked `rem == 0` TMA writes
