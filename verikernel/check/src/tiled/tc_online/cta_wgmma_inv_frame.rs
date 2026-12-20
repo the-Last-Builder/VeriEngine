@@ -3,6 +3,7 @@
 use super::cta_ctx::*;
 use super::cta_inv::*;
 use super::cta_inv_th::*;
+use super::cta_rescaling_aux::*;
 use super::cta_wgmma_clocks::*;
 use super::cta_wgmma_geo::*;
 use super::cta_wgmma_inv::*;
@@ -76,7 +77,7 @@ pub open spec fn wgmma_frame_hyps(
                 == g2.th[t2].o_tile[oi].m_new_ideal
         })
     &&& (forall|t: int| 0 <= t < n ==> (#[trigger] post.bar_epoch[t]) == post.bar_epoch[0])
-    &&& g2.row_scores == g.row_scores && g2.vt == g.vt
+    &&& active_scores_unchanged(ctx, post, g, g2) && g2.vt == g.vt
     &&& post.pending_wgmmas == pre.pending_wgmmas && post.next_wgmma_group == pre.next_wgmma_group
     &&& post.wgmma_seen_fence == pre.wgmma_seen_fence && post.wgmma_unfenced_f
         == pre.wgmma_unfenced_f && post.wgmma_unfenced_r == pre.wgmma_unfenced_r

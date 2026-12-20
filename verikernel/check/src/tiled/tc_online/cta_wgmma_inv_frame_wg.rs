@@ -57,8 +57,7 @@ proof fn lemma_frame_wg_s2_pending(
 )
     requires
         0 <= cfg.0 < ctx.geo().n_wgs as int && ctx.n_threads() == 128 * ctx.geo().n_wgs,
-        g.th.len() == ctx.n_threads() && g2.th.len() == ctx.n_threads() && g2.row_scores
-            == g.row_scores,
+        g.th.len() == ctx.n_threads() && g2.th.len() == ctx.n_threads(),
         post.pending_wgmmas == pre.pending_wgmmas && post.next_wgmma_group == pre.next_wgmma_group,
         tc_hopper_s2_pending_ok(ctx, pre, g, cfg.0, cfg.1, cfg.2),
         forall|lt: int|
@@ -67,7 +66,6 @@ proof fn lemma_frame_wg_s2_pending(
     ensures
         tc_hopper_s2_pending_ok(ctx, post, g2, cfg.0, cfg.1, cfg.2),
 {
-    hide(TcCtaCtx::row_vecs);
     hide(tc_o_row);
     hide(tc_o_col);
     hide(Samples::fold);

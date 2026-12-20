@@ -1,6 +1,7 @@
 //! Stage-2 entry across updates outside the participating warpgroup.
 use super::cta_ctx::*;
 use super::cta_inv::*;
+use super::cta_rescaling_aux::*;
 use super::cta_wgmma_inv::*;
 use super::cta_wgmma_seq::*;
 use super::plan_types::*;
@@ -108,6 +109,7 @@ pub(super) proof fn lemma_frame_s2_entry_one(
             }
         }
     }
+    lemma_hopper_score_frame(ctx, pre, post, g, g2, t);
 }
 
 } // verus!

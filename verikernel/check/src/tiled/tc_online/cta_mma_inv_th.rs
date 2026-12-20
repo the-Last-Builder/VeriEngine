@@ -5,6 +5,7 @@ use super::cta_inv_th::*;
 pub use super::cta_mma_inv_pred::*;
 use super::cta_mma_pc::*;
 use super::cta_mma_plan::*;
+use super::cta_rescaling_aux::*;
 use super::error_s1::*;
 use super::plan_types::*;
 use verikernel_model::ideal::*;
@@ -163,7 +164,7 @@ pub proof fn lemma_mma_th_s2_inv_frame(
             && pre.ideal_regs.len() == 128 && post.ideal_regs.len() == 128 && pre.packed_regs.len()
             == 128 && post.packed_regs.len() == 128 && g.th.len() == 128 && g2.th.len() == 128
             && g.slots.len() == ctx.geo().stages as nat && g2.slots.len() == ctx.geo().stages as nat
-            && g2.row_scores == g.row_scores,
+            && tile_scores_unchanged(ctx, g, g2, t),
         post.threads[t] == pre.threads[t],
         post.ideal_regs[t] == pre.ideal_regs[t],
         post.packed_regs[t] == pre.packed_regs[t],

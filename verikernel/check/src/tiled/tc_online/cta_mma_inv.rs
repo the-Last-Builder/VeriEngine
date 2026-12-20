@@ -8,6 +8,7 @@ pub use super::cta_mma_inv_pred::*;
 pub use super::cta_mma_inv_th::*;
 use super::cta_mma_pc::*;
 use super::cta_mma_plan::*;
+use super::cta_rescaling_aux::*;
 use super::error_s1::*;
 use super::plan_types::*;
 use verikernel_model::ideal::*;
@@ -74,7 +75,7 @@ pub open spec fn mma_local_frame_ok(
 ) -> bool {
     let geo = ctx.geo();
     let pcs = ctx.plan.pcs;
-    &&& g2.row_scores == g.row_scores
+    &&& active_scores_unchanged(ctx, post, g, g2)
     &&& ((exists|t: int|
         0 <= t < 128 && pcs.loop_hdr_pc as nat <= (#[trigger] post.threads[t]).pc
             && post.threads[t].pc <= pcs.epi_bar0_pc as nat) ==> g2.q_phase is Ready)
