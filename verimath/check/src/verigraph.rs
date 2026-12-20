@@ -2041,8 +2041,27 @@ mod tests {
             ]
         };
 
-        // 1. Valid 3D extracted cut (only writes `state_a` & `y`; `state_b` stays unchanged) -> Pass.
-        let g_valid = GraphSpec {
+        // 1. Valid 3D extracted cut + explicit identity write for unprotected `state_b` -> Pass.
+        let mut db_id = Dag::new();
+        let bc: Vec<ValueId> = (0..3)
+            .map(|a| db_id.push(Expr::Coord { axis: a as u32 }))
+            .collect();
+        let bs_val = db_id.read_nd_horner(0, &bc, &shape3);
+        let state_b_id_spec = make_sym_spec(
+            dims3.clone(),
+            vec![],
+            vec![buf_decl(Storage::F32, &shape3, None)],
+            vec![Access::InOut],
+            vec![false],
+            db_id.0,
+            vec![OutputDef {
+                target: 0,
+                body: bs_val,
+            }],
+            k_tol,
+            vec![None],
+        );
+        let g_missing_state_b_write = GraphSpec {
             slots: base_slots3(),
             states: valid_states(),
             calls: vec![CallCut {
@@ -2053,6 +2072,27 @@ mod tests {
                     buffers: vec![0, 1, 2, 3],
                 },
             }],
+        };
+        assert_eq!(
+            verify_graph_decomposition(&ref_spec, &g_missing_state_b_write),
+            GraphVerdict::Fail(GraphViolation::UnwrittenOutput {
+                ref_buf: 2,
+                slot: 2,
+            })
+        );
+        let mut valid_calls = g_missing_state_b_write.calls;
+        valid_calls.push(CallCut {
+            spec: state_b_id_spec,
+            binding: CallBinding {
+                dims: vec![0, 1, 2],
+                scalars: vec![],
+                buffers: vec![2],
+            },
+        });
+        let g_valid = GraphSpec {
+            slots: base_slots3(),
+            states: valid_states(),
+            calls: valid_calls,
         };
         match verify_graph_decomposition(&ref_spec, &g_valid) {
             GraphVerdict::Pass(cert) => {
@@ -2172,7 +2212,8 @@ mod tests {
             })
         ));
 
-        // 5. 4D unchanged `InOut` state pass-through (zero calls; rank-4 `materialize_external_slot`).
+        // 5. 4D unchanged `InOut` state pass-through with zero calls MUST be rejected
+        //    (`effects_satisfied` requires exact write multiplicity 1 on unprotected rows).
         let shape4 = cshape(&[2, 2, 2, 2]);
         let mut d4 = Dag::new();
         let c4: Vec<ValueId> = (0..4)
@@ -2208,9 +2249,12 @@ mod tests {
             }],
             calls: vec![],
         };
-        assert!(matches!(
+        assert_eq!(
             verify_graph_decomposition(&ref4_id, &g4_id),
-            GraphVerdict::Pass(_)
-        ));
+            GraphVerdict::Fail(GraphViolation::UnwrittenOutput {
+                ref_buf: 0,
+                slot: 0,
+            })
+        );
     }
 }

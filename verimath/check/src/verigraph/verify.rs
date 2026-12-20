@@ -722,6 +722,7 @@ proof fn lemma_assemble_graph_satisfied(
 )
     requires
         graph_well_formed(ref_spec, graph),
+        graph_external_write_multiplicity(graph),
         layout.valid(ref_spec, graph),
         composed.matches_ideal(ref_spec, graph),
         ref_spec.domain.constraints@.len() == 0,
@@ -878,7 +879,12 @@ pub fn verify_graph_decomposition(ref_spec: &OpSpec, graph: &GraphSpec) -> (verd
         oi += 1;
     }
 
+    // 3b. Exact external output & persistent state write multiplicity (`effects_satisfied`).
+    if let Err(v) = check_external_write_multiplicity(ref_spec, graph) {
+        return GraphVerdict::Fail(v);
+    }
     // 4. Domain constraints & non-emptiness witness.
+
     if !ref_spec.domain.constraints.is_empty() {
         return GraphVerdict::Inconclusive(
             GraphInconclusive::Unsupported { reason: UnsupportedReason::UnsupportedExpr },
@@ -2346,6 +2352,277 @@ mod tests {
                 call: 0,
                 local_buf: 0,
                 slot: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_zero_write_inout_duplicate_output_write_rw_aliasing_and_exact_bitwise_mode() {
+        let n = 4u64;
+        let k_tol = tol_exact(-20);
+
+        // 1. Zero-write empty graph on an unprotected `InOut` identity reference -> UnwrittenOutput.
+        let mut d_id = Dag::new();
+        let c0 = d_id.push(Expr::Coord { axis: 0 });
+        let s0 = d_id.read_1d(0, c0);
+        let ref_inout_id = make_spec(
+            vec![],
+            vec![f32_buf(&[n], Some(unit_range()))],
+            vec![Access::InOut],
+            vec![false],
+            d_id.0,
+            vec![OutputDef {
+                target: 0,
+                body: s0,
+            }],
+            tol_exact(-10),
+            vec![None],
+            Storage::F32,
+        );
+        let g_empty_inout = GraphSpec {
+            slots: vec![SlotDecl {
+                kind: SlotKind::State { ref_buf: 0 },
+                dtype: Storage::F32,
+                shape: cshape(&[n]),
+                value_range: Some(unit_range()),
+            }],
+            states: vec![StateTransition {
+                ref_state_buf: 0,
+                read_slot: 0,
+                write_slot: 0,
+                null_slot_protected: false,
+            }],
+            calls: vec![],
+        };
+        assert_eq!(
+            verify_graph_decomposition(&ref_inout_id, &g_empty_inout),
+            GraphVerdict::Fail(GraphViolation::UnwrittenOutput {
+                ref_buf: 0,
+                slot: 0,
+            })
+        );
+
+        // Reference `y = x + x` (`0: x In`, `1: y Out`, `Mode::ExactAlgebraic`).
+        let mut d_ref = Dag::new();
+        let rc0 = d_ref.push(Expr::Coord { axis: 0 });
+        let rx = d_ref.read_1d(0, rc0);
+        let ry = d_ref.add(rx, rx);
+        let ref_add = make_spec(
+            vec![],
+            vec![f32_buf(&[n], Some(unit_range())), f32_buf(&[n], None)],
+            vec![Access::In, Access::Out],
+            vec![false, false],
+            d_ref.0,
+            vec![OutputDef {
+                target: 1,
+                body: ry,
+            }],
+            tol_exact(-10),
+            vec![None, None],
+            Storage::F32,
+        );
+
+        let build_double_out = |mode: Mode| {
+            let mut dk = Dag::new();
+            let kc0 = dk.push(Expr::Coord { axis: 0 });
+            let kx = dk.read_1d(0, kc0);
+            let ky = dk.add(kx, kx);
+            let default_tol = match mode {
+                Mode::ExactBitwise => TolerancePolicy::ExactBits,
+                Mode::ExactAlgebraic => k_tol,
+            };
+            OpSpec {
+                domain: Domain {
+                    dims: vec![],
+                    scalars: vec![],
+                    buffers: vec![f32_buf(&[n], None), f32_buf(&[n], None)],
+                    constraints: vec![],
+                },
+                math: Math {
+                    nodes: dk.0,
+                    outputs: vec![OutputDef {
+                        target: 1,
+                        body: ky,
+                    }],
+                },
+                numerics: Numerics {
+                    mode,
+                    min_acc_dtype: Storage::F32,
+                    require_finite: true,
+                    default_tolerance: Some(default_tol),
+                    output_tolerance: vec![None, None],
+                },
+                effects: Effects {
+                    access: vec![Access::In, Access::Out],
+                    null_slot_protected: vec![false, false],
+                },
+            }
+        };
+
+        let slots_xy = || {
+            vec![
+                SlotDecl {
+                    kind: SlotKind::ExternalIn { ref_buf: 0 },
+                    dtype: Storage::F32,
+                    shape: cshape(&[n]),
+                    value_range: Some(unit_range()),
+                },
+                SlotDecl {
+                    kind: SlotKind::ExternalOut { ref_buf: 1 },
+                    dtype: Storage::F32,
+                    shape: cshape(&[n]),
+                    value_range: None,
+                },
+            ]
+        };
+
+        // 2. Duplicate write to external output slot `1` across two calls -> DuplicateOutputWrite.
+        let g_dup_out = GraphSpec {
+            slots: slots_xy(),
+            states: vec![],
+            calls: vec![
+                CallCut {
+                    spec: build_double_out(Mode::ExactAlgebraic),
+                    binding: CallBinding {
+                        dims: vec![],
+                        scalars: vec![],
+                        buffers: vec![0, 1],
+                    },
+                },
+                CallCut {
+                    spec: build_double_out(Mode::ExactAlgebraic),
+                    binding: CallBinding {
+                        dims: vec![],
+                        scalars: vec![],
+                        buffers: vec![0, 1],
+                    },
+                },
+            ],
+        };
+        assert_eq!(
+            verify_graph_decomposition(&ref_add, &g_dup_out),
+            GraphVerdict::Fail(GraphViolation::DuplicateOutputWrite {
+                ref_buf: 1,
+                slot: 1,
+                first_call: 0,
+                second_call: 1,
+            })
+        );
+
+        // 3. Intra-call `In` + `Out` aliasing on the same slot (both buffer orders) -> IllegalWrite.
+        let mut slots_rw = slots_xy();
+        slots_rw.push(SlotDecl {
+            kind: SlotKind::Intermediate,
+            dtype: Storage::F32,
+            shape: cshape(&[n]),
+            value_range: None,
+        });
+        let g_rw_in_then_out = GraphSpec {
+            slots: slots_rw,
+            states: vec![],
+            calls: vec![
+                CallCut {
+                    spec: build_double_out(Mode::ExactAlgebraic),
+                    binding: CallBinding {
+                        dims: vec![],
+                        scalars: vec![],
+                        buffers: vec![0, 2],
+                    },
+                },
+                CallCut {
+                    spec: build_double_out(Mode::ExactAlgebraic),
+                    binding: CallBinding {
+                        dims: vec![],
+                        scalars: vec![],
+                        buffers: vec![2, 2],
+                    },
+                },
+            ],
+        };
+        assert_eq!(
+            verify_graph_decomposition(&ref_add, &g_rw_in_then_out),
+            GraphVerdict::Fail(GraphViolation::IllegalWrite {
+                call: 1,
+                local_buf: 1,
+                slot: 2,
+            })
+        );
+
+        let mut dk_rev = Dag::new();
+        let krc0 = dk_rev.push(Expr::Coord { axis: 0 });
+        let krx = dk_rev.read_1d(1, krc0);
+        let kry = dk_rev.add(krx, krx);
+        let out_then_in_spec = make_spec(
+            vec![],
+            vec![f32_buf(&[n], None), f32_buf(&[n], None)],
+            vec![Access::Out, Access::In],
+            vec![false, false],
+            dk_rev.0,
+            vec![OutputDef {
+                target: 0,
+                body: kry,
+            }],
+            k_tol,
+            vec![None, None],
+            Storage::F32,
+        );
+        let mut slots_rw_rev = slots_xy();
+        slots_rw_rev.push(SlotDecl {
+            kind: SlotKind::Intermediate,
+            dtype: Storage::F32,
+            shape: cshape(&[n]),
+            value_range: None,
+        });
+        let g_rw_out_then_in = GraphSpec {
+            slots: slots_rw_rev,
+            states: vec![],
+            calls: vec![
+                CallCut {
+                    spec: build_double_out(Mode::ExactAlgebraic),
+                    binding: CallBinding {
+                        dims: vec![],
+                        scalars: vec![],
+                        buffers: vec![0, 2],
+                    },
+                },
+                CallCut {
+                    spec: out_then_in_spec,
+                    binding: CallBinding {
+                        dims: vec![],
+                        scalars: vec![],
+                        buffers: vec![2, 2],
+                    },
+                },
+            ],
+        };
+        assert_eq!(
+            verify_graph_decomposition(&ref_add, &g_rw_out_then_in),
+            GraphVerdict::Fail(GraphViolation::IllegalWrite {
+                call: 1,
+                local_buf: 1,
+                slot: 2,
+            })
+        );
+
+        // 4. `ExactBitwise` call inside `ExactAlgebraic` reference -> CallModeIncompatible.
+        let g_bitwise_in_alg = GraphSpec {
+            slots: slots_xy(),
+            states: vec![],
+            calls: vec![CallCut {
+                spec: build_double_out(Mode::ExactBitwise),
+                binding: CallBinding {
+                    dims: vec![],
+                    scalars: vec![],
+                    buffers: vec![0, 1],
+                },
+            }],
+        };
+        assert_eq!(
+            verify_graph_decomposition(&ref_add, &g_bitwise_in_alg),
+            GraphVerdict::Fail(GraphViolation::MalformedGraph {
+                opt_call: Some(0),
+                opt_slot: None,
+                code: StructureError::CallModeIncompatible,
             })
         );
     }

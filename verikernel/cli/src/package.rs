@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
-use verikernel_check::CheckedKernel;
+use verikernel_check::{CheckedGraph, CheckedKernel};
 use verikernel_format::{WireError, read_launch, read_program, read_spec};
 use verimath_check::verigraph::GraphCertificate;
 
@@ -459,5 +459,55 @@ pub fn package_checked_kernel(
         ptxas,
         candidate,
         graph_calls: graph_cert.map(|c| c.call_count),
+    })
+}
+
+/// Complete set of packaged `.cubin` + `OpCandidate` artifacts produced from an
+/// unforgeable [`CheckedGraph`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackagedGraph {
+    /// Packaged artifacts in exact `CheckedGraph::kernels()` call order.
+    pub artifacts: Vec<PackagedArtifact>,
+    /// Verified graph call count from `CheckedGraph::certificate()`.
+    pub call_count: usize,
+    /// Verified graph slot count from `CheckedGraph::certificate()`.
+    pub slot_count: usize,
+    /// Verified external output buffer IDs.
+    pub verified_outputs: Vec<u32>,
+    /// Verified persistent `InOut` state buffer IDs.
+    pub verified_states: Vec<u32>,
+}
+
+/// Assemble every certified call kernel in an unforgeable [`CheckedGraph`] via
+/// `ptxas` (strictly zero spills), persisting content-addressed `<out_dir>/<sha256>`
+/// `.cubin` blobs and schema-exact `OpCandidate` JSON files.
+pub fn package_checked_graph(
+    checked_graph: &CheckedGraph<'_>,
+    specs: &[PackageSpec],
+) -> Result<PackagedGraph, PackageError> {
+    let cert = checked_graph.certificate();
+    if cert.verified_outputs.is_empty() && cert.verified_states.is_empty() {
+        return Err(PackageError::EmptyGraphCertificate);
+    }
+    if specs.len() != checked_graph.len() {
+        return Err(PackageError::CallerApi {
+            subject: "PackageSpec",
+            detail: format!(
+                "expected {} packaging specs for CheckedGraph, got {}",
+                checked_graph.len(),
+                specs.len()
+            ),
+        });
+    }
+    let mut artifacts = Vec::with_capacity(checked_graph.len());
+    for (kernel, spec) in checked_graph.kernels().iter().zip(specs.iter()) {
+        artifacts.push(package_checked_kernel(kernel, spec, Some(cert))?);
+    }
+    Ok(PackagedGraph {
+        artifacts,
+        call_count: cert.call_count,
+        slot_count: cert.slot_count,
+        verified_outputs: cert.verified_outputs.clone(),
+        verified_states: cert.verified_states.clone(),
     })
 }

@@ -17,9 +17,12 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
-use verikernel_check::{Verdict, verify};
-use verikernel_cli::{PackageSpec, package_checked_kernel, sha256_hex, target_arch_str};
-use verikernel_format::{OwnedHints, read_hints, read_launch};
+use verikernel_check::{GraphBindError, Verdict, verify, verify_certified_graph};
+use verikernel_cli::{
+    GraphManifestJson, PackageSpec, package_checked_graph, package_checked_kernel, sha256_hex,
+    target_arch_str,
+};
+use verikernel_format::{OwnedHints, read_hints, read_launch, read_spec};
 
 #[derive(Parser)]
 #[command(
@@ -54,6 +57,35 @@ enum Command {
     /// Verify frozen frames, assemble certified PTX via ptxas (zero spills),
     /// and emit content-addressed .cubin plus OpCandidate JSON.
     Package(PackageArgs),
+    /// Verify every cut kernel in a graph manifest and certify full VeriGraph
+    /// decomposition + canonical cut-to-kernel binding.
+    VerifyGraph {
+        /// Path to the JSON graph manifest binding reference spec and cut submissions.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Emit structured JSON output instead of line-oriented facts.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a complete multi-cut graph via verify_certified_graph and package
+    /// every certified kernel into zero-spill .cubin + OpCandidate JSON artifacts.
+    PackageGraph(PackageGraphArgs),
+}
+
+#[derive(Args)]
+struct PackageGraphArgs {
+    /// Path to the JSON graph manifest binding reference spec and cut submissions.
+    #[arg(long)]
+    manifest: PathBuf,
+    /// Output directory for content-addressed <sha256> cubin blobs and candidate JSONs.
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// Optional ptxas executable path (defaults to `ptxas`).
+    #[arg(long, default_value = "ptxas")]
+    ptxas: String,
+    /// Emit structured JSON output instead of line-oriented facts.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -127,7 +159,65 @@ struct CliReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     registers: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    calls: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slots: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_outputs: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_states: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifacts: Option<Vec<GraphArtifactReport>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+}
+
+#[derive(Serialize)]
+struct GraphArtifactReport {
+    call: usize,
+    op: String,
+    target_sm: String,
+    entry: String,
+    sha256: String,
+    cubin_path: String,
+    candidate_path: String,
+    cubin_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registers: Option<u32>,
+}
+
+impl CliReport {
+    fn empty(
+        command: &'static str,
+        verdict: &'static str,
+        exit_code: u8,
+        duration_ms: u64,
+    ) -> Self {
+        Self {
+            command,
+            verdict,
+            exit_code,
+            duration_ms,
+            category: None,
+            target_sm: None,
+            entry: None,
+            ptx_bytes: None,
+            ptx_sha256: None,
+            hints_reused: None,
+            hints_issue: None,
+            sha256: None,
+            cubin_path: None,
+            candidate_path: None,
+            cubin_bytes: None,
+            registers: None,
+            calls: None,
+            slots: None,
+            verified_outputs: None,
+            verified_states: None,
+            artifacts: None,
+            detail: None,
+        }
+    }
 }
 
 fn elapsed_ms(start: Instant) -> u64 {
@@ -228,25 +318,25 @@ fn fail_report(
     start: Instant,
     as_json: bool,
 ) -> ExitCode {
-    let report = CliReport {
-        command,
-        verdict: "FAIL",
-        exit_code: 1,
-        duration_ms: elapsed_ms(start),
-        category: Some(category),
-        target_sm: None,
-        entry: None,
-        ptx_bytes: None,
-        ptx_sha256: None,
-        hints_reused: None,
-        hints_issue: None,
-        sha256: None,
-        cubin_path: None,
-        candidate_path: None,
-        cubin_bytes: None,
-        registers: None,
-        detail: Some(detail),
-    };
+    let mut report = CliReport::empty(command, "FAIL", 1, elapsed_ms(start));
+    report.category = Some(category);
+    report.detail = Some(detail);
+    emit_report(&report, &[], as_json)
+}
+
+fn inconclusive_report(
+    command: &'static str,
+    detail: String,
+    hints_reused: Option<u64>,
+    hints_issue: Option<String>,
+    start: Instant,
+    as_json: bool,
+) -> ExitCode {
+    let mut report = CliReport::empty(command, "INCONCLUSIVE", 2, elapsed_ms(start));
+    report.category = Some("Verify");
+    report.hints_reused = hints_reused;
+    report.hints_issue = hints_issue;
+    report.detail = Some(detail);
     emit_report(&report, &[], as_json)
 }
 
@@ -304,25 +394,13 @@ fn run_verify(
             }
             verify_fact.push_str(&format!(" · {verify_ms}ms"));
             let facts = vec![verify_fact];
-            let report = CliReport {
-                command: "verify",
-                verdict: "PASS",
-                exit_code: 0,
-                duration_ms: elapsed_ms(start),
-                category: None,
-                target_sm: Some(target_sm),
-                entry: Some(entry),
-                ptx_bytes: Some(ptx_bytes),
-                ptx_sha256: Some(ptx_sha256),
-                hints_reused,
-                hints_issue,
-                sha256: None,
-                cubin_path: None,
-                candidate_path: None,
-                cubin_bytes: None,
-                registers: None,
-                detail: None,
-            };
+            let mut report = CliReport::empty("verify", "PASS", 0, elapsed_ms(start));
+            report.target_sm = Some(target_sm);
+            report.entry = Some(entry);
+            report.ptx_bytes = Some(ptx_bytes);
+            report.ptx_sha256 = Some(ptx_sha256);
+            report.hints_reused = hints_reused;
+            report.hints_issue = hints_issue;
             emit_report(&report, &facts, as_json)
         }
         Verdict::Fail(violation) => {
@@ -331,28 +409,14 @@ fn run_verify(
         Verdict::Invalid(err) => {
             fail_report("verify", "Verify", format!("{err:?}"), start, as_json)
         }
-        Verdict::Inconclusive(pending) => {
-            let report = CliReport {
-                command: "verify",
-                verdict: "INCONCLUSIVE",
-                exit_code: 2,
-                duration_ms: elapsed_ms(start),
-                category: Some("Verify"),
-                target_sm: None,
-                entry: None,
-                ptx_bytes: None,
-                ptx_sha256: None,
-                hints_reused,
-                hints_issue,
-                sha256: None,
-                cubin_path: None,
-                candidate_path: None,
-                cubin_bytes: None,
-                registers: None,
-                detail: Some(format!("{pending:?}")),
-            };
-            emit_report(&report, &[], as_json)
-        }
+        Verdict::Inconclusive(pending) => inconclusive_report(
+            "verify",
+            format!("{pending:?}"),
+            hints_reused,
+            hints_issue,
+            start,
+            as_json,
+        ),
     }
 }
 
@@ -401,26 +465,14 @@ fn run_package(args: PackageArgs) -> ExitCode {
             return fail_report("package", "Verify", format!("{err:?}"), start, as_json);
         }
         Verdict::Inconclusive(pending) => {
-            let report = CliReport {
-                command: "package",
-                verdict: "INCONCLUSIVE",
-                exit_code: 2,
-                duration_ms: elapsed_ms(start),
-                category: Some("Verify"),
-                target_sm: None,
-                entry: None,
-                ptx_bytes: None,
-                ptx_sha256: None,
+            return inconclusive_report(
+                "package",
+                format!("{pending:?}"),
                 hints_reused,
                 hints_issue,
-                sha256: None,
-                cubin_path: None,
-                candidate_path: None,
-                cubin_bytes: None,
-                registers: None,
-                detail: Some(format!("{pending:?}")),
-            };
-            return emit_report(&report, &[], as_json);
+                start,
+                as_json,
+            );
         }
     };
     let verify_ms = elapsed_ms(verify_start);
@@ -475,28 +527,285 @@ fn run_package(args: PackageArgs) -> ExitCode {
                     pkg_ms
                 ),
             ];
-            let report = CliReport {
-                command: "package",
-                verdict: "PASS",
-                exit_code: 0,
-                duration_ms: elapsed_ms(start),
-                category: None,
-                target_sm: Some(artifact.target_sm),
-                entry: Some(artifact.entry),
-                ptx_bytes: Some(ptx_bytes),
-                ptx_sha256: Some(ptx_sha256),
-                hints_reused,
-                hints_issue,
-                sha256: Some(artifact.sha256),
-                cubin_path: Some(artifact.cubin_path.display().to_string()),
-                candidate_path: Some(artifact.candidate_path.display().to_string()),
-                cubin_bytes: Some(artifact.cubin_bytes),
-                registers: artifact.ptxas.registers,
-                detail: None,
-            };
+            let mut report = CliReport::empty("package", "PASS", 0, elapsed_ms(start));
+            report.target_sm = Some(artifact.target_sm);
+            report.entry = Some(artifact.entry);
+            report.ptx_bytes = Some(ptx_bytes);
+            report.ptx_sha256 = Some(ptx_sha256);
+            report.hints_reused = hints_reused;
+            report.hints_issue = hints_issue;
+            report.sha256 = Some(artifact.sha256);
+            report.cubin_path = Some(artifact.cubin_path.display().to_string());
+            report.candidate_path = Some(artifact.candidate_path.display().to_string());
+            report.cubin_bytes = Some(artifact.cubin_bytes);
+            report.registers = artifact.ptxas.registers;
             emit_report(&report, &facts, as_json)
         }
         Err(err) => fail_report("package", err.category(), err.to_string(), start, as_json),
+    }
+}
+
+struct LoadedCallFrames {
+    s: Vec<u8>,
+    cut_s: Vec<u8>,
+    p: Vec<u8>,
+    l: Vec<u8>,
+    hints: Option<OwnedHints>,
+}
+
+struct LoadedGraphInputs {
+    manifest: GraphManifestJson,
+    ref_spec_bytes: Vec<u8>,
+    calls: Vec<LoadedCallFrames>,
+}
+
+fn load_graph_inputs(manifest_path: &Path) -> Result<LoadedGraphInputs, String> {
+    let raw = fs::read_to_string(manifest_path).map_err(|err| {
+        format!(
+            "failed to read graph manifest `{}`: {err}",
+            manifest_path.display()
+        )
+    })?;
+    let manifest: GraphManifestJson = serde_json::from_str(&raw).map_err(|err| {
+        format!(
+            "failed to parse graph manifest `{}`: {err}",
+            manifest_path.display()
+        )
+    })?;
+    let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let ref_path = GraphManifestJson::resolve_path(base_dir, &manifest.ref_spec);
+    let ref_spec_bytes = read_frame("ref_spec", &ref_path)?;
+
+    let mut calls = Vec::with_capacity(manifest.calls.len());
+    for (idx, call) in manifest.calls.iter().enumerate() {
+        let s_path = GraphManifestJson::resolve_path(base_dir, &call.spec);
+        let p_path = GraphManifestJson::resolve_path(base_dir, &call.program);
+        let l_path = GraphManifestJson::resolve_path(base_dir, &call.launch);
+        let s = read_frame("call_spec", &s_path).map_err(|e| format!("call {idx}: {e}"))?;
+        let cut_s = match &call.cut_spec {
+            Some(custom) => {
+                let cut_path = GraphManifestJson::resolve_path(base_dir, custom);
+                read_frame("cut_spec", &cut_path).map_err(|e| format!("call {idx}: {e}"))?
+            }
+            None => s.clone(),
+        };
+        let p = read_frame("call_program", &p_path).map_err(|e| format!("call {idx}: {e}"))?;
+        let l = read_frame("call_launch", &l_path).map_err(|e| format!("call {idx}: {e}"))?;
+        let hints_path = call
+            .hints
+            .as_ref()
+            .map(|hp| GraphManifestJson::resolve_path(base_dir, hp));
+        let hints =
+            load_optional_hints(hints_path.as_deref()).map_err(|e| format!("call {idx}: {e}"))?;
+        calls.push(LoadedCallFrames {
+            s,
+            cut_s,
+            p,
+            l,
+            hints,
+        });
+    }
+
+    Ok(LoadedGraphInputs {
+        manifest,
+        ref_spec_bytes,
+        calls,
+    })
+}
+
+fn certify_loaded_graph<'a>(
+    loaded: &'a LoadedGraphInputs,
+    command: &'static str,
+    start: Instant,
+    as_json: bool,
+) -> Result<verikernel_check::CheckedGraph<'a>, ExitCode> {
+    let mut kernels = Vec::with_capacity(loaded.calls.len());
+    let mut call_specs = Vec::with_capacity(loaded.calls.len());
+    for (idx, call) in loaded.calls.iter().enumerate() {
+        let report = verify_with_optional_hints(&call.s, &call.p, &call.l, call.hints.as_ref());
+        let checked = match report.verdict {
+            Verdict::Pass(k) => k,
+            Verdict::Fail(v) => {
+                return Err(fail_report(
+                    command,
+                    "Verify",
+                    format!("call {idx}: {v:?}"),
+                    start,
+                    as_json,
+                ));
+            }
+            Verdict::Invalid(e) => {
+                return Err(fail_report(
+                    command,
+                    "Verify",
+                    format!("call {idx}: {e:?}"),
+                    start,
+                    as_json,
+                ));
+            }
+            Verdict::Inconclusive(pending) => {
+                return Err(inconclusive_report(
+                    command,
+                    format!("call {idx}: {pending:?}"),
+                    None,
+                    None,
+                    start,
+                    as_json,
+                ));
+            }
+        };
+        let decoded_cut = read_spec(&call.cut_s).map_err(|err| {
+            fail_report(
+                command,
+                "CallerApi",
+                format!("call {idx}: failed to decode cut_spec: {err:?}"),
+                start,
+                as_json,
+            )
+        })?;
+        kernels.push(checked);
+        call_specs.push(decoded_cut);
+    }
+
+    let graph_spec = loaded
+        .manifest
+        .to_graph_spec(call_specs)
+        .map_err(|detail| fail_report(command, "CallerApi", detail, start, as_json))?;
+
+    match verify_certified_graph(&loaded.ref_spec_bytes, &graph_spec, kernels) {
+        Ok(cg) => Ok(cg),
+        Err(GraphBindError::DecompositionInconclusive(reason)) => Err(inconclusive_report(
+            command,
+            format!("{reason:?}"),
+            None,
+            None,
+            start,
+            as_json,
+        )),
+        Err(err) => Err(fail_report(
+            command,
+            "Verify",
+            format!("{err:?}"),
+            start,
+            as_json,
+        )),
+    }
+}
+
+fn run_verify_graph(manifest_path: &Path, as_json: bool) -> ExitCode {
+    let start = Instant::now();
+    let loaded = match load_graph_inputs(manifest_path) {
+        Ok(loaded) => loaded,
+        Err(detail) => return fail_report("verify-graph", "CallerApi", detail, start, as_json),
+    };
+    let verify_start = Instant::now();
+    let checked_graph = match certify_loaded_graph(&loaded, "verify-graph", start, as_json) {
+        Ok(cg) => cg,
+        Err(code) => return code,
+    };
+    let verify_ms = elapsed_ms(verify_start);
+    let cert = checked_graph.certificate();
+    let facts = vec![format!(
+        "verify-graph · calls={} · slots={} · outputs={:?} · states={:?} · {}ms",
+        cert.call_count, cert.slot_count, cert.verified_outputs, cert.verified_states, verify_ms
+    )];
+    let mut report = CliReport::empty("verify-graph", "PASS", 0, elapsed_ms(start));
+    report.calls = Some(cert.call_count);
+    report.slots = Some(cert.slot_count);
+    report.verified_outputs = Some(cert.verified_outputs.clone());
+    report.verified_states = Some(cert.verified_states.clone());
+    emit_report(&report, &facts, as_json)
+}
+
+fn run_package_graph(args: PackageGraphArgs) -> ExitCode {
+    let start = Instant::now();
+    let as_json = args.json;
+    let loaded = match load_graph_inputs(&args.manifest) {
+        Ok(loaded) => loaded,
+        Err(detail) => return fail_report("package-graph", "CallerApi", detail, start, as_json),
+    };
+    let verify_start = Instant::now();
+    let checked_graph = match certify_loaded_graph(&loaded, "package-graph", start, as_json) {
+        Ok(cg) => cg,
+        Err(code) => return code,
+    };
+    let verify_ms = elapsed_ms(verify_start);
+
+    let mut pkg_specs = Vec::with_capacity(loaded.manifest.calls.len());
+    for (idx, call) in loaded.manifest.calls.iter().enumerate() {
+        let op = call.op.clone().unwrap_or_else(|| format!("call_{idx}"));
+        let module_name = call
+            .module_name
+            .clone()
+            .unwrap_or_else(|| format!("cand_{op}"));
+        let repro_cmd = format!(
+            "verikernel package-graph --manifest {} --out-dir {}",
+            args.manifest.display(),
+            args.out_dir.display(),
+        );
+        let mut spec = PackageSpec::new(op.clone(), module_name, &args.out_dir, repro_cmd);
+        spec.candidate_out = Some(args.out_dir.join(format!("candidate_{idx}_{op}.json")));
+        spec.ptxas_bin = args.ptxas.clone();
+        spec.dim_param_overrides = call.dim_params.clone();
+        pkg_specs.push(spec);
+    }
+
+    let pkg_start = Instant::now();
+    match package_checked_graph(&checked_graph, &pkg_specs) {
+        Ok(packaged) => {
+            let pkg_ms = elapsed_ms(pkg_start);
+            let mut facts = vec![format!(
+                "verify-graph · calls={} · slots={} · outputs={:?} · states={:?} · {}ms",
+                packaged.call_count,
+                packaged.slot_count,
+                packaged.verified_outputs,
+                packaged.verified_states,
+                verify_ms
+            )];
+            let mut artifact_reports = Vec::with_capacity(packaged.artifacts.len());
+            for (idx, art) in packaged.artifacts.iter().enumerate() {
+                let reg_field = art
+                    .ptxas
+                    .registers
+                    .map_or_else(|| "unknown".to_owned(), |r| r.to_string());
+                facts.push(format!(
+                    "package-call · call={} · op={} · target={} · sha256={} · cubin={} · candidate={} · regs={} · spills=0 · {}ms",
+                    idx,
+                    art.candidate.op,
+                    art.target_sm,
+                    art.sha256,
+                    art.cubin_path.display(),
+                    art.candidate_path.display(),
+                    reg_field,
+                    pkg_ms
+                ));
+                artifact_reports.push(GraphArtifactReport {
+                    call: idx,
+                    op: art.candidate.op.clone(),
+                    target_sm: art.target_sm.clone(),
+                    entry: art.entry.clone(),
+                    sha256: art.sha256.clone(),
+                    cubin_path: art.cubin_path.display().to_string(),
+                    candidate_path: art.candidate_path.display().to_string(),
+                    cubin_bytes: art.cubin_bytes,
+                    registers: art.ptxas.registers,
+                });
+            }
+            let mut report = CliReport::empty("package-graph", "PASS", 0, elapsed_ms(start));
+            report.calls = Some(packaged.call_count);
+            report.slots = Some(packaged.slot_count);
+            report.verified_outputs = Some(packaged.verified_outputs);
+            report.verified_states = Some(packaged.verified_states);
+            report.artifacts = Some(artifact_reports);
+            emit_report(&report, &facts, as_json)
+        }
+        Err(err) => fail_report(
+            "package-graph",
+            err.category(),
+            err.to_string(),
+            start,
+            as_json,
+        ),
     }
 }
 
@@ -511,5 +820,7 @@ fn main() -> ExitCode {
             json,
         } => run_verify(&spec, &program, &launch, hints.as_deref(), json),
         Command::Package(args) => run_package(args),
+        Command::VerifyGraph { manifest, json } => run_verify_graph(&manifest, json),
+        Command::PackageGraph(args) => run_package_graph(args),
     }
 }

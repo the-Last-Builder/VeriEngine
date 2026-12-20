@@ -92,6 +92,21 @@ def parse_args() -> argparse.Namespace:
         help="Frozen VeriKernel launch frame (L) for --verikernel mode.",
     )
     parser.add_argument(
+        "--hints",
+        type=pathlib.Path,
+        help="Optional frozen canonical VeriKernel hints frame (H) for --verikernel mode.",
+    )
+    parser.add_argument(
+        "--verikernel-graph",
+        action="store_true",
+        help="Certify and package a multi-cut VeriGraph manifest via `verikernel package-graph`.",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=pathlib.Path,
+        help="JSON graph manifest path for --verikernel-graph mode.",
+    )
+    parser.add_argument(
         "--verikernel-bin",
         default="verikernel",
         help="Path to the `verikernel` CLI binary for --verikernel mode.",
@@ -225,6 +240,8 @@ def run_verikernel_package(args: argparse.Namespace) -> int:
         "--ptxas",
         args.ptxas,
     ]
+    if args.hints is not None:
+        vk_cmd.extend(["--hints", str(args.hints)])
     for mapping in args.dim_param:
         vk_cmd.extend(["--dim-param", mapping])
 
@@ -236,6 +253,44 @@ def run_verikernel_package(args: argparse.Namespace) -> int:
         if not path.is_file():
             print(f"error: {label} frame not found: {path}", file=sys.stderr)
             return 2
+    if args.hints is not None and not args.hints.is_file():
+        print(f"error: hints frame not found: {args.hints}", file=sys.stderr)
+        return 2
+
+    if shutil.which(args.verikernel_bin) is None and not pathlib.Path(args.verikernel_bin).is_file():
+        print(
+            f"error: `{args.verikernel_bin}` not found on PATH "
+            "(build with `cargo build -p verikernel-cli --bin verikernel`)",
+            file=sys.stderr,
+        )
+        return 2
+
+    proc = subprocess.run(vk_cmd)
+    return proc.returncode
+
+
+def run_verikernel_graph_package(args: argparse.Namespace) -> int:
+    if args.manifest is None:
+        print("error: --verikernel-graph requires --manifest", file=sys.stderr)
+        return 2
+
+    vk_cmd = [
+        args.verikernel_bin,
+        "package-graph",
+        "--manifest",
+        str(args.manifest),
+        "--out-dir",
+        str(args.out_dir),
+        "--ptxas",
+        args.ptxas,
+    ]
+    if args.dry_run:
+        print(" ".join(shlex.quote(x) for x in vk_cmd))
+        return 0
+
+    if not args.manifest.is_file():
+        print(f"error: graph manifest not found: {args.manifest}", file=sys.stderr)
+        return 2
 
     if shutil.which(args.verikernel_bin) is None and not pathlib.Path(args.verikernel_bin).is_file():
         print(
@@ -251,6 +306,8 @@ def run_verikernel_package(args: argparse.Namespace) -> int:
 
 def main() -> int:
     args = parse_args()
+    if args.verikernel_graph:
+        return run_verikernel_graph_package(args)
     if args.verikernel:
         return run_verikernel_package(args)
     nvcc_cmd = [

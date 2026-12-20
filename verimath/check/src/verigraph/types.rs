@@ -31,6 +31,7 @@ pub enum StructureError {
     CallSlotOutOfRange,
     CallSlotTypeMismatch,
     CallSlotShapeMismatch,
+    CallModeIncompatible,
 }
 
 /// Exact structural dependency difference identified on a semantic mismatch.
@@ -80,6 +81,8 @@ pub enum GraphViolation {
     WrongStateSlot { ref_state_buf: u32, expected_slot: u32, actual_slot: u32 },
     /// An external output or persistent state slot was never written.
     UnwrittenOutput { ref_buf: u32, slot: u32 },
+    /// An external output or persistent state slot was written by more than one call.
+    DuplicateOutputWrite { ref_buf: u32, slot: u32, first_call: usize, second_call: usize },
     /// A call reads an intermediate or output slot before any call writes it.
     UninitializedRead { call: usize, local_buf: u32, slot: u32 },
     /// A call writes to a read-only external input slot or aliases two writable outputs.

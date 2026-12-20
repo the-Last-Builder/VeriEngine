@@ -1478,6 +1478,25 @@ fn check_single_call(ref_spec: &OpSpec, graph: &GraphSpec, ci: usize) -> (res: R
             },
         );
     }
+    if matches!(ref_spec.numerics.mode, Mode::ExactAlgebraic)
+        && !matches!(
+        call.spec.numerics.mode,
+        Mode::ExactAlgebraic
+    ) {
+        proof {
+            if call_contract_strict(ref_spec, graph, ci as int) {
+                reveal(call_contract_strict);
+                assert(false);
+            }
+        }
+        return Err(
+            GraphViolation::MalformedGraph {
+                opt_call: Some(ci),
+                opt_slot: None,
+                code: StructureError::CallModeIncompatible,
+            },
+        );
+    }
     if bnd.dims.len() != call.spec.domain.dims.len() || bnd.scalars.len()
         != call.spec.domain.scalars.len() || bnd.buffers.len() != call.spec.domain.buffers.len() {
         return Err(
@@ -1595,18 +1614,24 @@ fn check_single_call(ref_spec: &OpSpec, graph: &GraphSpec, ci: usize) -> (res: R
                     &&& out_or_inout_at(&call.spec, j) ==> {
                         &&& !(graph.slots@[sid as int].kind is ExternalIn)
                         &&& match graph.slots@[sid as int].kind {
-                            SlotKind::State { ref_buf } => !null_slot_protected_at(
-                                ref_spec,
-                                ref_buf as int,
-                            ) || (access_at(&call.spec, j) == Some(Access::InOut)
-                                && null_slot_protected_at(&call.spec, j)),
+                            SlotKind::ExternalOut { .. } => !null_slot_protected_at(&call.spec, j),
+                            SlotKind::State { ref_buf } => {
+                                &&& null_slot_protected_at(&call.spec, j) == null_slot_protected_at(
+                                    ref_spec,
+                                    ref_buf as int,
+                                )
+                                &&& (!null_slot_protected_at(ref_spec, ref_buf as int) || access_at(
+                                    &call.spec,
+                                    j,
+                                ) == Some(Access::InOut))
+                            },
                             _ => true,
                         }
                     }
                 },
             forall|j1: int, j2: int|
-                0 <= j1 < bi && 0 <= j2 < bi && j1 != j2 && out_or_inout_at(&call.spec, j1)
-                    && out_or_inout_at(&call.spec, j2) ==> #[trigger] bnd.buffers@[j1]
+                0 <= j1 < bi && 0 <= j2 < bi && j1 != j2 && (out_or_inout_at(&call.spec, j1)
+                    || out_or_inout_at(&call.spec, j2)) ==> #[trigger] bnd.buffers@[j1]
                     != #[trigger] bnd.buffers@[j2],
         decreases bnd.buffers.len() - bi,
     {
@@ -1643,18 +1668,48 @@ fn check_single_call(ref_spec: &OpSpec, graph: &GraphSpec, ci: usize) -> (res: R
                 },
             );
         }
-        if matches!(call.spec.effects.access[bi], Access::Out | Access::InOut) {
+        let bi_writable = matches!(call.spec.effects.access[bi], Access::Out | Access::InOut);
+        if bi_writable {
             match graph.slots[sidx].kind {
                 SlotKind::ExternalIn { .. } => {
                     return Err(
                         GraphViolation::IllegalWrite { call: ci, local_buf: bi as u32, slot: sid },
                     );
                 },
+                SlotKind::ExternalOut { .. } => {
+                    if call.spec.effects.null_slot_protected[bi] {
+                        proof {
+                            if call_contract_strict(ref_spec, graph, ci as int) {
+                                reveal(call_contract_strict);
+                                assert(bnd.buffers@[bi as int] == sid);
+                                assert(false);
+                            }
+                        }
+                        return Err(
+                            GraphViolation::ProtectedSlotViolation {
+                                call: ci,
+                                local_buf: bi as u32,
+                                slot: sid,
+                            },
+                        );
+                    }
+                },
                 SlotKind::State { ref_buf } => {
                     assert(slot_well_formed(ref_spec, graph, sidx as int));
-                    if ref_spec.effects.null_slot_protected[ref_buf as usize] && (
-                    !matches!(call.spec.effects.access[bi], Access::InOut)
-                        || !call.spec.effects.null_slot_protected[bi]) {
+                    let ref_prot = ref_spec.effects.null_slot_protected[ref_buf as usize];
+                    let call_prot = call.spec.effects.null_slot_protected[bi];
+                    if call_prot != ref_prot || (ref_prot
+                        && !matches!(
+                        call.spec.effects.access[bi],
+                        Access::InOut
+                    )) {
+                        proof {
+                            if call_contract_strict(ref_spec, graph, ci as int) {
+                                reveal(call_contract_strict);
+                                assert(bnd.buffers@[bi as int] == sid);
+                                assert(false);
+                            }
+                        }
                         return Err(
                             GraphViolation::ProtectedSlotViolation {
                                 call: ci,
@@ -1666,31 +1721,47 @@ fn check_single_call(ref_spec: &OpSpec, graph: &GraphSpec, ci: usize) -> (res: R
                 },
                 _ => {},
             }
-            let mut prev = 0;
-            while prev < bi
-                invariant
-                    call == &graph.calls@[ci as int],
-                    bnd == &call.binding,
-                    bnd.buffers.len() == call.spec.domain.buffers.len(),
-                    well_formed(&call.spec),
-                    prev <= bi < bnd.buffers.len(),
-                    sid == bnd.buffers@[bi as int],
-                    out_or_inout_at(&call.spec, bi as int),
-                    forall|j: int|
-                        0 <= j < prev && out_or_inout_at(&call.spec, j)
-                            ==> #[trigger] bnd.buffers@[j] != sid,
-                decreases bi - prev,
-            {
-                if matches!(call.spec.effects.access[prev], Access::Out | Access::InOut)
-                    && bnd.buffers[prev] == sid {
-                    return Err(
-                        GraphViolation::IllegalWrite { call: ci, local_buf: bi as u32, slot: sid },
-                    );
+        }
+        let mut prev = 0;
+        while prev < bi
+            invariant
+                call == &graph.calls@[ci as int],
+                bnd == &call.binding,
+                bnd.buffers.len() == call.spec.domain.buffers.len(),
+                well_formed(&call.spec),
+                prev <= bi < bnd.buffers.len(),
+                sid == bnd.buffers@[bi as int],
+                bi_writable == out_or_inout_at(&call.spec, bi as int),
+                forall|j: int|
+                    0 <= j < prev && (out_or_inout_at(&call.spec, bi as int) || out_or_inout_at(
+                        &call.spec,
+                        j,
+                    )) ==> #[trigger] bnd.buffers@[j] != sid,
+            decreases bi - prev,
+        {
+            let prev_writable =
+                matches!(
+                call.spec.effects.access[prev],
+                Access::Out | Access::InOut
+            );
+            if (bi_writable || prev_writable) && bnd.buffers[prev] == sid {
+                proof {
+                    if call_contract_strict(ref_spec, graph, ci as int) {
+                        reveal(call_contract_strict);
+                        assert(bnd.buffers@[prev as int] == bnd.buffers@[bi as int]);
+                        assert(false);
+                    }
                 }
-                prev += 1;
+                return Err(
+                    GraphViolation::IllegalWrite { call: ci, local_buf: bi as u32, slot: sid },
+                );
             }
+            prev += 1;
         }
         bi += 1;
+    }
+    proof {
+        reveal(call_contract_strict);
     }
     Ok(call_slots)
 }
@@ -1765,6 +1836,192 @@ pub fn check_graph_well_formed(ref_spec: &OpSpec, graph: &GraphSpec) -> (res: Re
         assert(layout.valid(ref_spec, graph));
     }
     Ok(GraphLayout { ref_output_slots, ref_buf_to_slot, call_output_slots })
+}
+
+fn call_writes_slot_exec(call: &CallCut, sid: u32) -> (writes: bool)
+    requires
+        well_formed(&call.spec),
+        call.binding.buffers@.len() == call.spec.domain.buffers@.len(),
+    ensures
+        writes == (call_writable_buf_for_slot(call, sid) is Some),
+{
+    let mut bi = 0;
+    while bi < call.binding.buffers.len()
+        invariant
+            well_formed(&call.spec),
+            call.binding.buffers@.len() == call.spec.domain.buffers@.len(),
+            bi <= call.binding.buffers@.len(),
+            forall|j: int|
+                0 <= j < bi && out_or_inout_at(&call.spec, j) ==> (
+                #[trigger] call.binding.buffers@[j]) != sid,
+        decreases call.binding.buffers.len() - bi,
+    {
+        if matches!(call.spec.effects.access[bi], Access::Out | Access::InOut)
+            && call.binding.buffers[bi] == sid {
+            assert(out_or_inout_at(&call.spec, bi as int));
+            assert(call.binding.buffers@[bi as int] == sid);
+            return true;
+        }
+        bi += 1;
+    }
+    false
+}
+
+/// Verify that every external output and persistent state slot in `graph` is written
+/// by exactly one call (`graph_external_write_multiplicity`), rejecting both 0-write
+/// omitted outputs/states (`UnwrittenOutput`) and duplicate writes (`DuplicateOutputWrite`).
+pub(crate) fn check_external_write_multiplicity(ref_spec: &OpSpec, graph: &GraphSpec) -> (res:
+    Result<(), GraphViolation>)
+    requires
+        graph_well_formed(ref_spec, graph),
+    ensures
+        res is Ok ==> graph_external_write_multiplicity(graph),
+        res is Err ==> !graph_external_write_multiplicity(graph),
+{
+    let mut sid = 0;
+    while sid < graph.slots.len()
+        invariant
+            graph_well_formed(ref_spec, graph),
+            sid <= graph.slots.len(),
+            forall|s: int|
+                0 <= s < sid ==> match #[trigger] graph.slots@[s].kind {
+                    SlotKind::ExternalOut { .. } | SlotKind::State { .. } => exists|ci: int|
+                        0 <= ci < graph.calls@.len() && #[trigger] call_writable_buf_for_slot(
+                            &graph.calls@[ci],
+                            s as u32,
+                        ) is Some && forall|cj: int|
+                            0 <= cj < graph.calls@.len() && cj != ci
+                                ==> #[trigger] call_writable_buf_for_slot(
+                                &graph.calls@[cj],
+                                s as u32,
+                            ) is None,
+                    _ => true,
+                },
+        decreases graph.slots.len() - sid,
+    {
+        let opt_ref = match graph.slots[sid].kind {
+            SlotKind::ExternalOut { ref_buf } | SlotKind::State { ref_buf } => Some(ref_buf),
+            _ => None,
+        };
+        if let Some(ref_buf) = opt_ref {
+            let sid_u32 = sid as u32;
+            let mut first_call: Option<usize> = None;
+            let mut ci = 0;
+            while ci < graph.calls.len()
+                invariant
+                    graph_well_formed(ref_spec, graph),
+                    sid < graph.slots.len(),
+                    sid_u32 == sid as u32,
+                    graph.slots@[sid as int].kind is ExternalOut
+                        || graph.slots@[sid as int].kind is State,
+                    ci <= graph.calls.len(),
+                    first_call is None ==> forall|k: int|
+                        0 <= k < ci ==> #[trigger] call_writable_buf_for_slot(
+                            &graph.calls@[k],
+                            sid_u32,
+                        ) is None,
+                    match first_call {
+                        Some(fc) => {
+                            &&& (fc as int) < ci
+                            &&& call_writable_buf_for_slot(
+                                &graph.calls@[fc as int],
+                                sid_u32,
+                            ) is Some
+                            &&& forall|k: int|
+                                0 <= k < ci && k != fc as int
+                                    ==> #[trigger] call_writable_buf_for_slot(
+                                    &graph.calls@[k],
+                                    sid_u32,
+                                ) is None
+                        },
+                        None => true,
+                    },
+                decreases graph.calls.len() - ci,
+            {
+                assert(call_well_formed(ref_spec, graph, ci as int));
+                if call_writes_slot_exec(&graph.calls[ci], sid_u32) {
+                    if let Some(fc) = first_call {
+                        proof {
+                            if graph_external_write_multiplicity(graph) {
+                                reveal(graph_external_write_multiplicity);
+                                assert(graph.slots@[sid as int].kind
+                                    == graph.slots@[sid as int].kind);
+                                let w = choose|w: int|
+                                    0 <= w < graph.calls@.len()
+                                        && #[trigger] call_writable_buf_for_slot(
+                                        &graph.calls@[w],
+                                        sid_u32,
+                                    ) is Some && forall|cj: int|
+                                        0 <= cj < graph.calls@.len() && cj != w
+                                            ==> #[trigger] call_writable_buf_for_slot(
+                                            &graph.calls@[cj],
+                                            sid_u32,
+                                        ) is None;
+                                if w == fc as int {
+                                    assert(call_writable_buf_for_slot(
+                                        &graph.calls@[ci as int],
+                                        sid_u32,
+                                    ) is None);
+                                } else {
+                                    assert(call_writable_buf_for_slot(
+                                        &graph.calls@[fc as int],
+                                        sid_u32,
+                                    ) is None);
+                                }
+                                assert(false);
+                            }
+                        }
+                        return Err(
+                            GraphViolation::DuplicateOutputWrite {
+                                ref_buf,
+                                slot: sid_u32,
+                                first_call: fc,
+                                second_call: ci,
+                            },
+                        );
+                    }
+                    first_call = Some(ci);
+                }
+                ci += 1;
+            }
+            match first_call {
+                None => {
+                    proof {
+                        if graph_external_write_multiplicity(graph) {
+                            reveal(graph_external_write_multiplicity);
+                            assert(graph.slots@[sid as int].kind == graph.slots@[sid as int].kind);
+                            let w = choose|w: int|
+                                0 <= w < graph.calls@.len()
+                                    && #[trigger] call_writable_buf_for_slot(
+                                    &graph.calls@[w],
+                                    sid_u32,
+                                ) is Some && forall|cj: int|
+                                    0 <= cj < graph.calls@.len() && cj != w
+                                        ==> #[trigger] call_writable_buf_for_slot(
+                                        &graph.calls@[cj],
+                                        sid_u32,
+                                    ) is None;
+                            assert(call_writable_buf_for_slot(&graph.calls@[w], sid_u32) is None);
+                            assert(false);
+                        }
+                    }
+                    return Err(GraphViolation::UnwrittenOutput { ref_buf, slot: sid_u32 });
+                },
+                Some(fc_u) => {
+                    proof {
+                        let fc = fc_u as int;
+                        assert(0 <= fc < graph.calls@.len());
+                        assert(call_writable_buf_for_slot(&graph.calls@[fc], sid_u32) is Some);
+                    }
+                },
+            }
+        }
+        sid += 1;
+    }
+    proof {
+        reveal(graph_external_write_multiplicity);
+    }
+    Ok(())
 }
 
 } // verus!

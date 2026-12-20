@@ -914,35 +914,21 @@ proof fn lemma_cta_family_effects(
     assert forall|bi: u32, pos: Shape|
         #![trigger (obs.writes)(bi, pos)]
         {
-            let w = (obs.writes)(bi, pos);
-            if (bi as int) < s.domain.buffers@.len() {
-                let sh = buffer_shape(s, inp, bi as int);
-                if inside(sh, pos) {
-                    match access_at(s, bi as int) {
-                        Some(Access::In) => w == 0nat && (obs.bits)(bi, pos) == old_bits(
-                            inp,
-                            bi as int,
-                            pos,
-                        ),
-                        Some(Access::Out) => if null_slot_protected_at(s, bi as int) && pos.len()
-                            > 0 && pos[0] == 0 {
-                            w == 0nat
-                        } else {
-                            w == 1nat
-                        },
-                        Some(Access::InOut) => if null_slot_protected_at(s, bi as int) && pos.len()
-                            > 0 && pos[0] == 0 {
-                            w == 0nat && (obs.bits)(bi, pos) == old_bits(inp, bi as int, pos)
-                        } else {
-                            w == 1nat
-                        },
-                        None => false,
-                    }
+            if (bi as int) < s.domain.buffers@.len() && inside(
+                buffer_shape(s, inp, bi as int),
+                pos,
+            ) {
+                if bi == out_buf {
+                    (obs.writes)(bi, pos) == 1nat
                 } else {
-                    w == 0nat
+                    (obs.writes)(bi, pos) == 0nat && (obs.bits)(bi, pos) == old_bits(
+                        inp,
+                        bi as int,
+                        pos,
+                    )
                 }
             } else {
-                w == 0nat
+                (obs.writes)(bi, pos) == 0nat
             }
         } by {
         assert(!null_slot_protected_at(s, out_buf as int));
@@ -1088,6 +1074,42 @@ proof fn lemma_cta_family_effects(
             }
         }
     }
+    lemma_cta_family_effects_pack(s, inp, out_buf, obs);
+}
+
+/// Isolated `effects_satisfied` pack for `lemma_cta_family_effects`.
+proof fn lemma_cta_family_effects_pack(s: &OpSpec, inp: &InputState, out_buf: u32, obs: Execution)
+    requires
+        spec_valid(s),
+        (out_buf as int) < s.domain.buffers@.len(),
+        s.effects.access@[out_buf as int] == Access::Out,
+        !s.effects.null_slot_protected@[out_buf as int],
+        forall|bid: int|
+            0 <= bid < s.domain.buffers@.len() && bid != out_buf as int ==> (
+            #[trigger] s.effects.access@[bid]) == Access::In,
+        forall|bi: u32, pos: Shape|
+            #![trigger (obs.writes)(bi, pos)]
+            if (bi as int) < s.domain.buffers@.len() && inside(
+                buffer_shape(s, inp, bi as int),
+                pos,
+            ) {
+                if bi == out_buf {
+                    (obs.writes)(bi, pos) == 1nat
+                } else {
+                    (obs.writes)(bi, pos) == 0nat && (obs.bits)(bi, pos) == old_bits(
+                        inp,
+                        bi as int,
+                        pos,
+                    )
+                }
+            } else {
+                (obs.writes)(bi, pos) == 0nat
+            },
+    ensures
+        effects_satisfied(s, inp, &obs),
+{
+    assert(s.effects.access@.len() == s.domain.buffers@.len());
+    assert(!null_slot_protected_at(s, out_buf as int));
 }
 
 proof fn lemma_cta_family_output_cell(
