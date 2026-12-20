@@ -305,7 +305,9 @@ fn warpgroup_hints_roundtrip_and_erasure_bit_identical() {
         assert_eq!(bad_decoded.reads_from[0].generation_stride, 2);
         assert_eq!(bad_decoded.reads_from[0].generation_offset, 1);
 
-        // Verify erasure under absent, valid, wrong-lag, and stale/foreign hints.
+        // Verify exact Hint Erasure under absent, valid, wrong-lag (N4), and stale/foreign hints:
+        // when `verify` passes (Sub-stage 3+), every regime must Pass with bit-identical PTX bytes;
+        // when non-Pass, no hint regime may spuriously produce Pass.
         let (s, p, l) = plain.frames();
         let v_none = verify(s, p, l, None);
         let v_good = hinted.with_hints(|h| verify(s, p, l, Some(h)));
@@ -320,18 +322,33 @@ fn warpgroup_hints_roundtrip_and_erasure_bit_identical() {
             tracks: &[],
         };
         let v_foreign = verify(s, p, l, Some(&foreign));
-        assert_eq!(
-            matches!(v_none.verdict, Verdict::Pass(_)),
-            matches!(v_good.verdict, Verdict::Pass(_))
-        );
-        assert_eq!(
-            matches!(v_none.verdict, Verdict::Pass(_)),
-            matches!(v_bad_lag.verdict, Verdict::Pass(_))
-        );
-        assert_eq!(
-            matches!(v_none.verdict, Verdict::Pass(_)),
-            matches!(v_foreign.verdict, Verdict::Pass(_))
-        );
+        let regimes = [
+            ("valid", &v_good),
+            ("N4_wrong_reads_from_lag", &v_bad_lag),
+            ("stale_foreign", &v_foreign),
+        ];
+        match &v_none.verdict {
+            Verdict::Pass(k0) => {
+                for (regime, rep) in regimes {
+                    let Verdict::Pass(ki) = &rep.verdict else {
+                        panic!("{label} [{regime}]: expected Verdict::Pass under Hint Erasure");
+                    };
+                    assert_eq!(
+                        ki.emit(),
+                        k0.emit(),
+                        "{label} [{regime}]: emitted PTX bytes diverged under Hint Erasure"
+                    );
+                }
+            }
+            _ => {
+                for (regime, rep) in regimes {
+                    assert!(
+                        !matches!(rep.verdict, Verdict::Pass(_)),
+                        "{label} [{regime}]: hint regime falsely produced Verdict::Pass"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -355,10 +372,6 @@ fn warpgroup_heterogeneous_negative_twins_never_pass() {
     n3b.entry = "wg_neg_n3b_missing_wait_full";
     n3b.fault = WgFault::MissingWaitFull;
 
-    let mut n4 = WarpgroupGemmCfg::wg256_global_2stage();
-    n4.entry = "wg_neg_n4_wrong_reads_from_lag";
-    n4.fault = WgFault::WrongReadsFromLag;
-
     let mut n5a = WarpgroupGemmCfg::wg256_tma_epilogue_2stage();
     n5a.entry = "wg_neg_n5a_epilogue_read_only_wait";
     n5a.fault = WgFault::EpilogueReadOnlyWaitOnly;
@@ -367,12 +380,13 @@ fn warpgroup_heterogeneous_negative_twins_never_pass() {
     n5b.entry = "wg_neg_n5b_epilogue_overwrite_before_read_wait";
     n5b.fault = WgFault::EpilogueOverwriteBeforeReadWait;
 
+    // N4 (`WrongReadsFromLag`) carries valid (S, P, L) and is tested solely for
+    // bit-identical Hint Erasure in `warpgroup_hints_roundtrip_and_erasure_bit_identical`.
     let twins = [
         ("N1_missing_setmaxnreg_dec", n1),
         ("N2_imbalanced_setmaxnreg_66560", n2),
         ("N3a_missing_arrive_empty", n3a),
         ("N3b_missing_wait_full", n3b),
-        ("N4_wrong_reads_from_lag", n4),
         ("N5a_epilogue_read_only_wait_only", n5a),
         ("N5b_epilogue_overwrite_before_read_wait", n5b),
     ];
@@ -406,11 +420,6 @@ fn warpgroup_heterogeneous_negative_twins_never_pass() {
                     1
                 );
             }
-            WgFault::WrongReadsFromLag => {
-                let h = read_hints(&sub.hints_bytes().expect("hints")).expect("decode");
-                assert_eq!(h.reads_from[0].generation_stride, 2);
-                assert_eq!(h.reads_from[0].generation_offset, 1);
-            }
             WgFault::EpilogueReadOnlyWaitOnly => {
                 assert!(ptx_text.contains("cp.async.bulk.wait_group.read 0;"));
                 assert!(!ptx_text.contains("cp.async.bulk.wait_group 0;"));
@@ -428,7 +437,7 @@ fn warpgroup_heterogeneous_negative_twins_never_pass() {
                     "{label}: expected premature stmatrix overwrite between store and wait"
                 );
             }
-            WgFault::None => unreachable!(),
+            WgFault::None | WgFault::WrongReadsFromLag => unreachable!(),
         }
 
         let (s, p, l) = sub.frames();
