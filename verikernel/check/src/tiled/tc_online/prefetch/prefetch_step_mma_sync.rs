@@ -284,7 +284,10 @@ pub(super) proof fn lemma_sync_regs(
     ) && (g2.acc_steps[a] == 0 ==> g2.acc_words[t][a] == 0) by {
         lemma_sync_one(x, plan, i, post, g2, (t, a));
     }
-    reveal(pf_acc_regs_inv);
+    assert(pf_acc_regs_inv(x.se, plan, g2, post)) by {
+        reveal(pf_acc_regs_inv);
+        assert(x.se.rc.lay.num_threads == 32 && x.se.rc.lay.num_acc() == 32);
+    }
 }
 
 } // verus!

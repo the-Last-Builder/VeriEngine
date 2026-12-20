@@ -478,20 +478,25 @@ fn match_idx(
                     assert(eval_node(s, nodes@, &inp, seq![c], locals, &rhs) == Value::Int(
                         b.eval(c, k),
                     ));
-                    assert(out.eval(c, k) == a.eval(c, k) * b.eval(c, k)) by (nonlinear_arith)
-                        requires
-                            out.eval(c, k) == out.scale as int * c + out.k_stride as int * k
-                                + out.bias as int,
-                            a.eval(c, k) == a.scale as int * c + a.k_stride as int * k
-                                + a.bias as int,
-                            b.eval(c, k) == b.scale as int * c + b.k_stride as int * k
-                                + b.bias as int,
-                            (b.scale == 0 && b.k_stride == 0 && base == a && factor == b.bias) || (
-                            a.scale == 0 && a.k_stride == 0 && base == b && factor == a.bias),
-                            out.scale == base.scale * factor,
-                            out.k_stride == base.k_stride * factor,
-                            out.bias == base.bias * factor,
-                    ;
+                    if b.scale == 0 && b.k_stride == 0 {
+                        let (s0, k0, b0, f) = (
+                            a.scale as int,
+                            a.k_stride as int,
+                            a.bias as int,
+                            b.bias as int,
+                        );
+                        assert((s0 * f) * c + (k0 * f) * k + b0 * f == (s0 * c + k0 * k + b0) * (
+                        0int * c + 0int * k + f)) by (nonlinear_arith);
+                    } else {
+                        let (s0, k0, b0, f) = (
+                            b.scale as int,
+                            b.k_stride as int,
+                            b.bias as int,
+                            a.bias as int,
+                        );
+                        assert((s0 * f) * c + (k0 * f) * k + b0 * f == (0int * c + 0int * k + f) * (
+                        s0 * c + k0 * k + b0)) by (nonlinear_arith);
+                    }
                 }
                 if graph_ordered(nodes@) {
                     assert(expr_sort(s, 1, _locals_sorts@, &id) == Some(Sort::Int));

@@ -111,6 +111,7 @@ spec fn pf_snap(se: PfStepEnv, a: CtaState, b: CtaState, i: int) -> bool {
         cta_step_tma_store_read(&se.rc.s, &se.rc.l, a, b, i, sb, si)
 }
 
+#[verifier::rlimit(30)]
 proof fn lemma_pf_snapshot_preserve(
     se: PfStepEnv,
     p: &KernelProgram,

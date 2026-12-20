@@ -109,6 +109,8 @@ proof fn lemma_pf_barsync_barriers_ready(
             &&& pre.barrier_release_clock[eb] <= pre.vclock[0][0]
         },
 {
+    hide(pf_full_bar);
+    hide(pf_empty_bar);
     lemma_pf_barsync_init_sites_all(se, plan);
     let rc = se.rc;
     let stgs = rc.lay.stages as nat;
@@ -132,6 +134,7 @@ proof fn lemma_pf_barsync_barriers_ready(
         let me = pf_empty_bar(&rc.l, rc.place, rc.lay, si);
         assert(si as u32 == si);
         assert(pf_init_slot_present(plan.init_sites@, true, si as u32));
+        assert(pf_init_slot_present(plan.init_sites@, false, si as u32));
         let i_f = choose|i: int|
             0 <= i < plan.init_sites@.len() && !(#[trigger] plan.init_sites@[i]).is_epi
                 && plan.init_sites@[i].is_full && plan.init_sites@[i].slot == si as u32;

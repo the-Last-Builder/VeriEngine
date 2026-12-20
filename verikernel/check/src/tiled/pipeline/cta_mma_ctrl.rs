@@ -906,6 +906,9 @@ proof fn lemma_mma_keep_acc_ghost_post(
     ensures
         ctx.common_inv(post, g_out),
 {
+    hide(pipe_ghost_thread_ok);
+    hide(verimath_model::analysis::Cut::point);
+    hide(acc_global_pos);
     let s = &ctx.vc.s;
     let l = &ctx.vc.l;
     let inp = &ctx.vc.inp;

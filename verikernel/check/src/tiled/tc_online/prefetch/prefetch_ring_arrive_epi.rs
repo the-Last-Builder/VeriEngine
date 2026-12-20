@@ -13,6 +13,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Isolated `pf_ring_inv` preservation for `MbarrierArrive(epi_bar)`.
+#[verifier::rlimit(30)]
 proof fn lemma_pf_ring_inv_arrive_epi(
     rc: PfRingCtx,
     rs: PfRingState,
@@ -100,6 +101,12 @@ proof fn lemma_pf_ring_inv_arrive_epi(
     }
     assert(pf_ring_empty_bars(rc, rs2, post)) by {
         reveal(pf_ring_empty_bars);
+        assert forall|si: nat| si < stgs implies {
+            let mb = #[trigger] pf_empty_bar(&rc.l, rc.place, rc.lay, si);
+            post.barriers[mb] == pre.barriers[mb]
+        } by {
+            assert(pf_empty_bar(&rc.l, rc.place, rc.lay, si) != eb);
+        }
         assert forall|si: nat, g: nat|
             #![trigger post.barrier_phase_vclock.dom().contains((pf_empty_bar(&rc.l, rc.place, rc.lay, si), g))]
             #![trigger post.barrier_phase_tma.dom().contains((pf_empty_bar(&rc.l, rc.place, rc.lay, si), g))]

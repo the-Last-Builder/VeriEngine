@@ -265,6 +265,7 @@ proof fn lemma_pf_tma_service_empty_bars(
     let rs2 = pf_svc_next_rs(rs, pre, sv);
     let stgs = rc.lay.stages as nat;
     reveal(pf_ring_empty_bars);
+    assert(rs2.slots.len() == stgs && rs2.cons_k == rs.cons_k && rs2.rem_arrive == rs.rem_arrive);
     assert forall|sj: nat|
         #![trigger pf_empty_bar(&rc.l, rc.place, rc.lay, sj)]
         #![trigger rs2.slots[sj as int]]

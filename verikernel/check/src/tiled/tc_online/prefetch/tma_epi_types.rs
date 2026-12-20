@@ -303,7 +303,7 @@ pub proof fn lemma_tma_epi_cells_disjoint(b: TmaEpiBox, r1: int, c1: int, r2: in
             c1,
         ),
 {
-    reveal(TmaEpiBox::cell_addr);
+    hide(tma_swizzle_addr);
     let lin1 = b.smem_base + (r1 * 64 + c1) * 2;
     let lin2 = b.smem_base + (r2 * 64 + c2) * 2;
     lemma_tma_epi_cell_in_box(b, r1, c1);

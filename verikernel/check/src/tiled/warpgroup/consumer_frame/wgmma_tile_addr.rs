@@ -152,7 +152,7 @@ pub proof fn lemma_wg_wgmma_tile_ok(
                 && q.k_iter < plan.layout.trips()
             &&& spec_current_rd(st.threads[leader], desc) == Ok(q.word)
             &&& (forall|lt: int|
-                0 <= lt < 128 ==> #[trigger] spec_current_rd(wg_pre[lt], desc) == Ok(q.word))
+                0 <= lt < 128 ==> spec_current_rd(#[trigger] wg_pre[lt], desc) == Ok(q.word))
             &&& general_wgmma_tile_readable(
                 &ctx.l,
                 ctx.place(),
@@ -247,6 +247,7 @@ pub proof fn lemma_wg_wgmma_tile_ok(
     }) by {
         reveal(wg_slots_inv);
         let _ = lay.full_bar_addr(&ctx.l, ctx.place(), si);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(stgs as int, lap as int);
         assert(lap * stgs + si == k_iter);
     }
     let sw = if is_b {

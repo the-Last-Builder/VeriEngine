@@ -330,6 +330,7 @@ proof fn lemma_matrix_half(x: PfMmaCtx, plan: &PrefetchPlan, ld: PfLdSite, p: in
     }
 }
 
+#[verifier::rlimit(30)]
 pub(super) proof fn lemma_matrix_ready(x: PfMmaCtx, plan: &PrefetchPlan, li: int)
     requires
         x.ready(plan),

@@ -177,6 +177,7 @@ spec fn pf_branch_choice(
 }
 
 /// Resolve `PfBrIfSite` + non-collective scope & symbolic subsumption facts for all 8 `BranchIf` PCs.
+#[verifier::rlimit(60)]
 proof fn lemma_pf_resolve_branch_if(
     se: PfStepEnv,
     p: &KernelProgram,
@@ -205,6 +206,7 @@ proof fn lemma_pf_resolve_branch_if(
         ),
 {
     hide(pf_sym_subsumes);
+    hide(branch_controls_scope);
     lemma_pf_plan_pc_order(plan, &se.rc.s, p, &se.rc.l, se.lines);
     lemma_pf_epi_br_order(se, plan);
     let rc = se.rc;
@@ -327,6 +329,7 @@ proof fn lemma_pf_resolve_branch_if(
             _ => arbitrary(),
         }
     };
+    assert(pf_branch_edges(se, plan, pc, pred, target));
     PfBrIfSite { t, pred, target_pc: target as nat, val }
 }
 
