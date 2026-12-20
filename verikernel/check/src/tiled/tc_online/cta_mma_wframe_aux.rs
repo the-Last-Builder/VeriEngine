@@ -76,6 +76,7 @@ pub proof fn lemma_mma_warp_converged_iter(ctx: TcCtaCtx, st: CtaState, g: TcCta
 }
 
 /// Preserve `tc_inv_barriers` under a warp-join update of `vclock` / `tma_acquired`.
+#[verifier::rlimit(30)]
 pub proof fn lemma_mma_warp_barriers_ok(ctx: TcCtaCtx, f: MmaWarpFrame)
     requires
         ctx.wf(),

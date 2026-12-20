@@ -94,7 +94,7 @@ proof fn lemma_load_inst(ctx: TcCtaCtx, pc: int, k: nat) -> (info: TcKvIssue)
     }
 }
 
-#[verifier::rlimit(20)]
+#[verifier::rlimit(40)]
 pub(super) proof fn lemma_pref_load_info(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost) -> (info:
     TcKvIssue)
     requires

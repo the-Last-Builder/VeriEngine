@@ -188,6 +188,14 @@ pub proof fn lemma_mma_warp_smem_ok(ctx: TcCtaCtx, f: MmaWarpFrame)
                 }
             },
             TcSlotPhase::Filling { ep, iter, issued, .. } => {
+                assert(si != cs);
+                assert forall|a: int| k0 <= a < k0 + span implies (
+                #[trigger] f.post.smem_last_reads.dom().contains(a))
+                    == f.pre.smem_last_reads.dom().contains(a) by {
+                    if f.read_rows is Some {
+                        assert(!byte_in_rows16(f.read_rows->Some_0, a));
+                    }
+                }
                 assert forall|dh: int|
                     #![trigger tc_kv_tile_ok(ctx, f.post, si, dh, false, iter, ep)]
                     #![trigger tc_kv_tile_ok(ctx, f.post, si, dh, true, iter, ep)]
@@ -201,7 +209,8 @@ pub proof fn lemma_mma_warp_smem_ok(ctx: TcCtaCtx, f: MmaWarpFrame)
                         f.post.pending_loads,
                         kb,
                         hb as nat,
-                    ) ==> tc_kv_tile_ok(ctx, f.post, si, dh, false, iter, ep))
+                    ) ==> tc_kv_tile_ok(ctx, f.post, si, dh, false, iter, ep) && (forall|a: int|
+                        kb <= a < kb + hb ==> !#[trigger] f.post.smem_last_reads.dom().contains(a)))
                     &&& (2 * dh >= issued as int ==> forall|a: int|
                         kb <= a < kb + hb ==> #[trigger] tc_slot_empty_byte_ok(
                             ctx,
@@ -214,7 +223,8 @@ pub proof fn lemma_mma_warp_smem_ok(ctx: TcCtaCtx, f: MmaWarpFrame)
                         f.post.pending_loads,
                         vb,
                         hb as nat,
-                    ) ==> tc_kv_tile_ok(ctx, f.post, si, dh, true, iter, ep))
+                    ) ==> tc_kv_tile_ok(ctx, f.post, si, dh, true, iter, ep) && (forall|a: int|
+                        vb <= a < vb + hb ==> !#[trigger] f.post.smem_last_reads.dom().contains(a)))
                     &&& (2 * dh + 1 >= issued as int ==> forall|a: int|
                         vb <= a < vb + hb ==> #[trigger] tc_slot_empty_byte_ok(
                             ctx,

@@ -36,12 +36,7 @@ pub(super) proof fn lemma_issue_thread(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGho
     assert(tc_th_prologue_ok(ctx, pre, g, 0));
 }
 
-pub(super) open spec fn tc_prefetch_slot(
-    ctx: TcCtaCtx,
-    st: CtaState,
-    g: TcCtaGhost,
-    s: int,
-) -> bool {
+pub open spec fn tc_prefetch_slot(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, s: int) -> bool {
     let pm = &ctx.pm;
     let geo = ctx.geo();
     let th0 = st.threads[0];
@@ -219,7 +214,7 @@ pub(super) proof fn lemma_address_frame(
     super::cta_prologue_q::lemma_load_threads_preserve(ctx, pre, post, g, g, 0);
 }
 
-pub(super) open spec fn tc_q_address_step(ctx: TcCtaCtx, pc: int) -> bool {
+pub open spec fn tc_q_address_step(ctx: TcCtaCtx, pc: int) -> bool {
     let p0 = ctx.pm.load_if_pc as int + 1;
     let geo = ctx.geo();
     let p1 = p0 + (if geo.d_halves == 1 {
@@ -231,7 +226,7 @@ pub(super) open spec fn tc_q_address_step(ctx: TcCtaCtx, pc: int) -> bool {
     pc == p1 || pc == p1 + 1 || (geo.d_halves == 2 && pc == p1 + 3)))
 }
 
-pub(super) open spec fn tc_q_address(ctx: TcCtaCtx, pc: int) -> (Reg32, int) {
+pub open spec fn tc_q_address(ctx: TcCtaCtx, pc: int) -> (Reg32, int) {
     let geo = ctx.geo();
     let pm = &ctx.pm;
     let p0 = pm.load_if_pc as int + 1;

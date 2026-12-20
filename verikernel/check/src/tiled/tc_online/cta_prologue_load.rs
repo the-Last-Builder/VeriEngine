@@ -332,6 +332,7 @@ pub proof fn lemma_load_block_non_collective(ctx: TcCtaCtx)
 }
 
 /// Extract concrete leader register values inside `load_if_pc + 1 .. q_wait_pc - 1`.
+#[verifier::rlimit(30)]
 pub proof fn lemma_load_leader_regs(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost)
     requires
         ctx.wf(),

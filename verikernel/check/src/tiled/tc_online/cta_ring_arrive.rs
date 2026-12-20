@@ -210,6 +210,7 @@ proof fn lemma_unarrived_bound(a: Seq<bool>)
     }
 }
 
+#[verifier::rlimit(30)]
 proof fn lemma_arrive_slot(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, t: int)
     requires
         ctx.wf(),

@@ -83,6 +83,88 @@ pub enum TcSymF32 {
     ConstBits { bits: u32 },
 }
 
+pub(crate) fn tc_sym_u32_eq(a: TcSymU32, b: TcSymU32) -> (eq: bool)
+    ensures
+        eq == (a == b),
+{
+    match (a, b) {
+        (TcSymU32::Unknown, TcSymU32::Unknown)
+        | (TcSymU32::TidX, TcSymU32::TidX)
+        | (TcSymU32::LaneId, TcSymU32::LaneId)
+        | (TcSymU32::CtaQ, TcSymU32::CtaQ)
+        | (TcSymU32::Head, TcSymU32::Head)
+        | (TcSymU32::Batch, TcSymU32::Batch)
+        | (TcSymU32::KvHead, TcSymU32::KvHead)
+        | (TcSymU32::QTile, TcSymU32::QTile)
+        | (TcSymU32::QCtaRow0, TcSymU32::QCtaRow0)
+        | (TcSymU32::KvLimit, TcSymU32::KvLimit)
+        | (TcSymU32::WgId, TcSymU32::WgId)
+        | (TcSymU32::WgTid, TcSymU32::WgTid)
+        | (TcSymU32::Warp, TcSymU32::Warp)
+        | (TcSymU32::Gwarp, TcSymU32::Gwarp)
+        | (TcSymU32::WgRowOff, TcSymU32::WgRowOff)
+        | (TcSymU32::QWgRow0, TcSymU32::QWgRow0)
+        | (TcSymU32::Quad, TcSymU32::Quad)
+        | (TcSymU32::Lmod4, TcSymU32::Lmod4)
+        | (TcSymU32::Pair, TcSymU32::Pair)
+        | (TcSymU32::Row0Loc, TcSymU32::Row0Loc)
+        | (TcSymU32::Row0Glob, TcSymU32::Row0Glob)
+        | (TcSymU32::Row1Glob, TcSymU32::Row1Glob)
+        | (TcSymU32::LaneLo16, TcSymU32::LaneLo16)
+        | (TcSymU32::LaneHi16, TcSymU32::LaneHi16)
+        | (TcSymU32::LaneLo8, TcSymU32::LaneLo8)
+        | (TcSymU32::LaneB3T, TcSymU32::LaneB3T)
+        | (TcSymU32::LaneB3, TcSymU32::LaneB3)
+        | (TcSymU32::ColLane, TcSymU32::ColLane)
+        | (TcSymU32::DstRowHi, TcSymU32::DstRowHi)
+        | (TcSymU32::DstRowLane, TcSymU32::DstRowLane)
+        | (TcSymU32::DstColLane, TcSymU32::DstColLane)
+        | (TcSymU32::WarpRow, TcSymU32::WarpRow) => true,
+        (TcSymU32::Const { val: x }, TcSymU32::Const { val: y })
+        | (TcSymU32::QWgSmemOff { off: x }, TcSymU32::QWgSmemOff { off: y })
+        | (TcSymU32::DescShrQWg { off: x }, TcSymU32::DescShrQWg { off: y })
+        | (TcSymU32::DescShrArena { off: x }, TcSymU32::DescShrArena { off: y })
+        | (TcSymU32::DescLoQWg { off: x }, TcSymU32::DescLoQWg { off: y })
+        | (TcSymU32::DescLoArena { off: x }, TcSymU32::DescLoArena { off: y }) => x == y,
+        (TcSymU32::SmemOff { region: r1, off: o1 }, TcSymU32::SmemOff { region: r2, off: o2 }) => r1
+            == r2 && o1 == o2,
+        _ => false,
+    }
+}
+
+pub(crate) fn tc_sym_u64_eq(a: TcSymU64, b: TcSymU64) -> (eq: bool)
+    ensures
+        eq == (a == b),
+{
+    match (a, b) {
+        (TcSymU64::Unknown, TcSymU64::Unknown) => true,
+        (TcSymU64::TensorMapParam { param_id: x }, TcSymU64::TensorMapParam { param_id: y })
+        | (TcSymU64::DescWideQWg { off: x }, TcSymU64::DescWideQWg { off: y })
+        | (TcSymU64::DescWideArena { off: x }, TcSymU64::DescWideArena { off: y })
+        | (TcSymU64::WgmmaDescQWg { off: x }, TcSymU64::WgmmaDescQWg { off: y })
+        | (TcSymU64::WgmmaDescArena { off: x }, TcSymU64::WgmmaDescArena { off: y }) => x == y,
+        _ => false,
+    }
+}
+
+pub(crate) fn tc_sym_pred_eq(a: TcSymPred, b: TcSymPred) -> (eq: bool)
+    ensures
+        eq == (a == b),
+{
+    matches!((a, b), (TcSymPred::Unknown, TcSymPred::Unknown) | (TcSymPred::IsLeader, TcSymPred::IsLeader))
+}
+
+pub(crate) fn tc_sym_f32_eq(a: TcSymF32, b: TcSymF32) -> (eq: bool)
+    ensures
+        eq == (a == b),
+{
+    match (a, b) {
+        (TcSymF32::Unknown, TcSymF32::Unknown) => true,
+        (TcSymF32::ConstBits { bits: x }, TcSymF32::ConstBits { bits: y }) => x == y,
+        _ => false,
+    }
+}
+
 /// Ghost view of a symbolic register file snapshot.
 pub ghost struct TcSymView {
     pub r: Seq<TcSymU32>,

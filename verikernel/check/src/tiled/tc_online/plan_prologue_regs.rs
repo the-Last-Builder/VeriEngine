@@ -148,21 +148,21 @@ pub fn sym_r_ok(sf: &TcSymFile, r: Reg32, exp: TcSymU32) -> (b: bool)
     ensures
         b ==> (r.id as int) < sf.r@.len() && sf.r@[r.id as int] == exp,
 {
-    (r.id as usize) < sf.r.len() && sf.r[r.id as usize] == exp
+    (r.id as usize) < sf.r.len() && tc_sym_u32_eq(sf.r[r.id as usize], exp)
 }
 
 pub fn sym_rd_ok(sf: &TcSymFile, r: Reg64, exp: TcSymU64) -> (b: bool)
     ensures
         b ==> (r.id as int) < sf.rd@.len() && sf.rd@[r.id as int] == exp,
 {
-    (r.id as usize) < sf.rd.len() && sf.rd[r.id as usize] == exp
+    (r.id as usize) < sf.rd.len() && tc_sym_u64_eq(sf.rd[r.id as usize], exp)
 }
 
 pub fn sym_f_ok(sf: &TcSymFile, r: RegF32, exp: TcSymF32) -> (b: bool)
     ensures
         b ==> (r.id as int) < sf.f@.len() && sf.f@[r.id as int] == exp,
 {
-    (r.id as usize) < sf.f.len() && sf.f[r.id as usize] == exp
+    (r.id as usize) < sf.f.len() && tc_sym_f32_eq(sf.f[r.id as usize], exp)
 }
 
 pub fn check_sf2_load_regs(geo: TcGeo, regs: &TcRegs, pm: &TcPrologueMeta, sf: &TcSymFile) -> (ok:
@@ -299,8 +299,10 @@ pub(crate) fn check_loop_entry_regs(geo: TcGeo, regs: &TcRegs, sf: &TcSymFile) -
         regs.desc_k,
         TcSymU64::TensorMapParam { param_id: geo.k_param_id },
     ) && sym_rd_ok(sf, regs.desc_v, TcSymU64::TensorMapParam { param_id: geo.v_param_id }) && (
-    regs.is_leader.id as usize) < sf.p.len() && sf.p[regs.is_leader.id as usize]
-        == TcSymPred::IsLeader && sym_r_ok(sf, regs.kv_j, TcSymU32::Const { val: 0 }) && sym_r_ok(
+    regs.is_leader.id as usize) < sf.p.len() && tc_sym_pred_eq(
+        sf.p[regs.is_leader.id as usize],
+        TcSymPred::IsLeader,
+    ) && sym_r_ok(sf, regs.kv_j, TcSymU32::Const { val: 0 }) && sym_r_ok(
         sf,
         regs.c_slot,
         TcSymU32::Const { val: 0 },

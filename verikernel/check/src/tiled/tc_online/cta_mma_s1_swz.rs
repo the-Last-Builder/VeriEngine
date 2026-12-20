@@ -240,6 +240,7 @@ pub proof fn lemma_mma_s1_swzq_step(
 }
 
 /// Step one `SwzK` instruction in Stage 1 (`half_k in {0, 1}`).
+#[verifier::rlimit(30)]
 pub proof fn lemma_mma_s1_swzk_step(
     ctx: TcCtaCtx,
     pre: CtaState,

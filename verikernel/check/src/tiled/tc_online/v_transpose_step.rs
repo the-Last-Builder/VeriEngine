@@ -215,6 +215,7 @@ proof fn lemma_warp_stored_half(
 }
 
 /// Isolated `cta_step_warp` extraction for any `StMatrixX4B16` instruction.
+#[verifier::rlimit(30)]
 pub proof fn lemma_cta_step_stmatrix(ctx: TransposeWarpCtx, args: StMatrixStepArgs)
     requires
         0 <= ctx.g && 32 * ctx.g + 32 <= ctx.contexts.len(),

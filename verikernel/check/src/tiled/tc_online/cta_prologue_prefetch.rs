@@ -131,7 +131,7 @@ pub(super) proof fn lemma_kv_pref_slot_index(ctx: TcCtaCtx, pc: int) -> (s: int)
 }
 
 /// The two scratch values remain live until the arrival at the end of the slot.
-pub(super) open spec fn tc_prefetch_registers_disjoint(ctx: TcCtaCtx) -> bool {
+pub open spec fn tc_prefetch_registers_disjoint(ctx: TcCtaCtx) -> bool {
     let pm = &ctx.pm;
     let slot = pm.pref_s_r.id;
     let empty = pm.pref_e_r.id;
@@ -142,7 +142,7 @@ pub(super) open spec fn tc_prefetch_registers_disjoint(ctx: TcCtaCtx) -> bool {
 }
 
 /// A consumer cannot have acquired the first generation before its initial arrival.
-pub(super) open spec fn tc_prefetch_laps(ctx: TcCtaCtx, g: TcCtaGhost) -> bool {
+pub open spec fn tc_prefetch_laps(ctx: TcCtaCtx, g: TcCtaGhost) -> bool {
     forall|u: int, si: int|
         #![trigger g.th[u].slot_laps[si]]
         0 <= u < ctx.n_threads() && 0 <= si < ctx.geo().stages - 1 && g.slots[si] is Filling

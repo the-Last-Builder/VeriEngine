@@ -153,6 +153,8 @@ proof fn lemma_tile_pos(rows: u32, origin: (int, int, int, int), base: int, rc: 
     lemma_shape4_size(1, 1, rows as int, 64);
     let ei = 64 * r + c;
     lemma_coord4_eq((1, 1, rows as int, 64), (0, 0, r, c));
+    vstd::arithmetic::mul::lemma_mul_basics(rows as int);
+    assert(((0int * 1 + 0) * (rows as int) + r) * 64 + c == ei);
     assert(coord(ts, ei) == seq![0int, 0int, r, c]);
     lemma_tile_sum(bd, es, seq![col0, row0, h, b], ei, rc);
 }

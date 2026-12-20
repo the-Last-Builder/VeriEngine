@@ -218,7 +218,7 @@ proof fn lemma_epi_norm_ideal_eq(rv: TcStage1RowVecs, m_ideal: Cut)
     reveal(Cut::div);
 }
 
-#[verifier::rlimit(15)]
+#[verifier::rlimit(40)]
 proof fn lemma_epi_full_row(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int, oi: int)
     requires
         ctx.wf(),

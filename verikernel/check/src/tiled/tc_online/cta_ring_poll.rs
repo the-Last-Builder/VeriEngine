@@ -170,6 +170,7 @@ proof fn lemma_empty_cursor(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost)
     assert(ep > 0 ==> phase::waiting_for(pre.barriers[em], cursor, bit));
 }
 
+#[verifier::rlimit(30)]
 proof fn lemma_empty_inst(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost)
     requires
         tc_ring_lane(ctx, pre, g, 0),

@@ -222,15 +222,13 @@ pub proof fn lemma_hopper_s2_extend_tile(
     assert forall|i: int| 0 <= i <= kb implies (#[trigger] words_f[i]) == tile.num_words[i] by {
         assert(words_f.subrange(0, kb + 2)[i] == tile.num_words.subrange(0, kb + 1)[i]);
     }
-    assert forall|i: int| 0 <= i <= kb implies (#[trigger] dots_f[i]) == tile.dots[i] && chs_f[i]
-        == (if i == kb {
-        choice
-    } else {
-        tile.choices[i]
-    }) by {
+    assert forall|i: int| 0 <= i < kb implies (#[trigger] tile2.dots[i]) == tile.dots[i]
+        && tile2.choices[i] == tile.choices[i] by {
         assert(dots_f.subrange(0, kb + 1)[i] == tile.dots.subrange(0, kb + 1)[i]);
         assert(chs_f.subrange(0, kb + 1)[i] == tile.choices.subrange(0, kb).push(choice)[i]);
     }
+    assert(dots_f.subrange(0, kb + 1)[kb] == dot);
+    assert(chs_f.subrange(0, kb + 1)[kb] == choice);
     assert(words_f[kb + 1] == words_f.subrange(0, kb + 2)[kb + 1]);
     assert(words_f[kb + 1] == w_kb1);
     assert(dots_f[kb] == dot);

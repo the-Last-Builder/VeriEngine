@@ -20,11 +20,7 @@ use vstd::set_lib::*;
 verus! {
 
 #[verifier::opaque]
-pub(super) open spec fn wgmma_ss_pack_pw(
-    env: WgModelEnv,
-    a: WgSsArgs,
-    pre: CtaState,
-) -> PendingWgmma {
+pub open spec fn wgmma_ss_pack_pw(env: WgModelEnv, a: WgSsArgs, pre: CtaState) -> PendingWgmma {
     let leader = 128 * a.wg;
     let halves = smem_halves(pre.smem);
     let wa = spec_current_rd(pre.threads[leader], a.desc_a)->Ok_0;

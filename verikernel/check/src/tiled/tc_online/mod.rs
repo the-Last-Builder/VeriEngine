@@ -408,3 +408,26 @@ pub mod v_transpose_addr;
 pub mod v_transpose_hopper;
 pub mod v_transpose_step;
 pub mod verify;
+
+use self::cta_ctx::TcCtaCtx;
+use self::plan_extract::*;
+use verikernel_model::satisfaction::general::*;
+use vstd::prelude::*;
+
+verus! {
+
+impl TcCtaCtx {
+    /// Common execution requirements for the CTA proofs and the grid theorem.
+    #[verifier::opaque]
+    pub open spec fn wf(self) -> bool {
+        &&& tc_plan_valid(&self.s, &self.p, &self.l, self.lines(), &self.plan, &self.pm)
+        &&& program_valid(&self.p, &self.l)
+        &&& binding(&self.s, &self.l, &self.inp, self.base, self.mem)
+        &&& grid_geometry(&self.s, &self.l, &self.inp)
+        &&& async_service_configured(&self.l, &self.inp, self.svc)
+        &&& 0 <= self.c < grid_ctas(&self.l, &self.inp)
+        &&& self.members().len() == self.n_threads()
+    }
+}
+
+} // verus!

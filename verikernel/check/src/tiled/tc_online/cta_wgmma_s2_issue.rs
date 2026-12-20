@@ -29,7 +29,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(super) open spec fn s2_issued_ghost(
+pub open spec fn s2_issued_ghost(
     ctx: TcCtaCtx,
     pre: CtaState,
     g: TcCtaGhost,
@@ -59,7 +59,7 @@ pub(super) open spec fn s2_issued_ghost(
 }
 
 #[verifier::opaque]
-pub(super) open spec fn s2_issued_tiles(
+pub open spec fn s2_issued_tiles(
     ctx: TcCtaCtx,
     pre: CtaState,
     post: CtaState,

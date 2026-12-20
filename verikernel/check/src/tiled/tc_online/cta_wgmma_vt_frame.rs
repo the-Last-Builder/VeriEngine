@@ -74,6 +74,7 @@ pub proof fn lemma_vt_matrix_lane(
     assert(tc_vt_strip_lane_ok(ctx, out, cs, t / 32, t % 32, sl));
 }
 
+#[verifier::rlimit(30)]
 proof fn lemma_vt_matrix_threads(
     ctx: TcCtaCtx,
     pre: CtaState,

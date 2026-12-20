@@ -39,7 +39,7 @@ pub open spec fn tc_q_load_issued_at(geo: TcGeo, off: int) -> nat {
 }
 
 /// Instruction count before the arrival, including the address calculations.
-pub(super) open spec fn tc_q_arrival_offset(geo: TcGeo) -> int {
+pub open spec fn tc_q_arrival_offset(geo: TcGeo) -> int {
     let first = if geo.d_halves == 1 {
         1int
     } else {

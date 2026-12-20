@@ -10,7 +10,6 @@ use super::cta_wgmma_vt_model::*;
 use super::cta_wgmma_vt_publish::*;
 use super::cta_wgmma_wg_util::*;
 use super::plan_types::*;
-use super::v_transpose_addr::*;
 use crate::tiled::pipeline::cta_wgmma_model::*;
 use crate::tiled::pipeline_ring::*;
 use verikernel_model::ir::*;
@@ -413,19 +412,19 @@ pub proof fn lemma_vt_byte_to_cell(ctx: TcCtaCtx, a: int) -> (dj: (int, int))
         ) + 1,
 {
     hide(tma_swizzle_addr);
-    lemma_hopper_pcs_order(ctx);
-    lemma_hopper_ctx_basics(ctx);
     lemma_hopper_arena_disjoint(ctx);
     let vb = ctx.vt_base();
     let ae = a - a % 2;
     let kind = SwizzleKind::Xor128B;
-    let off = ae - vb;
-    lemma_tma_tile_swizzle_match(kind, vb, off / 128, off % 128, ctx.geo().feat_dim as int, 128);
+    super::cta_ring_tma_geom::lemma_xor128_same_row(ae);
     lemma_tma_swizzle_involution(kind, ae);
-    lemma_swizzle_intra16(kind, ae - ae % 16, ae % 16);
     let linear = tma_swizzle_addr(ae, kind) - vb;
     assert(linear % 2 == 0);
-    (linear / 128, (linear % 128) / 2)
+    let d = linear / 128;
+    let j = (linear % 128) / 2;
+    assert(vb + 128 * d + 2 * j == tma_swizzle_addr(ae, kind));
+    assert(tc_swz_half_addr(vb, d, j) == ae);
+    (d, j)
 }
 
 } // verus!

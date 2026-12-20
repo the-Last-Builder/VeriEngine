@@ -349,6 +349,7 @@ pub(super) proof fn lemma_kv_free(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, in
 }
 
 /// When the last credit precedes the arrival, both halves already have no readers.
+#[verifier::rlimit(30)]
 pub(super) proof fn lemma_kv_expect_tx_smem(
     ctx: TcCtaCtx,
     st: CtaState,
@@ -398,6 +399,8 @@ pub(super) proof fn lemma_kv_expect_tx_smem(
     let iter = g.slots[si as int]->Filling_iter;
     let hb = geo.kv_half_bytes as nat;
     reveal(tc_inv_smem);
+    assert forall|sj: nat| sj < geo.stages && sj != si implies (#[trigger] g2.slots[sj as int])
+        == g.slots[sj as int] by {}
     if tc_pending_rem(st.pending_loads, fm) == 0 {
         assert forall|dh: int|
             #![trigger ctx.k_slot_addr(si, dh)]
@@ -443,7 +446,11 @@ pub(super) proof fn lemma_kv_expect_tx_smem(
                 dh,
             ) <= a < ctx.v_slot_addr(si, dh) + hb);
         }
-        reveal(tc_slot_readable_reads_ok);
+        let arrived = Seq::new(ctx.n_threads(), |_: int| false);
+        assert(g2.slots[si as int] == (TcSlotPhase::Readable { ep, iter, arrived }));
+        assert(tc_slot_readable_reads_ok(ctx, st, si, ep, arrived)) by {
+            reveal(tc_slot_readable_reads_ok);
+        }
     }
 }
 

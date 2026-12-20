@@ -50,7 +50,7 @@ pub open spec fn s2_next_acc(ctx: TcCtaCtx, g: TcCtaGhost, t: int, oi: int) -> T
     }
 }
 
-pub(super) open spec fn s2_wait_ghost(ctx: TcCtaCtx, g: TcCtaGhost, wg: int) -> TcCtaGhost {
+pub open spec fn s2_wait_ghost(ctx: TcCtaCtx, g: TcCtaGhost, wg: int) -> TcCtaGhost {
     let leader = 128 * wg;
     let o_len = ctx.geo().o_reg_count() as int;
     let n = ctx.n_threads();

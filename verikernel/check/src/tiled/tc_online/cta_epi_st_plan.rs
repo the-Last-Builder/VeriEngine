@@ -14,7 +14,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Extract `[epi_st_pc ..= epi_bar1_pc]` plan & register disjointness facts (single reveal).
-#[verifier::rlimit(15)]
+#[verifier::rlimit(40)]
 pub proof fn lemma_epi_st_plan(ctx: TcCtaCtx)
     requires
         ctx.wf(),

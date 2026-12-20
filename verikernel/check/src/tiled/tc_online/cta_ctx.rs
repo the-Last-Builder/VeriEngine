@@ -2,7 +2,6 @@
 //! and shared-memory arena disjointness for two-stage tensor-core online rescaling.
 pub use super::cta_ctx_bounds::*;
 pub use super::cta_ctx_math::*;
-use super::plan_extract::*;
 use super::plan_prologue::*;
 use super::plan_types::*;
 use super::spec_nd_types::*;
@@ -256,17 +255,6 @@ impl TcCtaCtx {
             bc: self.geo().bc,
             v_halves,
         }
-    }
-
-    #[verifier::opaque]
-    pub open spec fn wf(self) -> bool {
-        &&& tc_plan_valid(&self.s, &self.p, &self.l, self.lines(), &self.plan, &self.pm)
-        &&& program_valid(&self.p, &self.l)
-        &&& binding(&self.s, &self.l, &self.inp, self.base, self.mem)
-        &&& grid_geometry(&self.s, &self.l, &self.inp)
-        &&& async_service_configured(&self.l, &self.inp, self.svc)
-        &&& 0 <= self.c < grid_ctas(&self.l, &self.inp)
-        &&& self.members().len() == self.n_threads()
     }
 }
 

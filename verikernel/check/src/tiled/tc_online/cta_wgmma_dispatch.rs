@@ -28,7 +28,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(super) open spec fn hopper_single(ctx: TcCtaCtx, pc: nat) -> bool {
+pub open spec fn hopper_single(ctx: TcCtaCtx, pc: nat) -> bool {
     let line = ctx.lines()[pc as int];
     !line_in_scope(line, CollectiveScope::Block) && !line_in_scope(line, CollectiveScope::Warp)
         && !line_in_scope(line, CollectiveScope::Warpgroup)

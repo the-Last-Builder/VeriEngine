@@ -84,7 +84,7 @@ fn find_sym_r(sf: &TcSymFile, target: TcSymU32) -> (out: Option<Reg32>) {
             i <= sf.r@.len(),
         decreases sf.r.len() - i,
     {
-        if sf.r[i] == target && i <= u32::MAX as usize {
+        if tc_sym_u32_eq(sf.r[i], target) && i <= u32::MAX as usize {
             return Some(Reg32 { id: i as u32 });
         }
         i += 1;
@@ -99,7 +99,7 @@ fn find_sym_rd(sf: &TcSymFile, target: TcSymU64) -> (out: Option<Reg64>) {
             i <= sf.rd@.len(),
         decreases sf.rd.len() - i,
     {
-        if sf.rd[i] == target && i <= u32::MAX as usize {
+        if tc_sym_u64_eq(sf.rd[i], target) && i <= u32::MAX as usize {
             return Some(Reg64 { id: i as u32 });
         }
         i += 1;

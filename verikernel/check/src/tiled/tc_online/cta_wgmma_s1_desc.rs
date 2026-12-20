@@ -17,7 +17,6 @@ use verikernel_model::ir::*;
 use verikernel_model::launch::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
-use verimath_model::analysis::exponential_weighted::*;
 use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
@@ -136,10 +135,17 @@ pub(super) proof fn lemma_s1_desc_pending_eq(
             m_c.1,
         ),
 {
-    hide(TcCtaCtx::row_vecs);
-    hide(tc_o_row);
-    hide(tc_o_col);
-    hide(Samples::fold);
+    hide(tc_hopper_s2_pending_ok);
+    if tc_hopper_s2_pending_ok(ctx, pre, g, wg, m_c.0, m_c.1) {
+        super::cta_wgmma_s2_pending::lemma_s2_pending_frame(
+            ctx,
+            pre,
+            post,
+            g,
+            g,
+            (wg, m_c.0, m_c.1, false),
+        );
+    }
 }
 
 /// Single-clause scalar projection for Stage-1 descriptor steps (no NIA/real mixing).

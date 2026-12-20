@@ -275,12 +275,14 @@ pub proof fn lemma_hopper_row_cell(spec: TransposeTileSpec, p: int, col: int)
 }
 
 /// Proves all 32 Hopper `stmatrix.x4.trans` rows are disjoint 16B rows in `V_T`.
+#[verifier::rlimit(50)]
 pub proof fn lemma_hopper_rows_disjoint(spec: TransposeTileSpec)
     requires
         spec.hopper_valid(),
     ensures
         warp_mat::disjoint_rows(Seq::new(32, |p: int| spec.hopper_st_row(p))),
 {
+    hide(tma_swizzle_addr);
     let r_st = Seq::new(32, |p: int| spec.hopper_st_row(p));
     assert forall|p: int, q: int|
         #![trigger r_st[p], r_st[q]]
@@ -299,11 +301,18 @@ pub proof fn lemma_hopper_rows_disjoint(spec: TransposeTileSpec)
         lemma_lin_row_aligned(spec.sw_vt, spec.vt_base, spec.vt_rows, spec.vt_stride, rq, cq);
         let lin_p = spec.vt_base + (rp * spec.vt_stride + cp) * 2;
         let lin_q = spec.vt_base + (rq * spec.vt_stride + cq) * 2;
-        assert(rp != rq || cp != cq);
+        assert(rp != rq || cp != cq) by {
+            if rp == rq && cp == cq {
+                assert(p % 8 == q % 8 && qdp == qdq && qjp == qjq);
+                assert(p / 8 == q / 8);
+            }
+        }
         if lin_p == lin_q {
             lemma_flatten_2d_injective(rp, cp, rq, cq, spec.vt_stride);
         }
         assert(lin_p != lin_q);
+        assert(r_st[p] == tma_swizzle_addr(lin_p, spec.sw_vt));
+        assert(r_st[q] == tma_swizzle_addr(lin_q, spec.sw_vt));
         lemma_swizzle_rows_disjoint(spec.sw_vt, lin_p, lin_q);
     }
 }

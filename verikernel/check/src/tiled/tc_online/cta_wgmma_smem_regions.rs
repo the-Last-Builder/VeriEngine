@@ -120,6 +120,8 @@ pub open spec fn hopper_slot(ctx: TcCtaCtx, st: CtaState, si: nat, slot: TcSlotP
                 )
         },
         TcSlotPhase::Filling { ep, iter, issued, .. } => forall|dh: int|
+            #![trigger ctx.k_slot_addr(si, dh)]
+            #![trigger tc_kv_tile_ok(ctx, st, si, dh, false, iter, ep)]
             0 <= dh < geo.d_halves as int ==> {
                 let kb = ctx.k_slot_addr(si, dh);
                 let vb = ctx.v_slot_addr(si, dh);
@@ -128,14 +130,16 @@ pub open spec fn hopper_slot(ctx: TcCtaCtx, st: CtaState, si: nat, slot: TcSlotP
                     st.pending_loads,
                     kb,
                     hb as nat,
-                ) ==> #[trigger] tc_kv_tile_ok(ctx, st, si, dh, false, iter, ep))
+                ) ==> tc_kv_tile_ok(ctx, st, si, dh, false, iter, ep) && (forall|a: int|
+                    kb <= a < kb + hb ==> !#[trigger] st.smem_last_reads.dom().contains(a)))
                 &&& (2 * dh >= issued as int ==> forall|a: int|
                     kb <= a < kb + hb ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a))
                 &&& (2 * dh + 1 < issued as int && smem_free_of_pending_loads(
                     st.pending_loads,
                     vb,
                     hb as nat,
-                ) ==> tc_kv_tile_ok(ctx, st, si, dh, true, iter, ep))
+                ) ==> tc_kv_tile_ok(ctx, st, si, dh, true, iter, ep) && (forall|a: int|
+                    vb <= a < vb + hb ==> !#[trigger] st.smem_last_reads.dom().contains(a)))
                 &&& (2 * dh + 1 >= issued as int ==> forall|a: int|
                     vb <= a < vb + hb ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a))
             },
@@ -244,34 +248,6 @@ pub proof fn lemma_smem_parts(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost)
                 touch(tc_q_tile_ok(ctx, st, w, dh));
             }
         }
-        assert forall|si: nat| si < geo.stages implies hopper_slot(
-            ctx,
-            st,
-            si,
-            #[trigger] g.slots[si as int],
-        ) by {
-            if let TcSlotPhase::Filling { ep, iter, issued, .. } = g.slots[si as int] {
-                assert forall|dh: int|
-                    #![trigger ctx.k_slot_addr(si, dh)]
-                    #![trigger ctx.v_slot_addr(si, dh)]
-                    0 <= dh < geo.d_halves as int implies {
-                    let kb = ctx.k_slot_addr(si, dh);
-                    let vb = ctx.v_slot_addr(si, dh);
-                    let hb = geo.kv_half_bytes as int;
-                    &&& (2 * dh >= issued as int ==> forall|a: int|
-                        kb <= a < kb + hb ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a))
-                    &&& (2 * dh + 1 < issued as int && smem_free_of_pending_loads(
-                        st.pending_loads,
-                        vb,
-                        hb as nat,
-                    ) ==> tc_kv_tile_ok(ctx, st, si, dh, true, iter, ep))
-                    &&& (2 * dh + 1 >= issued as int ==> forall|a: int|
-                        vb <= a < vb + hb ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a))
-                } by {
-                    touch(tc_kv_tile_ok(ctx, st, si, dh, false, iter, ep));
-                }
-            }
-        }
     }
     if tc_inv_smem(ctx, st, g) {
         assert(hopper_qkv_smem(ctx, st, g.q_phase, g.epi, g.slots));
@@ -293,30 +269,6 @@ pub proof fn lemma_smem_parts(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost)
             #![trigger g.slots[si as int]]
             si < geo.stages implies hopper_slot(ctx, st, si, g.slots[si as int]) by {
             touch(g.slots[si as int]);
-        }
-        assert forall|si: nat, dh: int|
-            #![trigger ctx.k_slot_addr(si, dh)]
-            #![trigger ctx.v_slot_addr(si, dh)]
-            si < geo.stages && 0 <= dh < geo.d_halves as int implies match g.slots[si as int] {
-            TcSlotPhase::Filling { ep, iter, issued, .. } => {
-                let kb = ctx.k_slot_addr(si, dh);
-                let vb = ctx.v_slot_addr(si, dh);
-                let hb = geo.kv_half_bytes as int;
-                &&& (2 * dh >= issued as int ==> forall|a: int|
-                    kb <= a < kb + hb ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a))
-                &&& (2 * dh + 1 < issued as int && smem_free_of_pending_loads(
-                    st.pending_loads,
-                    vb,
-                    hb as nat,
-                ) ==> tc_kv_tile_ok(ctx, st, si, dh, true, iter, ep))
-                &&& (2 * dh + 1 >= issued as int ==> forall|a: int|
-                    vb <= a < vb + hb ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a))
-            },
-            _ => true,
-        } by {
-            if let TcSlotPhase::Filling { ep, iter, .. } = g.slots[si as int] {
-                touch(tc_kv_tile_ok(ctx, st, si, dh, false, iter, ep));
-            }
         }
         assert forall|si: nat, dh: int|
             #![trigger tc_kv_tile_ok(ctx, st, si, dh, true, g.slots[si as int]->Readable_iter, g.slots[si as int]->Readable_ep)]

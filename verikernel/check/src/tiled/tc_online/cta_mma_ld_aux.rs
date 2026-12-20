@@ -439,14 +439,16 @@ pub open spec fn mma_slot_smem_ok(ctx: TcCtaCtx, st: CtaState, si: nat, slot: Tc
                     st.pending_loads,
                     kb,
                     hb as nat,
-                ) ==> tc_kv_tile_ok(ctx, st, si, dh, false, iter, ep))
+                ) ==> tc_kv_tile_ok(ctx, st, si, dh, false, iter, ep) && (forall|a: int|
+                    kb <= a < kb + hb ==> !#[trigger] st.smem_last_reads.dom().contains(a)))
                 &&& (2 * dh >= issued as int ==> forall|a: int|
                     kb <= a < kb + hb ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a))
                 &&& (2 * dh + 1 < issued as int && smem_free_of_pending_loads(
                     st.pending_loads,
                     vb,
                     hb as nat,
-                ) ==> tc_kv_tile_ok(ctx, st, si, dh, true, iter, ep))
+                ) ==> tc_kv_tile_ok(ctx, st, si, dh, true, iter, ep) && (forall|a: int|
+                    vb <= a < vb + hb ==> !#[trigger] st.smem_last_reads.dom().contains(a)))
                 &&& (2 * dh + 1 >= issued as int ==> forall|a: int|
                     vb <= a < vb + hb ==> #[trigger] tc_slot_empty_byte_ok(ctx, st, si, ep, a))
             },

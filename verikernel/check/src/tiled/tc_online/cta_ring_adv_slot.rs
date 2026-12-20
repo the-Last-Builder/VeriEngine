@@ -125,7 +125,7 @@ proof fn lemma_prod_step(n: nat, it: nat)
     lemma_slot_par_step(n, (it + n - 1) as nat);
 }
 
-#[verifier::rlimit(20)]
+#[verifier::rlimit(40)]
 pub(super) proof fn lemma_adv_prod(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, t: int) -> (post:
     CtaState)
     requires

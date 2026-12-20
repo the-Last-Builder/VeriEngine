@@ -105,6 +105,7 @@ pub open spec fn hopper_arrival(
     }
 }
 
+#[verifier::rlimit(60)]
 pub proof fn lemma_arrival_barriers(
     ctx: TcCtaCtx,
     pre: CtaState,
@@ -127,31 +128,41 @@ pub proof fn lemma_arrival_barriers(
         tc_inv_barriers(ctx, post, g2),
 {
     hide(tc_pending_rem);
-    hide(tc_s1_desc_regs_ok);
-    hide(tc_hopper_s2_pending_ok);
+    hide(barrier_visible_to);
+    hide(tc_hopper_wg_ok);
+    hide(tc_hopper_vt_ok);
+    hide(tc_th_loop_s1_ok);
+    hide(tc_th_loop_scaled_ok);
+    hide(tc_th_loop_s2_ok);
     lemma_hopper_pcs_order(ctx);
     lemma_hopper_ctx_basics(ctx);
     lemma_hopper_past_bar0(ctx, pre, g, t);
     reveal(hopper_arrival);
     let n = ctx.n_threads();
     let geo = ctx.geo();
-    let pc = ctx.plan.pcs.arrive_ce_pc as nat;
     let iter = g.th[t].iter;
     let cs = tc_c_slot(geo.stages as nat, iter);
     let em = ctx.empty_bar_addr(cs);
     let fm = ctx.full_bar_addr(cs);
     let ep = g.slots[cs as int]->Readable_ep;
-    touch(pre.barrier_phase_vclock.dom().contains((em, ep)));
-    assert(pre.barriers.dom().contains(em)) by {
-        reveal(tc_inv_barriers);
-        touch(ctx.full_bar_addr(cs));
-    }
-    assert(post.barriers.dom() =~= pre.barriers.dom());
     assert(cta_state_shapes(pre, n) && cta_state_shapes(post, n) && g.slots.len() == geo.stages)
         by {
         reveal(tc_inv_shapes);
     }
     assert(cs < geo.stages && g.slots[cs as int] is Readable);
+    // Recycling the slot requires the current full generation to have been observed.
+    assert(g.th[t].slot_laps[cs as int] == iter / (geo.stages as nat) + 1 && g.q_phase is Ready)
+        by {
+        reveal(tc_inv_threads);
+        reveal(tc_wgmma_local_inv);
+        assert(tc_th_persist_ok(ctx, pre, g, t) && tc_th_loop_ok(ctx, pre, g, t));
+    }
+    reveal(tc_inv_barriers);
+    assert(tc_bar_slot_ok(ctx, pre, g, cs));
+    assert(tc_bar_thread_ok(ctx, pre, g, t));
+    assert(g.th[t].slot_laps[cs as int] == ep + 1);
+    assert(pre.barriers[fm].generation == ep + 1 && pre.barriers[fm].observed);
+    assert(post.barriers.dom() =~= pre.barriers.dom());
     assert forall|u: int, v: int| 0 <= u < n && 0 <= v < n implies post.vclock[u][v]
         >= pre.vclock[u][v] by {}
     lemma_hopper_empty_separate(ctx, cs);
@@ -162,67 +173,37 @@ pub proof fn lemma_arrival_barriers(
         u,
         mb,
     ) by {
+        reveal(barrier_visible_to);
         let o = pre.barrier_init_owner[mb] as int;
         assert(0 <= o < n && post.vclock[u][o] >= pre.vclock[u][o]);
     }
-    assert(tc_inv_barriers(ctx, post, g2)) by {
-        reveal(tc_inv_barriers);
-        touch(pre.threads[0]);
-        touch(post.threads[0]);
-        touch(ctx.full_bar_addr(cs));
-        assert(tma_has_acquired(post.barrier_phase_tma[(em, ep)], fm, ep));
-        assert forall|u: int| 0 <= u < n implies post.vclock[0][u] >= pre.vclock[0][u] by {}
-        assert forall|si: nat| si < geo.stages implies {
-            let fm = #[trigger] ctx.full_bar_addr(si);
-            let em = ctx.empty_bar_addr(si);
-            match g2.slots[si as int] {
-                TcSlotPhase::Filling { ep, .. } if ep > 0 => (forall|u: int|
-                    0 <= u < n ==> post.vclock[0][u] >= post.barrier_phase_vclock[(
-                        em,
-                        (ep - 1) as nat,
-                    )][u]) && tma_has_acquired(post.tma_acquired[0], fm, (ep - 1) as nat),
-                _ => true,
-            }
-        } by {
-            let fm = ctx.full_bar_addr(si);
-            touch(g.slots[si as int]);
-            touch(ctx.full_bar_addr(si));
-            match g2.slots[si as int] {
-                TcSlotPhase::Filling { ep, .. } if ep > 0 => {
-                    assert(pre.tma_acquired[0].dom().contains(fm));
-                },
-                _ => {},
-            }
+    assert(tma_has_acquired(post.barrier_phase_tma[(em, ep)], fm, ep));
+    touch(pre.barrier_phase_vclock.dom().contains((em, ep)));
+    assert(post.barrier_phase_vclock[(em, ep)].len() == n);
+    assert(post.threads[0].pc > ctx.plan.pcs.bar0_pc as nat);
+    assert forall|si: nat| si < geo.stages implies #[trigger] tc_bar_slot_ok(ctx, post, g2, si) by {
+        assert(tc_bar_slot_ok(ctx, pre, g, si));
+        let f = ctx.full_bar_addr(si);
+        let e = ctx.empty_bar_addr(si);
+        assert(f != em && post.barriers.get(f) == pre.barriers.get(f));
+        if si != cs {
+            assert(g2.slots[si as int] == g.slots[si as int]);
+            assert(e != em && post.barriers.get(e) == pre.barriers.get(e));
+            assert forall|u: int| 0 <= u < n implies post.vclock[0][u] >= pre.vclock[0][u] by {}
+        } else if pre.barriers[em].pending == 1 {
+            assert(g2.slots[si as int] == (TcSlotPhase::Empty { ep: ep + 1 }));
+        } else {
+            let arrived = g.slots[cs as int]->Readable_arrived;
+            assert(post.barriers[em].pending == tc_unarrived_count(arrived.update(t, true)));
         }
-        assert(post.barrier_phase_vclock[(em, ep)].len() == n);
-        assert(post.threads[0].pc > ctx.plan.pcs.bar0_pc as nat);
-        assert forall|si: nat| #![trigger ctx.full_bar_addr(si)] si < geo.stages implies {
-            let f = ctx.full_bar_addr(si);
-            let e = ctx.empty_bar_addr(si);
-            &&& post.barriers.get(f) == pre.barriers.get(f)
-            &&& (si != cs ==> post.barriers.get(e) == pre.barriers.get(e) && g2.slots[si as int]
-                == g.slots[si as int])
-            &&& (forall|epoch: nat| #[trigger]
-                post.barrier_phase_tma[(f, epoch)] == pre.barrier_phase_tma[(f, epoch)]
-                    && post.barrier_phase_vclock[(f, epoch)] == pre.barrier_phase_vclock[(
-                    f,
-                    epoch,
-                )])
-            &&& (si != cs ==> forall|epoch: nat| #[trigger]
-                post.barrier_phase_tma[(e, epoch)] == pre.barrier_phase_tma[(e, epoch)]
-                    && post.barrier_phase_vclock[(e, epoch)] == pre.barrier_phase_vclock[(
-                    e,
-                    epoch,
-                )])
-        } by {
-            touch(ctx.full_bar_addr(si));
-        }
-        assert(g.q_phase is Ready) by {
-            reveal(tc_inv_threads);
-            reveal(tc_wgmma_local_inv);
-            assert(tc_th_persist_ok(ctx, pre, g, t));
-        }
-        lemma_barrier_cursors(ctx, pre, post, g);
+    }
+    lemma_barrier_cursors(ctx, pre, post, g);
+    assert forall|u: int| 0 <= u < n implies #[trigger] tc_bar_thread_ok(ctx, post, g2, u) by {
+        assert(tc_bar_thread_ok(ctx, pre, g, u));
+        assert(g2.th[u] == g.th[u]);
+        assert forall|si: nat| si < geo.stages implies post.barriers.get(
+            #[trigger] ctx.full_bar_addr(si),
+        ) == pre.barriers.get(ctx.full_bar_addr(si)) by {}
     }
 }
 
