@@ -355,9 +355,7 @@ pub fn tc_sym_step_exec(geo: TcGeo, sf: &mut TcSymFile, inst: &KernelInst) -> (o
 proof fn lemma_tc_sym_run_append(
     geo: TcGeo,
     lines: Seq<FlatPtxLine>,
-    start: int,
-    mid: int,
-    end: int,
+    (start, mid, end): (int, int, int),
     sf0: TcSymView,
     sfm: TcSymView,
     sf2: TcSymView,
@@ -374,7 +372,7 @@ proof fn lemma_tc_sym_run_append(
         match lines[start] {
             FlatPtxLine::Inst { inst } => {
                 let s1 = tc_sym_step_spec(geo, sf0, inst)->Some_0;
-                lemma_tc_sym_run_append(geo, lines, start + 1, mid, end, s1, sfm, sf2);
+                lemma_tc_sym_run_append(geo, lines, (start + 1, mid, end), s1, sfm, sf2);
             },
             _ => {},
         }
@@ -423,9 +421,7 @@ pub fn tc_sym_run_exec(
                     lemma_tc_sym_run_append(
                         geo,
                         lines@,
-                        pc as int,
-                        cur as int,
-                        (cur + 1) as int,
+                        (pc as int, cur as int, (cur + 1) as int),
                         sf0,
                         prev,
                         sf.view_sym(),
