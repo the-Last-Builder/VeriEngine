@@ -1,5 +1,19 @@
 //! Initial-state establishment and async TMA G2S / S2G preservation & step-existence
 //! lemmas for the 6-clause opaque CTA invariant (`wg_cta_inv`).
+pub mod frame_cons;
+pub mod frame_helpers;
+pub mod init;
+pub mod tma_g2s;
+pub mod tma_g2s_facts;
+pub mod tma_g2s_pack;
+pub mod tma_g2s_rem0;
+pub mod tma_g2s_slot_self;
+pub mod tma_g2s_slots;
+pub mod tma_g2s_witness;
+pub mod tma_helpers;
+pub mod tma_s2g_read;
+pub mod tma_s2g_retire;
+
 pub use super::slot_inv_base::*;
 pub use super::slot_inv_cons::*;
 pub use super::slot_inv_ring::*;
@@ -20,7 +34,7 @@ pub proof fn lemma_wg_init_inv(ctx: WgCtx, plan: WgPlan) -> (g0: WgGhost)
     ensures
         wg_cta_inv(ctx, plan, cta_initial(&ctx.p, ctx.mem, ctx.n_threads()), g0),
 {
-    arbitrary()
+    init::lemma_wg_init_inv_impl(ctx, plan)
 }
 
 /// Async TMA G2S load service preserves `wg_cta_inv` (purely local transition on one slot).
@@ -51,7 +65,7 @@ pub proof fn lemma_slot_tma_service(
     ensures
         wg_cta_inv(ctx, plan, post, g2),
 {
-    arbitrary()
+    tma_g2s::lemma_slot_tma_service_impl(ctx, plan, pre, post, g, idx)
 }
 
 /// Step-existence helper for `canonical_drain`: any pending TMA G2S load can be fully serviced.
@@ -83,7 +97,7 @@ pub proof fn lemma_pending_load_can_service(
         wg_cta_inv(ctx, plan, res.0, res.1),
         res.0.pending_loads.len() < pre.pending_loads.len(),
 {
-    arbitrary()
+    tma_g2s::lemma_pending_load_can_service_impl(ctx, plan, pre, g, idx)
 }
 
 /// Async TMA S2G Phase-1 shared-memory read snapshot preserves `wg_cta_inv`.
@@ -104,7 +118,7 @@ pub proof fn lemma_epi_tma_read(
     ensures
         wg_cta_inv(ctx, plan, post, g2),
 {
-    arbitrary()
+    tma_s2g_read::lemma_epi_tma_read_impl(ctx, plan, pre, post, g, idx)
 }
 
 /// Step-existence helper for `canonical_drain`: any unread pending TMA S2G store can complete Phase 1.
@@ -137,7 +151,7 @@ pub proof fn lemma_pending_store_can_read(
         wg_cta_inv(ctx, plan, res.0, res.1),
         res.0.pending_stores[idx].smem_read_done,
 {
-    arbitrary()
+    tma_s2g_read::lemma_pending_store_can_read_impl(ctx, plan, pre, g, idx)
 }
 
 /// Async TMA S2G Phase-2 global-memory retirement preserves `wg_cta_inv`.
@@ -158,7 +172,7 @@ pub proof fn lemma_epi_tma_retire(
     ensures
         wg_cta_inv(ctx, plan, post, g2),
 {
-    arbitrary()
+    tma_s2g_retire::lemma_epi_tma_retire_impl(ctx, plan, pre, post, g, idx)
 }
 
 /// Step-existence helper for `canonical_drain`: any committed read-done TMA S2G store can retire.
@@ -192,7 +206,7 @@ pub proof fn lemma_pending_store_can_retire(
         wg_cta_inv(ctx, plan, res.0, res.1),
         res.0.pending_stores.len() < pre.pending_stores.len(),
 {
-    arbitrary()
+    tma_s2g_retire::lemma_pending_store_can_retire_impl(ctx, plan, pre, g, idx)
 }
 
 } // verus!
