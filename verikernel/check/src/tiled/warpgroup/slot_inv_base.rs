@@ -3,7 +3,7 @@
 use super::plan_valid::*;
 use super::{WgCtx, WgPcs, WgPlan};
 use crate::tiled::contraction_eval::*;
-use crate::tiled::pipeline::cta_inv::expected_branch_hist;
+use crate::tiled::pipeline::cta_inv::*;
 use verikernel_model::effects::element;
 use verikernel_model::fragments::warpgroup as wg;
 use verikernel_model::ir::*;
@@ -175,6 +175,21 @@ pub open spec fn wg_cell_coord(ctx: WgCtx, plan: WgPlan, ct: int, a: int) -> (in
     )
 }
 
+/// Global byte address of CTA output cell `(r_loc, c_loc)` in `plan.layout.out_buf`.
+pub open spec fn wg_out_cell_addr(ctx: WgCtx, plan: WgPlan, r_loc: int, c_loc: int) -> int {
+    let lay = plan.layout;
+    cell_address(
+        &ctx.s,
+        &ctx.inp,
+        ctx.ctx0(),
+        lay.out_buf,
+        seq![
+            (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int) + r_loc,
+            (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int) + c_loc,
+        ],
+    )
+}
+
 /// Total 16-wide `Bf16Dot` steps logically accumulated in `g.acc_words[ct]`.
 pub open spec fn wg_cons_steps(plan: WgPlan, st: CtaState, g: WgGhost, ct: int) -> nat {
     let pcs = plan.pcs;
@@ -211,7 +226,7 @@ pub open spec fn wg_acc_word_ok(
     &&& Storage::F32.finite(word)
     &&& ideal == exact_c
     &&& abs(Storage::F32.decode(word) - exact_r) <= (steps as real) * real_dy(plan.err.eps_step)
-    &&& abs(Storage::F32.decode(word)) <= (steps as real) * real_dy(plan.err.block_mag) + (steps as real) * real_dy(plan.err.eps_step)
+    &&& abs(exact_r) <= (steps as real) * real_dy(plan.err.block_mag)
 }
 
 /// Decoded output bytes at global `(row, col)` are finite and within `plan.err.total_err`.

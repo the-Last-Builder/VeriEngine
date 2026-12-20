@@ -4,7 +4,7 @@ use super::plan_valid::*;
 use super::sym::*;
 use super::{WgCtx, WgEpiloguePlan, WgPlan};
 use crate::swizzle::*;
-use crate::tiled::pipeline::sym_val::region_base_addr;
+use crate::tiled::pipeline::sym_val::*;
 use verikernel_model::ir::KernelProgram;
 use verikernel_model::launch::placement::{self, Placement};
 use verikernel_model::launch::CoreLaunch;
@@ -35,16 +35,12 @@ pub open spec fn wg_eval_env(ctx: WgCtx, plan: WgPlan, t: int, iter: nat) -> WgE
 
 /// Extract exact `general_binding` properties for any declared `wg_shared_region_ok` region.
 pub proof fn lemma_wg_shared_binding(
-    l: &CoreLaunch,
-    place: Placement,
-    region_id: u32,
-    min_align: nat,
-    min_bytes: nat,
-    max_bytes: nat,
+    l: &CoreLaunch, place: Placement, region_id: u32, min_align: nat, min_bytes: nat, max_bytes: nat,
 )
     requires
         placement::general_admissible(l, place),
         wg_shared_region_ok(l, region_id, false, min_align, min_bytes, max_bytes),
+        min_bytes > 0,
         min_align == 0 || min_align == 8 || min_align == 16 || min_align == 128
             || min_align == 256 || min_align == 512 || min_align == 1024,
     ensures
@@ -74,16 +70,15 @@ pub proof fn lemma_wg_shared_binding(
     };
     let a = place.offsets[idx];
     let al = l.shared_regions@[idx].align_bytes as int;
-    assert((place.origin as int + a as int) % al == 0);
+    let base = (place.origin as int) + (a as int);
+    assert(0 <= base < 4294967296 && base % al == 0);
     if min_align > 0 {
         let m = min_align as int;
         assert(al == 16 || al == 32 || al == 64 || al == 128 || al == 256 || al == 512 || al == 1024);
         assert(al % m == 0) by (nonlinear_arith)
             requires m <= al, m == 8 || m == 16 || m == 128 || m == 256 || m == 512 || m == 1024,
                 al == 16 || al == 32 || al == 64 || al == 128 || al == 256 || al == 512 || al == 1024;
-        let base = (place.origin as int) + (a as int);
-        let q = base / al;
-        let k = al / m;
+        let (q, k) = (base / al, al / m);
         lemma_fundamental_div_mod(base, al);
         lemma_fundamental_div_mod(al, m);
         assert(base == (q * k) * m) by (nonlinear_arith) requires base == q * al, al == k * m;
@@ -92,31 +87,31 @@ pub proof fn lemma_wg_shared_binding(
 }
 
 /// Two distinct valid shared regions in an admissible placement have non-overlapping spans.
-pub proof fn lemma_wg_distinct_regions_disjoint(
-    l: &CoreLaunch,
-    place: Placement,
-    r1: u32,
-    r2: u32,
-)
+pub proof fn lemma_wg_distinct_regions_disjoint(l: &CoreLaunch, place: Placement, r1: u32, r2: u32)
     requires
-        placement::general_admissible(l, place),
-        r1 != r2,
+        placement::general_admissible(l, place), r1 != r2,
         placement::general_binding(l, place, r1) is Some,
         placement::general_binding(l, place, r2) is Some,
-    ensures
-        ({
-            let a = placement::general_binding(l, place, r1)->Some_0;
-            let b = placement::general_binding(l, place, r2)->Some_0;
-            !spans_overlap(a.base as int, a.bytes, b.base as int, b.bytes)
-        }),
+    ensures ({
+        let a = placement::general_binding(l, place, r1)->Some_0;
+        let b = placement::general_binding(l, place, r2)->Some_0;
+        !spans_overlap(a.base as int, a.bytes, b.base as int, b.bytes)
+    }),
 {
     reveal(placement::general_shared);
     let i1 = choose|i: int| placement::names(l.shared_regions@, r1, i);
     let i2 = choose|i: int| placement::names(l.shared_regions@, r2, i);
     assert(i1 != i2);
     let (lo, hi) = if i1 < i2 { (i1, i2) } else { (i2, i1) };
-    let _ = place.offsets[lo];
-    let _ = place.offsets[hi];
+    let (d1, d2) = (l.shared_regions@[i1], l.shared_regions@[i2]);
+    let (o1, o2) = (place.offsets[i1], place.offsets[i2]);
+    assert(placement::region_bytes(l, d1) > 0 && placement::region_bytes(l, d2) > 0) by {
+        assert((d1.elem_bytes as nat) >= 1 && (d2.elem_bytes as nat) >= 1);
+        if !d1.is_extern { assert((d1.count as nat) * (d1.elem_bytes as nat) >= 1) by (nonlinear_arith) requires d1.count >= 1, d1.elem_bytes >= 1; }
+        if !d2.is_extern { assert((d2.count as nat) * (d2.elem_bytes as nat) >= 1) by (nonlinear_arith) requires d2.count >= 1, d2.elem_bytes >= 1; }
+    };
+    let _ = (place.offsets[lo], place.offsets[hi]);
+    assert(place.origin + o1 < 4294967296 && place.origin + o2 < 4294967296);
     assert(place.offsets[lo] + placement::region_bytes(l, l.shared_regions@[lo]) <= place.offsets[hi]
         || place.offsets[hi] + placement::region_bytes(l, l.shared_regions@[hi]) <= place.offsets[lo]);
 }
@@ -157,13 +152,17 @@ pub proof fn lemma_wg_plan_env_valid(ctx: WgCtx, plan: WgPlan, t: int, iter: nat
         ctx.members == cta_members(&ctx.l, grid_contexts(&ctx.l, &ctx.inp, ctx.base, ch), ctx.c);
     let gctxs = grid_contexts(&ctx.l, &ctx.inp, ctx.base, choices);
     let b = lay.num_threads as int;
-    assert(grid_threads(&ctx.l, &ctx.inp) == ctas * (b as nat));
-    assert(gctxs.len() == (ctas as int) * b && ctx.members.len() == b);
-    assert(0 <= ctx.c * b + t < (ctas as int) * b) by (nonlinear_arith)
-        requires 0 <= ctx.c < ctas, 0 <= t < b;
-    assert(ctx.members[t] == gctxs[ctx.c * b + t] && ctx.members[0] == gctxs[ctx.c * b]);
+    assert(gctxs.len() == (ctas as int) * b) by { assert(grid_threads(&ctx.l, &ctx.inp) == ctas * (b as nat)); };
+    assert(0 <= ctx.c * b && ctx.c * b + b <= gctxs.len() && 0 <= ctx.c * b + t < gctxs.len()) by (nonlinear_arith)
+        requires 0 <= ctx.c < ctas, 0 <= t < b, gctxs.len() == (ctas as int) * b;
+    assert(ctx.members.len() == b && ctx.members[t] == gctxs[ctx.c * b + t] && ctx.members[0] == gctxs[ctx.c * b]);
     lemma_fundamental_div_mod_converse(ctx.c * b + t, b, ctx.c, t);
     lemma_fundamental_div_mod_converse(ctx.c * b, b, ctx.c, 0);
+    lemma_small_mod(t as nat, b as nat);
+    lemma_small_mod(0nat, b as nat);
+    lemma_basic_div(t, b);
+    lemma_basic_div(0, b);
+    assert(ctx.members[t].coords.tid_x == t as u32 && ctx.members[t].coords.lane_id == (t % 32) as u32);
     lemma_mod_bound(ctx.c, gx as int);
     lemma_div_pos_is_pos(ctx.c, gx as int);
     assert(ctx.c / (gx as int) < gy as int) by {
@@ -207,6 +206,9 @@ pub proof fn lemma_wg_plan_env_valid(ctx: WgCtx, plan: WgPlan, t: int, iter: nat
     // Shared region bindings & alignment.
     let place = ctx.place();
     assert(placement::general_admissible(&ctx.l, place));
+    assert(lay.a_bytes > 0 && lay.slot_stride > 0 && (lay.stages as nat) * (lay.slot_stride as nat) > 0) by (nonlinear_arith)
+        requires lay.a_bytes == 2 * lay.tile_m * lay.tile_k, lay.tile_m >= 64, lay.tile_k >= 16,
+            lay.a_bytes <= lay.b_off, lay.b_off + lay.b_bytes <= lay.slot_stride, lay.stages >= 2;
     lemma_wg_shared_binding(&ctx.l, place, lay.full_region, 8, (lay.stages as nat) * 8, 1048576);
     lemma_wg_shared_binding(&ctx.l, place, lay.empty_region, 8, (lay.stages as nat) * 8, 1048576);
     lemma_wg_shared_binding(&ctx.l, place, lay.arena_region, 128, (lay.stages as nat) * (lay.slot_stride as nat), 1048576);
@@ -216,6 +218,8 @@ pub proof fn lemma_wg_plan_env_valid(ctx: WgCtx, plan: WgPlan, t: int, iter: nat
                 requires lay.tile_m == 64 * lay.cons_wgs, lay.cons_wgs <= 16, lay.tile_n <= 64;
         },
         WgEpiloguePlan::TmaStoreS2g { epi_off, epi_bytes, .. } => {
+            assert(epi_bytes > 0) by (nonlinear_arith)
+                requires epi_bytes == 2 * lay.tile_m * lay.tile_n, lay.tile_m >= 64, lay.tile_n >= 32;
             lemma_wg_shared_binding(&ctx.l, place, lay.arena_region, 128, (epi_off as nat) + (epi_bytes as nat), 1048576);
         },
     }
@@ -283,8 +287,12 @@ pub proof fn lemma_wg_loop_backedge_matches(
     lemma_fundamental_div_mod(it, stgs);
     let (q, rem) = (it / stgs, it % stgs);
     if rem + 1 == stgs {
+        assert(it + 1 == (q + 1) * stgs + 0) by (nonlinear_arith)
+            requires it == stgs * q + rem, rem + 1 == stgs;
         lemma_fundamental_div_mod_converse(it + 1, stgs, q + 1, 0);
     } else {
+        assert(it + 1 == q * stgs + (rem + 1)) by (nonlinear_arith)
+            requires it == stgs * q + rem;
         lemma_fundamental_div_mod_converse(it + 1, stgs, q, rem + 1);
     }
     assert(env_next.cur_slot() == if env_i.cur_slot() + 1 == env_i.layout.stages { 0nat } else { env_i.cur_slot() + 1 });
@@ -403,6 +411,9 @@ pub proof fn lemma_wg_slot_spans_disjoint(
     } else {
         tma_swizzle_align(lay.swizzle_b)
     };
+    assert(lay.a_bytes > 0 && lay.slot_stride > 0 && stgs * (lay.slot_stride as nat) > 0) by (nonlinear_arith)
+        requires lay.a_bytes == 2 * lay.tile_m * lay.tile_k, lay.tile_m >= 64, lay.tile_k >= 16,
+            lay.a_bytes <= lay.b_off, lay.b_off + lay.b_bytes <= lay.slot_stride, stgs >= 2;
     lemma_wg_shared_binding(l, place, lay.full_region, 8, stgs * 8, 1048576);
     lemma_wg_shared_binding(l, place, lay.empty_region, 8, stgs * 8, 1048576);
     lemma_wg_shared_binding(l, place, lay.arena_region, max_sw, stgs * (lay.slot_stride as nat), 1048576);
@@ -487,6 +498,8 @@ pub proof fn lemma_wg_slot_spans_disjoint(
             let req_align = if tma_swizzle_align(epi_swizzle) >= (ba as nat) {
                 tma_swizzle_align(epi_swizzle)
             } else { ba as nat };
+            assert(epi_bytes > 0) by (nonlinear_arith)
+                requires epi_bytes == 2 * lay.tile_m * lay.tile_n, lay.tile_m >= 64, lay.tile_n >= 32;
             lemma_wg_shared_binding(l, place, lay.arena_region, req_align, (epi_off as nat) + (epi_bytes as nat), 1048576);
             assert(base % swe == 0 && base % ba == 0) by {
                 let (m, qm) = (req_align as int, base / (req_align as int));

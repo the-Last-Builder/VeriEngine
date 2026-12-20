@@ -354,34 +354,35 @@ fn emit_warpgroup_gemm<'k, const D: usize>(
     k.warpgroup_specialize(
         tid,
         |k| {
-            // Producer warpgroup (WG 0): shed registers first so producer live set fits `prod_regs`.
+            // Producer warpgroup (WG 0): shed registers first so producer live set fits `prod_regs`,
+            // then elect thread 0 to own the entire producer ring loop (avoiding non-leader ABA deadlock).
             if cfg.fault == WgFault::MissingSetMaxNRegDec {
                 k.setmaxnreg_inc(cfg.cons_regs)?;
             } else {
                 k.setmaxnreg_dec(cfg.prod_regs)?;
             }
-            let desc_a_r = k.rd()?;
-            let desc_b_r = k.rd()?;
-            let desc_a = k.ld_param_tensor_map(desc_a_r, map_a)?;
-            let desc_b = k.ld_param_tensor_map(desc_b_r, map_b)?;
-            let k0_r = k.r()?;
-            let k0 = k.mov_u32(k0_r, 0)?;
+            k.if_then(is_leader, |k| {
+                let desc_a_r = k.rd()?;
+                let desc_b_r = k.rd()?;
+                let desc_a = k.ld_param_tensor_map(desc_a_r, map_a)?;
+                let desc_b = k.ld_param_tensor_map(desc_b_r, map_b)?;
+                let k0_r = k.r()?;
+                let k0 = k.mov_u32(k0_r, 0)?;
 
-            let _ =
-                ring.producer_loop(k, k0, k_lim, l.tile_k, [], |k, iv, slot, full_bar, []| {
-                    let a_smem_r = k.r()?;
-                    let a_smem = k.mad_lo_u32(a_smem_r, slot, l.slot_stride, arena_base)?;
-                    let b_smem_r = k.r()?;
-                    let b_smem = k.add_u32(b_smem_r, a_smem, l.b_off)?;
-                    k.if_then(is_leader, |k| {
+                let _ =
+                    ring.producer_loop(k, k0, k_lim, l.tile_k, [], |k, iv, slot, full_bar, []| {
+                        let a_smem_r = k.r()?;
+                        let a_smem = k.mad_lo_u32(a_smem_r, slot, l.slot_stride, arena_base)?;
+                        let b_smem_r = k.r()?;
+                        let b_smem = k.add_u32(b_smem_r, a_smem, l.b_off)?;
                         k.tma_load_g2s(a_smem, desc_a, [iv, m_base], full_bar)?;
                         k.tma_load_g2s(b_smem, desc_b, [iv, n_base], full_bar)?;
-                        k.mbarrier_arrive_expect_tx(full_bar, tx_bytes)
+                        k.mbarrier_arrive_expect_tx(full_bar, tx_bytes)?;
+                        prod_site.set(Some(k.hint_site()?));
+                        Ok([])
                     })?;
-                    prod_site.set(Some(k.hint_site()?));
-                    Ok([])
-                })?;
-            Ok(())
+                Ok(())
+            })
         },
         |k, wg| {
             // Consumer warpgroup(s) (WG >= 1): acquire expanded register allocation first.

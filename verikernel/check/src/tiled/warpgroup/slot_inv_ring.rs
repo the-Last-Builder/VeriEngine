@@ -2,10 +2,10 @@
 use super::plan_geo::*;
 use super::slot_inv_base::*;
 use super::{WgCtx, WgEpiloguePlan, WgPlan};
-use crate::concurrency::reg_budget::spec_cta_reg_budget;
+use crate::concurrency::reg_budget::*;
 use crate::tiled::pipeline::cta_wf::*;
-use crate::tiled::pipeline::ring_layout::slot_laps_done;
-use crate::tiled::pipeline::sym_val::region_base_addr;
+use crate::tiled::pipeline::ring_layout::*;
+use crate::tiled::pipeline::sym_val::*;
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::satisfaction::grouped::barrier::transaction::phase;
 use verimath_model::analysis::Cut;
@@ -26,7 +26,7 @@ pub open spec fn wg_prologue_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGh
     &&& (forall|t: int| 0 <= t < n ==> {
         let th = #[trigger] st.threads[t];
         &&& th.pc < ctx.lines().len()
-        &&& th.mem == ctx.mem
+        &&& ((!g.bar_done || t < 128) ==> th.mem == ctx.mem)
         &&& st.bar_epoch[t] == if g.bar_done { 1nat } else { 0nat }
         &&& st.block_branch_history[t] == Seq::<(nat, bool)>::empty()
     })
@@ -262,7 +262,7 @@ pub open spec fn wg_slots_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost
     }
 }
 
-/// Clause 4: Producer WG 0 (`t in 0..128`) PC range, symbolic registers, cursors, and slot coupling.
+/// Clause 4: Producer WG 0 (`t in 0..128`) PC range, symbolic registers, leader-only ring loop, and slot coupling.
 #[verifier::opaque]
 pub open spec fn wg_prod_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost) -> bool {
     let lay = plan.layout;
@@ -279,46 +279,55 @@ pub open spec fn wg_prod_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost)
             let th = #[trigger] st.threads[t];
             let k = g.prod_iter[t];
             let waited = wg_passed_wait(lines, pcs.prod_wait_pc, pcs.prod_wait_bra_pc, pcs.prod_back_bra_pc, th);
-            &&& k <= lay.trips()
-            &&& (pcs.bar_sync_pc < th.pc <= pcs.prod_done_bra_pc || th.pc == pcs.done_label_pc || th.pc == pcs.ret_pc)
             &&& (!g.wg_reg_done[0] <==> th.pc <= pcs.prod_dec_pc)
-            &&& (th.pc < pcs.prod_hdr_pc ==> k == 0)
-            &&& (th.pc >= pcs.prod_exit_label_pc ==> k == lay.trips())
-            &&& (pcs.prod_cond_bra_pc < th.pc <= pcs.prod_back_bra_pc ==> k < lay.trips())
-            &&& (t > 0 ==> !(pcs.prod_tma_a_pc <= th.pc <= pcs.prod_tx_pc))
-            &&& (th.pc < pcs.prod_exit_label_pc ==> plan.sym_at@[th.pc as int].matches_thread(wg_eval_env(ctx, plan, t, k), th))
             &&& st.warp_branch_history[t] == wg_branch_hist_for(lines, plan, t, th.pc, k, CollectiveScope::Warp)
             &&& st.wg_branch_history[t] == wg_branch_hist_for(lines, plan, t, th.pc, k, CollectiveScope::Warpgroup)
-            &&& (forall|si: nat| si < stgs ==> {
-                let em = #[trigger] lay.empty_bar_addr(&ctx.l, ctx.place(), si);
-                let laps = slot_laps_done(k, stgs, si);
-                wg_cursor_val(st.consumer_cursor[t], em) == if k < lay.trips() && si == k % stgs {
-                    if laps == 0 { 0nat } else if waited { laps } else { (laps - 1) as nat }
-                } else {
-                    if laps == 0 { 0nat } else { (laps - 1) as nat }
-                }
-            })
-            &&& (k < lay.trips() && waited ==> {
-                let si = k % stgs;
-                let ep = k / stgs;
-                let em = lay.empty_bar_addr(&ctx.l, ctx.place(), si);
-                let fm = lay.full_bar_addr(&ctx.l, ctx.place(), si);
-                &&& st.barriers[em].generation >= ep
-                &&& (ep > 0 ==> tma_has_acquired(st.tma_acquired[t], fm, (ep - 1) as nat)
-                    && (forall|u: int| 0 <= u < ctx.n_threads()
-                        ==> st.vclock[t][u] >= st.barrier_phase_vclock[(em, (ep - 1) as nat)][u]))
-                &&& (t == 0 && th.pc <= pcs.prod_tma_a_pc ==> g.slots[si as int] == (SlotPhase::Empty { epoch: ep }))
-                &&& (t == 0 && th.pc == pcs.prod_tma_b_pc ==> match g.slots[si as int] {
-                    SlotPhase::Filling { epoch, a_issued, b_issued, tx_funded, .. } =>
-                        epoch == ep && a_issued && !b_issued && !tx_funded,
-                    _ => false,
+            &&& if t > 0 {
+                &&& k == 0
+                &&& (pcs.bar_sync_pc < th.pc <= pcs.prod_leader_bra_pc
+                    || th.pc == pcs.prod_skip_label_pc || th.pc == pcs.prod_done_bra_pc
+                    || th.pc == pcs.done_label_pc || th.pc == pcs.ret_pc)
+                &&& (th.pc <= pcs.prod_leader_bra_pc ==> plan.sym_at@[th.pc as int].matches_thread(wg_eval_env(ctx, plan, t, 0), th))
+                &&& st.consumer_cursor[t] == Map::<int, nat>::empty()
+            } else {
+                &&& k <= lay.trips()
+                &&& (pcs.bar_sync_pc < th.pc <= pcs.prod_done_bra_pc || th.pc == pcs.done_label_pc || th.pc == pcs.ret_pc)
+                &&& (th.pc < pcs.prod_hdr_pc ==> k == 0)
+                &&& (th.pc >= pcs.prod_exit_label_pc ==> k == lay.trips())
+                &&& (pcs.prod_cond_bra_pc < th.pc <= pcs.prod_back_bra_pc ==> k < lay.trips())
+                &&& (th.pc < pcs.prod_exit_label_pc ==> plan.sym_at@[th.pc as int].matches_thread(wg_eval_env(ctx, plan, 0, k), th))
+                &&& (forall|si: nat| si < stgs ==> {
+                    let em = #[trigger] lay.empty_bar_addr(&ctx.l, ctx.place(), si);
+                    let laps = slot_laps_done(k, stgs, si);
+                    wg_cursor_val(st.consumer_cursor[0], em) == if k < lay.trips() && si == k % stgs {
+                        if laps == 0 { 0nat } else if waited { laps } else { (laps - 1) as nat }
+                    } else {
+                        if laps == 0 { 0nat } else { (laps - 1) as nat }
+                    }
                 })
-                &&& (t == 0 && th.pc == pcs.prod_tx_pc ==> match g.slots[si as int] {
-                    SlotPhase::Filling { epoch, a_issued, b_issued, tx_funded, .. } =>
-                        epoch == ep && a_issued && b_issued && !tx_funded,
-                    _ => false,
+                &&& (k < lay.trips() && waited ==> {
+                    let si = k % stgs;
+                    let ep = k / stgs;
+                    let em = lay.empty_bar_addr(&ctx.l, ctx.place(), si);
+                    let fm = lay.full_bar_addr(&ctx.l, ctx.place(), si);
+                    &&& st.barriers[em].generation >= ep
+                    &&& (th.pc <= pcs.prod_tma_a_pc ==> st.barriers[em].observed)
+                    &&& (ep > 0 ==> tma_has_acquired(st.tma_acquired[0], fm, (ep - 1) as nat)
+                        && (forall|u: int| 0 <= u < ctx.n_threads()
+                            ==> st.vclock[0][u] >= st.barrier_phase_vclock[(em, (ep - 1) as nat)][u]))
+                    &&& (th.pc <= pcs.prod_tma_a_pc ==> g.slots[si as int] == (SlotPhase::Empty { epoch: ep }))
+                    &&& (th.pc == pcs.prod_tma_b_pc ==> match g.slots[si as int] {
+                        SlotPhase::Filling { epoch, a_issued, b_issued, tx_funded, .. } =>
+                            epoch == ep && a_issued && !b_issued && !tx_funded,
+                        _ => false,
+                    })
+                    &&& (th.pc == pcs.prod_tx_pc ==> match g.slots[si as int] {
+                        SlotPhase::Filling { epoch, a_issued, b_issued, tx_funded, .. } =>
+                            epoch == ep && a_issued && b_issued && !tx_funded,
+                        _ => false,
+                    })
                 })
-            })
+            }
         }
     }
 }

@@ -5,11 +5,15 @@ use super::slot_inv_ring::*;
 use super::sym::*;
 use super::{WgCtx, WgEpiloguePlan, WgPlan};
 use crate::tiled::contraction_eval::*;
-use crate::tiled::pipeline::ring_layout::slot_laps_done;
-use crate::tiled::pipeline::sym_val::region_base_addr;
+use crate::tiled::pipeline::ring_layout::*;
+use crate::tiled::pipeline::sym_val::*;
+use verikernel_model::global_effects::*;
+use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::satisfaction::general::*;
 use verimath_model::analysis::Cut;
+use verimath_model::opspec::expr::*;
+use verimath_model::opspec::tensor::Shape;
 use verimath_model::opspec::Storage;
 use vstd::prelude::*;
 
@@ -40,6 +44,7 @@ pub open spec fn wg_cons_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost)
             let th = st.threads[t];
             let k = g.cons_iter[ct];
             let waited = wg_passed_wait(lines, pcs.cons_wait_pc, pcs.cons_wait_bra_pc, pcs.cons_arr_empty_pc, th);
+            let waited_cur = wg_passed_wait(lines, pcs.cons_wait_pc, pcs.cons_wait_bra_pc, pcs.cons_back_bra_pc, th);
             &&& k <= lay.trips()
             &&& ((pcs.bar_sync_pc < th.pc <= pcs.split_bra_pc) || (pcs.cons_label_pc <= th.pc <= pcs.ret_pc))
             &&& (!g.wg_reg_done[wg as int] <==> th.pc <= pcs.cons_inc_pc)
@@ -52,12 +57,13 @@ pub open spec fn wg_cons_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost)
             &&& (forall|si: nat| si < stgs ==> {
                 let fm = #[trigger] lay.full_bar_addr(&ctx.l, ctx.place(), si);
                 let laps = slot_laps_done(k, stgs, si);
-                wg_cursor_val(st.consumer_cursor[t], fm) == if k < lay.trips() && si == k % stgs && waited { laps + 1 } else { laps }
+                wg_cursor_val(st.consumer_cursor[t], fm) == if k < lay.trips() && si == k % stgs && waited_cur { laps + 1 } else { laps }
             })
             &&& (k < lay.trips() && waited ==> {
                 let si = k % stgs;
                 let ep = k / stgs;
                 let fm = lay.full_bar_addr(&ctx.l, ctx.place(), si);
+                &&& st.barriers[fm].observed
                 &&& tma_has_acquired(st.tma_acquired[t], fm, ep)
                 &&& match g.slots[si as int] {
                     SlotPhase::Readable { epoch, arrived } => epoch == ep && !arrived[ct],
@@ -73,15 +79,19 @@ pub open spec fn wg_cons_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost)
                             && pw.result_words[lt].dom().contains(reg.id) && pw.result_ideals[lt].dom().contains(reg.id)
                             && pw.result_words[lt][reg.id] == g.acc_words[ct][a]
                             && wg_acc_word_ok(ctx, plan, ct, a, pw.result_words[lt][reg.id], pw.result_ideals[lt][reg.id], steps),
-                        None => th.f[reg.id as int] == Some(g.acc_words[ct][a])
-                            && st.ideal_regs[t].dom().contains(reg.id)
-                            && wg_acc_word_ok(ctx, plan, ct, a, g.acc_words[ct][a], st.ideal_regs[t][reg.id], steps),
+                        None => {
+                            let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
+                            &&& th.f[reg.id as int] == Some(g.acc_words[ct][a])
+                            &&& (steps > 0 ==> st.ideal_regs[t].dom().contains(reg.id))
+                            &&& ideal_reg(th, iv, reg) is Some
+                            &&& wg_acc_word_ok(ctx, plan, ct, a, g.acc_words[ct][a], ideal_reg(th, iv, reg)->Some_0, steps)
+                        },
                     }
                 } else {
                     forall|zpc: int| (pcs.cons_inc_pc as int) < zpc < (th.pc as int)
                         && #[trigger] lines[zpc] == (FlatPtxLine::Inst {
                             inst: KernelInst::MovF32 { dst_f: reg, src_f32: F32Operand::Bits { bits: 0 } },
-                        }) ==> th.f[reg.id as int] == Some(0) && st.ideal_regs[t].get(reg.id) == Some(Cut::point(0real))
+                        }) ==> th.f[reg.id as int] == Some(0) && !st.ideal_regs[t].dom().contains(reg.id)
                 }
             })
         })
@@ -98,6 +108,18 @@ pub open spec fn wg_cons_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost)
             &&& (in_block ==> {
                 let iter0 = g.cons_iter[128 * cwg];
                 let si = iter0 % stgs;
+                let lo_pc = if g.wgmma_k[cwg] == 0 {
+                    pcs.cons_wgmma_fence_pc
+                } else {
+                    pcs.cons_wgmma_pcs@[g.wgmma_k[cwg] as int - 1]
+                };
+                let hi_pc = if g.wgmma_k[cwg] < lay.k_steps as nat {
+                    pcs.cons_wgmma_pcs@[g.wgmma_k[cwg] as int]
+                } else if !g.wgmma_committed[cwg] {
+                    pcs.cons_commit_pc
+                } else {
+                    pcs.cons_wgmma_wait_pc
+                };
                 &&& st.wgmma_seen_fence[wg as int]
                 &&& st.wgmma_unfenced_f[wg as int] == Set::<u32>::empty()
                 &&& wg_pws.len() == g.wgmma_k[cwg]
@@ -108,18 +130,20 @@ pub open spec fn wg_cons_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost)
                     let ct = 128 * cwg + lt;
                     let th = st.threads[128 * (1 + cwg) + lt];
                     &&& g.cons_iter[ct] == iter0
-                    &&& pcs.cons_wgmma_fence_pc < th.pc <= pcs.cons_wgmma_wait_pc
+                    &&& lo_pc < th.pc <= hi_pc
                     &&& (g.wgmma_committed[cwg] <==> th.pc == pcs.cons_wgmma_wait_pc)
                 })
                 &&& (forall|pi: int|
                     #![trigger wg_pws[pi]]
                     0 <= pi < wg_pws.len() ==> {
-                    let pw = #[trigger] wg_pws[pi];
+                    let pw = wg_pws[pi];
                     let sa = lay.slot_a_addr(&ctx.l, ctx.place(), si);
                     let sb = lay.slot_b_addr(&ctx.l, ctx.place(), si);
                     &&& pw.d_reg_ids == regf32_seq_set(pcs.cons_acc_regs@)
                     &&& pw.group_id == if g.wgmma_committed[cwg] { Some((st.next_wgmma_group[wg as int] - 1) as nat) } else { None }
                     &&& pw.result_words.len() == 128 && pw.result_ideals.len() == 128
+                    &&& (forall|lt: int| 0 <= lt < 128 ==> (#[trigger] pw.result_words[lt]).dom() == regf32_seq_set(pcs.cons_acc_regs@)
+                        && pw.result_ideals[lt].dom() == regf32_seq_set(pcs.cons_acc_regs@))
                     &&& (forall|r: int| #[trigger] pw.smem_rows.contains(r)
                         ==> (sa <= r && r + 16 <= sa + (lay.a_bytes as int)) || (sb <= r && r + 16 <= sb + (lay.b_bytes as int)))
                 })
@@ -138,12 +162,25 @@ pub open spec fn wg_epi_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost) 
     &&& g.epi.warps_done.len() == 4 * (lay.cons_wgs as nat)
     &&& g.epi.fenced.len() == cth && g.epi.epi_arrived.len() == cth
     &&& g.epi.stores_done.len() == cth && g.epi.store_ev_idx.len() == cth
-    &&& (forall|t: int| 0 <= t < 128 ==> (#[trigger] st.events[t]).len() == 0)
+    &&& (!g.bar_done ==> st.global_ideal == Map::<int, Cut>::empty())
+    &&& (forall|t: int| 1 <= t < 128 ==> (#[trigger] st.events[t]).len() == 0)
+    &&& (forall|i: int| 0 <= i < st.events[0].len() ==> {
+        let e = #[trigger] st.events[0][i];
+        &&& valid_event_data(e) && !e.is_write
+        &&& exists|rb: u32, rp: Shape| rb != lay.out_buf && readable_buffer(&ctx.s, rb as int)
+            && #[trigger] event_at(&ctx.s, &ctx.inp, ctx.ctx0(), e, rb, rp)
+    })
     &&& match plan.epilogue {
         WgEpiloguePlan::GlobalStore { stores } => {
             &&& st.pending_stores.len() == 0
             &&& st.smem_last_write == Map::<int, (nat, nat)>::empty()
             &&& st.smem_unpublished_generic == Map::<int, nat>::empty()
+            &&& (forall|a: int| #[trigger] st.global_ideal.dom().contains(a) ==> exists|ct: int, k: nat|
+                #![trigger wg_cell_coord(ctx, plan, ct, k as int)]
+                0 <= ct < cth && k < g.epi.stores_done[ct] && a == cell_address(
+                    &ctx.s, &ctx.inp, ctx.ctx0(), lay.out_buf,
+                    seq![wg_cell_coord(ctx, plan, ct, k as int).0, wg_cell_coord(ctx, plan, ct, k as int).1],
+                ))
             &&& (forall|ct: int| 0 <= ct < cth ==> {
                 let t = 128 + ct;
                 let sd = #[trigger] g.epi.stores_done[ct];
@@ -155,7 +192,7 @@ pub open spec fn wg_epi_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost) 
                     let addr = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), lay.out_buf, seq![row, col]);
                     let exact_c = contraction_exact_cut(&ctx.inp, lay.lhs_buf as int, lay.rhs_buf as int, Seq::empty(), row, col, lay.k_val as nat);
                     &&& #[trigger] g.epi.store_ev_idx[ct].dom().contains(k)
-                    &&& 0 <= g.epi.store_ev_idx[ct][k] < st.events[t].len()
+                    &&& g.epi.store_ev_idx[ct][k] == k as int
                     &&& ({
                         let ev = st.events[t][g.epi.store_ev_idx[ct][k]];
                         &&& ev.is_write && ev.addr == addr && ev.width == lay.elem_bytes() as nat
@@ -167,12 +204,16 @@ pub open spec fn wg_epi_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost) 
         },
         WgEpiloguePlan::TmaStoreS2g {
             epi_bar_region, epi_off, epi_bytes, epi_swizzle, c_map_id, stmatrix_sites,
-            fence_pc, arr_pc, wait_pc, wait_bra_pc, s2g_pc, commit_pc, bulk_wait_pc, skip_label_pc, ..
+            fence_pc, arr_pc, wait_pc, wait_bra_pc, s2g_pc, commit_pc, bulk_wait_pc, ..
         } => {
             let eb = region_base_addr(&ctx.l, ctx.place(), epi_bar_region)->Some_0;
             let eaddr = region_base_addr(&ctx.l, ctx.place(), lay.arena_region)->Some_0 + (epi_off as int);
             let rem = wg_count_false(g.epi.epi_arrived);
             &&& (forall|t: int| 128 < t < n ==> (#[trigger] st.events[t]).len() == 0)
+            &&& (!g.epi.s2g_retired ==> st.global_ideal == Map::<int, Cut>::empty())
+            &&& (g.epi.s2g_retired ==> forall|a: int| #[trigger] st.global_ideal.dom().contains(a) ==> exists|r_loc: int, c_loc: int|
+                0 <= r_loc < (lay.tile_m as int) && 0 <= c_loc < (lay.tile_n as int)
+                    && a == #[trigger] wg_out_cell_addr(ctx, plan, r_loc, c_loc))
             &&& if !g.bar_done {
                 &&& (forall|cw: int| 0 <= cw < 4 * (lay.cons_wgs as int) ==> g.epi.warps_done[cw] == 0)
                 &&& (forall|ct: int| 0 <= ct < cth ==> !g.epi.fenced[ct] && !g.epi.epi_arrived[ct])
@@ -193,8 +234,8 @@ pub open spec fn wg_epi_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost) 
                     &&& (g.epi.fenced[ct] <==> th.pc > fence_pc)
                     &&& (g.epi.epi_arrived[ct] <==> th.pc > arr_pc)
                     &&& (ct > 0 ==> !(s2g_pc <= th.pc <= bulk_wait_pc))
-                    &&& wg_cursor_val(st.consumer_cursor[t], eb) == if wg_passed_wait(ctx.lines(), wait_pc, wait_bra_pc, skip_label_pc, th) { 1nat } else { 0nat }
-                    &&& (th.pc < plan.pcs.done_label_pc ==> forall|rid: int|
+                    &&& wg_cursor_val(st.consumer_cursor[t], eb) == if wg_passed_wait(ctx.lines(), wait_pc, wait_bra_pc, plan.pcs.ret_pc, th) { 1nat } else { 0nat }
+                    &&& (plan.pcs.cons_exit_label_pc < th.pc && th.pc < plan.pcs.done_label_pc ==> forall|rid: int|
                         #![trigger plan.sym_at@[st.threads[128 + ct].pc as int].r[rid]]
                         0 <= rid < plan.sym_at@[th.pc as int].r.len()
                         ==> match plan.sym_at@[th.pc as int].r[rid] {
@@ -216,7 +257,7 @@ pub open spec fn wg_epi_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost) 
                 &&& (rem > 0 ==> st.barriers[eb].generation == 0 && st.barriers[eb].pending == rem && st.barriers[eb].observed)
                 &&& (rem == 0 ==> st.barriers[eb].generation == 1 && st.barriers[eb].pending == cth
                     && st.barrier_phase_vclock.dom().contains((eb, 0nat)))
-                &&& (wg_passed_wait(ctx.lines(), wait_pc, wait_bra_pc, skip_label_pc, st.threads[128])
+                &&& (wg_passed_wait(ctx.lines(), wait_pc, wait_bra_pc, plan.pcs.ret_pc, st.threads[128])
                     ==> st.barriers[eb].generation == 1 && st.barrier_phase_vclock.dom().contains((eb, 0nat))
                         && forall|u: int| 0 <= u < n ==> st.vclock[128][u] >= st.barrier_phase_vclock[(eb, 0nat)][u])
                 &&& (forall|a: int| eaddr <= a < eaddr + (epi_bytes as int) ==> {
@@ -234,16 +275,19 @@ pub open spec fn wg_epi_inv(ctx: WgCtx, plan: WgPlan, st: CtaState, g: WgGhost) 
                 })
                 &&& (forall|r_loc: int, c_loc: int|
                     #![trigger tma_swizzle_addr(eaddr + (r_loc * (lay.tile_n as int) + c_loc) * 2, epi_swizzle)]
-                    0 <= r_loc < (lay.tile_m as int) && 0 <= c_loc < (lay.tile_n as int)
-                    && (c_loc / 16) < g.epi.warps_done[r_loc / 16] ==> {
+                    0 <= r_loc < (lay.tile_m as int) && 0 <= c_loc < (lay.tile_n as int) ==> {
                     let row = (ctx.ctx0().coords.cta_y as int) * (lay.tile_m as int) + r_loc;
                     let col = (ctx.ctx0().coords.cta_x as int) * (lay.tile_n as int) + c_loc;
                     let phys = tma_swizzle_addr(eaddr + (r_loc * (lay.tile_n as int) + c_loc) * 2, epi_swizzle);
                     let exact_c = contraction_exact_cut(&ctx.inp, lay.lhs_buf as int, lay.rhs_buf as int, Seq::empty(), row, col, lay.k_val as nat);
-                    &&& eaddr <= phys && phys + 2 <= eaddr + (epi_bytes as int)
-                    &&& st.smem.dom().contains(phys) && st.smem.dom().contains(phys + 1)
-                    &&& wg_out_bytes_ok(ctx, plan, row, col, seq![st.smem[phys], st.smem[phys + 1]])
-                    &&& smem_ideal_typed(Storage::Bf16, st.smem_ideal, phys) == Some(exact_c)
+                    if (c_loc / 16) < g.epi.warps_done[r_loc / 16] {
+                        &&& eaddr <= phys && phys + 2 <= eaddr + (epi_bytes as int)
+                        &&& st.smem.dom().contains(phys) && st.smem.dom().contains(phys + 1)
+                        &&& wg_out_bytes_ok(ctx, plan, row, col, seq![st.smem[phys], st.smem[phys + 1]])
+                        &&& smem_ideal_typed(Storage::Bf16, st.smem_ideal, phys) == Some(exact_c)
+                    } else {
+                        !st.smem_last_write.dom().contains(phys) && !st.smem_last_write.dom().contains(phys + 1)
+                    }
                 })
                 &&& (g.epi.s2g_issued <==> st.threads[128].pc > s2g_pc)
                 &&& (g.epi.s2g_committed <==> st.threads[128].pc > commit_pc)

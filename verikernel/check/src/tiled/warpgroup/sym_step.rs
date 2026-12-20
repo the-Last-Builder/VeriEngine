@@ -2,7 +2,7 @@
 //! (`wg_sym_file_wf`) for warp-specialized WGMMA kernels.
 use super::sym::*;
 use super::WgLayout;
-use crate::tiled::pipeline::sym_val::wgmma_desc_upper_imm;
+use crate::tiled::pipeline::sym_val::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CmpOp, SwizzleKind};
 use vstd::prelude::*;

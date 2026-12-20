@@ -5,7 +5,7 @@ use super::plan_cons_valid::*;
 use super::sym::*;
 use super::sym_step::*;
 use super::{WgEpiloguePlan, WgLayout, WgPlan};
-use crate::concurrency::reg_budget::spec_setmaxnreg_pair_valid;
+use crate::concurrency::reg_budget::*;
 use crate::swizzle::*;
 use crate::tiled::contraction_eval::{DimSource, EpilogueOp};
 use verikernel_model::ir::*;
@@ -296,18 +296,17 @@ pub open spec fn wg_pcs_valid(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, pla
     &&& 0 < pcs.init_bra_pc < pcs.init_fence_pc
     &&& pcs.init_fence_pc + 1 == pcs.init_join_pc && pcs.init_join_pc + 1 == pcs.bar_sync_pc
     &&& pcs.bar_sync_pc < pcs.split_bra_pc && pcs.split_bra_pc + 1 == pcs.prod_dec_pc
-    &&& pcs.prod_dec_pc < pcs.prod_hdr_pc
+    &&& pcs.prod_dec_pc < pcs.prod_leader_bra_pc && pcs.prod_leader_bra_pc < pcs.prod_hdr_pc
     &&& pcs.prod_hdr_pc + 2 == pcs.prod_cond_bra_pc
     &&& pcs.prod_cond_bra_pc < pcs.prod_wait_label_pc
     &&& pcs.prod_wait_label_pc + 1 == pcs.prod_wait_pc && pcs.prod_wait_pc + 1 == pcs.prod_wait_bra_pc
-    &&& pcs.prod_wait_bra_pc < pcs.prod_leader_bra_pc
-    &&& pcs.prod_leader_bra_pc + 1 == pcs.prod_tma_a_pc
+    &&& pcs.prod_wait_bra_pc < pcs.prod_tma_a_pc
     &&& pcs.prod_tma_a_pc + 1 == pcs.prod_tma_b_pc
     &&& pcs.prod_tma_b_pc + 1 == pcs.prod_tx_pc
-    &&& pcs.prod_tx_pc + 1 == pcs.prod_skip_label_pc
-    &&& pcs.prod_skip_label_pc < pcs.prod_back_bra_pc
+    &&& pcs.prod_tx_pc < pcs.prod_back_bra_pc
     &&& pcs.prod_back_bra_pc + 1 == pcs.prod_exit_label_pc
-    &&& pcs.prod_exit_label_pc + 1 == pcs.prod_done_bra_pc
+    &&& pcs.prod_exit_label_pc + 1 == pcs.prod_skip_label_pc
+    &&& pcs.prod_skip_label_pc + 1 == pcs.prod_done_bra_pc
     &&& pcs.prod_done_bra_pc + 1 == pcs.cons_label_pc
     &&& pcs.cons_label_pc + 1 == pcs.cons_inc_pc
     &&& pcs.cons_inc_pc < pcs.cons_hdr_pc
@@ -374,10 +373,19 @@ pub open spec fn wg_pcs_valid(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, pla
     }
     &&& sym[pcs.prod_dec_pc as int] == sym[pcs.split_bra_pc as int]
     &&& sym[pcs.cons_label_pc as int] == sym[pcs.split_bra_pc as int]
-    // Producer WG 0 skeleton
+    // Producer WG 0 skeleton (elected leader `t == 0` owns the entire producer ring loop)
     &&& lines[pcs.prod_dec_pc as int] == (FlatPtxLine::Inst { inst: KernelInst::SetMaxNReg { regs: lay.prod_regs, is_inc: false } })
     &&& sym[pcs.prod_dec_pc as int + 1] == sym[pcs.prod_dec_pc as int]
-    &&& wg_pure_range_ok(lay, epi_off, c_pid, lines, sym, pcs.prod_dec_pc as int + 1, pcs.prod_hdr_pc as int)
+    &&& wg_pure_range_ok(lay, epi_off, c_pid, lines, sym, pcs.prod_dec_pc as int + 1, pcs.prod_leader_bra_pc as int)
+    &&& match lines[pcs.prod_leader_bra_pc as int] {
+        FlatPtxLine::BranchIf { pred, negated: true, target_label } =>
+            (pred.id as int) < sym[pcs.prod_leader_bra_pc as int].p.len()
+                && sym[pcs.prod_leader_bra_pc as int].p[pred.id as int] == WgSymPred::IsLeader
+                && spec_find_label(lines, target_label) == Some(pcs.prod_skip_label_pc as nat),
+        _ => false,
+    }
+    &&& sym[pcs.prod_leader_bra_pc as int + 1] == sym[pcs.prod_leader_bra_pc as int]
+    &&& wg_pure_range_ok(lay, epi_off, c_pid, lines, sym, pcs.prod_leader_bra_pc as int + 1, pcs.prod_hdr_pc as int)
     &&& lines[pcs.prod_hdr_pc as int] is Label
     &&& wg_loop_entry_ok(sym[pcs.prod_hdr_pc as int - 1], sym[pcs.prod_hdr_pc as int], true)
     &&& wg_pure_range_ok(lay, epi_off, c_pid, lines, sym, pcs.prod_hdr_pc as int + 1, pcs.prod_cond_bra_pc as int)
@@ -409,19 +417,10 @@ pub open spec fn wg_pcs_valid(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, pla
                 && sym[pcs.prod_wait_bra_pc as int + 1] == sym[pcs.prod_wait_bra_pc as int],
         _ => false,
     }
-    &&& wg_pure_range_ok(lay, epi_off, c_pid, lines, sym, pcs.prod_wait_bra_pc as int + 1, pcs.prod_leader_bra_pc as int)
-    &&& match lines[pcs.prod_leader_bra_pc as int] {
-        FlatPtxLine::BranchIf { pred, negated: true, target_label } =>
-            (pred.id as int) < sym[pcs.prod_leader_bra_pc as int].p.len()
-                && sym[pcs.prod_leader_bra_pc as int].p[pred.id as int] == WgSymPred::IsLeader
-                && spec_find_label(lines, target_label) == Some(pcs.prod_skip_label_pc as nat),
-        _ => false,
-    }
-    &&& sym[pcs.prod_tma_a_pc as int] == sym[pcs.prod_leader_bra_pc as int]
-    &&& sym[pcs.prod_tma_b_pc as int] == sym[pcs.prod_leader_bra_pc as int]
-    &&& sym[pcs.prod_tx_pc as int] == sym[pcs.prod_leader_bra_pc as int]
-    &&& sym[pcs.prod_skip_label_pc as int] == sym[pcs.prod_leader_bra_pc as int]
-    &&& sym[pcs.prod_skip_label_pc as int + 1] == sym[pcs.prod_skip_label_pc as int]
+    &&& wg_pure_range_ok(lay, epi_off, c_pid, lines, sym, pcs.prod_wait_bra_pc as int + 1, pcs.prod_tma_a_pc as int)
+    &&& sym[pcs.prod_tma_b_pc as int] == sym[pcs.prod_tma_a_pc as int]
+    &&& sym[pcs.prod_tx_pc as int] == sym[pcs.prod_tma_a_pc as int]
+    &&& sym[pcs.prod_tx_pc as int + 1] == sym[pcs.prod_tx_pc as int]
     &&& match lines[pcs.prod_tma_a_pc as int] {
         FlatPtxLine::Inst { inst: KernelInst::TmaLoadG2S { map_id, desc_rd, dst_smem, coords, mbar: MbarTarget::AddrReg { addr } } } =>
             map_id == lay.a_map_id && coords@.len() == 2
@@ -458,14 +457,14 @@ pub open spec fn wg_pcs_valid(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, pla
                 && sym[pcs.prod_tx_pc as int].r[addr.id as int] == WgSymU32::SmemAddr { region: lay.full_region, slot_stride: 8, wg_a_off: false, const_off: 0 },
         _ => false,
     }
-    &&& lines[pcs.prod_skip_label_pc as int] is Label
-    &&& wg_pure_range_ok(lay, epi_off, c_pid, lines, sym, pcs.prod_skip_label_pc as int + 1, pcs.prod_back_bra_pc as int)
+    &&& wg_pure_range_ok(lay, epi_off, c_pid, lines, sym, pcs.prod_tx_pc as int + 1, pcs.prod_back_bra_pc as int)
     &&& match lines[pcs.prod_back_bra_pc as int] {
         FlatPtxLine::Branch { target_label } => spec_find_label(lines, target_label) == Some(pcs.prod_hdr_pc as nat),
         _ => false,
     }
     &&& wg_loop_backedge_ok(sym[pcs.prod_back_bra_pc as int], sym[pcs.prod_hdr_pc as int])
     &&& lines[pcs.prod_exit_label_pc as int] is Label
+    &&& lines[pcs.prod_skip_label_pc as int] is Label
     &&& match lines[pcs.prod_done_bra_pc as int] {
         FlatPtxLine::Branch { target_label } => spec_find_label(lines, target_label) == Some(pcs.done_label_pc as nat),
         _ => false,
