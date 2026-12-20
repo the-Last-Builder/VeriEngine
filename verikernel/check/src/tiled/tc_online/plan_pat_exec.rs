@@ -267,6 +267,7 @@ pub fn match_shfl4_reduce(
 }
 
 /// Exec matcher for `init_ring_bars_at`.
+#[allow(clippy::manual_range_contains)]
 pub fn match_init_ring_bars(
     lines: &Vec<FlatPtxLine>,
     pc: usize,
@@ -478,17 +479,13 @@ pub fn match_tma_store_4d(
     match &lines[pc] {
         FlatPtxLine::Inst {
             inst: KernelInst::TmaStoreS2G { map_id: m, desc_rd: d, coords, src_smem: src },
-        } => {
-            if *m == map_id && d.id == desc_rd.id && src.id == src_smem.id && coords.len() == 4
-                && coords[0].id == c0.id && coords[1].id == c1.id && coords[2].id == c2.id
-                && coords[3].id == c3.id {
-                proof {
-                    assert(coords@ =~= seq![c0, c1, c2, c3]);
-                }
-                true
-            } else {
-                false
+        } if *m == map_id && d.id == desc_rd.id && src.id == src_smem.id && coords.len() == 4
+            && coords[0].id == c0.id && coords[1].id == c1.id && coords[2].id == c2.id
+            && coords[3].id == c3.id => {
+            proof {
+                assert(coords@ =~= seq![c0, c1, c2, c3]);
             }
+            true
         },
         _ => false,
     }

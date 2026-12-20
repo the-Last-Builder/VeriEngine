@@ -161,6 +161,7 @@ fn detect_backend_and_rev(lines: &Vec<FlatPtxLine>) -> (out: (TcBackend, bool))
     (backend, has_wgmma && has_sub)
 }
 
+#[allow(clippy::manual_range_contains)]
 fn find_shared_regions(l: &CoreLaunch) -> (out: Option<(u32, u32, u32, u32, u32, u32)>) {
     let mut q_bar: Option<u32> = None;
     let mut full: Option<(u32, u32)> = None;
@@ -202,6 +203,7 @@ fn find_shared_regions(l: &CoreLaunch) -> (out: Option<(u32, u32, u32, u32, u32,
 
 /// Extract and formally certify `TcGeo::valid` for `(s, l, sp, lines)` with a
 /// chosen `swap_grid_xy` flag (hint-free caller tries `false`, then `true` if needed).
+#[allow(clippy::manual_range_contains)]
 pub(crate) fn extract_tc_geo(
     s: &OpSpec,
     l: &CoreLaunch,

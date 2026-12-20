@@ -529,25 +529,21 @@ fn emit_ws2_gemm<'k, const D: usize>(
             let k0 = k.mov_u32(k0_r, 0)?;
             let k_lim = k.mov_u32(k_lim_r, cfg.k_val as u32)?;
 
-            let _ = a.ring.producer_loop(
-                k,
-                k0,
-                k_lim,
-                a.tile_k,
-                [],
-                |k, iv, slot, full_bar, []| {
-                    k.if_then(a.is_leader, |k| {
-                        let a_smem_r = k.r()?;
-                        let b_smem_r = k.r()?;
-                        let a_smem = k.mad_lo_u32(a_smem_r, slot, a.slot_stride, a.arena_base)?;
-                        let b_smem = k.add_u32(b_smem_r, a_smem, a.b_off)?;
-                        k.tma_load_g2s(a_smem, desc_a, [iv, a.m_base], full_bar)?;
-                        k.tma_load_g2s(b_smem, desc_b, [iv, a.n_base], full_bar)?;
-                        k.mbarrier_arrive_expect_tx(full_bar, a.tx_bytes)
+            let _ =
+                a.ring
+                    .producer_loop(k, k0, k_lim, a.tile_k, [], |k, iv, slot, full_bar, []| {
+                        k.if_then(a.is_leader, |k| {
+                            let a_smem_r = k.r()?;
+                            let b_smem_r = k.r()?;
+                            let a_smem =
+                                k.mad_lo_u32(a_smem_r, slot, a.slot_stride, a.arena_base)?;
+                            let b_smem = k.add_u32(b_smem_r, a_smem, a.b_off)?;
+                            k.tma_load_g2s(a_smem, desc_a, [iv, a.m_base], full_bar)?;
+                            k.tma_load_g2s(b_smem, desc_b, [iv, a.n_base], full_bar)?;
+                            k.mbarrier_arrive_expect_tx(full_bar, a.tx_bytes)
+                        })?;
+                        Ok([])
                     })?;
-                    Ok([])
-                },
-            )?;
             Ok(())
         },
         |k, wg| {
@@ -687,8 +683,20 @@ fn emit_sota_tma_epilogue<'k, const D: usize>(
 ) -> Result<()> {
     let desc_c = k.ld_param_tensor_map(a.desc_c_r, a.map_c)?;
 
-    let [epi_base_r, st_row_r, lane_col_r, v0_r, v1_r, v2_r, v3_r, blk_base_r, col_r, st_addr_r, lin_r, swz_r] =
-        a.sc;
+    let [
+        epi_base_r,
+        st_row_r,
+        lane_col_r,
+        v0_r,
+        v1_r,
+        v2_r,
+        v3_r,
+        blk_base_r,
+        col_r,
+        st_addr_r,
+        lin_r,
+        swz_r,
+    ] = a.sc;
     let epi_base = k.add_u32(epi_base_r, a.arena_base, a.epi_off)?;
 
     let lane = k.read_special(v0_r, SpecialReg::LaneId)?;
@@ -954,7 +962,7 @@ pub fn build_gemm_sota_sm120a_32x32x64_p3(m_val: u64, n_val: u64, k_val: u64) ->
                         let addr = swizzled_xor128b(k, lsc6, lsc7, lsc0, cb, r_b, col_k)?;
                         b_frags.push(k.ldmatrix_x4_b16(b_regs[bp as usize], addr, false)?);
                     }
-                    for mp in 0..2usize {
+                    for (mp, &a_frag) in a_frags.iter().enumerate().take(2) {
                         for np in 0..4usize {
                             let base = 4 * (mp * 4 + np);
                             let dst = [
@@ -969,7 +977,7 @@ pub fn build_gemm_sota_sm120a_32x32x64_p3(m_val: u64, n_val: u64, k_val: u64) ->
                             } else {
                                 [b_frags[np / 2][1], b_frags[np / 2][3]]
                             };
-                            let out = k.mma_sync_bf16_m16n8k16(dst, a_frags[mp], b_pair, c_in)?;
+                            let out = k.mma_sync_bf16_m16n8k16(dst, a_frag, b_pair, c_in)?;
                             acc[base..base + 4].copy_from_slice(&out);
                         }
                     }

@@ -262,7 +262,14 @@ fn build_flash_gqa_sm90a_d<const O_REGS: usize>(cfg: FlashGqaSm90aCfg) -> Submis
 
         // Top-level reusable scratch pool (`tsc[0..8]`, reused across prologue & epilogue).
         let tsc: [Reg<'_, Reg32>; 8] = [
-            k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
         ];
 
         let head_r = k.r()?;
@@ -359,7 +366,15 @@ fn build_flash_gqa_sm90a_d<const O_REGS: usize>(cfg: FlashGqaSm90aCfg) -> Submis
 
         k.if_then(is_leader, |k| {
             k.mbarrier_init(q_bar, 1)?;
-            init_ring_bars(k, cfg.stages, tsc[0], full_base, empty_base, 1, cfg.block_x())
+            init_ring_bars(
+                k,
+                cfg.stages,
+                tsc[0],
+                full_base,
+                empty_base,
+                1,
+                cfg.block_x(),
+            )
         })?;
         k.bar_sync()?;
 
@@ -510,7 +525,9 @@ fn build_flash_gqa_sm90a_d<const O_REGS: usize>(cfg: FlashGqaSm90aCfg) -> Submis
                 kv_limit,
                 bc,
                 ([c_s0, c_p0, p_s0, p_p0, kp0], f_arr),
-                |k, kv_j, (u_st, f_st)| emit_kv_tile_step::<32, 36>(k, cfg, kv_ctx, kv_j, u_st, f_st),
+                |k, kv_j, (u_st, f_st)| {
+                    emit_kv_tile_step::<32, 36>(k, cfg, kv_ctx, kv_j, u_st, f_st)
+                },
             )?;
             let mut o_out = Vec::with_capacity(32);
             o_out.extend_from_slice(&f_out[4..36]);
@@ -524,7 +541,9 @@ fn build_flash_gqa_sm90a_d<const O_REGS: usize>(cfg: FlashGqaSm90aCfg) -> Submis
                 kv_limit,
                 bc,
                 ([c_s0, c_p0, p_s0, p_p0, kp0], f_arr),
-                |k, kv_j, (u_st, f_st)| emit_kv_tile_step::<64, 68>(k, cfg, kv_ctx, kv_j, u_st, f_st),
+                |k, kv_j, (u_st, f_st)| {
+                    emit_kv_tile_step::<64, 68>(k, cfg, kv_ctx, kv_j, u_st, f_st)
+                },
             )?;
             let mut o_out = Vec::with_capacity(64);
             o_out.extend_from_slice(&f_out[4..68]);
@@ -631,6 +650,8 @@ struct KvStepCtx<'k> {
     kv_tx_bytes: u32,
 }
 
+type KvLoopState<'k, const F_TOT: usize> = ([Def<'k, Reg32>; 5], [Def<'k, RegF32>; F_TOT]);
+
 fn emit_kv_tile_step<'k, const O_REGS: usize, const F_TOT: usize>(
     k: &mut Kernel<'k>,
     cfg: FlashGqaSm90aCfg,
@@ -638,7 +659,7 @@ fn emit_kv_tile_step<'k, const O_REGS: usize, const F_TOT: usize>(
     kv_j: Def<'k, Reg32>,
     u_st: [Def<'k, Reg32>; 5],
     f_st: [Def<'k, RegF32>; F_TOT],
-) -> Result<([Def<'k, Reg32>; 5], [Def<'k, RegF32>; F_TOT])> {
+) -> Result<KvLoopState<'k, F_TOT>> {
     let [c_slot, c_par, p_slot, p_par, k_prod] = u_st;
     let m0_prev = f_st[0];
     let m1_prev = f_st[1];
@@ -647,13 +668,31 @@ fn emit_kv_tile_step<'k, const O_REGS: usize, const F_TOT: usize>(
 
     // Loop-local reusable scratch pools (writable inside `while_lt_u32`).
     let lsc: [Reg<'k, Reg32>; 16] = [
-        k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?,
-        k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
     ];
     let loop_p = k.pred()?;
     let is_diag_p = k.pred()?;
     let dk0_r = k.rd()?;
-    let dk1_r_opt = if c.dq1_opt.is_some() { Some(k.rd()?) } else { None };
+    let dk1_r_opt = if c.dq1_opt.is_some() {
+        Some(k.rd()?)
+    } else {
+        None
+    };
     let da_s_r = k.rd()?;
     let db_s_r = k.rd()?;
     let mut s_regs_vec = Vec::with_capacity(32);
@@ -876,9 +915,8 @@ fn emit_kv_tile_step<'k, const O_REGS: usize, const F_TOT: usize>(
         let scaled = k.mul_rn_f32(sv.reg(), diff, inv_log2)?;
         ex_vec.push(k.ex2_approx_ftz_f32(sv.reg(), scaled)?);
     }
-    let ex_arr: [Def<'k, RegF32>; 32] = ex_vec
-        .try_into()
-        .map_err(|_| verikernel::Error::Capacity)?;
+    let ex_arr: [Def<'k, RegF32>; 32] =
+        ex_vec.try_into().map_err(|_| verikernel::Error::Capacity)?;
     let ([], p_f32) = if apply_mask {
         k.if_then_state(is_diag, ([], ex_arr), |k, ([], mut pv_arr)| {
             let col_base = k.add_u32(lsc[0], kv_j, c.pair)?;
@@ -992,8 +1030,21 @@ fn emit_v_transpose_smem<'k>(
     assert!(total_strips.is_multiple_of(total_warps));
     let strips_per_warp = total_strips / total_warps; // 1 or 2
 
-    let [t0_r, t1_r, t2_r, t3_r, v_half_r, src_col_r, dst_row_r, addr_r, row_col_r, lin_r, swz_r, strip_r, tmp_r] =
-        a.sc;
+    let [
+        t0_r,
+        t1_r,
+        t2_r,
+        t3_r,
+        v_half_r,
+        src_col_r,
+        dst_row_r,
+        addr_r,
+        row_col_r,
+        lin_r,
+        swz_r,
+        strip_r,
+        tmp_r,
+    ] = a.sc;
 
     for sp in 0..strips_per_warp {
         let strip = if strips_per_warp == 1 {

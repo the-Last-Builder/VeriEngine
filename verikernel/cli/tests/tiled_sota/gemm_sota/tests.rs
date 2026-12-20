@@ -15,11 +15,14 @@ use verikernel_cli::{PtxasReport, parse_ptxas_report, sha256_hex};
 use verikernel_format::{lower_ptx, read_launch, read_program};
 use verikernel_model::launch::{CoreParamKind, DimExpr};
 
-use super::{
-    GemmScheduleKind, GemmSotaCfg, build_gemm_sota, build_gemm_sota_sm120a_32x32x64_p3,
-};
+use super::{GemmScheduleKind, GemmSotaCfg, build_gemm_sota, build_gemm_sota_sm120a_32x32x64_p3};
 
-fn assemble_ptxas(label: &str, arch: &str, ptx_bytes: &[u8], out_cubin: Option<&Path>) -> PtxasReport {
+fn assemble_ptxas(
+    label: &str,
+    arch: &str,
+    ptx_bytes: &[u8],
+    out_cubin: Option<&Path>,
+) -> PtxasReport {
     let out_arg = out_cubin
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/dev/null".to_owned());
@@ -210,8 +213,11 @@ fn gemm_sota_sm90a_and_sm120a_ptxas_zero_spill() {
                 "params": params_json,
             });
             let meta_path = dir.join(format!("{}.meta.json", cfg.name));
-            fs::write(&meta_path, serde_json::to_string_pretty(&meta).expect("json"))
-                .expect("write meta.json");
+            fs::write(
+                &meta_path,
+                serde_json::to_string_pretty(&meta).expect("json"),
+            )
+            .expect("write meta.json");
             exported_meta_paths.push(meta_path.to_string_lossy().into_owned());
         }
     }

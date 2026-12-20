@@ -172,17 +172,13 @@ fn match_epi_st_half(
         let ok_st = match &lines[swz_pc + 6] {
             FlatPtxLine::Inst {
                 inst: KernelInst::StMatrixX4B16 { addr_r, vals_r4, trans: false },
-            } => {
-                if addr_r.id == epi.st_addr_r.id && vals_r4[0].id == epi.v_regs[0].id
-                    && vals_r4[1].id == epi.v_regs[1].id && vals_r4[2].id == epi.v_regs[2].id
-                    && vals_r4[3].id == epi.v_regs[3].id {
-                    proof {
-                        assert(vals_r4@ =~= epi.v_regs@);
-                    }
-                    true
-                } else {
-                    false
+            } if addr_r.id == epi.st_addr_r.id && vals_r4[0].id == epi.v_regs[0].id && vals_r4[1].id
+                == epi.v_regs[1].id && vals_r4[2].id == epi.v_regs[2].id && vals_r4[3].id
+                == epi.v_regs[3].id => {
+                proof {
+                    assert(vals_r4@ =~= epi.v_regs@);
                 }
+                true
             },
             _ => false,
         };
@@ -310,6 +306,7 @@ fn match_epi_tma_stores(
 }
 
 /// Hint-free epilogue extractor certifying `tc_epilogue_valid`.
+#[allow(clippy::type_complexity)]
 pub(crate) fn extract_tc_epilogue(
     lines: &Vec<FlatPtxLine>,
     geo: TcGeo,

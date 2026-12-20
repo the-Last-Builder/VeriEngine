@@ -93,17 +93,15 @@ pub fn match_wgmma_rs(
                 scale_d: true,
                 trans_b: false,
             },
-        } => {
-            if *nd == n_dim && db.id == desc_b.id && ar[0].id == a_r4[0].id && ar[1].id
-                == a_r4[1].id && ar[2].id == a_r4[2].id && ar[3].id == a_r4[3].id
-                && match_reg_f32_seq(dr, d_regs) {
-                proof {
-                    assert(ar@ =~= a_r4@);
-                }
-                true
-            } else {
-                false
+        } if *nd == n_dim && db.id == desc_b.id && ar[0].id == a_r4[0].id && ar[1].id == a_r4[1].id
+            && ar[2].id == a_r4[2].id && ar[3].id == a_r4[3].id && match_reg_f32_seq(
+            dr,
+            d_regs,
+        ) => {
+            proof {
+                assert(ar@ =~= a_r4@);
             }
+            true
         },
         _ => false,
     }

@@ -212,7 +212,14 @@ fn build_flash_gqa_sm120a_d<const O_REGS: usize>(cfg: FlashGqaSm120aCfg) -> Subm
 
         // Top-level reusable scratch pool (`tsc[0..8]`, reused across prologue & epilogue).
         let tsc: [Reg<'_, Reg32>; 8] = [
-            k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
         ];
 
         let head_r = k.r()?;
@@ -392,7 +399,9 @@ fn build_flash_gqa_sm120a_d<const O_REGS: usize>(cfg: FlashGqaSm120aCfg) -> Subm
                 kv_limit,
                 bc,
                 ([c_s0, c_p0, p_s0, p_p0, kp0], f_arr),
-                |k, kv_j, (u_st, f_st)| emit_mma_kv_step::<32, 36>(k, cfg, kv_ctx, kv_j, u_st, f_st),
+                |k, kv_j, (u_st, f_st)| {
+                    emit_mma_kv_step::<32, 36>(k, cfg, kv_ctx, kv_j, u_st, f_st)
+                },
             )?;
             let mut o_out = Vec::with_capacity(32);
             o_out.extend_from_slice(&f_out[4..36]);
@@ -406,7 +415,9 @@ fn build_flash_gqa_sm120a_d<const O_REGS: usize>(cfg: FlashGqaSm120aCfg) -> Subm
                 kv_limit,
                 bc,
                 ([c_s0, c_p0, p_s0, p_p0, kp0], f_arr),
-                |k, kv_j, (u_st, f_st)| emit_mma_kv_step::<64, 68>(k, cfg, kv_ctx, kv_j, u_st, f_st),
+                |k, kv_j, (u_st, f_st)| {
+                    emit_mma_kv_step::<64, 68>(k, cfg, kv_ctx, kv_j, u_st, f_st)
+                },
             )?;
             let mut o_out = Vec::with_capacity(64);
             o_out.extend_from_slice(&f_out[4..68]);
@@ -486,6 +497,8 @@ struct MmaKvCtx<'k> {
     kv_tx_bytes: u32,
 }
 
+type KvLoopState<'k, const F_TOT: usize> = ([Def<'k, Reg32>; 5], [Def<'k, RegF32>; F_TOT]);
+
 fn emit_mma_kv_step<'k, const O_REGS: usize, const F_TOT: usize>(
     k: &mut Kernel<'k>,
     cfg: FlashGqaSm120aCfg,
@@ -493,15 +506,29 @@ fn emit_mma_kv_step<'k, const O_REGS: usize, const F_TOT: usize>(
     kv_j: Def<'k, Reg32>,
     u_st: [Def<'k, Reg32>; 5],
     f_st: [Def<'k, RegF32>; F_TOT],
-) -> Result<([Def<'k, Reg32>; 5], [Def<'k, RegF32>; F_TOT])> {
+) -> Result<KvLoopState<'k, F_TOT>> {
     let [c_slot, c_par, p_slot, p_par, k_prod] = u_st;
     let (m0_prev, m1_prev, l0_prev, l1_prev) = (f_st[0], f_st[1], f_st[2], f_st[3]);
     let d_halves = cfg.head_dim / 64;
 
     // Loop-local reusable scratch pools (writable inside `while_lt_u32`).
     let lsc: [Reg<'k, Reg32>; 16] = [
-        k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?,
-        k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
     ];
     let loop_p = k.pred()?;
     let mut s_regs_vec = Vec::with_capacity(16);

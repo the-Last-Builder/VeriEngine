@@ -247,8 +247,11 @@ fn flash_gqa_sm90a_and_sm120a_ptxas_zero_spill() {
                 "params": params_json,
             });
             let meta_path = dir.join(format!("{}.meta.json", cfg.name));
-            fs::write(&meta_path, serde_json::to_string_pretty(&meta).expect("json"))
-                .expect("write meta.json");
+            fs::write(
+                &meta_path,
+                serde_json::to_string_pretty(&meta).expect("json"),
+            )
+            .expect("write meta.json");
             exported_meta_paths.push(meta_path.to_string_lossy().into_owned());
         }
     }
@@ -368,8 +371,11 @@ fn flash_gqa_sm90a_and_sm120a_ptxas_zero_spill() {
                 "params": params_json,
             });
             let meta_path = dir.join(format!("{}.meta.json", cfg.name));
-            fs::write(&meta_path, serde_json::to_string_pretty(&meta).expect("json"))
-                .expect("write meta.json");
+            fs::write(
+                &meta_path,
+                serde_json::to_string_pretty(&meta).expect("json"),
+            )
+            .expect("write meta.json");
             exported_meta_paths.push(meta_path.to_string_lossy().into_owned());
         }
     }
