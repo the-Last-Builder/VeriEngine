@@ -25,20 +25,6 @@ use vstd::prelude::*;
 
 verus! {
 
-fn swizzle_eq(a: SwizzleKind, b: SwizzleKind) -> (ok: bool)
-    ensures
-        ok == (a == b),
-{
-    match (a, b) {
-        (SwizzleKind::Linear, SwizzleKind::Linear)
-        | (SwizzleKind::Xor32B, SwizzleKind::Xor32B)
-        | (SwizzleKind::Xor64B, SwizzleKind::Xor64B)
-        | (SwizzleKind::Xor128B, SwizzleKind::Xor128B)
-        | (SwizzleKind::Pad16B, SwizzleKind::Pad16B) => true,
-        _ => false,
-    }
-}
-
 fn swizzle_base_align_u32(sw: SwizzleKind) -> (a: u32)
     requires
         !matches!(sw, SwizzleKind::Pad16B),
