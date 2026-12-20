@@ -70,7 +70,10 @@ pub use instructions::{
     Def, Hint, Kernel, LoopState, Mbarrier, MbarrierRing, Reg, SharedArena, SharedB8, SharedSlice,
     Source, SourceBank, TensorDescriptor, TensorMap, WgmmaAcc,
 };
-pub use verikernel_format::hint::{Hints, Represents};
+pub use verikernel_format::hint::{
+    HintScope, Hints, Projection, ReadsFrom, Represents, ScopedRepresents, TargetSlice, Track,
+    TrackBinding,
+};
 pub use verikernel_format::{EmitError, WireError};
 use verikernel_format::{
     encode_ptx, freeze_launch, freeze_program, freeze_spec, read_launch, read_program,
@@ -425,13 +428,16 @@ impl Submission {
         (&self.contract, &self.program, &self.launch)
     }
 
-    /// Untrusted observation hints attached during authoring.
+    /// Untrusted advisory hints attached during authoring.
     pub fn hints(&self) -> Hints<'_> {
         Hints {
             contract: &self.contract,
             program: &self.program,
             launch: &self.launch,
             observations: &self.observations,
+            scoped: &[],
+            reads_from: &[],
+            tracks: &[],
         }
     }
 

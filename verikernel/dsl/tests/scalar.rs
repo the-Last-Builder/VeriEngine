@@ -66,8 +66,12 @@ fn erasing_suggestions_preserves_the_abi_program_and_emitted_bytes() {
         assert_eq!(a.frames(), b.frames());
         assert_eq!(ptx(&a), ptx(&b));
         assert!(b.hints().observations.is_empty());
+        assert!(b.hints().scoped.is_empty());
+        assert!(b.hints().reads_from.is_empty());
+        assert!(b.hints().tracks.is_empty());
         let h = a.hints();
         assert_eq!((h.contract, h.program, h.launch), a.frames());
+        assert!(h.scoped.is_empty() && h.reads_from.is_empty() && h.tracks.is_empty());
         let s = read_spec(h.contract).unwrap();
         let launch = read_launch(h.launch).unwrap();
         assert_eq!(launch.target_arch, target);

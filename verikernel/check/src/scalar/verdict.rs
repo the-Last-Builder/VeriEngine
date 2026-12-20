@@ -10,7 +10,7 @@ use crate::advice;
 use crate::model_proofs::geometry::core::*;
 use crate::operands::{OperandError, OperandIssue};
 use verikernel_format::encoding_lemmas::*;
-use verikernel_format::hint::{Guidance, Hints};
+use verikernel_format::hint::Hints;
 use verikernel_format::{emit::EmitError, launch::*, operator::*, program::*, WireError};
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::geometry::*;
@@ -539,8 +539,9 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
     accept(s, p, l, k)
 }
 
-/// Check the three authoritative frames. Suggestions borrow independently:
-/// removing or dropping them never changes the bytes bound into a success.
+/// Check the three authoritative frames with optional 3-primitive advisory hints.
+/// Hints borrow independently and are strictly erasable: removing, dropping, or
+/// mutating them never alters `(S, P, L)`, obligations, or certified PTX bytes.
 pub fn verify<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], hints: Option<&Hints>) -> (report: Report<
     'a,
 >)
@@ -560,34 +561,6 @@ pub fn verify<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], hints: Option<&Hints>) 
     };
     let plan = advice::plan(s, p, l, hints, &k.contract, &k.program);
     let mut guide = Guide::new(plan);
-    let verdict = decide(s, p, l, k, &mut guide);
-    Report { verdict, work: guide.finish() }
-}
-
-/// Check the three authoritative frames with extended 3-primitive advisory guidance.
-/// Guidance is strictly erasable: removing or mutating it never alters `(S, P, L)` or PTX bytes.
-pub fn verify_guided<'a>(
-    s: &'a [u8],
-    p: &'a [u8],
-    l: &'a [u8],
-    guidance: Option<&Guidance>,
-) -> (report: Report<'a>)
-    ensures
-        report.verdict.justified(s@, p@, l@),
-{
-    let k = match prepare(s, p, l) {
-        Ok(k) => k,
-        Err(e) => {
-            let verdict = if unsupported(e) {
-                Verdict::Inconclusive(Pending::Preparation(e))
-            } else {
-                Verdict::Invalid(e)
-            };
-            return Report { verdict, work: Work::empty() };
-        },
-    };
-    let plan = advice::plan_guided(s, p, l, guidance, &k.contract, &k.program);
-    let mut guide = Guide::new_guided(plan);
     let verdict = decide(s, p, l, k, &mut guide);
     Report { verdict, work: guide.finish() }
 }

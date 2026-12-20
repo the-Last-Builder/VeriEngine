@@ -76,7 +76,7 @@ pub struct Submission { /* opaque */ }
 impl Submission {
     /// S, P and L respectively. Approve S independently of the kernel author.
     pub fn frames(&self) -> (&[u8], &[u8], &[u8]);
-    /// Untrusted observation hints attached during authoring.
+    /// Untrusted advisory hints attached during authoring.
     pub fn hints(&self) -> Hints<'_>;
     /// Lower and encode the submission's canonical PTX preview bytes.
     /// Preview bytes are unverified and must not bypass formal verification.
@@ -588,6 +588,20 @@ pub use verikernel_model::ir::RegF32;
 pub use verikernel_format::hint::Hints;
 
 pub use verikernel_format::hint::Represents;
+
+pub use verikernel_format::hint::HintScope;
+
+pub use verikernel_format::hint::TargetSlice;
+
+pub use verikernel_format::hint::ScopedRepresents;
+
+pub use verikernel_format::hint::ReadsFrom;
+
+pub use verikernel_format::hint::Projection;
+
+pub use verikernel_format::hint::TrackBinding;
+
+pub use verikernel_format::hint::Track;
 
 pub use verikernel_format::WireError;
 

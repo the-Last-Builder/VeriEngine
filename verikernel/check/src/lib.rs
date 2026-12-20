@@ -46,4 +46,4 @@ pub mod sym_int;
 pub use access::{bind_ptx, BoundPtx};
 pub use scalar::guidance::Work;
 pub use scalar::truth::Violation;
-pub use scalar::verdict::{verify, verify_guided, CheckedKernel, Pending, Report, Verdict};
+pub use scalar::verdict::{verify, CheckedKernel, Pending, Report, Verdict};

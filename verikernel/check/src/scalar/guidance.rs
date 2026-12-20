@@ -2,7 +2,7 @@
 //! derived reference, never an assertion about the program's error or stores.
 use super::float::Float;
 use super::registers;
-use crate::advice::{GuidedPlan, Issue, Plan, TrackPlan};
+use crate::advice::{Issue, Plan, TrackPlan};
 use verikernel_format::hint::{Represents, ScopedRepresents, TargetSlice, TrackBinding};
 use verikernel_model::ir::RegF32;
 use verimath_check::graph::{domain::*, formula::*};
@@ -97,20 +97,6 @@ impl Guide {
     }
 
     pub(super) fn new(plan: Plan) -> (out: Self)
-        ensures
-            forall|s: OpSpec| #[trigger] out.sound(&s),
-    {
-        let mut out = Self::empty();
-        let ghost start = out;
-        out.requests = plan.observations;
-        out.work.issue = plan.issue;
-        assert forall|s: OpSpec| #[trigger] out.sound(&s) by {
-            assert(start.sound(&s));
-        }
-        out
-    }
-
-    pub(super) fn new_guided(plan: GuidedPlan) -> (out: Self)
         ensures
             forall|s: OpSpec| #[trigger] out.sound(&s),
     {

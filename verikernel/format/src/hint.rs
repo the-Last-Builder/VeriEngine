@@ -112,20 +112,12 @@ pub struct Track<'a> {
     pub root: ValueId,
 }
 
-/// In-process envelope. Borrow the complete object bytes instead of storing
-/// a generation counter or accepting a caller-supplied digest as identity.
-pub struct Hints<'a> {
-    pub contract: &'a [u8],
-    pub program: &'a [u8],
-    pub launch: &'a [u8],
-    pub observations: &'a [Represents],
-}
-
-/// Extended erasable 3-primitive hint envelope bound to exact `(S, P, L)` bytes.
-/// Deleting or replacing `Guidance` never changes `S`, `P`, `L`, obligations,
-/// or canonical PTX bytes.
+/// Erasable 3-primitive advisory hint envelope bound to exact `(S, P, L)` bytes.
+/// Borrow the complete object bytes instead of storing a generation counter or
+/// accepting a caller-supplied digest as identity. Deleting or replacing `Hints`
+/// never changes `S`, `P`, `L`, obligations, or canonical PTX bytes.
 #[derive(Clone, Copy, Debug)]
-pub struct Guidance<'a> {
+pub struct Hints<'a> {
     pub contract: &'a [u8],
     pub program: &'a [u8],
     pub launch: &'a [u8],
@@ -133,29 +125,6 @@ pub struct Guidance<'a> {
     pub scoped: &'a [ScopedRepresents],
     pub reads_from: &'a [ReadsFrom],
     pub tracks: &'a [Track<'a>],
-}
-
-impl<'a> Guidance<'a> {
-    pub fn from_hints(h: &Hints<'a>) -> (out: Self)
-        ensures
-            out.contract@ == h.contract@,
-            out.program@ == h.program@,
-            out.launch@ == h.launch@,
-            out.observations@ == h.observations@,
-            out.scoped@.len() == 0,
-            out.reads_from@.len() == 0,
-            out.tracks@.len() == 0,
-    {
-        Self {
-            contract: h.contract,
-            program: h.program,
-            launch: h.launch,
-            observations: h.observations,
-            scoped: &[],
-            reads_from: &[],
-            tracks: &[],
-        }
-    }
 }
 
 } // verus!
