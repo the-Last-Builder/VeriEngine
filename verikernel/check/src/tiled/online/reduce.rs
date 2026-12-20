@@ -198,11 +198,19 @@ fn compute_batch_bounds(s: &OpSpec, sp: &OnlineReduceSpec) -> (out: Option<(u64,
                     assert(dv == hi as int);
                 }
                 let p_sz = size(prev_s);
+                assert(size(cur_s) == p_sz * (dv as nat));
                 assert(0 < p_sz * (dv as nat) <= (prod as nat) * (hi as nat)) by (nonlinear_arith)
                     requires
                         0 < p_sz <= prod as nat,
                         0 < dv <= hi as int,
                 ;
+                if next_one {
+                    assert(p_sz == 1 && dv == 1);
+                }
+                if next_const {
+                    assert(p_sz == prod as nat && dv == hi as int);
+                    assert(p_sz * (dv as nat) == next as nat);
+                }
             }
         }
         prod = next;

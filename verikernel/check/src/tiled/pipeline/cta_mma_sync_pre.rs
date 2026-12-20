@@ -498,6 +498,107 @@ pub proof fn lemma_mma_sync_pre_state(pc: PipelineStepCtx, pre: CtaState, g: Pip
             let _ = plan.acc_regs@[acc_base + j];
         }
     }
+    lemma_mma_sync_pre_operands_ideals(
+        plan,
+        inp,
+        members[0],
+        pre,
+        g,
+        n_panels,
+        k_prev,
+        a_ld,
+        b_ld,
+        st,
+        inst,
+        exp_b,
+    );
+}
+
+/// Isolated `mma_operands` + `ideal_inputs` pack for `lemma_mma_sync_pre_state`.
+proof fn lemma_mma_sync_pre_operands_ideals(
+    plan: &PipelinePlan,
+    inp: &InputState,
+    ctx0: ThreadContext,
+    pre: CtaState,
+    g: PipeGhost,
+    n_panels: u32,
+    k_prev: nat,
+    a_ld: MmaLoadSite,
+    b_ld: MmaLoadSite,
+    st: MmaStepSite,
+    inst: KernelInst,
+    exp_b: [Reg32; 2],
+)
+    requires
+        cta_state_shapes(pre, 32),
+        st.b_half <= 1,
+        match inst {
+            KernelInst::MmaSyncBf16M16N8K16 { d_f4, a_r4, b_r2, c_f4 } => d_f4@.no_duplicates()
+                && c_f4@ == d_f4@ && a_r4@ == a_ld.dst_r4@ && b_r2@ == exp_b@,
+            _ => false,
+        },
+        exp_b == (if st.b_half == 0 {
+            [b_ld.dst_r4[0], b_ld.dst_r4[2]]
+        } else {
+            [b_ld.dst_r4[1], b_ld.dst_r4[3]]
+        }),
+        forall|lane: int, j: int|
+            0 <= lane < 32 && 0 <= j < 4 ==> #[trigger] mma_loaded_reg_ok(
+                inp,
+                ctx0,
+                plan.rl,
+                n_panels,
+                k_prev,
+                a_ld,
+                pre,
+                lane,
+                j,
+            ),
+        forall|lane: int, idx: int|
+            0 <= lane < 32 && 0 <= idx < 4 && idx % 2 == st.b_half as int
+                ==> #[trigger] mma_loaded_reg_ok(
+                inp,
+                ctx0,
+                plan.rl,
+                n_panels,
+                k_prev,
+                b_ld,
+                pre,
+                lane,
+                idx,
+            ),
+        forall|lane: int, ic: int|
+            0 <= lane < 32 && 0 <= ic < 4 ==> #[trigger] mma_pre_acc_slot_ok(
+                plan,
+                inp,
+                ctx0,
+                pre,
+                g,
+                st,
+                inst->MmaSyncBf16M16N8K16_d_f4,
+                lane,
+                ic,
+            ),
+    ensures
+        ({
+            let w_ws = mma_warp0_ws(pre);
+            let w_pre = w_ws.threads;
+            let w_packed = pre.packed_regs.subrange(0, 32);
+            let r = warp::r_bank(w_pre);
+            let f = warp::f_bank(w_pre);
+            &&& fragments::mma_operands(inst, r, f)
+            &&& warp_mma::ideal_inputs(inst, w_ws, w_packed)
+        }),
+{
+    let w_ws = mma_warp0_ws(pre);
+    let w_pre = w_ws.threads;
+    let w_packed = pre.packed_regs.subrange(0, 32);
+    let r = warp::r_bank(w_pre);
+    let f = warp::f_bank(w_pre);
+    let d_f4 = inst->MmaSyncBf16M16N8K16_d_f4;
+    let a_r4 = inst->MmaSyncBf16M16N8K16_a_r4;
+    let b_r2 = inst->MmaSyncBf16M16N8K16_b_r2;
+    let c_f4 = inst->MmaSyncBf16M16N8K16_c_f4;
     assert(fragments::mma_operands(inst, r, f)) by {
         assert forall|lane: int, i: int|
             #![trigger fragments::readable(r, lane, a_r4[i].id)]
@@ -511,18 +612,8 @@ pub proof fn lemma_mma_sync_pre_state(pc: PipelineStepCtx, pre: CtaState, g: Pip
         } by {
             assert(a_r4@[i] == a_ld.dst_r4@[i] && c_f4@[i] == d_f4@[i]);
             assert(w_pre[lane] == pre.threads[lane]);
-            assert(mma_pre_acc_slot_ok(plan, inp, members[0], pre, g, st, d_f4, lane, i));
-            assert(mma_loaded_reg_ok(
-                inp,
-                members[0],
-                plan.rl,
-                n_panels,
-                k_prev,
-                a_ld,
-                pre,
-                lane,
-                i,
-            ));
+            assert(mma_pre_acc_slot_ok(plan, inp, ctx0, pre, g, st, d_f4, lane, i));
+            assert(mma_loaded_reg_ok(inp, ctx0, plan.rl, n_panels, k_prev, a_ld, pre, lane, i));
             if i < 2 {
                 assert(b_r2@[i] == exp_b@[i]);
                 let idx = if st.b_half == 0 {
@@ -532,7 +623,7 @@ pub proof fn lemma_mma_sync_pre_state(pc: PipelineStepCtx, pre: CtaState, g: Pip
                 };
                 assert(mma_loaded_reg_ok(
                     inp,
-                    members[0],
+                    ctx0,
                     plan.rl,
                     n_panels,
                     k_prev,
@@ -556,18 +647,8 @@ pub proof fn lemma_mma_sync_pre_state(pc: PipelineStepCtx, pre: CtaState, g: Pip
         } by {
             assert(a_r4@[i] == a_ld.dst_r4@[i] && c_f4@[i] == d_f4@[i]);
             assert(w_pre[lane] == pre.threads[lane] && w_packed[lane] == pre.packed_regs[lane]);
-            assert(mma_pre_acc_slot_ok(plan, inp, members[0], pre, g, st, d_f4, lane, i));
-            assert(mma_loaded_reg_ok(
-                inp,
-                members[0],
-                plan.rl,
-                n_panels,
-                k_prev,
-                a_ld,
-                pre,
-                lane,
-                i,
-            ));
+            assert(mma_pre_acc_slot_ok(plan, inp, ctx0, pre, g, st, d_f4, lane, i));
+            assert(mma_loaded_reg_ok(inp, ctx0, plan.rl, n_panels, k_prev, a_ld, pre, lane, i));
             if i < 2 {
                 assert(b_r2@[i] == exp_b@[i]);
                 let idx = if st.b_half == 0 {
@@ -577,7 +658,7 @@ pub proof fn lemma_mma_sync_pre_state(pc: PipelineStepCtx, pre: CtaState, g: Pip
                 };
                 assert(mma_loaded_reg_ok(
                     inp,
-                    members[0],
+                    ctx0,
                     plan.rl,
                     n_panels,
                     k_prev,

@@ -732,19 +732,66 @@ proof fn lemma_mma_safe(ctx: PipelineStepCtx, st: CtaState, g: PipeGhost)
             }
         }
     }
-    assert forall|wg: int| 0 <= wg && 128 * wg + 128 <= members.len() implies {
-        let pc = (#[trigger] st.threads[128 * wg]).pc;
-        (pc < lines.len() && line_in_scope(lines[pc as int], CollectiveScope::Warpgroup) && (forall|
-            t: int,
-        |
-            0 <= t < 128 ==> (#[trigger] st.threads[128 * wg + t]).pc == pc)) ==> exists|
-            next: CtaState,
-        | #[trigger]
-            cta_step_warpgroup(l, svc, c, place, lines, st, next, wg, pc)
-    } by {
-        assert(false);
-    }
     lemma_mma_safe_barsync(ctx, st, g);
+    lemma_mma_safe_pack(ctx, st);
+}
+
+/// Isolated `cta_state_safe` pack for `lemma_mma_safe` (prevents multi-quantifier Z3 incompleteness).
+proof fn lemma_mma_safe_pack(ctx: PipelineStepCtx, st: CtaState)
+    requires
+        ({
+            let s = &ctx.vc.s;
+            let l = &ctx.vc.l;
+            let inp = &ctx.vc.inp;
+            let svc = ctx.vc.svc;
+            let c = ctx.c;
+            let place = ctx.place();
+            let lines = ctx.lines();
+            let members = ctx.members();
+            let n = members.len();
+            &&& n == 32
+            &&& cta_state_shapes(st, n)
+            &&& (forall|t: int|
+                0 <= t < n ==> {
+                    let th = #[trigger] st.threads[t];
+                    &&& th.pc < lines.len()
+                    &&& spec_state_well_formed(th)
+                    &&& match lines[th.pc as int] {
+                        FlatPtxLine::Ret => true,
+                        line if line_in_scope(line, CollectiveScope::Block) || line_in_scope(
+                            line,
+                            CollectiveScope::Warp,
+                        ) || line_in_scope(line, CollectiveScope::Warpgroup) => true,
+                        FlatPtxLine::Inst {
+                            inst: KernelInst::BulkWaitGroup { max_pending, .. },
+                        } => max_pending <= 7,
+                        _ => exists|next: CtaState| #[trigger]
+                            cta_step_single_thread(s, l, inp, place, lines, members, st, next, t),
+                    }
+                })
+            &&& (forall|gw: int|
+                0 <= gw && 32 * gw + 32 <= n ==> {
+                    let pc = (#[trigger] st.threads[32 * gw]).pc;
+                    (pc < lines.len() && line_in_scope(lines[pc as int], CollectiveScope::Warp) && (
+                    forall|lane: int|
+                        0 <= lane < 32 ==> (#[trigger] st.threads[32 * gw + lane]).pc == pc))
+                        ==> exists|next: CtaState| #[trigger]
+                        cta_step_warp(l, svc, c, place, lines, members, st, next, gw, pc)
+                })
+            &&& (n > 0 ==> {
+                let pc = st.threads[0].pc;
+                (pc < lines.len() && lines[pc as int] == (FlatPtxLine::Inst {
+                    inst: KernelInst::BarSync,
+                }) && (forall|t: int| 0 <= t < n ==> (#[trigger] st.threads[t]).pc == pc))
+                    ==> forall|t: int|
+                    0 <= t < n ==> (#[trigger] st.bar_epoch[t]) == st.bar_epoch[0]
+                        && st.block_branch_history[t] == st.block_branch_history[0]
+            })
+        }),
+    ensures
+        ctx.cta_safe(st),
+{
+    reveal(cta_state_safe);
 }
 
 /// Isolated `BarSync` safety conjunct for `lemma_mma_safe` (avoids outer quantifier flakiness).

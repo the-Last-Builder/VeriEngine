@@ -4,6 +4,7 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use verikernel::{HintScope, Hints, TargetSlice};
 use verikernel_check::{Verdict, verify};
@@ -175,10 +176,39 @@ fn warpgroup_sota_kernels_ptxas_sm90a_zero_spill_and_pc_skeleton() {
         }
 
         let report = assemble_ptxas_sm90a(label, &ptx_bytes);
-        let (_, p_frame, l_frame) = sub.frames();
+        let (s_frame, p_frame, l_frame) = sub.frames();
         let launch = read_launch(l_frame).expect("decode launch frame");
         let program = read_program(p_frame).expect("decode program frame");
         let lowered = lower_ptx(&launch, &program).expect("lower warpgroup PTX");
+
+        // 1-shot warmup so cold allocator/cache does not skew the first preset.
+        let _ = verify(s_frame, p_frame, l_frame, None);
+        let t0 = Instant::now();
+        let rep_hinted = sub.with_hints(|h| verify(s_frame, p_frame, l_frame, Some(h)));
+        let hinted_us = t0.elapsed().as_micros();
+        let Verdict::Pass(checked_hinted) = rep_hinted.verdict else {
+            panic!("{label}: expected Verdict::Pass(CheckedKernel) with valid hints");
+        };
+        assert_eq!(
+            checked_hinted.emit(),
+            ptx_bytes.as_slice(),
+            "{label}: certified PTX bytes diverged from DSL emission"
+        );
+        let t1 = Instant::now();
+        let rep_plain = verify(s_frame, p_frame, l_frame, None);
+        let plain_us = t1.elapsed().as_micros();
+        let Verdict::Pass(checked_plain) = rep_plain.verdict else {
+            panic!("{label}: expected Verdict::Pass(CheckedKernel) without hints");
+        };
+        assert_eq!(
+            checked_plain.emit(),
+            ptx_bytes.as_slice(),
+            "{label}: unhinted certified PTX bytes diverged from DSL emission"
+        );
+        assert!(
+            hinted_us < 600_000_000 && plain_us < 600_000_000,
+            "{label}: verification exceeded 600s SLA (hinted={hinted_us}us plain={plain_us}us)"
+        );
 
         let ssa_words = program.reg_r_count + 2 * program.reg_rd_count + program.reg_f_count;
         assert!(
@@ -208,7 +238,9 @@ fn warpgroup_sota_kernels_ptxas_sm90a_zero_spill_and_pc_skeleton() {
             .unwrap_or("")
             .trim();
         eprintln!(
-            "[warpgroup] ptxas PASS {label}: block={} stages={} wraps={} smem={}B(dyn)+{}B(stat) cta_regs={} ssa=(p={},h={},r={},rd={},f={},words={}) ptxas=[{bar_line}] lines={}",
+            "[warpgroup] VERIFY+ptxas PASS {label}: hinted={hinted_us}us ({:.3}ms) plain={plain_us}us ({:.3}ms) block={} stages={} wraps={} smem={}B(dyn)+{}B(stat) cta_regs={} ssa=(p={},h={},r={},rd={},f={},words={}) ptxas=[{bar_line}] body_stmts={} flat_lines={}",
+            hinted_us as f64 / 1000.0,
+            plain_us as f64 / 1000.0,
             cfg.block_x,
             cfg.stages,
             cfg.wraparounds(),
@@ -221,6 +253,7 @@ fn warpgroup_sota_kernels_ptxas_sm90a_zero_spill_and_pc_skeleton() {
             program.reg_rd_count,
             program.reg_f_count,
             ssa_words,
+            program.body.len(),
             lowered.lines.len(),
         );
         eprintln!(
@@ -236,6 +269,10 @@ fn warpgroup_hints_roundtrip_and_erasure_bit_identical() {
         (
             "wg256_global_2stage",
             WarpgroupGemmCfg::wg256_global_2stage(),
+        ),
+        (
+            "wg256_global_bf16_2stage",
+            WarpgroupGemmCfg::wg256_global_bf16_2stage(),
         ),
         (
             "wg384_global_3stage",
@@ -305,13 +342,19 @@ fn warpgroup_hints_roundtrip_and_erasure_bit_identical() {
         assert_eq!(bad_decoded.reads_from[0].generation_stride, 2);
         assert_eq!(bad_decoded.reads_from[0].generation_offset, 1);
 
-        // Verify exact Hint Erasure under absent, valid, wrong-lag (N4), and stale/foreign hints:
-        // when `verify` passes (Sub-stage 3+), every regime must Pass with bit-identical PTX bytes;
-        // when non-Pass, no hint regime may spuriously produce Pass.
+        // Strong Hint Erasure across absent, valid, wrong-lag (N4), and stale/foreign hints:
+        // all 4 regimes MUST return Verdict::Pass with bit-identical emitted PTX bytes.
         let (s, p, l) = plain.frames();
+        let _ = verify(s, p, l, None);
+        let t_none = Instant::now();
         let v_none = verify(s, p, l, None);
+        let us_none = t_none.elapsed().as_micros();
+        let t_good = Instant::now();
         let v_good = hinted.with_hints(|h| verify(s, p, l, Some(h)));
+        let us_good = t_good.elapsed().as_micros();
+        let t_bad = Instant::now();
         let v_bad_lag = bad_lag.with_hints(|h| verify(s, p, l, Some(h)));
+        let us_bad = t_bad.elapsed().as_micros();
         let foreign = Hints {
             contract: b"foreign-contract",
             program: b"foreign-program",
@@ -321,34 +364,30 @@ fn warpgroup_hints_roundtrip_and_erasure_bit_identical() {
             reads_from: &[],
             tracks: &[],
         };
+        let t_for = Instant::now();
         let v_foreign = verify(s, p, l, Some(&foreign));
+        let us_for = t_for.elapsed().as_micros();
+        let Verdict::Pass(k0) = &v_none.verdict else {
+            panic!("{label} [none]: expected Verdict::Pass(CheckedKernel)");
+        };
         let regimes = [
-            ("valid", &v_good),
-            ("N4_wrong_reads_from_lag", &v_bad_lag),
-            ("stale_foreign", &v_foreign),
+            ("valid", &v_good, us_good),
+            ("N4_wrong_reads_from_lag", &v_bad_lag, us_bad),
+            ("stale_foreign", &v_foreign, us_for),
         ];
-        match &v_none.verdict {
-            Verdict::Pass(k0) => {
-                for (regime, rep) in regimes {
-                    let Verdict::Pass(ki) = &rep.verdict else {
-                        panic!("{label} [{regime}]: expected Verdict::Pass under Hint Erasure");
-                    };
-                    assert_eq!(
-                        ki.emit(),
-                        k0.emit(),
-                        "{label} [{regime}]: emitted PTX bytes diverged under Hint Erasure"
-                    );
-                }
-            }
-            _ => {
-                for (regime, rep) in regimes {
-                    assert!(
-                        !matches!(rep.verdict, Verdict::Pass(_)),
-                        "{label} [{regime}]: hint regime falsely produced Verdict::Pass"
-                    );
-                }
-            }
+        for (regime, rep, _us) in regimes {
+            let Verdict::Pass(ki) = &rep.verdict else {
+                panic!("{label} [{regime}]: expected Verdict::Pass under Hint Erasure");
+            };
+            assert_eq!(
+                ki.emit(),
+                k0.emit(),
+                "{label} [{regime}]: emitted PTX bytes diverged under Hint Erasure"
+            );
         }
+        eprintln!(
+            "[warpgroup] ERASURE 4/4 PASS {label}: none={us_none}us valid={us_good}us N4={us_bad}us foreign={us_for}us sha256={plain_sha}"
+        );
     }
 }
 
@@ -380,6 +419,10 @@ fn warpgroup_heterogeneous_negative_twins_never_pass() {
     n5b.entry = "wg_neg_n5b_epilogue_overwrite_before_read_wait";
     n5b.fault = WgFault::EpilogueOverwriteBeforeReadWait;
 
+    let mut n6 = WarpgroupGemmCfg::wg256_global_2stage();
+    n6.entry = "wg_neg_n6_producer_nonleader_aba_deadlock";
+    n6.fault = WgFault::ProducerNonLeaderAbaDeadlock;
+
     // N4 (`WrongReadsFromLag`) carries valid (S, P, L) and is tested solely for
     // bit-identical Hint Erasure in `warpgroup_hints_roundtrip_and_erasure_bit_identical`.
     let twins = [
@@ -389,6 +432,7 @@ fn warpgroup_heterogeneous_negative_twins_never_pass() {
         ("N3b_missing_wait_full", n3b),
         ("N5a_epilogue_read_only_wait_only", n5a),
         ("N5b_epilogue_overwrite_before_read_wait", n5b),
+        ("N6_producer_nonleader_aba_deadlock", n6),
     ];
 
     for (label, cfg) in twins {
@@ -435,6 +479,24 @@ fn warpgroup_heterogeneous_negative_twins_never_pass() {
                 assert!(
                     after_store.contains("stmatrix.sync.aligned.m8n8.x4.shared.b16"),
                     "{label}: expected premature stmatrix overwrite between store and wait"
+                );
+            }
+            WgFault::ProducerNonLeaderAbaDeadlock => {
+                // Non-leader threads enter the producer ring loop (`mbarrier.try_wait.parity`
+                // on `empty_bar`) before the `is_leader` predicate guards `tma_load_g2s`.
+                let dec_pos = ptx_text
+                    .find("setmaxnreg.dec.sync.aligned.u32 40;")
+                    .expect("setmaxnreg.dec present");
+                let wait_pos = ptx_text[dec_pos..]
+                    .find("mbarrier.try_wait.parity.shared::cta.b64")
+                    .expect("producer wait present");
+                let tma_pos = ptx_text[dec_pos..]
+                    .find("cp.async.bulk.tensor.2d.shared::cta.global")
+                    .expect("tma load present");
+                let between_wait_and_tma = &ptx_text[dec_pos + wait_pos..dec_pos + tma_pos];
+                assert!(
+                    between_wait_and_tma.contains("@!%p0 bra "),
+                    "{label}: expected leader-only guard inside loop after empty_bar wait"
                 );
             }
             WgFault::None | WgFault::WrongReadsFromLag => unreachable!(),

@@ -2,6 +2,7 @@
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 mod tiled_sota;
+mod verigraph_binder;
 
 use std::collections::BTreeMap;
 use std::fs;

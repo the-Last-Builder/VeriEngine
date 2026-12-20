@@ -401,6 +401,7 @@ pub open spec fn call_well_formed(ref_spec: &OpSpec, graph: &GraphSpec, ci: int)
             0 <= bi < bnd.buffers@.len() && 0 <= bj < bnd.buffers@.len() && bi != bj
                 && out_or_inout_at(&call.spec, bi) && out_or_inout_at(&call.spec, bj)
                 ==> #[trigger] bnd.buffers@[bi] != #[trigger] bnd.buffers@[bj]
+        &&& call_contract_strict(ref_spec, graph, ci)
     } else {
         false
     }
@@ -1285,18 +1286,21 @@ pub open spec fn graph_final_obligations(
             },
             SlotKind::Intermediate => true,
         }
+    &&& effects_satisfied(ref_spec, inp, &proj)
     &&& outputs_numeric_satisfied(ref_spec, inp, &proj)
 }
 
 /// Declarative `GraphSatisfied` predicate:
 /// 1. Structural well-formedness (`graph_well_formed`).
-/// 2. Exact ideal mathematical equivalence (`graph_ideal_satisfied`, including `spec_valid`).
-/// 3. For every legal input of `ref_spec` and every admissible sequence of per-call concrete
+/// 2. Exact external output and persistent state write multiplicity (`graph_external_write_multiplicity`).
+/// 3. Exact ideal mathematical equivalence (`graph_ideal_satisfied`, including `spec_valid`).
+/// 4. For every legal input of `ref_spec` and every admissible sequence of per-call concrete
 ///    observations satisfying each call's `OpSpec`, every call's input domain holds inductively
 ///    and the final graph state satisfies every output, persistent state, write-protection,
-///    and numerical tolerance obligation of `ref_spec`.
+///    exact write-multiplicity (`effects_satisfied`), and numerical tolerance obligation of `ref_spec`.
 pub open spec fn graph_satisfied(ref_spec: &OpSpec, graph: &GraphSpec) -> bool {
     &&& graph_well_formed(ref_spec, graph)
+    &&& graph_external_write_multiplicity(graph)
     &&& graph_ideal_satisfied(ref_spec, graph)
     &&& forall|inp: InputState, execs: Seq<Execution>|
         input_valid(ref_spec, &inp) && execs.len() == graph.calls@.len() && (forall|k: int|
@@ -1342,6 +1346,63 @@ pub open spec fn cut_env_sound(e: CoreErrorEnvelope, h: Cut, x_star: Cut, m_star
     &&& h.sub(x_star).abs().le(
         Cut::point(real_dy(e.mag_rel)).mul(m_star).add(Cut::point(real_dy(e.mag_abs))),
     )
+}
+
+/// Strict call interface obligations isolated behind an opaque boundary:
+/// 1. `ExactAlgebraic` mode monotonicity (`ExactAlgebraic` reference requires `ExactAlgebraic` calls).
+/// 2. Exact `null_slot_protected` agreement on writable `ExternalOut` and `State` bindings.
+/// 3. No intra-call write or read-write slot aliasing (a writable buffer cannot share a slot
+///    with any other buffer of the same call).
+#[verifier::opaque]
+pub open spec fn call_contract_strict(ref_spec: &OpSpec, graph: &GraphSpec, ci: int) -> bool {
+    if 0 <= ci < graph.calls@.len() {
+        let call = &graph.calls@[ci];
+        let bnd = &call.binding;
+        &&& (ref_spec.numerics.mode is ExactAlgebraic ==> call.spec.numerics.mode is ExactAlgebraic)
+        &&& forall|bi: int|
+            0 <= bi < bnd.buffers@.len() && out_or_inout_at(&call.spec, bi) ==> {
+                let sid = #[trigger] bnd.buffers@[bi];
+                (sid as int) < graph.slots@.len() && match graph.slots@[sid as int].kind {
+                    SlotKind::ExternalOut { .. } => !null_slot_protected_at(&call.spec, bi),
+                    SlotKind::State { ref_buf } => {
+                        &&& null_slot_protected_at(&call.spec, bi) == null_slot_protected_at(
+                            ref_spec,
+                            ref_buf as int,
+                        )
+                        &&& (!null_slot_protected_at(ref_spec, ref_buf as int) || access_at(
+                            &call.spec,
+                            bi,
+                        ) == Some(Access::InOut))
+                    },
+                    _ => true,
+                }
+            }
+        &&& forall|bi: int, bj: int|
+            0 <= bi < bnd.buffers@.len() && 0 <= bj < bnd.buffers@.len() && bi != bj && (
+            out_or_inout_at(&call.spec, bi) || out_or_inout_at(&call.spec, bj))
+                ==> #[trigger] bnd.buffers@[bi] != #[trigger] bnd.buffers@[bj]
+    } else {
+        false
+    }
+}
+
+/// Every external output and persistent state slot is written by exactly one call.
+#[verifier::opaque]
+pub open spec fn graph_external_write_multiplicity(graph: &GraphSpec) -> bool {
+    forall|sid: int|
+        0 <= sid < graph.slots@.len() ==> match #[trigger] graph.slots@[sid].kind {
+            SlotKind::ExternalOut { .. } | SlotKind::State { .. } => exists|ci: int|
+                0 <= ci < graph.calls@.len() && #[trigger] call_writable_buf_for_slot(
+                    &graph.calls@[ci],
+                    sid as u32,
+                ) is Some && forall|cj: int|
+                    0 <= cj < graph.calls@.len() && cj != ci
+                        ==> #[trigger] call_writable_buf_for_slot(
+                        &graph.calls@[cj],
+                        sid as u32,
+                    ) is None,
+            _ => true,
+        }
 }
 
 } // verus!

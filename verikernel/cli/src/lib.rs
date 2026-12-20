@@ -16,6 +16,7 @@
 )]
 
 pub mod candidate;
+pub mod graph_manifest;
 pub mod package;
 
 pub use candidate::{
@@ -24,7 +25,11 @@ pub use candidate::{
     PatchProvenanceJson, ResourceSliceJson, SwizzleModeJson, TensorMapDeclJson, build_candidate,
     target_arch_str,
 };
+pub use graph_manifest::{
+    CallBindingJson, CallSubmissionJson, CoreDyJson, ExtentJson, GraphManifestJson, SlotDeclJson,
+    SlotKindJson, StateTransitionJson, StorageJson, ValueRangeJson,
+};
 pub use package::{
-    PackageError, PackageSpec, PackagedArtifact, PtxasReport, package_checked_kernel,
-    parse_ptxas_report, sha256_hex,
+    PackageError, PackageSpec, PackagedArtifact, PackagedGraph, PtxasReport, package_checked_graph,
+    package_checked_kernel, parse_ptxas_report, sha256_hex,
 };

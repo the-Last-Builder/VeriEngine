@@ -6,11 +6,11 @@ Permanent record of real GPU driver bugs, numerical discrepancies, multi-tier ca
 
 | Layer | Relevant Lessons | Skill Reference |
 |---|---|---|
-| **Kernel** | Lessons 6, 7, 9, 11, 12, 13, 14, 17, 19, 20, 21, 22, 64 | `templates/kernel/.agents/skills/kernel/SKILL.md` |
+| **Kernel** | Lessons 6, 7, 9, 11, 12, 13, 14, 17, 19, 20, 21, 22, 64, 65 | `templates/kernel/.agents/skills/kernel/SKILL.md` |
 | **StepGraph** | Lessons 3, 5, 8, 9, 11, 15, 16, 19, 20 | `templates/step-graph/.agents/skills/step-graph/SKILL.md` |
 | **Model Package** | Lessons 1, 2, 3, 5, 6, 7, 14, 15, 31, 46, 47, 51, 52 | `templates/model-package/.agents/skills/model-package/SKILL.md` |
 | **Policy** | Lessons 1, 4, 10, 15, 31, 46, 47 | `templates/policy/.agents/skills/policy/SKILL.md` |
-| **VeriKernel** | Lessons 24, 25, 26, 27, 28, 29, 30, 32, 33, 34, 35, 36, 64 | `verikernel/.agents/skills/verikernel/SKILL.md` |
+| **VeriKernel** | Lessons 24, 25, 26, 27, 28, 29, 30, 32, 33, 34, 35, 36, 64, 65 | `verikernel/.agents/skills/verikernel/SKILL.md` |
 
 ---
 
@@ -462,3 +462,10 @@ Permanent record of real GPU driver bugs, numerical discrepancies, multi-tier ca
 - **Root cause** — Shifting all scores by a common origin cancels in a real softmax quotient. For scores 4 and −4, choosing `exp(4 - (-4))` as the origin makes every FP32 weight underflow to zero. The final division computes zero over zero.
 - **Permanent rule** — Keep the machine numerics check independent of algebraic replay. Require a safe denominator and finite output under the owner's input bounds. Preserve any separate quantitative error requirements.
 - **Regression gate** — `a_valid_real_identity_can_underflow_in_fp32` requires the ideal proof to replay, the machine numerics check to reject the PTX, and the simulator to reproduce the discrepancy. Run `just check verikernel`.
+
+## 65. Hopper Warp-Specialized Producer Non-Leader `mbarrier` ABA Parity Deadlock
+
+- **Symptom** — On NVIDIA H20 Hopper (`sm_90a`), a warp-specialized WGMMA GEMM kernel with `> 2` ring wraparounds compiled cleanly with `ptxas -arch=sm_90a` (0 warnings, 0 spills) yet hung indefinitely on GPU execution when all 128 threads of producer WG 0 entered the ring loop and guarded only `tma_load_g2s` + `mbarrier_arrive_expect_tx` behind `if (tid == 0)`.
+- **Root cause** — Non-leader threads (`tid in 1..128`) in producer WG 0 polled `mbarrier.try_wait.parity(empty_bar[slot], parity)` on every iteration without issuing any TMA load or synchronizing with thread 0. Because non-leaders do no TMA work, they raced multiple ring laps ahead of thread 0 and observed stale/wrapped 1-bit `mbarrier` phase parities (ABA parity aliasing across `2 * stages` iterations), or stalled permanently waiting for a parity flip whose consumer arrivals had already retired (or would never occur before thread 0's loop exited).
+- **Permanent rule** — In warp-specialized producer warpgroups (`WG 0`), place the leader election guard (`if (tid == 0)`) **outside** the entire producer `MbarrierRing` loop (`setmaxnreg.dec` → `if (tid == 0) { ring.producer_loop(...) }`) so non-leader producer threads skip straight to exit after shedding registers and only the elected TMA issuer ever polls `empty_bar`. Enforce `prod_dec_pc < prod_leader_bra_pc < prod_hdr_pc < prod_wait_pc` in `verikernel-check`'s verified warpgroup plan validator (`plan_extract/scan_prod_head.rs`, `plan_valid.rs`).
+- **Regression gate** — `N6_producer_nonleader_aba_deadlock` (`WgFault::ProducerNonLeaderAbaDeadlock`) in `verikernel/cli/tests/tiled_sota/warpgroup/{mod.rs,tests.rs}` confirms `ptxas -arch=sm_90a` stays silent while `verikernel_check::verify` rejects the deadlocking kernel both with and without hints, alongside 5/5 passing Hopper warpgroup presets verified end-to-end by `just check verikernel`.

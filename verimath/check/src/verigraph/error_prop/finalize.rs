@@ -323,6 +323,420 @@ proof fn lemma_finalize_ideal_agreement(
     };
 }
 
+spec fn slot_write_count_prefix(graph: &GraphSpec, sid: u32, n: int) -> nat
+    decreases
+            if n > 0 {
+                n
+            } else {
+                0
+            },
+{
+    if n <= 0 {
+        0nat
+    } else {
+        slot_write_count_prefix(graph, sid, n - 1) + if call_writable_buf_for_slot(
+            &graph.calls@[n - 1],
+            sid,
+        ) is Some {
+            1nat
+        } else {
+            0nat
+        }
+    }
+}
+
+proof fn lemma_unique_writer_count_one(graph: &GraphSpec, sid: u32, writer: int, n: int)
+    requires
+        0 <= writer < graph.calls@.len(),
+        0 <= n <= graph.calls@.len(),
+        call_writable_buf_for_slot(&graph.calls@[writer], sid) is Some,
+        forall|cj: int|
+            0 <= cj < graph.calls@.len() && cj != writer ==> #[trigger] call_writable_buf_for_slot(
+                &graph.calls@[cj],
+                sid,
+            ) is None,
+    ensures
+        slot_write_count_prefix(graph, sid, n) == if writer < n {
+            1nat
+        } else {
+            0nat
+        },
+    decreases n,
+{
+    if n > 0 {
+        lemma_unique_writer_count_one(graph, sid, writer, n - 1);
+    }
+}
+
+proof fn lemma_exec_graph_mem_writes_prefix(
+    ref_spec: &OpSpec,
+    graph: &GraphSpec,
+    inp: &InputState,
+    execs: Seq<Execution>,
+    n: int,
+    sid: int,
+    p: Shape,
+)
+    requires
+        graph_well_formed(ref_spec, graph),
+        input_valid(ref_spec, inp),
+        execs.len() == graph.calls@.len(),
+        0 <= n <= graph.calls@.len(),
+        0 <= sid < graph.slots@.len(),
+        forall|k: int|
+            #![trigger graph.calls@[k], execs[k]]
+            0 <= k < n ==> {
+                let mem_k = exec_graph_mem(ref_spec, graph, inp, execs, k);
+                let cinp = call_input_state(ref_spec, graph, inp, &mem_k, k);
+                run_obligations(&graph.calls@[k].spec, &cinp, &execs[k])
+            },
+    ensures
+        ({
+            let mem = exec_graph_mem(ref_spec, graph, inp, execs, n);
+            let sh = slot_shape(ref_spec, graph, inp, sid);
+            let w = (mem.writes)(sid as u32, p);
+            match graph.slots@[sid].kind {
+                SlotKind::ExternalIn { ref_buf } => {
+                    &&& w == 0nat
+                    &&& (inside(sh, p) ==> (mem.tensors)(sid as u32).get(p) == old_bits(
+                        inp,
+                        ref_buf as int,
+                        p,
+                    ))
+                },
+                SlotKind::ExternalOut { .. } => {
+                    if inside(sh, p) {
+                        w == slot_write_count_prefix(graph, sid as u32, n)
+                    } else {
+                        w == 0nat
+                    }
+                },
+                SlotKind::State { ref_buf } => {
+                    if inside(sh, p) {
+                        if null_slot_protected_at(ref_spec, ref_buf as int) && p.len() > 0 && p[0]
+                            == 0 {
+                            &&& w == 0nat
+                            &&& (mem.tensors)(sid as u32).get(p) == old_bits(inp, ref_buf as int, p)
+                        } else {
+                            w == slot_write_count_prefix(graph, sid as u32, n)
+                        }
+                    } else {
+                        w == 0nat
+                    }
+                },
+                SlotKind::Intermediate => true,
+            }
+        }),
+    decreases n,
+{
+    assert(slot_well_formed(ref_spec, graph, sid));
+    if n == 0 {
+        let mem = init_graph_mem(ref_spec, graph, inp);
+        assert((mem.writes)(sid as u32, p) == 0nat);
+        match graph.slots@[sid].kind {
+            SlotKind::ExternalIn { ref_buf } | SlotKind::State { ref_buf } => {
+                assert((mem.tensors)(sid as u32) == (inp.tensors)(ref_buf));
+                assert((mem.tensors)(sid as u32).get(p) == old_bits(inp, ref_buf as int, p));
+            },
+            _ => {},
+        }
+    } else {
+        let ci = n - 1;
+        lemma_exec_graph_mem_writes_prefix(ref_spec, graph, inp, execs, ci, sid, p);
+        let call = &graph.calls@[ci];
+        let prev_mem = exec_graph_mem(ref_spec, graph, inp, execs, ci);
+        let next_mem = exec_graph_mem(ref_spec, graph, inp, execs, n);
+        let cinp = call_input_state(ref_spec, graph, inp, &prev_mem, ci);
+        let exec = &execs[ci];
+        assert(next_mem == apply_call_exec(ref_spec, graph, inp, ci, &prev_mem, exec));
+        assert(call_well_formed(ref_spec, graph, ci));
+        reveal(call_contract_strict);
+        assert(run_obligations(&call.spec, &cinp, exec));
+        assert(effects_satisfied(&call.spec, &cinp, exec));
+        match call_writable_buf_for_slot(call, sid as u32) {
+            Some(lb) => {
+                let bi = choose|bi: int|
+                    0 <= bi < call.binding.buffers@.len() && out_or_inout_at(&call.spec, bi) && (
+                    #[trigger] call.binding.buffers@[bi]) == sid as u32;
+                assert(call.spec.domain.buffers@.len() <= 4294967296);
+                assert(lb == bi as u32);
+                assert(lb as int == bi);
+                assert(0 <= (lb as int) < call.binding.buffers@.len());
+                assert(out_or_inout_at(&call.spec, lb as int));
+                assert(call.binding.buffers@[lb as int] == sid as u32);
+                lemma_shape_equiv_under(
+                    call.spec.domain.buffers@[lb as int].shape@,
+                    call.binding.dims@,
+                    graph.slots@[sid].shape@,
+                    inp.dims,
+                    cinp.dims,
+                );
+                let sh = slot_shape(ref_spec, graph, inp, sid);
+                assert(buffer_shape(&call.spec, &cinp, lb as int) == sh);
+                assert((exec.writes)(lb, p) == (exec.writes)(lb, p));
+                match graph.slots@[sid].kind {
+                    SlotKind::ExternalIn { .. } => {
+                        assert(false);
+                    },
+                    SlotKind::ExternalOut { .. } => {
+                        assert(!null_slot_protected_at(&call.spec, lb as int));
+                        if inside(sh, p) {
+                            assert((exec.writes)(lb, p) == 1nat);
+                        } else {
+                            assert((exec.writes)(lb, p) == 0nat);
+                        }
+                    },
+                    SlotKind::State { ref_buf } => {
+                        assert(null_slot_protected_at(&call.spec, lb as int)
+                            == null_slot_protected_at(ref_spec, ref_buf as int));
+                        if inside(sh, p) {
+                            if null_slot_protected_at(ref_spec, ref_buf as int) && p.len() > 0
+                                && p[0] == 0 {
+                                assert(buffer_input_ok(ref_spec, inp, ref_buf as int));
+                                lemma_shape_eq(
+                                    graph.slots@[sid].shape@,
+                                    ref_spec.domain.buffers@[ref_buf as int].shape@,
+                                    inp.dims,
+                                );
+                                assert(positive(sh));
+                                assert(access_at(&call.spec, lb as int) == Some(Access::InOut));
+                                assert((exec.writes)(lb, p) == 0nat);
+                                assert((exec.bits)(lb, p) == old_bits(&cinp, lb as int, p));
+                                assert((cinp.tensors)(lb) == (prev_mem.tensors)(sid as u32));
+                                assert(old_bits(&cinp, lb as int, p) == (prev_mem.tensors)(
+                                    sid as u32,
+                                ).get(p));
+                                assert((next_mem.tensors)(sid as u32).get(p) == (exec.bits)(lb, p));
+                                assert((next_mem.tensors)(sid as u32).get(p) == old_bits(
+                                    inp,
+                                    ref_buf as int,
+                                    p,
+                                ));
+                            } else {
+                                assert((exec.writes)(lb, p) == 1nat);
+                            }
+                        } else {
+                            assert((exec.writes)(lb, p) == 0nat);
+                        }
+                    },
+                    SlotKind::Intermediate => {},
+                }
+            },
+            None => {
+                assert((next_mem.writes)(sid as u32, p) == (prev_mem.writes)(sid as u32, p));
+                assert((next_mem.tensors)(sid as u32) == (prev_mem.tensors)(sid as u32));
+            },
+        }
+    }
+}
+
+proof fn lemma_effects_pointwise(
+    ref_spec: &OpSpec,
+    graph: &GraphSpec,
+    layout: &GraphLayout,
+    inp: &InputState,
+    execs: Seq<Execution>,
+    proj: &Execution,
+    bi: u32,
+    coords: Shape,
+)
+    requires
+        graph_well_formed(ref_spec, graph),
+        graph_external_write_multiplicity(graph),
+        layout.valid(ref_spec, graph),
+        input_valid(ref_spec, inp),
+        execs.len() == graph.calls@.len(),
+        *proj == projected_execution(
+            ref_spec,
+            graph,
+            &exec_graph_mem(ref_spec, graph, inp, execs, graph.calls@.len() as int),
+        ),
+        forall|k: int|
+            #![trigger graph.calls@[k], execs[k]]
+            0 <= k < graph.calls@.len() ==> {
+                let mem_k = exec_graph_mem(ref_spec, graph, inp, execs, k);
+                let cinp = call_input_state(ref_spec, graph, inp, &mem_k, k);
+                run_obligations(&graph.calls@[k].spec, &cinp, &execs[k])
+            },
+    ensures
+        ({
+            let w = (proj.writes)(bi, coords);
+            if (bi as int) < ref_spec.domain.buffers@.len() {
+                let sh = buffer_shape(ref_spec, inp, bi as int);
+                if inside(sh, coords) {
+                    match access_at(ref_spec, bi as int) {
+                        Some(Access::In) => w == 0nat && (proj.bits)(bi, coords) == old_bits(
+                            inp,
+                            bi as int,
+                            coords,
+                        ),
+                        Some(Access::Out) => if null_slot_protected_at(ref_spec, bi as int)
+                            && coords.len() > 0 && coords[0] == 0 {
+                            w == 0nat
+                        } else {
+                            w == 1nat
+                        },
+                        Some(Access::InOut) => if null_slot_protected_at(ref_spec, bi as int)
+                            && coords.len() > 0 && coords[0] == 0 {
+                            w == 0nat && (proj.bits)(bi, coords) == old_bits(inp, bi as int, coords)
+                        } else {
+                            w == 1nat
+                        },
+                        None => false,
+                    }
+                } else {
+                    w == 0nat
+                }
+            } else {
+                w == 0nat
+            }
+        }),
+{
+    reveal(graph_external_write_multiplicity);
+    let final_mem = exec_graph_mem(ref_spec, graph, inp, execs, graph.calls@.len() as int);
+    if (bi as int) < ref_spec.domain.buffers@.len() {
+        let sid = layout.ref_buf_to_slot@[bi as int];
+        assert(slot_well_formed(ref_spec, graph, sid as int));
+        assert(slot_for_ref_buf(graph, bi) == Some(sid));
+        assert(slot_ref_buf(graph.slots@[sid as int].kind) == Some(bi));
+        assert((proj.writes)(bi, coords) == (final_mem.writes)(sid, coords));
+        assert((proj.bits)(bi, coords) == (final_mem.tensors)(sid).get(coords));
+        lemma_shape_eq(
+            graph.slots@[sid as int].shape@,
+            ref_spec.domain.buffers@[bi as int].shape@,
+            inp.dims,
+        );
+        lemma_exec_graph_mem_writes_prefix(
+            ref_spec,
+            graph,
+            inp,
+            execs,
+            graph.calls@.len() as int,
+            sid as int,
+            coords,
+        );
+        match graph.slots@[sid as int].kind {
+            SlotKind::ExternalIn { ref_buf } => {
+                assert(ref_buf == bi);
+                assert(access_at(ref_spec, bi as int) == Some(Access::In));
+            },
+            SlotKind::ExternalOut { ref_buf } => {
+                assert(ref_buf == bi);
+                assert(access_at(ref_spec, bi as int) == Some(Access::Out));
+                assert(!null_slot_protected_at(ref_spec, bi as int));
+                let w = choose|ci: int|
+                    0 <= ci < graph.calls@.len() && #[trigger] call_writable_buf_for_slot(
+                        &graph.calls@[ci],
+                        sid,
+                    ) is Some && forall|cj: int|
+                        0 <= cj < graph.calls@.len() && cj != ci
+                            ==> #[trigger] call_writable_buf_for_slot(
+                            &graph.calls@[cj],
+                            sid,
+                        ) is None;
+                lemma_unique_writer_count_one(graph, sid, w, graph.calls@.len() as int);
+            },
+            SlotKind::State { ref_buf } => {
+                assert(ref_buf == bi);
+                assert(access_at(ref_spec, bi as int) == Some(Access::InOut));
+                let w = choose|ci: int|
+                    0 <= ci < graph.calls@.len() && #[trigger] call_writable_buf_for_slot(
+                        &graph.calls@[ci],
+                        sid,
+                    ) is Some && forall|cj: int|
+                        0 <= cj < graph.calls@.len() && cj != ci
+                            ==> #[trigger] call_writable_buf_for_slot(
+                            &graph.calls@[cj],
+                            sid,
+                        ) is None;
+                lemma_unique_writer_count_one(graph, sid, w, graph.calls@.len() as int);
+            },
+            SlotKind::Intermediate => {
+                assert(false);
+            },
+        }
+    } else {
+        assert(slot_for_ref_buf(graph, bi) is None) by {
+            if let Some(sid) = slot_for_ref_buf(graph, bi) {
+                assert(slot_well_formed(ref_spec, graph, sid as int));
+                assert(false);
+            }
+        };
+    }
+}
+
+proof fn lemma_effects_satisfied_final(
+    ref_spec: &OpSpec,
+    graph: &GraphSpec,
+    layout: &GraphLayout,
+    inp: &InputState,
+    execs: Seq<Execution>,
+    proj: Execution,
+)
+    requires
+        graph_well_formed(ref_spec, graph),
+        graph_external_write_multiplicity(graph),
+        layout.valid(ref_spec, graph),
+        input_valid(ref_spec, inp),
+        execs.len() == graph.calls@.len(),
+        proj == projected_execution(
+            ref_spec,
+            graph,
+            &exec_graph_mem(ref_spec, graph, inp, execs, graph.calls@.len() as int),
+        ),
+        forall|k: int|
+            #![trigger graph.calls@[k], execs[k]]
+            0 <= k < graph.calls@.len() ==> {
+                let mem_k = exec_graph_mem(ref_spec, graph, inp, execs, k);
+                let cinp = call_input_state(ref_spec, graph, inp, &mem_k, k);
+                run_obligations(&graph.calls@[k].spec, &cinp, &execs[k])
+            },
+    ensures
+        effects_satisfied(ref_spec, inp, &proj),
+{
+    hide(projected_execution);
+    hide(buffer_shape);
+    hide(inside);
+    hide(null_slot_protected_at);
+    hide(old_bits);
+    assert forall|bi: u32, coords: Shape|
+        #![trigger (proj.writes)(bi, coords)]
+        {
+            let w = (proj.writes)(bi, coords);
+            if (bi as int) < ref_spec.domain.buffers@.len() {
+                let sh = buffer_shape(ref_spec, inp, bi as int);
+                if inside(sh, coords) {
+                    match access_at(ref_spec, bi as int) {
+                        Some(Access::In) => w == 0nat && (proj.bits)(bi, coords) == old_bits(
+                            inp,
+                            bi as int,
+                            coords,
+                        ),
+                        Some(Access::Out) => if null_slot_protected_at(ref_spec, bi as int)
+                            && coords.len() > 0 && coords[0] == 0 {
+                            w == 0nat
+                        } else {
+                            w == 1nat
+                        },
+                        Some(Access::InOut) => if null_slot_protected_at(ref_spec, bi as int)
+                            && coords.len() > 0 && coords[0] == 0 {
+                            w == 0nat && (proj.bits)(bi, coords) == old_bits(inp, bi as int, coords)
+                        } else {
+                            w == 1nat
+                        },
+                        None => false,
+                    }
+                } else {
+                    w == 0nat
+                }
+            } else {
+                w == 0nat
+            }
+        } by {
+        lemma_effects_pointwise(ref_spec, graph, layout, inp, execs, &proj, bi, coords);
+    };
+}
+
 proof fn lemma_finalize_graph_obligations(
     ref_spec: &OpSpec,
     graph: &GraphSpec,
@@ -331,6 +745,7 @@ proof fn lemma_finalize_graph_obligations(
 )
     requires
         graph_well_formed(ref_spec, graph),
+        graph_external_write_multiplicity(graph),
         layout.valid(ref_spec, graph),
         step_invariant_at(ref_spec, graph, graph.calls@.len() as int, tracks),
         forall|k: int|
@@ -375,6 +790,22 @@ proof fn lemma_finalize_graph_obligations(
         reveal(tracks_sound_at);
         let final_mem = exec_graph_mem(ref_spec, graph, &inp, execs, graph.calls@.len() as int);
         let final_ideal = eval_graph_ideal(ref_spec, graph, &inp, graph.calls@.len() as int);
+        assert forall|k: int|
+            #![trigger graph.calls@[k], execs[k]]
+            0 <= k < graph.calls@.len() implies {
+            let mem_k = exec_graph_mem(ref_spec, graph, &inp, execs, k);
+            let cinp = call_input_state(ref_spec, graph, &inp, &mem_k, k);
+            run_obligations(&graph.calls@[k].spec, &cinp, &execs[k])
+        } by {
+            let mem_k = exec_graph_mem(ref_spec, graph, &inp, execs, k);
+            let cinp = call_input_state(ref_spec, graph, &inp, &mem_k, k);
+            assert(call_inputs_ready(graph, &mem_k, k) && input_valid(
+                &graph.calls@[k].spec,
+                &cinp,
+            ));
+        };
+        let proj = projected_execution(ref_spec, graph, &final_mem);
+        lemma_effects_satisfied_final(ref_spec, graph, layout, &inp, execs, proj);
         assert forall|sid: int|
             0 <= sid < graph.slots@.len() implies match #[trigger] graph.slots@[sid].kind {
             SlotKind::ExternalIn { ref_buf } => {
@@ -438,6 +869,7 @@ pub(crate) fn check_graph_numerics(
 ) -> (res: Result<Vec<(u32, CoreErrorEnvelope)>, GraphInconclusive>)
     requires
         graph_well_formed(ref_spec, graph),
+        graph_external_write_multiplicity(graph),
         layout.valid(ref_spec, graph),
         composed.matches_ideal(ref_spec, graph),
         ref_spec.domain.constraints@.len() == 0,

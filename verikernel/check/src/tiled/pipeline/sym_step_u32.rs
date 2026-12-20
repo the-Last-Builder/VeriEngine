@@ -557,6 +557,7 @@ pub fn step_u32_and(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &Sy
 }
 
 /// Helper: step `AndB32` for WGMMA low-14 and swizzle masks.
+#[verifier::rlimit(25)]
 pub fn step_u32_and_mask(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
     Option<SymRegFile>)
     ensures

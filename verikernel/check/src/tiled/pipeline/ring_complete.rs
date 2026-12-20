@@ -505,9 +505,31 @@ proof fn lemma_tma_service_cta_pack(
     ensures
         cta_step_tma_service(s, l, inp, contexts, pre, post, 0, chunk, reads),
 {
-    reveal(cta_step_tma_service);
     let ld = pre.pending_loads[0];
     let m = l.tensor_maps@[ld.map_id as int];
+    let span = set_int_range(ld.smem_addr, ld.smem_addr + (ld.total_bytes as int));
+    assert(verikernel_model::effects::element::width(Storage::Bf16) == 2nat);
+    assert(post.smem_last_write =~= Map::new(
+        pre.smem_last_write.dom().difference(span),
+        |a: int| pre.smem_last_write[a],
+    )) by {};
+    assert(post.smem_last_reads =~= Map::new(
+        pre.smem_last_reads.dom().difference(span),
+        |a: int| pre.smem_last_reads[a],
+    )) by {};
+    assert(post.smem_tma_sync =~= Map::new(
+        pre.smem_tma_sync.dom().union(span),
+        |a: int|
+            if span.contains(a) {
+                (ld.mbar_addr, ld.generation)
+            } else {
+                pre.smem_tma_sync[a]
+            },
+    )) by {};
+    assert(post.smem_unpublished_generic =~= Map::new(
+        pre.smem_unpublished_generic.dom().difference(span),
+        |a: int| pre.smem_unpublished_generic[a],
+    )) by {};
     assert forall|ei: int| 0 <= ei < elems implies {
         let pos = #[trigger] tma_global_pos(m.box_dims@, m.elem_strides@, ld.coords, ei);
         let phys = tma_swizzle_addr(ld.smem_addr + ei * 2, m.swizzle);
@@ -535,6 +557,7 @@ proof fn lemma_tma_service_cta_pack(
     } by {
         assert(tma_complete_elem_ok(s, l, inp, contexts[0], mem, pre, post, reads, ei));
     }
+    reveal(cta_step_tma_service);
 }
 
 /// Constructive one-chunk completion of `pre.pending_loads[0]` for `cta_extension` progress.

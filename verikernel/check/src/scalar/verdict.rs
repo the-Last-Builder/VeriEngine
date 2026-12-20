@@ -539,14 +539,20 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
     accept(s, p, l, k)
 }
 
-fn try_tiled<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], v: Verdict<'a>) -> (out: Verdict<'a>)
+fn try_tiled<'a>(
+    s: &'a [u8],
+    p: &'a [u8],
+    l: &'a [u8],
+    hints: Option<&Hints>,
+    v: Verdict<'a>,
+) -> (out: Verdict<'a>)
     requires
         v.justified(s@, p@, l@),
     ensures
         out.justified(s@, p@, l@),
 {
     if let Verdict::Inconclusive(_) = v {
-        if let Some(ptx) = crate::tiled::try_verify(s, p, l) {
+        if let Some(ptx) = crate::tiled::try_verify(s, p, l, hints) {
             return Verdict::Pass(CheckedKernel { s, p, l, ptx });
         }
     }
@@ -570,12 +576,12 @@ pub fn verify<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], hints: Option<&Hints>) 
             } else {
                 Verdict::Invalid(e)
             };
-            return Report { verdict: try_tiled(s, p, l, verdict), work: Work::empty() };
+            return Report { verdict: try_tiled(s, p, l, hints, verdict), work: Work::empty() };
         },
     };
     let plan = advice::plan(s, p, l, hints, &k.contract, &k.program);
     let mut guide = Guide::new(plan);
-    let verdict = try_tiled(s, p, l, decide(s, p, l, k, &mut guide));
+    let verdict = try_tiled(s, p, l, hints, decide(s, p, l, k, &mut guide));
     Report { verdict, work: guide.finish() }
 }
 

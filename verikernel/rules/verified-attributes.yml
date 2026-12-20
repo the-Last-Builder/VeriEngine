@@ -89,3 +89,16 @@ rule:
             has:
               kind: function_item
               has: {kind: function_mode, regex: '^proof$'}
+      # Bounded per-function solver rlimit (10..=100) for verified proof and
+      # exec functions inside verus!. Pure spec functions, items outside
+      # verus!, values outside 10..=100, and rlimit(infinity) remain forbidden.
+      - regex: '^verifier::rlimit\((?:[1-9][0-9]|100)\)$'
+        inside:
+          kind: attribute_item
+          inside:
+            kind: declaration_with_attrs
+            inside: {kind: verus_block, stopBy: end}
+            has:
+              kind: function_item
+              not:
+                has: {kind: function_mode, regex: '^spec$'}

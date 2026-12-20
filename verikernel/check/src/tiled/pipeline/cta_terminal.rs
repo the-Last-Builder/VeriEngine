@@ -358,6 +358,7 @@ proof fn lemma_pipe_stores_ok_extract(
 
 /// Isolated coordinate-to-owner locator for `lemma_terminal_owner_one`: resolves `(c, lt, ai, si)`
 /// and proves `acc_global_pos == pos` without `cta_runs`, `eval_expr`, or `Cut` in scope.
+#[verifier::rlimit(60)]
 proof fn lemma_terminal_owner_locate(vc: TiledVerifyCtx, plan: &PipelinePlan, pos: Shape) -> (res: (
     int,
     int,
@@ -514,6 +515,13 @@ proof fn lemma_terminal_owner_locate(vc: TiledVerifyCtx, plan: &PipelinePlan, po
         reveal(binding);
         lemma_cta_of_tile_eval(s, p, l, inp, plan, members[0], c, cm, cn, b_v);
     }
+    assert(cm * (plan.rl.tile_m as int) + rl_m == row && cn * (plan.rl.tile_n as int) + rl_n == col)
+        by (nonlinear_arith)
+        requires
+            row == (plan.rl.tile_m as int) * cm + rl_m,
+            col == (plan.rl.tile_n as int) * cn + rl_n,
+    ;
+    assert(acc_local_coord(plan.kind, lt, ai) == (rl_m, rl_n));
     assert(acc_global_pos(plan.rl, plan.kind, members[0], lt, ai) =~= pos);
     assert(cta_batch_prefix(plan.rl, members[0]) =~= pos.subrange(0, r));
     assert(plan.store_sites@.len() == num_acc && plan.loop_exit_pc < plan.ret_pc && (forall|k: int|
