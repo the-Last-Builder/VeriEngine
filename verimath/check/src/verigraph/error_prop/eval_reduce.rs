@@ -41,8 +41,10 @@ pub(super) fn eval_abs_reduce(
     graph: &GraphSpec,
     ci: usize,
     tracks: &Vec<Option<SlotTrack>>,
+    out_shape: &Vec<Extent>,
     coord_bounds: &Vec<AbsInt>,
     abs_locals: &mut Vec<AbsVal>,
+    local_doms: &mut Vec<IntDomain>,
     e: ValueId,
     kind: ReduceKind,
     lo: ValueId,
@@ -53,6 +55,7 @@ pub(super) fn eval_abs_reduce(
         graph_well_formed(ref_spec, graph),
         ci < graph.calls@.len(),
         tracks@.len() == graph.slots@.len(),
+        old(abs_locals)@.len() == old(local_doms)@.len(),
         before(e, graph.calls@[ci as int].spec.math.nodes@.len() as int),
         graph.calls@[ci as int].spec.math.nodes@[e.node as int] == (Expr::Reduce {
             kind,
@@ -65,6 +68,7 @@ pub(super) fn eval_abs_reduce(
         before(body, e.node as int),
     ensures
         final(abs_locals)@ == old(abs_locals)@,
+        final(local_doms)@ == old(local_doms)@,
         res is Some ==> forall|
             inp: InputState,
             mem: GraphMem,
@@ -74,9 +78,14 @@ pub(super) fn eval_abs_reduce(
             li: Seq<Value>,
         |
             call_eval_env_valid(ref_spec, graph, ci as int, &inp, &mem, &ideal_mem, tracks@)
+                && inside(shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)), coords)
                 && coord_bounds_sound(coord_bounds@, coords) && abs_locals_sound(
                 old(abs_locals)@,
                 lc,
+                li,
+            ) && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                old(local_doms)@,
                 li,
             ) ==> {
                 let call = &graph.calls@[ci as int];
@@ -103,9 +112,15 @@ pub(super) fn eval_abs_reduce(
             coords: Seq<int>,
             li: Seq<Value>,
         |
-            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@)
-                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
+            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@) && inside(
+                shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)),
+                coords,
+            ) && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
                 old(abs_locals)@,
+                li,
+            ) && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                old(local_doms)@,
                 li,
             ) ==> {
                 let call = &graph.calls@[ci as int];
@@ -136,8 +151,10 @@ pub(super) fn eval_abs_reduce(
         graph,
         ci,
         tracks,
+        out_shape,
         coord_bounds,
         abs_locals,
+        local_doms,
         lo,
     ) else {
         return None;
@@ -147,8 +164,10 @@ pub(super) fn eval_abs_reduce(
         graph,
         ci,
         tracks,
+        out_shape,
         coord_bounds,
         abs_locals,
+        local_doms,
         hi,
     ) else {
         return None;
@@ -162,17 +181,38 @@ pub(super) fn eval_abs_reduce(
     if lo_b.lo > idx_hi {
         return None;
     }
+    let call = &graph.calls[ci];
+    assert(call_well_formed(ref_spec, graph, ci as int));
+    let rdom = if call.spec.domain.dims.len() <= u32::MAX as usize {
+        infer_reduce_bound_env(&call.spec, &call.spec.math.nodes, lo, hi)
+    } else {
+        IntDomain::Unknown
+    };
+    let ghost rdom_g = rdom;
     let ghost orig = abs_locals@;
+    let ghost orig_doms = local_doms@;
     abs_locals.push(AbsVal::Int(AbsInt { lo: lo_b.lo, hi: idx_hi }));
-    let b_opt = eval_abs_node(ref_spec, graph, ci, tracks, coord_bounds, abs_locals, body);
+    local_doms.push(rdom);
+    let b_opt = eval_abs_node(
+        ref_spec,
+        graph,
+        ci,
+        tracks,
+        out_shape,
+        coord_bounds,
+        abs_locals,
+        local_doms,
+        body,
+    );
     let _ = abs_locals.pop();
+    let _ = local_doms.pop();
     assert(abs_locals@ =~= orig);
+    assert(local_doms@ =~= orig_doms);
     let Some(AbsVal::Real(abs_b)) = b_opt else {
         return None;
     };
     let out = abs_real_sum_repeat(abs_b, k_min_i as u64, k_max_i as u64)?;
     proof {
-        let call = &graph.calls@[ci as int];
         assert forall|
             inp: InputState,
             mem: GraphMem,
@@ -182,9 +222,11 @@ pub(super) fn eval_abs_reduce(
             li: Seq<Value>,
         |
             call_eval_env_valid(ref_spec, graph, ci as int, &inp, &mem, &ideal_mem, tracks@)
-                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_sound(
-                orig,
-                lc,
+                && inside(shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)), coords)
+                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_sound(orig, lc, li)
+                && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                orig_doms,
                 li,
             ) implies {
             let cinp = call_input_state(ref_spec, graph, &inp, &mem, ci as int);
@@ -206,9 +248,39 @@ pub(super) fn eval_abs_reduce(
         } by {
             let cinp = call_input_state(ref_spec, graph, &inp, &mem, ci as int);
             let cbufs = call_ideal_bufs(graph, &ideal_mem, ci as int);
+            lemma_call_ideal_dims_ok(ref_spec, graph, ci as int, &inp);
             let vl = eval_node(&call.spec, call.spec.math.nodes@, &cinp, coords, lc, &lo);
             let vh = eval_node(&call.spec, call.spec.math.nodes@, &cinp, coords, lc, &hi);
+            let vl_i = eval_node_ideal(
+                &call.spec,
+                call.spec.math.nodes@,
+                cinp.dims,
+                cinp.scalar_bits,
+                cbufs,
+                coords,
+                li,
+                &lo,
+            );
+            let vh_i = eval_node_ideal(
+                &call.spec,
+                call.spec.math.nodes@,
+                cinp.dims,
+                cinp.scalar_bits,
+                cbufs,
+                coords,
+                li,
+                &hi,
+            );
+            assert(vl == vl_i && vh == vh_i);
             if let (Value::Int(l), Value::Int(h)) = (vl, vh) {
+                assert forall|d: u32| (d as int) < call.spec.domain.dims@.len() implies {
+                    let bd = call.spec.domain.dims@[d as int];
+                    bd.min as int <= #[trigger] (cinp.dims)(d) <= bd.max as int && (cinp.dims)(d)
+                        % (bd.multiple_of as int) == 0
+                } by {
+                    let di = d as int;
+                    assert(di as u32 == d);
+                };
                 assert forall|k: int| l <= k < h implies abs_real_sound(
                     abs_b,
                     eval_node(
@@ -238,6 +310,22 @@ pub(super) fn eval_abs_reduce(
                         Value::Int(k),
                         Value::Int(k),
                     );
+                    assert(int_domain_holds_env(cinp.dims, rdom_g, Value::Int(k)));
+                    let ext_doms = orig_doms.push(rdom_g);
+                    let ext_li = seq![Value::Int(k)] + li;
+                    assert(local_domains_hold_env(cinp.dims, ext_doms, ext_li)) by {
+                        assert forall|d: int| 0 <= d < ext_doms.len() implies int_domain_holds_env(
+                            cinp.dims,
+                            #[trigger] ext_doms[ext_doms.len() - 1 - d],
+                            ext_li[d],
+                        ) by {
+                            if d > 0 {
+                                assert(ext_doms[ext_doms.len() - 1 - d] == orig_doms[orig_doms.len()
+                                    - 1 - (d - 1)]);
+                                assert(ext_li[d] == li[d - 1]);
+                            }
+                        };
+                    };
                 };
                 let fc = eval_node(
                     &call.spec,
@@ -282,9 +370,13 @@ pub(super) fn eval_abs_reduce(
             }
         };
         assert forall|inp: InputState, ideal_mem: IdealMem, coords: Seq<int>, li: Seq<Value>|
-            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@)
-                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
-                orig,
+            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@) && inside(
+                shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)),
+                coords,
+            ) && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(orig, li)
+                && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                orig_doms,
                 li,
             ) implies {
             let cdims = call_ideal_dims(graph, &inp, ci as int);
@@ -307,6 +399,7 @@ pub(super) fn eval_abs_reduce(
             let cdims = call_ideal_dims(graph, &inp, ci as int);
             let csc = call_ideal_scalars(graph, &inp, ci as int);
             let cbufs = call_ideal_bufs(graph, &ideal_mem, ci as int);
+            lemma_call_ideal_dims_ok(ref_spec, graph, ci as int, &inp);
             let vl = eval_node_ideal(
                 &call.spec,
                 call.spec.math.nodes@,
@@ -328,6 +421,14 @@ pub(super) fn eval_abs_reduce(
                 &hi,
             );
             if let (Value::Int(l), Value::Int(h)) = (vl, vh) {
+                assert forall|d: u32| (d as int) < call.spec.domain.dims@.len() implies {
+                    let bd = call.spec.domain.dims@[d as int];
+                    bd.min as int <= #[trigger] cdims(d) <= bd.max as int && cdims(d) % (
+                    bd.multiple_of as int) == 0
+                } by {
+                    let di = d as int;
+                    assert(di as u32 == d);
+                };
                 assert forall|k: int| l <= k < h implies abs_val_ideal_sound(
                     AbsVal::Real(abs_b),
                     eval_node_ideal(
@@ -347,6 +448,22 @@ pub(super) fn eval_abs_reduce(
                         AbsVal::Int(AbsInt { lo: lo_b.lo, hi: idx_hi }),
                         Value::Int(k),
                     );
+                    assert(int_domain_holds_env(cdims, rdom_g, Value::Int(k)));
+                    let ext_doms = orig_doms.push(rdom_g);
+                    let ext_li = seq![Value::Int(k)] + li;
+                    assert(local_domains_hold_env(cdims, ext_doms, ext_li)) by {
+                        assert forall|d: int| 0 <= d < ext_doms.len() implies int_domain_holds_env(
+                            cdims,
+                            #[trigger] ext_doms[ext_doms.len() - 1 - d],
+                            ext_li[d],
+                        ) by {
+                            if d > 0 {
+                                assert(ext_doms[ext_doms.len() - 1 - d] == orig_doms[orig_doms.len()
+                                    - 1 - (d - 1)]);
+                                assert(ext_li[d] == li[d - 1]);
+                            }
+                        };
+                    };
                 };
                 let fi = eval_node_ideal(
                     &call.spec,
@@ -411,8 +528,10 @@ pub(super) fn eval_abs_let(
     graph: &GraphSpec,
     ci: usize,
     tracks: &Vec<Option<SlotTrack>>,
+    out_shape: &Vec<Extent>,
     coord_bounds: &Vec<AbsInt>,
     abs_locals: &mut Vec<AbsVal>,
+    local_doms: &mut Vec<IntDomain>,
     e: ValueId,
     value: ValueId,
     body: ValueId,
@@ -421,12 +540,14 @@ pub(super) fn eval_abs_let(
         graph_well_formed(ref_spec, graph),
         ci < graph.calls@.len(),
         tracks@.len() == graph.slots@.len(),
+        old(abs_locals)@.len() == old(local_doms)@.len(),
         before(e, graph.calls@[ci as int].spec.math.nodes@.len() as int),
         graph.calls@[ci as int].spec.math.nodes@[e.node as int] == (Expr::Let { value, body }),
         before(value, e.node as int),
         before(body, e.node as int),
     ensures
         final(abs_locals)@ == old(abs_locals)@,
+        final(local_doms)@ == old(local_doms)@,
         res is Some ==> forall|
             inp: InputState,
             mem: GraphMem,
@@ -436,9 +557,14 @@ pub(super) fn eval_abs_let(
             li: Seq<Value>,
         |
             call_eval_env_valid(ref_spec, graph, ci as int, &inp, &mem, &ideal_mem, tracks@)
+                && inside(shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)), coords)
                 && coord_bounds_sound(coord_bounds@, coords) && abs_locals_sound(
                 old(abs_locals)@,
                 lc,
+                li,
+            ) && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                old(local_doms)@,
                 li,
             ) ==> {
                 let call = &graph.calls@[ci as int];
@@ -465,9 +591,15 @@ pub(super) fn eval_abs_let(
             coords: Seq<int>,
             li: Seq<Value>,
         |
-            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@)
-                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
+            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@) && inside(
+                shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)),
+                coords,
+            ) && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
                 old(abs_locals)@,
+                li,
+            ) && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                old(local_doms)@,
                 li,
             ) ==> {
                 let call = &graph.calls@[ci as int];
@@ -491,12 +623,36 @@ pub(super) fn eval_abs_let(
     decreases e.node, 0nat,
 {
     let call = &graph.calls[ci];
-    let vv = eval_abs_node(ref_spec, graph, ci, tracks, coord_bounds, abs_locals, value)?;
+    let vv = eval_abs_node(
+        ref_spec,
+        graph,
+        ci,
+        tracks,
+        out_shape,
+        coord_bounds,
+        abs_locals,
+        local_doms,
+        value,
+    )?;
     let ghost orig = abs_locals@;
+    let ghost orig_doms = local_doms@;
     abs_locals.push(vv);
-    let bv = eval_abs_node(ref_spec, graph, ci, tracks, coord_bounds, abs_locals, body);
+    local_doms.push(IntDomain::Unknown);
+    let bv = eval_abs_node(
+        ref_spec,
+        graph,
+        ci,
+        tracks,
+        out_shape,
+        coord_bounds,
+        abs_locals,
+        local_doms,
+        body,
+    );
     let _ = abs_locals.pop();
+    let _ = local_doms.pop();
     assert(abs_locals@ =~= orig);
+    assert(local_doms@ =~= orig_doms);
     let Some(res_v) = bv else {
         return None;
     };
@@ -510,9 +666,11 @@ pub(super) fn eval_abs_let(
             li: Seq<Value>,
         |
             call_eval_env_valid(ref_spec, graph, ci as int, &inp, &mem, &ideal_mem, tracks@)
-                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_sound(
-                orig,
-                lc,
+                && inside(shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)), coords)
+                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_sound(orig, lc, li)
+                && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                orig_doms,
                 li,
             ) implies {
             let cinp = call_input_state(ref_spec, graph, &inp, &mem, ci as int);
@@ -547,11 +705,30 @@ pub(super) fn eval_abs_let(
             );
             lemma_abs_val_valid(vv, vc, vi);
             lemma_push_abs_local(orig, lc, li, vv, vc, vi);
+            let ext_doms = orig_doms.push(IntDomain::Unknown);
+            let ext_li = seq![vi] + li;
+            assert(local_domains_hold_env(cinp.dims, ext_doms, ext_li)) by {
+                assert forall|d: int| 0 <= d < ext_doms.len() implies int_domain_holds_env(
+                    cinp.dims,
+                    #[trigger] ext_doms[ext_doms.len() - 1 - d],
+                    ext_li[d],
+                ) by {
+                    if d > 0 {
+                        assert(ext_doms[ext_doms.len() - 1 - d] == orig_doms[orig_doms.len() - 1 - (
+                        d - 1)]);
+                        assert(ext_li[d] == li[d - 1]);
+                    }
+                };
+            };
         };
         assert forall|inp: InputState, ideal_mem: IdealMem, coords: Seq<int>, li: Seq<Value>|
-            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@)
-                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
-                orig,
+            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@) && inside(
+                shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)),
+                coords,
+            ) && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(orig, li)
+                && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                orig_doms,
                 li,
             ) implies {
             let cdims = call_ideal_dims(graph, &inp, ci as int);
@@ -586,6 +763,21 @@ pub(super) fn eval_abs_let(
             );
             lemma_abs_val_ideal_valid(vv, vi);
             lemma_push_abs_local_ideal(orig, li, vv, vi);
+            let ext_doms = orig_doms.push(IntDomain::Unknown);
+            let ext_li = seq![vi] + li;
+            assert(local_domains_hold_env(cdims, ext_doms, ext_li)) by {
+                assert forall|d: int| 0 <= d < ext_doms.len() implies int_domain_holds_env(
+                    cdims,
+                    #[trigger] ext_doms[ext_doms.len() - 1 - d],
+                    ext_li[d],
+                ) by {
+                    if d > 0 {
+                        assert(ext_doms[ext_doms.len() - 1 - d] == orig_doms[orig_doms.len() - 1 - (
+                        d - 1)]);
+                        assert(ext_li[d] == li[d - 1]);
+                    }
+                };
+            };
         };
     }
     Some(res_v)

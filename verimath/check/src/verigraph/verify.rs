@@ -51,116 +51,230 @@ proof fn lemma_eval_read_from_idx(
 {
 }
 
-proof fn lemma_eval_r2_index(
+#[verifier::opaque]
+spec fn horner_prefix_ok(
     ref_spec: &OpSpec,
     nodes: Seq<Expr>,
-    inp: &InputState,
     rb: u32,
-    c0: ValueId,
-    len1: ValueId,
-    mul: ValueId,
-    c1: ValueId,
-    idx: ValueId,
-    p: Shape,
-)
-    requires
-        (rb as int) < ref_spec.domain.buffers@.len(),
-        ref_spec.domain.buffers@[rb as int].shape@.len() == 2,
-        inside(buffer_shape(ref_spec, inp, rb as int), p),
-        before(c0, mul.node as int) && nodes[c0.node as int] == (Expr::Coord { axis: 0 }),
-        before(len1, mul.node as int) && nodes[len1.node as int] == (Expr::Length {
-            buf: rb,
-            axis: 1,
-        }),
-        before(mul, idx.node as int) && nodes[mul.node as int] == (Expr::Binary {
-            binary_op: BinaryOp::Mul,
-            lhs: c0,
-            rhs: len1,
-        }),
-        before(c1, idx.node as int) && nodes[c1.node as int] == (Expr::Coord { axis: 1 }),
-        before(idx, nodes.len() as int) && nodes[idx.node as int] == (Expr::Binary {
-            binary_op: BinaryOp::Add,
-            lhs: mul,
-            rhs: c1,
-        }),
-    ensures
-        eval_node(ref_spec, nodes, inp, p, Seq::empty(), &idx) == Value::Int(
-            p[0] * buffer_shape(ref_spec, inp, rb as int)[1] + p[1],
-        ),
-{
-    let sh = buffer_shape(ref_spec, inp, rb as int);
-    assert(eval_node(ref_spec, nodes, inp, p, Seq::empty(), &c0) == Value::Int(p[0]));
-    assert(eval_node(ref_spec, nodes, inp, p, Seq::empty(), &len1) == Value::Int(sh[1]));
-    assert(eval_node(ref_spec, nodes, inp, p, Seq::empty(), &mul) == Value::Int(p[0] * sh[1]));
-    assert(eval_node(ref_spec, nodes, inp, p, Seq::empty(), &c1) == Value::Int(p[1]));
+    axis: int,
+    acc: ValueId,
+) -> bool {
+    forall|inp: InputState, p: Shape|
+        input_valid(ref_spec, &inp) && inside(buffer_shape(ref_spec, &inp, rb as int), p)
+            ==> match eval_node(ref_spec, nodes, &inp, p, Seq::empty(), &acc) {
+            Value::Int(idx) => {
+                let pre_sh = buffer_shape(ref_spec, &inp, rb as int).take(axis);
+                positive(pre_sh) && 0 <= idx < size(pre_sh) as int && coord(pre_sh, idx) =~= p.take(
+                    axis,
+                )
+            },
+            _ => false,
+        }
 }
 
-proof fn lemma_eval_materialized_read(
+proof fn lemma_horner_step_pointwise(
     ref_spec: &OpSpec,
     nodes: Seq<Expr>,
     inp: &InputState,
     rb: u32,
-    rank: usize,
-    c0: ValueId,
-    len1: ValueId,
-    mul: ValueId,
-    c1: ValueId,
-    idx: ValueId,
-    body: ValueId,
+    axis: u32,
+    acc: ValueId,
+    len_a: ValueId,
+    mul_a: ValueId,
+    c_a: ValueId,
+    next_acc: ValueId,
     p: Shape,
+    q: int,
 )
     requires
         (rb as int) < ref_spec.domain.buffers@.len(),
-        readable_buffer(ref_spec, rb as int),
-        rank == 1 || rank == 2,
-        rank == ref_spec.domain.buffers@[rb as int].shape@.len(),
-        positive(buffer_shape(ref_spec, inp, rb as int)),
+        1 <= (axis as int) < ref_spec.domain.buffers@[rb as int].shape@.len(),
         inside(buffer_shape(ref_spec, inp, rb as int), p),
-        (inp.tensors)(rb).defined,
-        (inp.tensors)(rb).dims == buffer_shape(ref_spec, inp, rb as int),
-        before(body, nodes.len() as int),
-        rank == 1 ==> (before(c0, body.node as int) && nodes[c0.node as int] == (Expr::Coord {
-            axis: 0,
-        }) && nodes[body.node as int] == (Expr::Read { buf: rb, index: c0 })),
-        rank == 2 ==> (before(c0, mul.node as int) && before(len1, mul.node as int) && before(
-            mul,
-            idx.node as int,
-        ) && before(c1, idx.node as int) && before(idx, body.node as int) && nodes[c0.node as int]
-            == (Expr::Coord { axis: 0 }) && nodes[len1.node as int] == (Expr::Length {
+        before(acc, mul_a.node as int),
+        before(len_a, mul_a.node as int) && nodes[len_a.node as int] == (Expr::Length {
             buf: rb,
-            axis: 1,
-        }) && nodes[mul.node as int] == (Expr::Binary {
+            axis,
+        }),
+        before(mul_a, next_acc.node as int) && nodes[mul_a.node as int] == (Expr::Binary {
             binary_op: BinaryOp::Mul,
-            lhs: c0,
-            rhs: len1,
-        }) && nodes[c1.node as int] == (Expr::Coord { axis: 1 }) && nodes[idx.node as int] == (
-        Expr::Binary { binary_op: BinaryOp::Add, lhs: mul, rhs: c1 }) && nodes[body.node as int]
-            == (Expr::Read { buf: rb, index: idx })),
+            lhs: acc,
+            rhs: len_a,
+        }),
+        before(c_a, next_acc.node as int) && nodes[c_a.node as int] == (Expr::Coord { axis }),
+        before(next_acc, nodes.len() as int) && nodes[next_acc.node as int] == (Expr::Binary {
+            binary_op: BinaryOp::Add,
+            lhs: mul_a,
+            rhs: c_a,
+        }),
+        eval_node(ref_spec, nodes, inp, p, Seq::empty(), &acc) == Value::Int(q),
+        positive(buffer_shape(ref_spec, inp, rb as int).take(axis as int)),
+        0 <= q < size(buffer_shape(ref_spec, inp, rb as int).take(axis as int)) as int,
+        coord(buffer_shape(ref_spec, inp, rb as int).take(axis as int), q) =~= p.take(axis as int),
     ensures
-        eval_node(ref_spec, nodes, inp, p, Seq::empty(), &body) == decode_bits_value(
-            ref_spec.domain.buffers@[rb as int].dtype,
-            (inp.tensors)(rb).get(p),
-        ),
+        match eval_node(ref_spec, nodes, inp, p, Seq::empty(), &next_acc) {
+            Value::Int(idx) => {
+                let pre_sh = buffer_shape(ref_spec, inp, rb as int).take((axis as int) + 1);
+                positive(pre_sh) && 0 <= idx < size(pre_sh) as int && coord(pre_sh, idx) =~= p.take(
+                    (axis as int) + 1,
+                )
+            },
+            _ => false,
+        },
 {
     let sh = buffer_shape(ref_spec, inp, rb as int);
-    if rank == 1 {
-        lemma_coord_rank1(sh, p[0]);
-        assert(p =~= seq![p[0]]);
-        assert(coord(sh, p[0]) == p);
-        assert(eval_node(ref_spec, nodes, inp, p, Seq::empty(), &c0) == Value::Int(p[0]));
-        lemma_eval_read_from_idx(ref_spec, nodes, inp, rb, c0, body, p, p[0]);
-    } else {
-        lemma_coord_rank2(sh, p[0], p[1]);
-        assert(p =~= seq![p[0], p[1]]);
-        assert(coord(sh, p[0] * sh[1] + p[1]) == p);
-        lemma_eval_r2_index(ref_spec, nodes, inp, rb, c0, len1, mul, c1, idx, p);
-        lemma_eval_read_from_idx(ref_spec, nodes, inp, rb, idx, body, p, p[0] * sh[1] + p[1]);
+    let a = axis as int;
+    let pre_sh = sh.take(a);
+    assert(pre_sh.push(sh[a]) =~= sh.take(a + 1));
+    assert(p.take(a).push(p[a]) =~= p.take(a + 1));
+    lemma_coord_snoc(pre_sh, sh[a], q, p[a]);
+    assert(eval_node(ref_spec, nodes, inp, p, Seq::empty(), &len_a) == Value::Int(sh[a]));
+    assert(eval_node(ref_spec, nodes, inp, p, Seq::empty(), &mul_a) == Value::Int(q * sh[a]));
+    assert(eval_node(ref_spec, nodes, inp, p, Seq::empty(), &c_a) == Value::Int(p[a]));
+    assert(eval_node(ref_spec, nodes, inp, p, Seq::empty(), &next_acc) == Value::Int(
+        q * sh[a] + p[a],
+    ));
+}
+
+fn push_horner_step(
+    ref_spec: &OpSpec,
+    nodes: &mut Vec<Expr>,
+    rb: u32,
+    acc: ValueId,
+    axis: usize,
+) -> (res: Result<ValueId, UnsupportedReason>)
+    requires
+        well_formed(ref_spec),
+        (rb as int) < ref_spec.domain.buffers@.len(),
+        1 <= axis < ref_spec.domain.buffers@[rb as int].shape@.len(),
+        axis <= u32::MAX,
+        graph_ordered(old(nodes)@),
+        before(acc, old(nodes)@.len() as int),
+        horner_prefix_ok(ref_spec, old(nodes)@, rb, axis as int, acc),
+    ensures
+        res is Ok ==> {
+            let next_acc = res->Ok_0;
+            &&& graph_ordered(final(nodes)@)
+            &&& old(nodes)@.len() <= final(nodes)@.len()
+            &&& forall|i: int| 0 <= i < old(nodes)@.len() ==> final(nodes)@[i] == old(nodes)@[i]
+            &&& before(next_acc, final(nodes)@.len() as int)
+            &&& horner_prefix_ok(ref_spec, final(nodes)@, rb, (axis + 1) as int, next_acc)
+        },
+{
+    let ghost n0 = nodes@;
+    let len_a = push_node(nodes, Expr::Length { buf: rb, axis: axis as u32 })?;
+    let mul_a = push_node(nodes, Expr::Binary { binary_op: BinaryOp::Mul, lhs: acc, rhs: len_a })?;
+    let c_a = push_node(nodes, Expr::Coord { axis: axis as u32 })?;
+    let next_acc = push_node(
+        nodes,
+        Expr::Binary { binary_op: BinaryOp::Add, lhs: mul_a, rhs: c_a },
+    )?;
+    proof {
+        reveal(horner_prefix_ok);
+        assert(forall|i: int| 0 <= i < n0.len() ==> #[trigger] nodes@[i] == n0[i]);
+        assert forall|inp: InputState, p: Shape|
+            input_valid(ref_spec, &inp) && inside(
+                buffer_shape(ref_spec, &inp, rb as int),
+                p,
+            ) implies match eval_node(ref_spec, nodes@, &inp, p, Seq::empty(), &next_acc) {
+            Value::Int(idx) => {
+                let pre_sh = buffer_shape(ref_spec, &inp, rb as int).take((axis + 1) as int);
+                positive(pre_sh) && 0 <= idx < size(pre_sh) as int && coord(pre_sh, idx) =~= p.take(
+                    (axis + 1) as int,
+                )
+            },
+            _ => false,
+        } by {
+            lemma_eval_node_prefix(ref_spec, n0, nodes@, &inp, p, Seq::empty(), acc);
+            if let Value::Int(q) = eval_node(ref_spec, n0, &inp, p, Seq::empty(), &acc) {
+                lemma_horner_step_pointwise(
+                    ref_spec,
+                    nodes@,
+                    &inp,
+                    rb,
+                    axis as u32,
+                    acc,
+                    len_a,
+                    mul_a,
+                    c_a,
+                    next_acc,
+                    p,
+                    q,
+                );
+            }
+        };
     }
+    Ok(next_acc)
+}
+
+fn build_horner_index_node(ref_spec: &OpSpec, nodes: &mut Vec<Expr>, rb: u32, rank: usize) -> (res:
+    Result<ValueId, UnsupportedReason>)
+    requires
+        well_formed(ref_spec),
+        (rb as int) < ref_spec.domain.buffers@.len(),
+        rank > 0,
+        rank == ref_spec.domain.buffers@[rb as int].shape@.len(),
+        rank <= u32::MAX,
+        graph_ordered(old(nodes)@),
+    ensures
+        res is Ok ==> {
+            let acc = res->Ok_0;
+            &&& graph_ordered(final(nodes)@)
+            &&& old(nodes)@.len() <= final(nodes)@.len()
+            &&& forall|i: int| 0 <= i < old(nodes)@.len() ==> final(nodes)@[i] == old(nodes)@[i]
+            &&& before(acc, final(nodes)@.len() as int)
+            &&& horner_prefix_ok(ref_spec, final(nodes)@, rb, rank as int, acc)
+        },
+{
+    let ghost orig = nodes@;
+    let mut acc = push_node(nodes, Expr::Coord { axis: 0 })?;
+    proof {
+        reveal(horner_prefix_ok);
+        assert forall|inp: InputState, p: Shape|
+            input_valid(ref_spec, &inp) && inside(
+                buffer_shape(ref_spec, &inp, rb as int),
+                p,
+            ) implies match eval_node(ref_spec, nodes@, &inp, p, Seq::empty(), &acc) {
+            Value::Int(idx) => {
+                let pre_sh = buffer_shape(ref_spec, &inp, rb as int).take(1);
+                positive(pre_sh) && 0 <= idx < size(pre_sh) as int && coord(pre_sh, idx) =~= p.take(
+                    1,
+                )
+            },
+            _ => false,
+        } by {
+            let sh = buffer_shape(ref_spec, &inp, rb as int);
+            assert(buffer_input_ok(ref_spec, &inp, rb as int));
+            let pre_sh = sh.take(1);
+            assert(pre_sh =~= seq![sh[0]]);
+            assert(p.take(1) =~= seq![p[0]]);
+            lemma_coord_rank1(pre_sh, p[0]);
+            assert(eval_node(ref_spec, nodes@, &inp, p, Seq::empty(), &acc) == Value::Int(p[0]));
+        };
+    }
+    let mut axis: usize = 1;
+    while axis < rank
+        invariant
+            well_formed(ref_spec),
+            (rb as int) < ref_spec.domain.buffers@.len(),
+            rank == ref_spec.domain.buffers@[rb as int].shape@.len(),
+            rank <= u32::MAX,
+            1 <= axis <= rank,
+            graph_ordered(nodes@),
+            orig.len() <= nodes@.len(),
+            forall|i: int| 0 <= i < orig.len() ==> #[trigger] nodes@[i] == orig[i],
+            before(acc, nodes@.len() as int),
+            horner_prefix_ok(ref_spec, nodes@, rb, axis as int, acc),
+        decreases rank - axis,
+    {
+        acc = push_horner_step(ref_spec, nodes, rb, acc, axis)?;
+        axis += 1;
+    }
+    Ok(acc)
 }
 
 /// Materialize an unmodified `SlotExpr::External` slot into an explicit `Expr::Read`
 /// node inside `composed.nodes` so symbolic equivalence and witness refutation treat
-/// unchanged and updated persistent states uniformly.
+/// unchanged and updated persistent states uniformly across arbitrary ranks (`1D..ND`).
 fn materialize_external_slot(
     ref_spec: &OpSpec,
     graph: &GraphSpec,
@@ -185,32 +299,18 @@ fn materialize_external_slot(
                     == old(composed).final_slots@[s]
         },
 {
-    if rank != 1 && rank != 2 {
+    if rank == 0 || rank > u32::MAX as usize || (rb as usize) >= ref_spec.domain.buffers.len()
+        || rank != ref_spec.domain.buffers[rb as usize].shape.len() {
         return Err(UnsupportedReason::UnsupportedExpr);
     }
     let ghost old_nodes = composed.nodes@;
     let ghost old_slots = composed.final_slots@;
-    let (c0, len1, mul, c1, idx, body) = if rank == 1 {
-        let c0 = push_node(&mut composed.nodes, Expr::Coord { axis: 0 })?;
-        let body = push_node(&mut composed.nodes, Expr::Read { buf: rb, index: c0 })?;
-        (c0, c0, c0, c0, c0, body)
-    } else {
-        let c0 = push_node(&mut composed.nodes, Expr::Coord { axis: 0 })?;
-        let len1 = push_node(&mut composed.nodes, Expr::Length { buf: rb, axis: 1 })?;
-        let mul = push_node(
-            &mut composed.nodes,
-            Expr::Binary { binary_op: BinaryOp::Mul, lhs: c0, rhs: len1 },
-        )?;
-        let c1 = push_node(&mut composed.nodes, Expr::Coord { axis: 1 })?;
-        let idx = push_node(
-            &mut composed.nodes,
-            Expr::Binary { binary_op: BinaryOp::Add, lhs: mul, rhs: c1 },
-        )?;
-        let body = push_node(&mut composed.nodes, Expr::Read { buf: rb, index: idx })?;
-        (c0, len1, mul, c1, idx, body)
-    };
+    let acc = build_horner_index_node(ref_spec, &mut composed.nodes, rb, rank)?;
+    let ghost pre_read_nodes = composed.nodes@;
+    let body = push_node(&mut composed.nodes, Expr::Read { buf: rb, index: acc })?;
     composed.final_slots[sid] = Some(SlotExpr::Computed { body, rank });
     proof {
+        reveal(horner_prefix_ok);
         let new_nodes = composed.nodes@;
         assert(old_nodes.len() <= new_nodes.len());
         assert(forall|i: int| 0 <= i < old_nodes.len() ==> #[trigger] new_nodes[i] == old_nodes[i]);
@@ -262,23 +362,41 @@ fn materialize_external_slot(
                 } else {
                     assert(buffer_input_ok(ref_spec, &inp, rb as int));
                     let sh = slot_shape(ref_spec, graph, &inp, sid as int);
+                    assert(sh == buffer_shape(ref_spec, &inp, rb as int));
                     assert forall|p: Shape| inside(sh, p) implies ((final_mem.tensors)(
                         sid as u32,
                     ).at)(p) == eval_node(ref_spec, new_nodes, &inp, p, Seq::empty(), &body) by {
-                        lemma_eval_materialized_read(
+                        lemma_eval_node_prefix(
                             ref_spec,
+                            pre_read_nodes,
                             new_nodes,
                             &inp,
-                            rb,
-                            rank,
-                            c0,
-                            len1,
-                            mul,
-                            c1,
-                            idx,
-                            body,
                             p,
+                            Seq::empty(),
+                            acc,
                         );
+                        if let Value::Int(idx) = eval_node(
+                            ref_spec,
+                            pre_read_nodes,
+                            &inp,
+                            p,
+                            Seq::empty(),
+                            &acc,
+                        ) {
+                            assert(sh.take(rank as int) =~= sh);
+                            assert(p.take(rank as int) =~= p);
+                            assert(coord(sh, idx) =~= p);
+                            lemma_eval_read_from_idx(
+                                ref_spec,
+                                new_nodes,
+                                &inp,
+                                rb,
+                                acc,
+                                body,
+                                p,
+                                idx,
+                            );
+                        }
                     };
                 }
             };

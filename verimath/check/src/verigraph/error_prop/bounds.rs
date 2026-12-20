@@ -77,7 +77,7 @@ pub(super) fn eval_extent_bounds(dims: &Vec<DimBound>, e: &Extent) -> (res: Opti
             }
             let lo = d.min / *divisor;
             let hi = d.max / *divisor;
-            if lo >= 1 && lo <= hi && d.min % *divisor == 0 && d.max % *divisor == 0 {
+            if lo >= 1 && lo <= hi {
                 proof {
                     assert forall|dim_env: spec_fn(u32) -> int|
                         dim_env_ok(dims@, dim_env) implies lo as int <= extent(*e, dim_env)
@@ -86,7 +86,8 @@ pub(super) fn eval_extent_bounds(dims: &Vec<DimBound>, e: &Extent) -> (res: Opti
                         assert(di as u32 == *dim_id);
                         let x = dim_env(*dim_id);
                         let dv = *divisor as int;
-                        if d.min == d.max {
+                        if d.multiple_of % *divisor != 0 {
+                            assert(d.min == d.max && d.min % *divisor == 0);
                             assert(x == d.min as int);
                             assert(x % dv == 0);
                         } else {

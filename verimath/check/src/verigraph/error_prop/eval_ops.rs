@@ -40,8 +40,10 @@ pub(super) fn eval_abs_unary(
     graph: &GraphSpec,
     ci: usize,
     tracks: &Vec<Option<SlotTrack>>,
+    out_shape: &Vec<Extent>,
     coord_bounds: &Vec<AbsInt>,
     abs_locals: &mut Vec<AbsVal>,
+    local_doms: &mut Vec<IntDomain>,
     e: ValueId,
     unary_op: UnaryOp,
     arg: ValueId,
@@ -50,11 +52,13 @@ pub(super) fn eval_abs_unary(
         graph_well_formed(ref_spec, graph),
         ci < graph.calls@.len(),
         tracks@.len() == graph.slots@.len(),
+        old(abs_locals)@.len() == old(local_doms)@.len(),
         before(e, graph.calls@[ci as int].spec.math.nodes@.len() as int),
         graph.calls@[ci as int].spec.math.nodes@[e.node as int] == (Expr::Unary { unary_op, arg }),
         before(arg, e.node as int),
     ensures
         final(abs_locals)@ == old(abs_locals)@,
+        final(local_doms)@ == old(local_doms)@,
         res is Some ==> forall|
             inp: InputState,
             mem: GraphMem,
@@ -64,9 +68,14 @@ pub(super) fn eval_abs_unary(
             li: Seq<Value>,
         |
             call_eval_env_valid(ref_spec, graph, ci as int, &inp, &mem, &ideal_mem, tracks@)
+                && inside(shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)), coords)
                 && coord_bounds_sound(coord_bounds@, coords) && abs_locals_sound(
                 old(abs_locals)@,
                 lc,
+                li,
+            ) && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                old(local_doms)@,
                 li,
             ) ==> {
                 let call = &graph.calls@[ci as int];
@@ -93,9 +102,15 @@ pub(super) fn eval_abs_unary(
             coords: Seq<int>,
             li: Seq<Value>,
         |
-            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@)
-                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
+            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@) && inside(
+                shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)),
+                coords,
+            ) && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
                 old(abs_locals)@,
+                li,
+            ) && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                old(local_doms)@,
                 li,
             ) ==> {
                 let call = &graph.calls@[ci as int];
@@ -118,7 +133,17 @@ pub(super) fn eval_abs_unary(
             },
     decreases e.node, 0nat,
 {
-    let av = eval_abs_node(ref_spec, graph, ci, tracks, coord_bounds, abs_locals, arg)?;
+    let av = eval_abs_node(
+        ref_spec,
+        graph,
+        ci,
+        tracks,
+        out_shape,
+        coord_bounds,
+        abs_locals,
+        local_doms,
+        arg,
+    )?;
     match (unary_op, av) {
         (UnaryOp::Neg, AbsVal::Real(r)) => {
             let out = abs_real_neg(r)?;
@@ -184,8 +209,10 @@ pub(super) fn eval_abs_binary(
     graph: &GraphSpec,
     ci: usize,
     tracks: &Vec<Option<SlotTrack>>,
+    out_shape: &Vec<Extent>,
     coord_bounds: &Vec<AbsInt>,
     abs_locals: &mut Vec<AbsVal>,
+    local_doms: &mut Vec<IntDomain>,
     e: ValueId,
     binary_op: BinaryOp,
     lhs: ValueId,
@@ -195,6 +222,7 @@ pub(super) fn eval_abs_binary(
         graph_well_formed(ref_spec, graph),
         ci < graph.calls@.len(),
         tracks@.len() == graph.slots@.len(),
+        old(abs_locals)@.len() == old(local_doms)@.len(),
         before(e, graph.calls@[ci as int].spec.math.nodes@.len() as int),
         graph.calls@[ci as int].spec.math.nodes@[e.node as int] == (Expr::Binary {
             binary_op,
@@ -205,6 +233,7 @@ pub(super) fn eval_abs_binary(
         before(rhs, e.node as int),
     ensures
         final(abs_locals)@ == old(abs_locals)@,
+        final(local_doms)@ == old(local_doms)@,
         res is Some ==> forall|
             inp: InputState,
             mem: GraphMem,
@@ -214,9 +243,14 @@ pub(super) fn eval_abs_binary(
             li: Seq<Value>,
         |
             call_eval_env_valid(ref_spec, graph, ci as int, &inp, &mem, &ideal_mem, tracks@)
+                && inside(shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)), coords)
                 && coord_bounds_sound(coord_bounds@, coords) && abs_locals_sound(
                 old(abs_locals)@,
                 lc,
+                li,
+            ) && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                old(local_doms)@,
                 li,
             ) ==> {
                 let call = &graph.calls@[ci as int];
@@ -243,9 +277,15 @@ pub(super) fn eval_abs_binary(
             coords: Seq<int>,
             li: Seq<Value>,
         |
-            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@)
-                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
+            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@) && inside(
+                shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)),
+                coords,
+            ) && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
                 old(abs_locals)@,
+                li,
+            ) && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                old(local_doms)@,
                 li,
             ) ==> {
                 let call = &graph.calls@[ci as int];
@@ -268,8 +308,28 @@ pub(super) fn eval_abs_binary(
             },
     decreases e.node, 0nat,
 {
-    let lv = eval_abs_node(ref_spec, graph, ci, tracks, coord_bounds, abs_locals, lhs)?;
-    let rv = eval_abs_node(ref_spec, graph, ci, tracks, coord_bounds, abs_locals, rhs)?;
+    let lv = eval_abs_node(
+        ref_spec,
+        graph,
+        ci,
+        tracks,
+        out_shape,
+        coord_bounds,
+        abs_locals,
+        local_doms,
+        lhs,
+    )?;
+    let rv = eval_abs_node(
+        ref_spec,
+        graph,
+        ci,
+        tracks,
+        out_shape,
+        coord_bounds,
+        abs_locals,
+        local_doms,
+        rhs,
+    )?;
     match (binary_op, lv, rv) {
         (BinaryOp::Add, AbsVal::Int(a), AbsVal::Int(b)) => {
             let lo = a.lo.checked_add(b.lo)?;
@@ -300,6 +360,38 @@ pub(super) fn eval_abs_binary(
                                 0 <= a.lo as int <= x <= a.hi as int,
                                 0 <= b.lo as int <= y <= b.hi as int,
                         ;
+                    }
+                };
+            }
+            Some(AbsVal::Int(AbsInt { lo, hi }))
+        },
+        (BinaryOp::FloorDiv, AbsVal::Int(a), AbsVal::Int(b)) if a.lo >= 0 && b.lo > 0 && b.lo
+            <= b.hi => {
+            let lo = a.lo / b.hi;
+            let hi = a.hi / b.lo;
+            proof {
+                assert forall|vx: Value, vy: Value|
+                    abs_val_ideal_sound(AbsVal::Int(a), vx) && abs_val_ideal_sound(
+                        AbsVal::Int(b),
+                        vy,
+                    ) implies abs_val_ideal_sound(
+                    AbsVal::Int(AbsInt { lo, hi }),
+                    eval_binary(BinaryOp::FloorDiv, vx, vy),
+                ) by {
+                    if let (Value::Int(x), Value::Int(y)) = (vx, vy) {
+                        lemma_int_floor_div(x, y);
+                        vstd::arithmetic::div_mod::lemma_div_is_ordered(a.lo as int, x, y);
+                        vstd::arithmetic::div_mod::lemma_div_is_ordered_by_denominator(
+                            a.lo as int,
+                            y,
+                            b.hi as int,
+                        );
+                        vstd::arithmetic::div_mod::lemma_div_is_ordered(x, a.hi as int, y);
+                        vstd::arithmetic::div_mod::lemma_div_is_ordered_by_denominator(
+                            a.hi as int,
+                            b.lo as int,
+                            y,
+                        );
                     }
                 };
             }

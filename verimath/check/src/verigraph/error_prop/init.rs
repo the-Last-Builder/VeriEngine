@@ -434,13 +434,16 @@ pub(super) fn eval_one_call_output(
         return Err(GraphInconclusive::Unsupported { reason: UnsupportedReason::NonConstExtent });
     };
     let mut abs_locals: Vec<AbsVal> = Vec::new();
+    let mut local_doms: Vec<IntDomain> = Vec::new();
     let Some(AbsVal::Real(abs_z)) = eval_abs_node(
         ref_spec,
         graph,
         ci,
         tracks,
+        &call.spec.domain.buffers[target_bi].shape,
         &cbounds,
         &mut abs_locals,
+        &mut local_doms,
         o.body,
     ) else {
         return Err(GraphInconclusive::Unsupported { reason: UnsupportedReason::UnsupportedExpr });
@@ -565,6 +568,11 @@ pub(super) fn eval_one_call_output(
             } by {
                 assert(coord_bounds_sound(cbounds@, p));
                 assert(abs_locals_sound(Seq::empty(), Seq::empty(), Seq::empty()));
+                assert(local_domains_hold_env(
+                    call_ideal_dims(graph, &inp, ci as int),
+                    Seq::empty(),
+                    Seq::empty(),
+                ));
                 assert(output_value_ok(&call.spec, &cinp, &exec, target_bi as int, p, &o.body));
             };
         };
@@ -626,6 +634,7 @@ pub(super) fn eval_one_call_output(
             } by {
                 assert(coord_bounds_sound(cbounds@, p));
                 assert(abs_locals_ideal_sound(Seq::empty(), Seq::empty()));
+                assert(local_domains_hold_env(cdims, Seq::empty(), Seq::empty()));
                 let iv = eval_node_ideal(
                     &call.spec,
                     call.spec.math.nodes@,

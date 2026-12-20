@@ -43,17 +43,21 @@ pub(super) fn eval_abs_node(
     graph: &GraphSpec,
     ci: usize,
     tracks: &Vec<Option<SlotTrack>>,
+    out_shape: &Vec<Extent>,
     coord_bounds: &Vec<AbsInt>,
     abs_locals: &mut Vec<AbsVal>,
+    local_doms: &mut Vec<IntDomain>,
     e: ValueId,
 ) -> (res: Option<AbsVal>)
     requires
         graph_well_formed(ref_spec, graph),
         ci < graph.calls@.len(),
         tracks@.len() == graph.slots@.len(),
+        old(abs_locals)@.len() == old(local_doms)@.len(),
         before(e, graph.calls@[ci as int].spec.math.nodes@.len() as int),
     ensures
         final(abs_locals)@ == old(abs_locals)@,
+        final(local_doms)@ == old(local_doms)@,
         res is Some ==> forall|
             inp: InputState,
             mem: GraphMem,
@@ -63,9 +67,14 @@ pub(super) fn eval_abs_node(
             li: Seq<Value>,
         |
             call_eval_env_valid(ref_spec, graph, ci as int, &inp, &mem, &ideal_mem, tracks@)
+                && inside(shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)), coords)
                 && coord_bounds_sound(coord_bounds@, coords) && abs_locals_sound(
                 old(abs_locals)@,
                 lc,
+                li,
+            ) && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                old(local_doms)@,
                 li,
             ) ==> {
                 let call = &graph.calls@[ci as int];
@@ -92,9 +101,15 @@ pub(super) fn eval_abs_node(
             coords: Seq<int>,
             li: Seq<Value>,
         |
-            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@)
-                && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
+            ideal_eval_env_valid(ref_spec, graph, ci as int, &inp, &ideal_mem, tracks@) && inside(
+                shape(out_shape@, call_ideal_dims(graph, &inp, ci as int)),
+                coords,
+            ) && coord_bounds_sound(coord_bounds@, coords) && abs_locals_ideal_sound(
                 old(abs_locals)@,
+                li,
+            ) && local_domains_hold_env(
+                call_ideal_dims(graph, &inp, ci as int),
+                old(local_doms)@,
                 li,
             ) ==> {
                 let call = &graph.calls@[ci as int];
@@ -215,8 +230,10 @@ pub(super) fn eval_abs_node(
             graph,
             ci,
             tracks,
+            out_shape,
             coord_bounds,
             abs_locals,
+            local_doms,
             e,
             buf,
             index,
@@ -226,8 +243,10 @@ pub(super) fn eval_abs_node(
             graph,
             ci,
             tracks,
+            out_shape,
             coord_bounds,
             abs_locals,
+            local_doms,
             e,
             unary_op,
             arg,
@@ -237,8 +256,10 @@ pub(super) fn eval_abs_node(
             graph,
             ci,
             tracks,
+            out_shape,
             coord_bounds,
             abs_locals,
+            local_doms,
             e,
             binary_op,
             lhs,
@@ -249,8 +270,10 @@ pub(super) fn eval_abs_node(
             graph,
             ci,
             tracks,
+            out_shape,
             coord_bounds,
             abs_locals,
+            local_doms,
             e,
             kind,
             lo,
@@ -262,8 +285,10 @@ pub(super) fn eval_abs_node(
             graph,
             ci,
             tracks,
+            out_shape,
             coord_bounds,
             abs_locals,
+            local_doms,
             e,
             value,
             body,

@@ -183,12 +183,12 @@ fn compute_spec_liveness(ref_spec: &OpSpec) -> (live: Vec<bool>)
     live
 }
 
-fn build_read_expr(nodes: &mut Vec<Expr>, buf: u32, rank: usize) -> (res: Result<
+fn build_read_expr(nodes: &mut Vec<Expr>, buf: u32, shape: &Vec<Extent>) -> (res: Result<
     ValueId,
     CutExtractError,
 >)
     requires
-        rank > 0,
+        shape@.len() > 0,
         graph_ordered(old(nodes)@),
     ensures
         res is Ok ==> {
@@ -198,36 +198,58 @@ fn build_read_expr(nodes: &mut Vec<Expr>, buf: u32, rank: usize) -> (res: Result
             &&& forall|j: int| 0 <= j < old(nodes)@.len() ==> final(nodes)@[j] == old(nodes)@[j]
         },
 {
-    if nodes.len() as u64 >= u32::MAX as u64 {
-        return Err(CutExtractError::Capacity);
-    }
-    let idx0 = ValueId { node: nodes.len() as u32, output: 0 };
-    nodes.push(Expr::Coord { axis: 0 });
-    let mut index = idx0;
-    let mut axis: usize = 1;
+    let rank = shape.len();
+    let mut index_opt: Option<ValueId> = None;
+    let mut axis: usize = 0;
     while axis < rank
         invariant
-            1 <= axis <= rank,
+            axis <= rank,
+            rank == shape@.len(),
             graph_ordered(nodes@),
             nodes@.len() >= old(nodes)@.len(),
-            before(index, nodes@.len() as int),
+            match index_opt {
+                Some(v) => before(v, nodes@.len() as int),
+                None => true,
+            },
             forall|j: int| 0 <= j < old(nodes)@.len() ==> nodes@[j] == old(nodes)@[j],
         decreases rank - axis,
     {
-        if (nodes.len() as u64) + 5u64 >= u32::MAX as u64 || axis > u32::MAX as usize {
-            return Err(CutExtractError::Capacity);
+        if !matches!(shape[axis], Extent::Const { val: 1 }) {
+            if (nodes.len() as u64) + 5u64 >= u32::MAX as u64 || axis > u32::MAX as usize {
+                return Err(CutExtractError::Capacity);
+            }
+            match index_opt {
+                None => {
+                    let c_id = ValueId { node: nodes.len() as u32, output: 0 };
+                    nodes.push(Expr::Coord { axis: axis as u32 });
+                    index_opt = Some(c_id);
+                },
+                Some(prev) => {
+                    let len_id = ValueId { node: nodes.len() as u32, output: 0 };
+                    nodes.push(Expr::Length { buf, axis: axis as u32 });
+                    let mul_id = ValueId { node: nodes.len() as u32, output: 0 };
+                    nodes.push(Expr::Binary { binary_op: BinaryOp::Mul, lhs: prev, rhs: len_id });
+                    let c_id = ValueId { node: nodes.len() as u32, output: 0 };
+                    nodes.push(Expr::Coord { axis: axis as u32 });
+                    let add_id = ValueId { node: nodes.len() as u32, output: 0 };
+                    nodes.push(Expr::Binary { binary_op: BinaryOp::Add, lhs: mul_id, rhs: c_id });
+                    index_opt = Some(add_id);
+                },
+            }
         }
-        let len_id = ValueId { node: nodes.len() as u32, output: 0 };
-        nodes.push(Expr::Length { buf, axis: axis as u32 });
-        let mul_id = ValueId { node: nodes.len() as u32, output: 0 };
-        nodes.push(Expr::Binary { binary_op: BinaryOp::Mul, lhs: index, rhs: len_id });
-        let c_id = ValueId { node: nodes.len() as u32, output: 0 };
-        nodes.push(Expr::Coord { axis: axis as u32 });
-        let add_id = ValueId { node: nodes.len() as u32, output: 0 };
-        nodes.push(Expr::Binary { binary_op: BinaryOp::Add, lhs: mul_id, rhs: c_id });
-        index = add_id;
         axis += 1;
     }
+    let index = match index_opt {
+        Some(v) => v,
+        None => {
+            if nodes.len() as u64 >= u32::MAX as u64 {
+                return Err(CutExtractError::Capacity);
+            }
+            let z_id = ValueId { node: nodes.len() as u32, output: 0 };
+            nodes.push(Expr::IntLit { int_val: 0 });
+            z_id
+        },
+    };
     if nodes.len() as u64 >= u32::MAX as u64 {
         return Err(CutExtractError::Capacity);
     }
@@ -611,6 +633,7 @@ pub fn extract_cut_spec(ref_spec: &OpSpec, cut: &CutRegion) -> (res: Result<
             access.len() == buffers.len(),
             null_slot_protected.len() == buffers.len(),
             output_tolerance.len() == buffers.len(),
+            external_in_bufs.len() <= buffers.len(),
             forall|k: int|
                 0 <= k < n ==> match #[trigger] node_map@[k] {
                     Some(v) => before(v, cut_nodes_out@.len() as int),
@@ -644,7 +667,7 @@ pub fn extract_cut_spec(ref_spec: &OpSpec, cut: &CutRegion) -> (res: Result<
         access.push(Access::In);
         null_slot_protected.push(false);
         output_tolerance.push(None);
-        let read_id = build_read_expr(&mut cut_nodes_out, buf_id, ci_spec.shape.len())?;
+        let read_id = build_read_expr(&mut cut_nodes_out, buf_id, &ci_spec.shape)?;
         node_map[v.node as usize] = Some(read_id);
         live_ins.push(v);
         inp_i += 1;
@@ -765,28 +788,63 @@ pub fn extract_cut_spec(ref_spec: &OpSpec, cut: &CutRegion) -> (res: Result<
             access.len() == buffers.len(),
             null_slot_protected.len() == buffers.len(),
             output_tolerance.len() == buffers.len(),
+            external_in_bufs.len() <= buffers.len(),
         decreases live_outs.len() - lo_i,
     {
         let lo_val = live_outs[lo_i];
         let body = remap_id(lo_val, &node_map)?;
-        if buffers.len() >= u32::MAX as usize {
-            return Err(CutExtractError::Capacity);
-        }
-        let target = buffers.len() as u32;
         if let Some(rb) = external_out_bufs[lo_i] {
-            let decl = &ref_spec.domain.buffers[rb as usize];
-            buffers.push(
-                BufferDecl {
-                    dtype: decl.dtype,
-                    shape: clone_shape(&decl.shape),
-                    value_range: None,
-                    elem_invariant: None,
-                },
-            );
-            access.push(Access::Out);
-            null_slot_protected.push(false);
-            output_tolerance.push(None);
+            let is_inout = matches!(ref_spec.effects.access[rb as usize], Access::InOut);
+            let prot = is_inout && ref_spec.effects.null_slot_protected[rb as usize];
+            let target = if is_inout {
+                if let Some(local_id) = find_buf_in_list(&external_in_bufs, rb) {
+                    access[local_id as usize] = Access::InOut;
+                    null_slot_protected[local_id as usize] = prot;
+                    local_id
+                } else {
+                    if buffers.len() >= u32::MAX as usize {
+                        return Err(CutExtractError::Capacity);
+                    }
+                    let t = buffers.len() as u32;
+                    let decl = &ref_spec.domain.buffers[rb as usize];
+                    buffers.push(
+                        BufferDecl {
+                            dtype: decl.dtype,
+                            shape: clone_shape(&decl.shape),
+                            value_range: None,
+                            elem_invariant: None,
+                        },
+                    );
+                    access.push(Access::InOut);
+                    null_slot_protected.push(prot);
+                    output_tolerance.push(None);
+                    t
+                }
+            } else {
+                if buffers.len() >= u32::MAX as usize {
+                    return Err(CutExtractError::Capacity);
+                }
+                let t = buffers.len() as u32;
+                let decl = &ref_spec.domain.buffers[rb as usize];
+                buffers.push(
+                    BufferDecl {
+                        dtype: decl.dtype,
+                        shape: clone_shape(&decl.shape),
+                        value_range: None,
+                        elem_invariant: None,
+                    },
+                );
+                access.push(Access::Out);
+                null_slot_protected.push(false);
+                output_tolerance.push(None);
+                t
+            };
+            outputs.push(OutputDef { target, body });
         } else {
+            if buffers.len() >= u32::MAX as usize {
+                return Err(CutExtractError::Capacity);
+            }
+            let target = buffers.len() as u32;
             let mut found: Option<usize> = None;
             let mut ov = 0;
             while ov < cut.intermediate_outputs.len()
@@ -816,8 +874,8 @@ pub fn extract_cut_spec(ref_spec: &OpSpec, cut: &CutRegion) -> (res: Result<
             access.push(Access::Out);
             null_slot_protected.push(false);
             output_tolerance.push(ov_decl.tolerance);
+            outputs.push(OutputDef { target, body });
         }
-        outputs.push(OutputDef { target, body });
         lo_i += 1;
     }
 

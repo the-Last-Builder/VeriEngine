@@ -2,7 +2,10 @@
 use super::super::lemmas::*;
 use super::super::types::*;
 use super::super::well_formed::*;
+use super::decode_domain::*;
 use super::equiv_lemmas::*;
+use super::extent::*;
+use super::index_equiv::*;
 use crate::model_proofs::number as number_proofs;
 use crate::numerics::*;
 use verimath_model::analysis::Cut;
@@ -19,6 +22,95 @@ use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {
+
+fn check_read_index_flat_equiv(
+    ref_spec: &OpSpec,
+    n1: &Vec<Expr>,
+    n2: &Vec<Expr>,
+    e1: ValueId,
+    e2: ValueId,
+    b: u32,
+    i1: ValueId,
+    i2: ValueId,
+) -> (eq: bool)
+    requires
+        well_formed(ref_spec),
+        graph_ordered(n1@),
+        graph_ordered(n2@),
+        before(e1, n1@.len() as int),
+        before(e2, n2@.len() as int),
+        before(i1, e1.node as int),
+        before(i2, e2.node as int),
+    ensures
+        eq ==> exprs_sem_equiv(ref_spec, n1@, n2@, i1, i2),
+    decreases e1.node, e2.node, 0nat,
+{
+    if (b as usize) >= ref_spec.domain.buffers.len() || ref_spec.domain.dims.len()
+        > u32::MAX as usize {
+        return false;
+    }
+    let nu = non_unit_extents(&ref_spec.domain.buffers[b as usize].shape);
+    if nu.len() < 2 || !check_shape_positive_dims(&ref_spec.domain.dims, &nu) {
+        return false;
+    }
+    proof {
+        assert(slice_extents_positive(ref_spec.domain.dims@, nu@, 0, nu@.len() as int)) by {
+            assert forall|dim_env: spec_fn(u32) -> int, k: int|
+                dim_env_valid(ref_spec.domain.dims@, dim_env) && 0 <= k
+                    < nu@.len() implies #[trigger] extent(nu@[k], dim_env) > 0 by {
+                assert(positive(shape(nu@, dim_env)));
+                assert(shape(nu@, dim_env)[k] == extent(nu@[k], dim_env));
+            };
+        };
+    }
+    let Some(c1) = decode_flat_index_slice(ref_spec, n1, i1, &nu, 0, nu.len()) else {
+        return false;
+    };
+    let Some(c2) = decode_flat_index_slice(ref_spec, n2, i2, &nu, 0, nu.len()) else {
+        return false;
+    };
+    let mut k = 0;
+    while k < nu.len()
+        invariant
+            well_formed(ref_spec),
+            graph_ordered(n1@),
+            graph_ordered(n2@),
+            before(e1, n1@.len() as int),
+            before(e2, n2@.len() as int),
+            before(i1, e1.node as int),
+            before(i2, e2.node as int),
+            k <= nu@.len(),
+            c1@.len() == nu@.len(),
+            c2@.len() == nu@.len(),
+            flat_index_decoded(ref_spec, n1@, i1, nu@, 0, nu@.len() as int, c1@),
+            flat_index_decoded(ref_spec, n2@, i2, nu@, 0, nu@.len() as int, c2@),
+            forall|j: int|
+                0 <= j < k ==> exprs_sem_equiv(ref_spec, n1@, n2@, #[trigger] c1@[j], c2@[j]),
+        decreases nu@.len() - k,
+    {
+        assert(before(c1@[k as int], e1.node as int));
+        assert(before(c2@[k as int], e2.node as int));
+        if !check_expr_equiv(ref_spec, n1, n2, c1[k], c2[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    proof {
+        reveal(exprs_sem_equiv);
+        assert forall|inp: InputState, coords: Seq<int>, locals: Seq<Value>|
+            input_valid(ref_spec, &inp) implies eval_node(ref_spec, n1@, &inp, coords, locals, &i1)
+            == eval_node(ref_spec, n2@, &inp, coords, locals, &i2) by {
+            let v1 = eval_coords_vals(ref_spec, n1@, &inp, coords, locals, c1@);
+            let v2 = eval_coords_vals(ref_spec, n2@, &inp, coords, locals, c2@);
+            assert(v1 =~= v2) by {
+                assert forall|j: int| 0 <= j < v1.len() implies v1[j] == v2[j] by {
+                    assert(exprs_sem_equiv(ref_spec, n1@, n2@, c1@[j], c2@[j]));
+                };
+            };
+        };
+    }
+    true
+}
 
 fn check_expr_equiv_unary(
     ref_spec: &OpSpec,
@@ -41,11 +133,20 @@ fn check_expr_equiv_unary(
         operands_before(op2, e2.node as int),
     ensures
         eq ==> exprs_sem_equiv(ref_spec, n1@, n2@, e1, e2),
-    decreases e1.node, e2.node, 0nat,
+    decreases e1.node, e2.node, 1nat,
 {
     let eq = match (op1, op2) {
         (Expr::Read { buf: b1, index: i1 }, Expr::Read { buf: b2, index: i2 }) => {
-            b1 == b2 && check_expr_equiv(ref_spec, n1, n2, i1, i2)
+            b1 == b2 && (check_expr_equiv(ref_spec, n1, n2, i1, i2) || check_read_index_flat_equiv(
+                ref_spec,
+                n1,
+                n2,
+                e1,
+                e2,
+                b1,
+                i1,
+                i2,
+            ))
         },
         (Expr::Unary { unary_op: u1, arg: a1 }, Expr::Unary { unary_op: u2, arg: a2 }) => {
             unary_op_eq(u1, u2) && check_expr_equiv(ref_spec, n1, n2, a1, a2)
@@ -561,7 +662,7 @@ pub(crate) fn check_expr_equiv(
         before(e2, n2@.len() as int),
     ensures
         eq ==> exprs_sem_equiv(ref_spec, n1@, n2@, e1, e2),
-    decreases e1.node, e2.node, 1nat,
+    decreases e1.node, e2.node, 2nat,
 {
     let op1 = n1[e1.node as usize];
     let op2 = n2[e2.node as usize];
@@ -600,7 +701,46 @@ pub(crate) fn check_expr_equiv(
         (Expr::Let { .. }, Expr::Let { .. }) | (Expr::At { .. }, Expr::At { .. }) => {
             check_expr_equiv_let_at(ref_spec, n1, n2, e1, e2, op1, op2)
         },
-        _ => check_expr_equiv_leaf(ref_spec, n1, n2, e1, e2, op1, op2),
+        _ => {
+            if check_expr_equiv_leaf(ref_spec, n1, n2, e1, e2, op1, op2) {
+                return true;
+            }
+            if ref_spec.domain.dims.len() <= u32::MAX as usize {
+                if let Expr::Length { buf, axis } = op1 {
+                    let b = buf as usize;
+                    let a = axis as usize;
+                    if b < ref_spec.domain.buffers.len() && a
+                        < ref_spec.domain.buffers[b].shape.len() && expr_matches_extent(
+                        ref_spec,
+                        n2,
+                        e2,
+                        &ref_spec.domain.buffers[b].shape[a],
+                    ) {
+                        proof {
+                            reveal(exprs_sem_equiv);
+                        }
+                        return true;
+                    }
+                }
+                if let Expr::Length { buf, axis } = op2 {
+                    let b = buf as usize;
+                    let a = axis as usize;
+                    if b < ref_spec.domain.buffers.len() && a
+                        < ref_spec.domain.buffers[b].shape.len() && expr_matches_extent(
+                        ref_spec,
+                        n1,
+                        e1,
+                        &ref_spec.domain.buffers[b].shape[a],
+                    ) {
+                        proof {
+                            reveal(exprs_sem_equiv);
+                        }
+                        return true;
+                    }
+                }
+            }
+            false
+        },
     }
 }
 
