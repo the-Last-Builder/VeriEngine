@@ -2,6 +2,9 @@ id: no-panicking-stubs
 language: verus
 severity: error
 message: "Panicking stubs (`todo!`, `unimplemented!`, `panic!`, `unreachable!`, `.unwrap()`, `.unwrap_err()`, `.expect(...)`) are forbidden in production sources outside `#[cfg(test)]`."
+# Match macro names and method-call fields, not diagnostic strings.
+# This catches common ways to abort instead of returning an error; it is
+# not a proof that execution cannot panic (for example, on an index).
 rule:
   all:
     - any:
@@ -16,6 +19,8 @@ rule:
             has:
               field: field
               regex: '^(expect|unwrap|unwrap_err)$'
+    # The exception follows the enclosing cfg(test) declaration, not a
+    # file name. In particular, verus_only does not grant this exception.
     - not:
         inside:
           kind: declaration_with_attrs

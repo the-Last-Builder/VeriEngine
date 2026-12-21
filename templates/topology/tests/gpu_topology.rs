@@ -2,7 +2,7 @@
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 //! Explicit live 2-GPU + dual-HCA `mlx5` RoCE v2 hardware verification suite for
-//! `makos-topology-template`.
+//! `veriengine-topology-template`.
 //!
 //! Covers:
 //! 1. `TP=2` 1-GPU-per-process NUMA-affine continuous batching, `VeriCache` DRAM shared-prefix
@@ -25,34 +25,35 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use makos::Diagnostic;
-use makos::app::{ModelRuntimeBundle, PdController, PdEndpointConfig};
-use makos::model::{History, SamplingParams};
-use makos::policy::{
+use veriengine::Diagnostic;
+use veriengine::app::{ModelRuntimeBundle, PdController, PdEndpointConfig};
+use veriengine::model::{History, SamplingParams};
+use veriengine::policy::{
     AbortFlag, BaselineParams, BaselineSchedulerFactory, FinishReason, QueuedRequest, RequestId,
     TenantId, TerminalState,
 };
-use makos::step::{ModuleKind, sha256_hex, verify};
-use makos_testing::bench::StepTraceSink;
-use makos_testing::gpu::{
+use veriengine::step::{ModuleKind, sha256_hex, verify};
+use veriengine_testing::bench::StepTraceSink;
+use veriengine_testing::gpu::{
     ClusterLogitsRunner, ClusterRunner, GpuLogitsRunner, GpuModelRunner, GpuSchedulerConfig,
     spawn_gpu_scheduler, spawn_gpu_scheduler_with,
 };
-use makos_testing::verify::{LogitsRunner, RecordSampling};
-use makos_topology_template::{
+use veriengine_testing::verify::{LogitsRunner, RecordSampling};
+use veriengine_topology_template::{
     TopologyKernelArtifact, TopologyModelConfig, TopologyModelPackage, TopologyWeights,
     build_pp2_topology, build_tp_topology,
 };
 
 fn work_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("makos-topo-gpu-{}-{tag}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("veriengine-topo-gpu-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp work dir");
     dir
 }
 
 fn detect_target_sm() -> String {
-    if let Ok(sm) = std::env::var("MAKOS_TARGET_ARCH")
+    if let Ok(sm) = std::env::var("VERIENGINE_TARGET_ARCH")
         && !sm.trim().is_empty()
     {
         return sm.trim().to_owned();
@@ -122,7 +123,7 @@ fn make_request(id: u64, prompt: Vec<u32>, max_tokens: usize, history: History) 
 }
 
 fn collect_until_terminal(
-    handle: &makos_testing::sim::SchedulerHandle,
+    handle: &veriengine_testing::sim::SchedulerHandle,
     expected_ids: &[u64],
 ) -> BTreeMap<u64, (Vec<u32>, TerminalState)> {
     let mut tokens: BTreeMap<u64, Vec<u32>> =
@@ -156,8 +157,8 @@ fn collect_until_terminal(
 /// RoCE v2 GID index (`gid_index`). Fails explicitly if fewer than 2 matching HCAs are accessible.
 fn discover_dual_roce_v2_hcas() -> (String, String, u32) {
     if let (Ok(h0), Ok(h1)) = (
-        std::env::var("MAKOS_PD_PRODUCER_HCA"),
-        std::env::var("MAKOS_PD_CONSUMER_HCA"),
+        std::env::var("VERIENGINE_PD_PRODUCER_HCA"),
+        std::env::var("VERIENGINE_PD_CONSUMER_HCA"),
     ) {
         let gid = std::env::var("VERICACHE_RDMA_GID_INDEX")
             .ok()
@@ -814,8 +815,8 @@ fn run_dual_hca_pd_roundtrip_case(case: &PdRoundtripCase<'_>) {
         assert_eq!(token.prompt_tokens(), prompts[i].as_slice());
         assert_eq!(token.rank_count(), 1);
         let wire_json = token.to_json().expect("serialize PdHandoffToken");
-        let decoded =
-            makos::app::PdHandoffToken::from_json(&wire_json).expect("deserialize PdHandoffToken");
+        let decoded = veriengine::app::PdHandoffToken::from_json(&wire_json)
+            .expect("deserialize PdHandoffToken");
         first_tokens.insert(prod_id, decoded.first_token().token_id);
 
         let history = decoded.consumer_history(include_per_seq);
@@ -1154,14 +1155,14 @@ extern "C" __global__ void argmax_tokens_32(
 
 #[test]
 fn tp2_hybrid_mtp_speculative_and_multimodal_binary_ipc_gate() {
-    use makos::model::{
+    use veriengine::model::{
         BatchRole, Capabilities, InputRole, MediaModality, MediaSpan, ModelPackage, OutputRole,
         ServingBindings, StepBatch, StepDispatch, StepInputs,
     };
-    use makos::step::{
+    use veriengine::step::{
         Access, CollectiveOp, DType, DimExpr, KernelArg, ResourceSlice, StepBuilder, StepGraph,
     };
-    use makos::weights::{WeightBindings, write_safetensors};
+    use veriengine::weights::{WeightBindings, write_safetensors};
 
     let target_sm = detect_target_sm();
     let dir = work_dir("tp2-mtp-mm");
@@ -1719,9 +1720,9 @@ fn mutate_topology_weights(base: &TopologyWeights) -> TopologyWeights {
 }
 
 fn verify_tp2_resilience_controller(dir: &Path, kernel: &TopologyKernelArtifact) {
-    use makos::app::RuntimeController;
-    use makos::step::DType;
-    use makos::weights::write_safetensors;
+    use veriengine::app::RuntimeController;
+    use veriengine::step::DType;
+    use veriengine::weights::write_safetensors;
 
     let cfg = TopologyModelConfig {
         tp_world: 2,
@@ -1765,7 +1766,7 @@ fn verify_tp2_resilience_controller(dir: &Path, kernel: &TopologyKernelArtifact)
 
     let tp2_topo = build_tp_topology(vec![0, 1], Some(Duration::from_secs(15))).expect("tp2 topo");
     let pkg = TopologyModelPackage::try_new(cfg.clone(), kernel).expect("tp2 pkg");
-    let ref_graph = makos::model::ModelPackage::reference_graph(&pkg);
+    let ref_graph = veriengine::model::ModelPackage::reference_graph(&pkg);
     let rt_ctrl = RuntimeController::new();
     let bundle = ModelRuntimeBundle::new(Box::new(pkg), &initial_st, cfg.vocab_size as usize)
         .with_artifact_roots(vec![dir.to_path_buf()])
@@ -1828,7 +1829,7 @@ fn verify_tp2_resilience_controller(dir: &Path, kernel: &TopologyKernelArtifact)
     let err = rt_ctrl
         .refresh_weights_from_dir(&bad_dir)
         .expect_err("malformed TP=2 checkpoint must fail cleanly during preparation");
-    assert_eq!(err.category, makos::ErrorCategory::WeightArtifact);
+    assert_eq!(err.category, veriengine::ErrorCategory::WeightArtifact);
     assert_eq!(rt_ctrl.status().weight_epoch, 0);
     handle
         .submit(make_request(3, prompt_a.clone(), max_out, History::Flat))
@@ -1913,7 +1914,7 @@ fn verify_tp2_resilience_controller(dir: &Path, kernel: &TopologyKernelArtifact)
 }
 
 fn verify_pp2_swap_rejection_and_liveness(dir: &Path, kernel: &TopologyKernelArtifact) {
-    use makos::app::RuntimeController;
+    use veriengine::app::RuntimeController;
 
     let cfg = TopologyModelConfig {
         tp_world: 1,
@@ -1927,7 +1928,7 @@ fn verify_pp2_swap_rejection_and_liveness(dir: &Path, kernel: &TopologyKernelArt
         .expect("write pp2 weights");
     let pp2_topo = build_pp2_topology([0, 1], &cfg, kernel).expect("pp2 topology");
     let pkg = TopologyModelPackage::try_new(cfg.clone(), kernel).expect("pp2 pkg");
-    let single_graph = makos::model::ModelPackage::reference_graph(&pkg);
+    let single_graph = veriengine::model::ModelPackage::reference_graph(&pkg);
     let rt_ctrl = RuntimeController::new();
     let bundle = ModelRuntimeBundle::new(Box::new(pkg), &wt_path, cfg.vocab_size as usize)
         .with_artifact_roots(vec![dir.to_path_buf()])
@@ -1949,7 +1950,7 @@ fn verify_pp2_swap_rejection_and_liveness(dir: &Path, kernel: &TopologyKernelArt
             vec![dir.to_path_buf()],
         )
         .expect_err("heterogeneous PP=2 must reject single-graph swap_graph");
-    assert_eq!(pp_swap_err.category, makos::ErrorCategory::CallerApi);
+    assert_eq!(pp_swap_err.category, veriengine::ErrorCategory::CallerApi);
     let prompt = vec![2u32, 5, 9, 14, 1, 7, 11];
     let expected = weights.oracle_generate(&cfg, &prompt, 6);
     handle
@@ -1978,12 +1979,12 @@ struct ZeroLogitsMtpPkg {
     target_sm: String,
 }
 
-impl makos::model::ModelPackage for ZeroLogitsMtpPkg {
+impl veriengine::model::ModelPackage for ZeroLogitsMtpPkg {
     fn package_id(&self) -> &str {
         "tp2-zero-logits-mtp-k3"
     }
-    fn capabilities(&self) -> makos::model::Capabilities {
-        makos::model::Capabilities {
+    fn capabilities(&self) -> veriengine::model::Capabilities {
+        veriengine::model::Capabilities {
             supports_sampling: false,
             supports_logprobs: false,
             supports_logit_mask: false,
@@ -1995,8 +1996,8 @@ impl makos::model::ModelPackage for ZeroLogitsMtpPkg {
             batch_invariant: false,
         }
     }
-    fn serving_bindings(&self) -> makos::model::ServingBindings {
-        use makos::model::{BatchRole, InputRole, OutputRole, ServingBindings};
+    fn serving_bindings(&self) -> veriengine::model::ServingBindings {
+        use veriengine::model::{BatchRole, InputRole, OutputRole, ServingBindings};
         ServingBindings::new()
             .input(InputRole::TokenIds, "in_tokens")
             .input(InputRole::Positions, "in_positions")
@@ -2017,11 +2018,11 @@ impl makos::model::ModelPackage for ZeroLogitsMtpPkg {
             .output(OutputRole::DraftTokens, "out_draft")
             .program_batch("step", BatchRole::tokens_and_seqs("tokens", "seqs"))
     }
-    fn weight_bindings(&self) -> makos::weights::WeightBindings {
-        makos::weights::WeightBindings::new()
+    fn weight_bindings(&self) -> veriengine::weights::WeightBindings {
+        veriengine::weights::WeightBindings::new()
     }
-    fn reference_graph(&self) -> makos::step::StepGraph {
-        use makos::step::{
+    fn reference_graph(&self) -> veriengine::step::StepGraph {
+        use veriengine::step::{
             Access, CollectiveOp, DType, DimExpr, KernelArg, ResourceSlice, StepBuilder,
         };
         const BLOB_BYTES: usize = 256 * 1024;
@@ -2157,9 +2158,9 @@ impl makos::model::ModelPackage for ZeroLogitsMtpPkg {
     }
     fn plan_step(
         &self,
-        batch: &makos::model::StepBatch,
-        out: &mut makos::model::StepInputs,
-    ) -> makos::model::StepDispatch {
+        batch: &veriengine::model::StepBatch,
+        out: &mut veriengine::model::StepInputs,
+    ) -> veriengine::model::StepDispatch {
         const BLOB_BYTES: usize = 256 * 1024;
         out.set_var("tokens", batch.tokens.len() as u64);
         out.set_var("seqs", batch.seq_lens.len() as u64);
@@ -2174,15 +2175,15 @@ impl makos::model::ModelPackage for ZeroLogitsMtpPkg {
         }
         out.set_f32_slice("in_vision_bias", &vec![0.0f32; batch.tokens.len()]);
         out.set_bytes("in_vision_blob", vec![0u8; BLOB_BYTES]);
-        makos::model::StepDispatch::program("step")
+        veriengine::model::StepDispatch::program("step")
     }
 }
 
 #[test]
 fn tp2_greedy_mtp_sampled_tokens_zero_logits_fast_path() {
-    use makos::app::DistributedTopology;
-    use makos::step::DType;
-    use makos::weights::write_safetensors;
+    use veriengine::app::DistributedTopology;
+    use veriengine::step::DType;
+    use veriengine::weights::write_safetensors;
 
     let target_sm = detect_target_sm();
     let dir = work_dir("tp2-mtp-zero-logits");

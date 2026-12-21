@@ -1,0 +1,17 @@
+[package]
+name = "verimath-model"
+version.workspace = true
+edition.workspace = true
+description = "Target-independent operator semantics, exact numbers, completed reals and rounding."
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+name = "verimath_model"
+
+[dependencies]
+vstd.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,483 @@
+//! Verified proof lemmas for `ideal::grid` declarative specifications.
+use crate::model_proofs::global_effects::core::*;
+use crate::model_proofs::ideal::core::*;
+use crate::model_proofs::ideal::views::*;
+use crate::model_proofs::interference::*;
+use crate::model_proofs::visibility::*;
+use verikernel_model::effects::*;
+use verikernel_model::footprint::*;
+use verikernel_model::global_effects::*;
+use verikernel_model::hardware::scalar::ex2;
+use verikernel_model::hardware::scalar::*;
+use verikernel_model::hardware::*;
+use verikernel_model::ideal::grid::*;
+use verikernel_model::ideal::views::*;
+use verikernel_model::ideal::*;
+use verikernel_model::interference::*;
+use verikernel_model::ir::*;
+use verikernel_model::launch::CoreParamDecl;
+use verikernel_model::launch::TargetArch;
+use verikernel_model::operational::scalar::*;
+use verikernel_model::operational::*;
+use verikernel_model::visibility::*;
+use verimath_model::analysis::Cut;
+use verimath_model::number::*;
+use verimath_model::opspec::expr::*;
+use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::tensor::*;
+use verimath_model::opspec::value::*;
+use verimath_model::opspec::Mode;
+use verimath_model::opspec::OpSpec;
+use verimath_model::opspec::Storage;
+use vstd::prelude::*;
+
+verus! {
+
+/// Project the last local store into the very same events used for byte
+/// completion. An entry always has a writer, but not conversely.
+pub(crate) proof fn lemma_isolated_override(
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    init: ThreadState,
+    ns: Seq<nat>,
+    t: int,
+    a: int,
+    v: IdealValues,
+) -> (last: Option<int>)
+    requires
+        isolated_returns(lines, contexts, init, ns),
+        0 <= t < contexts.len(),
+        ideal_after(lines, contexts[t], init, ns[t]) == Some(v),
+    ensures
+        ({
+            let traces = isolated_traces(lines, contexts, init, ns);
+            &&& cell::last_start(traces[t], a, last)
+            &&& match last {
+                None => !v.words.dom().contains(a),
+                Some(i) => {
+                    &&& thread_writes_byte(traces, t, a)
+                    &&& traces[t][i].width == 2 || traces[t][i].width == 4
+                    &&& traces[t][i].step_index < ns[t]
+                    &&& store_override(
+                        lines,
+                        contexts[t],
+                        spec_isolated_views(lines, contexts[t], init, ns[t]),
+                        traces[t][i],
+                        v.words.get(a),
+                    )
+                },
+            }
+        }),
+{
+    hide(spec_step);
+    hide(ideal_after);
+    hide(spec_trace_ends);
+    let ctx = contexts[t];
+    let n = ns[t];
+    let states = spec_isolated_views(lines, ctx, init, n);
+    lemma_isolated_visibility(
+        lines,
+        ctx,
+        init,
+        n,
+        StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n)),
+        n,
+    );
+    lemma_visible_ideal_replay(lines, ctx, init, n, states, n);
+    let last = lemma_local_word_override(lines, ctx, states, n, a, v);
+    if let Some(i) = last {
+        let traces = isolated_traces(lines, contexts, init, ns);
+        assert(writes_byte(traces[t][i], a));
+    }
+    last
+}
+
+pub(crate) proof fn lemma_supplier(
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    init: ThreadState,
+    ns: Seq<nat>,
+    a: int,
+    x: Cut,
+) -> (t: int)
+    requires
+        isolated_returns(lines, contexts, init, ns),
+        supplied_override(lines, contexts, init, ns, a, x),
+    ensures
+        0 <= t < contexts.len(),
+        thread_writes_byte(isolated_traces(lines, contexts, init, ns), t, a),
+        match ideal_after(lines, contexts[t], init, ns[t]) {
+            Some(v) => v.words.contains_pair(a, x),
+            None => false,
+        },
+{
+    hide(ideal_after);
+    hide(spec_trace_ends);
+    let t = choose|t: int|
+        0 <= t < contexts.len() && match #[trigger] ideal_after(lines, contexts[t], init, ns[t]) {
+            Some(v) => v.words.contains_pair(a, x),
+            None => false,
+        };
+    assert(ideal_after(lines, contexts[t], init, ns[t]) is Some);
+    let v = ideal_after(lines, contexts[t], init, ns[t])->Some_0;
+    let last = lemma_isolated_override(lines, contexts, init, ns, t, a, v);
+    assert(last is Some);
+    t
+}
+
+/// Construct the union only after excluding conflicts. The value relation is
+/// single-valued because two suppliers must be the same writing thread.
+pub proof fn lemma_grid_ideal_exists(
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    init: ThreadState,
+    ns: Seq<nat>,
+)
+    requires
+        isolated_returns(lines, contexts, init, ns),
+        conflict_free(isolated_traces(lines, contexts, init, ns)),
+        defined_folds(lines, contexts, init, ns),
+    ensures
+        exists|after: Map<int, int>, words: Map<int, Cut>|
+            grid_ideal_completion(lines, contexts, init, ns, after, words),
+{
+    hide(ideal_after);
+    hide(spec_trace_ends);
+    let traces = isolated_traces(lines, contexts, init, ns);
+    lemma_isolated_completion(lines, contexts, init, ns);
+    let after = choose|after: Map<int, int>| grid_completion(init.mem, after, traces);
+    let words = Map::new(
+        after.dom().filter(
+            |a: int| exists|x: Cut| supplied_override(lines, contexts, init, ns, a, x),
+        ),
+        |a: int| choose|x: Cut| supplied_override(lines, contexts, init, ns, a, x),
+    );
+    assert forall|a: int, x: Cut| #[trigger]
+        words.contains_pair(a, x) <==> supplied_override(lines, contexts, init, ns, a, x) by {
+        if supplied_override(lines, contexts, init, ns, a, x) {
+            let t = lemma_supplier(lines, contexts, init, ns, a, x);
+            assert(grid_byte_effect(init.mem, after, traces, a));
+            assert(words.dom().contains(a));
+            let y = choose|y: Cut| supplied_override(lines, contexts, init, ns, a, y);
+            let u = lemma_supplier(lines, contexts, init, ns, a, y);
+            lemma_unique_writing_thread(traces, t, u, a);
+            assert(x == y);
+        } else if words.contains_pair(a, x) {
+            let y = choose|y: Cut| supplied_override(lines, contexts, init, ns, a, y);
+            assert(x == y);
+        }
+    }
+    assert(grid_ideal_completion(lines, contexts, init, ns, after, words));
+}
+
+pub proof fn lemma_grid_ideal_unique(
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    init: ThreadState,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+    words: Map<int, Cut>,
+    other: Map<int, int>,
+    more: Map<int, Cut>,
+)
+    requires
+        grid_ideal_completion(lines, contexts, init, ns, after, words),
+        grid_ideal_completion(lines, contexts, init, ns, other, more),
+    ensures
+        after == other,
+        words == more,
+{
+    hide(supplied_override);
+    lemma_grid_completion_unique(
+        init.mem,
+        after,
+        other,
+        isolated_traces(lines, contexts, init, ns),
+    );
+    assert forall|a: int| #[trigger]
+        words.dom().contains(a) == more.dom().contains(a) && (words.dom().contains(a) ==> words[a]
+            == more[a]) by {
+        if words.dom().contains(a) {
+            assert(words.contains_pair(a, words[a]) == more.contains_pair(a, words[a]));
+        } else if more.dom().contains(a) {
+            assert(words.contains_pair(a, more[a]) == more.contains_pair(a, more[a]));
+        }
+    }
+    assert(words =~= more);
+}
+
+/// Even if the last store clears an override or writes the same bits, its
+/// pre-step source determines the entire optional entry. No other thread can
+/// supply any part of this cell. Whole-cell access is a separate premise.
+pub proof fn lemma_grid_ideal_writer(
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    init: ThreadState,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+    words: Map<int, Cut>,
+    t: int,
+    a: int,
+    n: nat,
+) -> (i: int)
+    requires
+        grid_ideal_completion(lines, contexts, init, ns, after, words),
+        cell::whole(isolated_traces(lines, contexts, init, ns), a, n),
+        thread_writes_byte(isolated_traces(lines, contexts, init, ns), t, a),
+    ensures
+        ({
+            let traces = isolated_traces(lines, contexts, init, ns);
+            &&& latest_store(traces, t, i, a)
+            &&& traces[t][i].addr == a && traces[t][i].width == n
+            &&& n == 2 || n == 4
+            &&& forall|b: int| a <= b < a + n ==> #[trigger] latest_store(traces, t, i, b)
+            &&& traces[t][i].step_index < ns[t]
+            &&& forall|u: int, j: int| #[trigger] latest_store(traces, u, j, a) ==> u == t && j == i
+            &&& store_override(
+                lines,
+                contexts[t],
+                spec_isolated_views(lines, contexts[t], init, ns[t]),
+                traces[t][i],
+                words.get(a),
+            )
+            &&& match ideal_after(lines, contexts[t], init, ns[t]) {
+                Some(v) => v.words.get(a) == words.get(a),
+                None => false,
+            }
+            &&& spec_bytes_initialized(after, a, n)
+            &&& forall|b: int| a <= b < a + n ==> #[trigger] after[b] == traces[t][i].bytes[b - a]
+        }),
+{
+    hide(ideal_after);
+    hide(spec_trace_ends);
+    hide(spec_step);
+    let traces = isolated_traces(lines, contexts, init, ns);
+    assert(0 <= t < contexts.len());
+    assert(ideal_after(lines, contexts[t], init, ns[t]) is Some);
+    let v = ideal_after(lines, contexts[t], init, ns[t])->Some_0;
+    let last = lemma_isolated_override(lines, contexts, init, ns, t, a, v);
+    let i = crate::model_proofs::global_effects::cell::lemma_written(traces, t, a, n);
+    assert(last == Some(i));
+    assert(n == 2 || n == 4);
+    assert(latest_store(traces, t, i, a));
+    if words.dom().contains(a) {
+        assert(words.contains_pair(a, words[a]));
+        let u = lemma_supplier(lines, contexts, init, ns, a, words[a]);
+        lemma_unique_writing_thread(traces, t, u, a);
+    } else if v.words.dom().contains(a) {
+        assert(supplied_override(lines, contexts, init, ns, a, v.words[a]));
+        assert(words.contains_pair(a, v.words[a]));
+    }
+    assert(v.words.get(a) == words.get(a));
+    assert forall|u: int, j: int| #[trigger] latest_store(traces, u, j, a) implies u == t && j
+        == i by {
+        lemma_writer_exclusive(traces, t, i, u, j, a);
+    }
+    // Initialization queries membership; reconstruction queries the value.
+    assert forall|b: int|
+        #![trigger after.dom().contains(b)]
+        #![trigger after[b]]
+        a <= b < a + n implies after.dom().contains(b) && after[b] == traces[t][i].bytes[b - a] by {
+        assert(latest_store(traces, t, i, b));
+        assert(thread_writes_byte(traces, t, b));
+        assert(grid_byte_effect(init.mem, after, traces, b));
+    }
+    reveal_with_fuel(spec_bytes_initialized, 5);
+    assert(spec_bytes_initialized(after, a, n));
+    i
+}
+
+/// An observation only uses the common pointer binding, completed memory and
+/// sparse word map. In particular there is no grid-wide register file.
+pub(crate) proof fn lemma_image_inputs(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    other: ThreadContext,
+    state: ThreadState,
+    end: ThreadState,
+    v: IdealValues,
+    w: IdealValues,
+)
+    requires
+        ctx.params_u64 == other.params_u64,
+        state.mem == end.mem,
+        v.words == w.words,
+    ensures
+        ideal_image_matches(s, inp, ctx, state, v) == ideal_image_matches(s, inp, other, end, w),
+{
+    hide(eval_expr);
+    hide(ideal_f32);
+    hide(reference_value_defined);
+    hide(value_to_number);
+    hide(spec_load_u32_le);
+}
+
+/// The existential in the output obligation cannot select a different image.
+pub proof fn lemma_grid_ideal_comparison(
+    s: &OpSpec,
+    inp: &InputState,
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    init: ThreadState,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+    words: Map<int, Cut>,
+)
+    requires
+        contexts.len() > 0,
+        grid_ideal_completion(lines, contexts, init, ns, after, words),
+    ensures
+        grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after) == ideal_image_matches(
+            s,
+            inp,
+            contexts[0],
+            ThreadState { mem: after, ..init },
+            IdealValues { words, ..empty_ideal() },
+        ),
+{
+    hide(ideal_image_matches);
+    hide(grid_ideal_completion);
+    if grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after) {
+        let other = choose|other: Map<int, Cut>|
+            {
+                &&& #[trigger] grid_ideal_completion(lines, contexts, init, ns, after, other)
+                &&& ideal_image_matches(
+                    s,
+                    inp,
+                    contexts[0],
+                    ThreadState { mem: after, ..init },
+                    IdealValues { words: other, ..empty_ideal() },
+                )
+            };
+        lemma_grid_ideal_unique(lines, contexts, init, ns, after, words, after, other);
+    }
+}
+
+/// Transport introduces no local overrides, so the completed bytes alone
+/// determine the algebraic comparison. Bitwise checks remain separate.
+pub proof fn lemma_grid_transport_outputs_match(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    init: ThreadState,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+)
+    requires
+        transport_lines(lines),
+        contexts.len() > 0,
+        isolated_returns(lines, contexts, init, ns),
+        f32_binding(s, inp, params, contexts[0], init.mem),
+        grid_completion(init.mem, after, isolated_traces(lines, contexts, init, ns)),
+        forall|b: u32, pos: Shape| #[trigger]
+            f32_cell(s, inp, b, pos) ==> spec_bytes_initialized(
+                after,
+                f32_address(contexts[0], b, pos),
+                4,
+            ),
+    ensures
+        ({
+            let traces = isolated_traces(lines, contexts, init, ns);
+            let exec = grid_f32_observation(s, inp, contexts[0], after, traces, Storage::F32);
+            grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after)
+                == f32_transport_algebraic(s, inp, &exec)
+        }),
+{
+    hide(f32_binding);
+    hide(spec_trace_ends);
+    hide(ideal_after);
+    hide(grid_completion);
+    hide(ideal_image_matches);
+    hide(f32_transport_algebraic);
+    assert forall|t: int| 0 <= t < contexts.len() implies #[trigger] ideal_after(
+        lines,
+        contexts[t],
+        init,
+        ns[t],
+    ) == Some(empty_ideal()) by {
+        let ctx = contexts[t];
+        let n = ns[t];
+        let state = spec_trace_state_after(lines, ctx, init, n);
+        lemma_trace_successful_prefix(lines, ctx, init, n, StepOutcome::Terminated(state));
+        lemma_transport_shadow_agrees(lines, ctx, init, n);
+    }
+    let words = empty_ideal().words;
+    assert(grid_ideal_completion(lines, contexts, init, ns, after, words));
+    lemma_grid_ideal_comparison(s, inp, lines, contexts, init, ns, after, words);
+    lemma_transport_image_matches(
+        s,
+        inp,
+        params,
+        contexts[0],
+        init.mem,
+        ThreadState { mem: after, ..init },
+        grid_events(isolated_traces(lines, contexts, init, ns)),
+    );
+}
+
+/// This reduction assumes only physical return, not ideal definedness or F32
+/// coverage. The undefined case rejects in either mode.
+pub proof fn lemma_singleton_ideal(
+    s: &OpSpec,
+    inp: &InputState,
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    init: ThreadState,
+    n: nat,
+)
+    requires
+        spec_trace_ends(
+            lines,
+            ctx,
+            init,
+            n,
+            StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n)),
+        ),
+    ensures
+        ({
+            let after = spec_trace_state_after(lines, ctx, init, n).mem;
+            &&& grid_completion(init.mem, after, isolated_traces(lines, seq![ctx], init, seq![n]))
+            &&& match ideal_after(lines, ctx, init, n) {
+                Some(v) => grid_ideal_completion(lines, seq![ctx], init, seq![n], after, v.words),
+                None => forall|words: Map<int, Cut>|
+                    !#[trigger] grid_ideal_completion(
+                        lines,
+                        seq![ctx],
+                        init,
+                        seq![n],
+                        after,
+                        words,
+                    ),
+            }
+            &&& grid_ideal_outputs_match(s, inp, lines, seq![ctx], init, seq![n], after)
+                == ideal_outputs_match(s, inp, lines, ctx, init, n)
+        }),
+{
+    hide(spec_trace_ends);
+    hide(ideal_after);
+    hide(ideal_image_matches);
+    lemma_singleton_completion(s, inp, lines, ctx, init, n, Storage::F32);
+    let end = spec_trace_state_after(lines, ctx, init, n);
+    let after = end.mem;
+    if let Some(v) = ideal_after(lines, ctx, init, n) {
+        assert(grid_ideal_completion(lines, seq![ctx], init, seq![n], after, v.words));
+        lemma_grid_ideal_comparison(s, inp, lines, seq![ctx], init, seq![n], after, v.words);
+        lemma_image_inputs(
+            s,
+            inp,
+            ctx,
+            ctx,
+            end,
+            ThreadState { mem: after, ..init },
+            v,
+            IdealValues { words: v.words, ..empty_ideal() },
+        );
+    } else {
+        assert(!defined_folds(lines, seq![ctx], init, seq![n]));
+    }
+}
+
+} // verus!

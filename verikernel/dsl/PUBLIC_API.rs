@@ -1,596 +1,732 @@
-// AUTO-GENERATED PUBLIC INTERFACE HEADER for `verikernel-dsl` (`verikernel/dsl`) — DO NOT EDIT MANUALLY.
-// Regenerate via `python3 verikernel/scripts/gen_dsl_api.py write`.
+// AUTO-GENERATED PUBLIC INTERFACE HEADER for `verikernel` (`verikernel/dsl`) — DO NOT EDIT MANUALLY.
+// Regenerate via `python3 verikernel/dsl/gen_dsl_api.py write`.
 // Verified byte-for-byte in CI by `verikernel/scripts/audit-tcb.sh` against `rustdoc` JSON.
 //
-// Zero-dependency pure-`std` authoring eDSL for NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120a`) canonical PTX.
+// Production lifetime-branded typed PTX authoring API for NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120`/`sm_120a`).
 // Every exported type, field, variant, trait summary, and method signature is extracted
 // directly from `rustdoc` JSON with all implementation bodies stripped.
 
 // ============================================================================
-// 1. Core Builder & Shared-Memory Arena
+// 1. Entry Points, Launch & Submissions
 // ============================================================================
 
-/// Deterministic structured builder for canonical Hopper (`sm_90`/`sm_90a`) and Blackwell
-/// (`sm_120a`) PTX kernels.
-// traits: Clone, Debug, Send, Sync
-pub struct KernelBuilder { /* opaque */ }
-impl KernelBuilder {
-    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting `sm_120a`.
-    pub fn new(entry_name: impl Into<String>) -> Self;
-    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting Hopper `sm_90`.
-    pub fn new_sm90(entry_name: impl Into<String>) -> Self;
-    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting Hopper `sm_90a`.
-    pub fn new_sm90a(entry_name: impl Into<String>) -> Self;
-    /// Sets the entry-level `.maxnreg <max_regs>` PTX launch directive (e.g. for warp-specialized
-    /// kernels pairing launch-time register bounds with `setmaxnreg.dec` / `setmaxnreg.inc`).
-    pub fn maxnreg(&mut self, max_regs: u32);
-    /// Declares a `.param .u64` pointer parameter and loads it into a [`Reg64`] via `ld.param.u64`.
-    pub fn param_ptr(&mut self, name: impl Into<String>) -> Reg64;
-    /// Declares a `.param .u32` scalar parameter and loads it into a [`Reg32`] via `ld.param.u32`.
-    pub fn param_u32(&mut self, name: impl Into<String>) -> Reg32;
-    /// Declares a 128-byte `.param .align 64 .b8 {name}[128]` tensor-map descriptor parameter
-    /// and materializes its generic 64-bit pointer into a `%rd` register via `cvta.param.u64`
-    /// for `cp.async.bulk.tensor`.
-    pub fn param_tensor_map(&mut self, name: impl Into<String>) -> TensorMapHandle;
-    /// Declares a static `.shared` array of `count` elements (`elem_bytes` each) with power-of-2 alignment.
-    pub fn declare_shared(&mut self, name: impl Into<String>, align: SmemAlign, elem_type: impl Into<String>, elem_bytes: u32, count: u32) -> SmemRegion;
-    /// Returns the cumulative aligned byte footprint of all statically declared `.shared` regions.
+/// Open a fresh physical owner together with the approved interface. Freezing
+/// never runs the math body again or translates through textual PTX.
+pub fn build<'a, F: Function>(op: &Frozen<F>, launch: impl Into<LaunchConfig<'a>>, author: impl for<'k> FnOnce(&mut Kernel<'k>, F::Op<'k>) -> Result<()>) -> Result<Submission>;
+
+/// Author a standalone typed PTX kernel without a frozen operator contract,
+/// lowering directly to canonical PTX preview bytes for simulation or assembly.
+pub fn build_unverified<'a>(launch: impl Into<LaunchConfig<'a>>, author: impl for<'k> FnOnce(&mut Kernel<'k>) -> Result<()>) -> Result<PtxPreview>;
+
+/// The entry name is an external symbol, never a buffer or formula lookup key.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct Launch<'a> {
+    /// PTX `.visible .entry` symbol name.
+    pub entry: &'a str,
+    /// Target Hopper or Blackwell architecture.
+    pub target: TargetArch,
+    /// Static 3D CTA grid dimensions.
+    pub grid: [u64; 3],
+    /// Static 3D CTA thread-block dimensions.
+    pub block: [u32; 3],
+}
+impl<'a> Launch<'a> {
+    /// Construct a single-CTA, single-thread launch configuration.
+    pub fn scalar(entry: &'a str, target: TargetArch) -> Self;
+    /// Promote to a [`LaunchConfig`] with symbolic grid expressions.
+    pub fn with_symbolic_grid(self, grid: [DimExpr; 3]) -> LaunchConfig<'a>;
+    /// Promote to a [`LaunchConfig`] with a dynamic shared-memory reservation.
+    pub fn with_dynamic_smem(self, bytes: u32) -> LaunchConfig<'a>;
+    /// Promote to a [`LaunchConfig`] with an explicit `.maxnreg` bound.
+    pub fn with_maxnreg(self, regs: u32) -> LaunchConfig<'a>;
+}
+
+/// Full launch configuration supporting symbolic `DimExpr` grid extents,
+/// dynamic shared-memory reservations (`> 48 KiB`), and `.maxnreg` bounds.
+// traits: Clone, Copy, Debug, Eq, PartialEq, Send, Sync
+pub struct LaunchConfig<'a> {
+    /// PTX `.visible .entry` symbol name.
+    pub entry: &'a str,
+    /// Target Hopper or Blackwell architecture.
+    pub target: TargetArch,
+    /// Symbolic or constant 3D CTA grid dimensions.
+    pub grid: [DimExpr; 3],
+    /// Static 3D CTA thread-block dimensions.
+    pub block: [u32; 3],
+    /// Dynamic shared-memory reservation in bytes.
+    pub dynamic_smem_bytes: u32,
+    /// Optional `.maxnreg` per-thread register cap.
+    pub maxnreg: Option<u32>,
+}
+impl<'a> LaunchConfig<'a> {
+    /// Construct a launch configuration with zero dynamic shared memory and no `.maxnreg`.
+    pub fn new(entry: &'a str, target: TargetArch, grid: [DimExpr; 3], block: [u32; 3]) -> Self;
+    /// Replace the 3D grid expressions.
+    pub fn with_grid(self, grid: [DimExpr; 3]) -> Self;
+    /// Set the dynamic shared-memory reservation in bytes.
+    pub fn with_dynamic_smem(self, bytes: u32) -> Self;
+    /// Set the `.maxnreg` per-thread register cap.
+    pub fn with_maxnreg(self, regs: u32) -> Self;
+}
+impl<'a> From<Launch<'a>> for LaunchConfig<'a> {}
+
+/// An immutable submission. No process identity or handle escapes the builder.
+// traits: Send, Sync
+pub struct Submission { /* opaque */ }
+impl Submission {
+    /// S, P and L respectively. Approve S independently of the kernel author.
+    pub fn frames(&self) -> (&[u8], &[u8], &[u8]);
+    /// Borrow untrusted advisory observations, scoped observations, and `ReadsFrom`
+    /// hints attached during authoring. Use [`Submission::with_hints`] or
+    /// [`Submission::hints_bytes`] to also include attached `Track` invariant DAGs.
+    pub fn hints(&self) -> Hints<'_>;
+    /// Borrow the complete 3-primitive [`Hints`] envelope (including all attached
+    /// [`Track`] invariant DAGs) for the duration of `use_hints`.
+    pub fn with_hints<R>(&self, use_hints: impl FnOnce(&Hints<'_>) -> R) -> R;
+    /// Clone all attached 3-primitive advisory hints into an owned [`OwnedHints`] value.
+    pub fn owned_hints(&self) -> OwnedHints;
+    /// Freeze all attached 3-primitive advisory hints into canonical `'H'` v1 wire bytes
+    /// suitable for passing to `verikernel verify --hints` or `verikernel package --hints`.
+    pub fn hints_bytes(&self) -> Result<Vec<u8>>;
+    /// Lower and encode the submission's canonical PTX preview bytes.
+    /// Preview bytes are unverified and must not bypass formal verification.
+    pub fn ptx_bytes(&self) -> Result<Vec<u8>>;
+}
+
+/// Unverified canonical PTX preview emitted from a standalone kernel opening.
+/// Preview bytes carry no verification proof and cannot bypass formal checking.
+// traits: Clone, Debug, Eq, PartialEq, Send, Sync
+pub struct PtxPreview { /* opaque */ }
+impl PtxPreview {
+    /// Canonical PTX bytes emitted by the verified structural encoder.
+    pub fn ptx_bytes(&self) -> &[u8];
+    /// Canonical PTX text emitted by the verified structural encoder.
+    pub fn ptx_text(&self) -> &str;
+    /// Total static `.shared` footprint in bytes, including inter-array padding.
     pub fn static_smem_bytes(&self) -> u32;
-    /// Reads thread X coordinate (`mov.u32 %r, %tid.x`).
-    pub fn tid_x(&mut self) -> Reg32;
-    /// Reads warp lane index (`mov.u32 %r, %laneid`).
-    pub fn laneid(&mut self) -> Reg32;
-    /// Computes the 32-thread warp index within a 1D CTA (`%tid.x >> 5`).
-    pub fn warpid(&mut self) -> Reg32;
-    /// Computes the 128-thread warpgroup index within a 1D CTA (`%tid.x >> 7`).
-    pub fn warpgroup_id(&mut self) -> Reg32;
-    /// Elects a single active lane in the full warp (`elect.sync _|%p, 0xffffffff`).
-    pub fn elect_sync(&mut self) -> Pred;
-    /// Computes bitwise predicate conjunction (`and.pred`).
-    pub fn and_pred(&mut self, a: Pred, b: Pred) -> Pred;
-    /// Reads CTA X coordinate (`mov.u32 %r, %ctaid.x`).
-    pub fn ctaid_x(&mut self) -> Reg32;
-    /// Reads CTA Y coordinate (`mov.u32 %r, %ctaid.y`).
-    pub fn ctaid_y(&mut self) -> Reg32;
-    /// Reads CTA Z coordinate (`mov.u32 %r, %ctaid.z`).
-    pub fn ctaid_z(&mut self) -> Reg32;
-    /// Reads grid X dimension (`mov.u32 %r, %nctaid.x`).
-    pub fn nctaid_x(&mut self) -> Reg32;
-    /// Reads grid Y dimension (`mov.u32 %r, %nctaid.y`).
-    pub fn nctaid_y(&mut self) -> Reg32;
-    /// Reads grid Z dimension (`mov.u32 %r, %nctaid.z`).
-    pub fn nctaid_z(&mut self) -> Reg32;
-    /// Reads this CTA's linear rank within its cluster (`mov.u32 %r, %cluster_ctarank`).
-    pub fn cluster_ctarank(&mut self) -> Reg32;
-    /// Materializes a 32-bit unsigned immediate (`mov.u32`).
-    pub fn const_u32(&mut self, v: u32) -> Reg32;
-    /// Overwrites an existing 32-bit integer register `dst` with `src` (`mov.u32`).
-    pub fn assign_u32(&mut self, dst: Reg32, src: Reg32);
-    /// Loads the 32-bit CTA shared-memory base address of `region` (`mov.u32 %r, <symbol>`).
-    pub fn smem_base(&mut self, region: &SmemRegion) -> Reg32;
-    /// Adds two 32-bit unsigned registers (`add.u32`).
-    pub fn add_u32(&mut self, a: Reg32, b: Reg32) -> Reg32;
-    /// Adds a 32-bit unsigned immediate to `a` (`add.u32`).
-    pub fn add_u32_imm(&mut self, a: Reg32, c: u32) -> Reg32;
-    /// Subtracts `b` from `a` (`sub.u32`).
-    pub fn sub_u32(&mut self, a: Reg32, b: Reg32) -> Reg32;
-    /// Subtracts a signed 32-bit immediate from `a` (`sub.s32`).
-    pub fn sub_s32_imm(&mut self, a: Reg32, c: i32) -> Reg32;
-    /// Clamps signed 32-bit register `a` below at zero (`max.s32 %r, a, 0`).
-    pub fn max_s32_zero(&mut self, a: Reg32) -> Reg32;
-    /// Computes the unsigned minimum of `a` and `b` (`min.u32`).
-    pub fn min_u32(&mut self, a: Reg32, b: Reg32) -> Reg32;
-    /// Computes the low 32 bits of `a * b` (`mul.lo.u32`).
-    pub fn mul_lo_u32(&mut self, a: Reg32, b: Reg32) -> Reg32;
-    /// Computes the low 32 bits of `a * c` (`mul.lo.u32`).
-    pub fn mul_lo_u32_imm(&mut self, a: Reg32, c: u32) -> Reg32;
-    /// Computes the low 32 bits of `a * b + c` (`mad.lo.u32`).
-    pub fn mad_lo_u32(&mut self, a: Reg32, b: Reg32, c: Reg32) -> Reg32;
-    /// Computes the low 32 bits of `a * c + b` (`mad.lo.u32`).
-    pub fn mad_lo_u32_imm(&mut self, a: Reg32, c: u32, b: Reg32) -> Reg32;
-    /// Logical right-shifts `a` by `bits` (`shr.u32`).
-    pub fn shr_u32_imm(&mut self, a: Reg32, bits: u32) -> Reg32;
-    /// Left-shifts `a` by `bits` (`shl.b32`).
-    pub fn shl_b32_imm(&mut self, a: Reg32, bits: u32) -> Reg32;
-    /// Bitwise-ANDs `a` with immediate `mask` (`and.b32`).
-    pub fn and_b32_imm(&mut self, a: Reg32, mask: u32) -> Reg32;
-    /// Bitwise-XORs `a` and `b` (`xor.b32`).
-    pub fn xor_b32(&mut self, a: Reg32, b: Reg32) -> Reg32;
-    /// Bitwise-XORs `a` with immediate `mask` in place (`xor.b32`).
-    pub fn xor_b32_imm_into(&mut self, dst: Reg32, a: Reg32, mask: u32);
-    /// Widening unsigned multiply `u32 * u32 -> u64` (`mul.wide.u32`).
-    pub fn mul_wide_u32(&mut self, a: Reg32, b: Reg32) -> Reg64;
-    /// Widening unsigned multiply by immediate `c` (`cvt.u64.u32` when `c == 1`, else `mul.wide.u32`).
-    pub fn mul_wide_u32_imm(&mut self, a: Reg32, c: u32) -> Reg64;
-    /// Widening signed multiply `s32 * imm -> s64` (`mul.wide.s32`).
-    pub fn mul_wide_s32_imm(&mut self, a: Reg32, c: i32) -> Reg64;
-    /// Widening unsigned multiply-add `a * b + acc` (`mad.wide.u32`).
-    pub fn mad_wide_u32(&mut self, a: Reg32, b: Reg32, acc: Reg64) -> Reg64;
-    /// Widening unsigned multiply-add `a * c + acc` (`mad.wide.u32`).
-    pub fn mad_wide_u32_imm(&mut self, a: Reg32, c: u32, acc: Reg64) -> Reg64;
-    /// Selects `a` when predicate `p` is true, else `b` (`selp.u32`).
-    pub fn selp_u32(&mut self, a: Reg32, b: Reg32, p: Pred) -> Reg32;
-    /// Selects immediate `a` when predicate `p` is true, else `b` (`selp.u32`).
-    pub fn selp_u32_imm(&mut self, a: u32, b: u32, p: Pred) -> Reg32;
-    /// Writes `a` into `dst` when predicate `p` is true, else `b` (`selp.u32`).
-    pub fn selp_u32_into(&mut self, dst: Reg32, a: Reg32, b: Reg32, p: Pred);
-    /// Writes immediate `a` into `dst` when predicate `p` is true, else register `b` (`selp.u32`).
-    pub fn selp_u32_imm_into(&mut self, dst: Reg32, a: u32, b: Reg32, p: Pred);
-    /// Selects `a` when predicate `p` is true, else `b` (`selp.f32`).
-    pub fn selp_f32(&mut self, a: RegF32, b: RegF32, p: Pred) -> RegF32;
-    /// Selects bit-exact `f32` immediate `a` when predicate `p` is true, else `b` (`selp.f32`).
-    pub fn selp_f32_imm(&mut self, a: f32, b: RegF32, p: Pred) -> RegF32;
-    /// Adds two 64-bit unsigned registers (`add.u64`).
-    pub fn add_u64(&mut self, a: Reg64, b: Reg64) -> Reg64;
-    /// Adds a 64-bit unsigned immediate to `a` (`add.u64`).
-    pub fn add_u64_imm(&mut self, a: Reg64, c: u64) -> Reg64;
-    /// Computes reusable 64-bit byte offset `row * row_bytes + col * elem_bytes`.
-    pub fn byte_offset_2d(&mut self, row: Reg32, row_bytes: u32, col: Reg32, elem_bytes: u32) -> Reg64;
-    /// Computes overflow-free 64-bit byte address `base + row * row_bytes + col * elem_bytes`.
-    pub fn global_addr_2d(&mut self, base: Reg64, row: Reg32, row_bytes: u32, col: Reg32, elem_bytes: u32) -> Reg64;
-    /// Computes overflow-free 64-bit byte address `base + idx * elem_bytes`.
-    pub fn global_addr_1d(&mut self, base: Reg64, idx: Reg32, elem_bytes: u32) -> Reg64;
-    /// Loads one `f32` value from global memory (`ld.global.f32`).
-    pub fn ld_global_f32(&mut self, addr: Reg64) -> RegF32;
-    /// Loads one `bf16` value from global memory and converts it to `f32` (`ld.global.b16` + `cvt.f32.bf16`).
-    pub fn ld_global_bf16_as_f32(&mut self, addr: Reg64) -> RegF32;
-    /// Loads one `u32` value from global memory (`ld.global.u32`).
-    pub fn ld_global_u32(&mut self, addr: Reg64) -> Reg32;
-    /// Loads one `u64` value from global memory at `ptr + byte_offset` (`ld.global.u64`).
-    pub fn ld_global_u64(&mut self, ptr: Reg64, byte_offset: i32) -> Reg64;
-    /// Loads one signed 32-bit integer from global memory at `ptr + byte_offset` (`ld.global.s32`).
-    pub fn ld_global_s32(&mut self, ptr: Reg64, byte_offset: i32) -> Reg32;
-    /// Loads four 32-bit words (16 bytes) from global memory at `ptr + byte_offset` (`ld.global.v4.b32`).
-    pub fn ld_global_v4_b32(&mut self, ptr: Reg64, byte_offset: i32) -> [Reg32; 4];
-    /// Stores four 32-bit words (16 bytes) to global memory at `ptr + byte_offset` (`st.global.v4.b32`).
-    pub fn st_global_v4_b32(&mut self, ptr: Reg64, byte_offset: i32, vals: [Reg32; 4]);
-    /// Loads four `f32` values (16 bytes) from global memory at `ptr + byte_offset` (`ld.global.v4.f32`).
-    pub fn ld_global_v4_f32(&mut self, ptr: Reg64, byte_offset: i32) -> [RegF32; 4];
-    /// Stores four `f32` values (16 bytes) to global memory at `ptr + byte_offset` (`st.global.v4.f32`).
-    pub fn st_global_v4_f32(&mut self, ptr: Reg64, byte_offset: i32, vals: [RegF32; 4]);
-    /// Unpacks a packed `bf16x2` 32-bit register into `(lo, hi)` `f32` registers (`mov.b32` + `cvt.f32.bf16`).
-    pub fn unpack_bf16x2_to_f32(&mut self, packed: Reg32) -> (RegF32, RegF32);
-    /// Loads one zero-extended `u8` byte from global memory into a [`Reg32`] (`ld.global.u8`).
-    pub fn ld_global_u8_u32(&mut self, addr: Reg64) -> Reg32;
-    /// Loads one `f32` value from CTA shared memory (`ld.shared.f32`).
-    pub fn ld_shared_f32(&mut self, addr: Reg32) -> RegF32;
-    /// Stores one `f32` value to CTA shared memory (`st.shared.f32`).
-    pub fn st_shared_f32(&mut self, addr: Reg32, val: RegF32);
-    /// Loads one `u32` value from CTA shared memory (`ld.shared.u32`).
-    pub fn ld_shared_u32(&mut self, addr: Reg32) -> Reg32;
-    /// Loads one zero-extended `u8` byte from CTA shared memory into a [`Reg32`] (`ld.shared.u8`).
-    pub fn ld_shared_u8_u32(&mut self, addr: Reg32) -> Reg32;
-    /// Stores one `f32` value to global memory (`st.global.f32`).
-    pub fn st_global_f32(&mut self, addr: Reg64, val: RegF32);
-    /// Stores one 32-bit word to global memory (`st.global.b32`).
-    pub fn st_global_b32(&mut self, addr: Reg64, val: Reg32);
-    /// Packs two `f32` values into a `bf16x2` 32-bit register with round-to-nearest-even (`cvt.rn.bf16x2.f32`).
-    pub fn cvt_rn_bf16x2_f32(&mut self, hi: RegF32, lo: RegF32) -> Reg32;
-    /// Converts `val` to `bf16` with round-to-nearest-even and stores to global memory (`cvt.rn.bf16.f32` + `st.global.b16`).
-    pub fn st_global_f32_as_bf16(&mut self, addr: Reg64, val: RegF32);
-    /// Packs two `f32` values into `e5m2x2` with finite saturation and stores 2 bytes to global memory (`cvt.rn.satfinite.e5m2x2.f32` + `st.global.b16`).
-    pub fn st_global_f32x2_as_e5m2x2(&mut self, addr: Reg64, hi: RegF32, lo: RegF32);
-    /// Loads two packed `e5m2` bytes from global memory and converts them into a packed `f16x2` 32-bit register (`ld.global.b16` + `cvt.rn.f16x2.e5m2x2`).
-    pub fn ld_global_e5m2x2_as_f16x2(&mut self, addr: Reg64) -> Reg32;
-    /// Stores one `m8n8` `b16` matrix from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x1[.trans].shared.b16`).
-    pub fn stmatrix_x1_b16(&mut self, smem_addr: Reg32, r0: Reg32, trans: bool);
-    /// Stores two `m8n8` `b16` matrices from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x2[.trans].shared.b16`).
-    pub fn stmatrix_x2_b16(&mut self, smem_addr: Reg32, regs: [Reg32; 2], trans: bool);
-    /// Stores four `m8n8` `b16` matrices from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x4[.trans].shared.b16`).
-    pub fn stmatrix_x4_b16(&mut self, smem_addr: Reg32, regs: [Reg32; 4], trans: bool);
-    /// Encodes a 64-bit Hopper GMMA shared-memory matrix descriptor from CTA shared address `smem_addr`
-    /// and `swizzle` (using canonical `lbo_bytes = 16` and `sbo_bytes = 8 * swizzle.row_bytes()`).
-    pub fn gmma_smem_desc(&mut self, smem_addr: Reg32, swizzle: SwizzleLayout) -> Reg64;
-    /// Advances a 64-bit Hopper GMMA shared-memory descriptor by `byte_delta` bytes (`byte_delta >> 4` descriptor units).
-    pub fn gmma_desc_add_byte_offset(&mut self, desc: Reg64, byte_delta: u32) -> Reg64;
-    /// Enforces warpgroup register-to-async-MMA ordering (`wgmma.fence.sync.aligned`).
-    pub fn wgmma_fence(&mut self);
-    /// Commits all preceding `wgmma.mma_async` instructions into a FIFO group (`wgmma.commit_group.sync.aligned`).
-    pub fn wgmma_commit_group(&mut self);
-    /// Waits until at most `max_pending` committed `wgmma` groups remain in flight (`wgmma.wait_group.sync.aligned`).
-    pub fn wgmma_wait_group(&mut self, max_pending: u32);
-    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with shared A and B descriptors (`n = d.len() * 2`).
-    pub fn wgmma_ss_bf16_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
-    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with explicit A/B transpose flags (`n = d.len() * 2`).
-    pub fn wgmma_ss_bf16_f32_trans(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, scale_d: bool, trans_a: bool, trans_b: bool) -> Result<(), &'static str>;
-    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and K-major shared B descriptor (`n = d.len() * 2`).
-    pub fn wgmma_rs_bf16_f32(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
-    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and transposed (MN-major) shared B descriptor (`n = d.len() * 2`).
-    pub fn wgmma_rs_bf16_f32_trans_b(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
-    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with shared A and B descriptors (`n = d.len() * 2`).
-    pub fn wgmma_ss_f16_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
-    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with explicit A/B transpose flags (`n = d.len() * 2`).
-    pub fn wgmma_ss_f16_f32_trans(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, scale_d: bool, trans_a: bool, trans_b: bool) -> Result<(), &'static str>;
-    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with register A fragment and K-major shared B descriptor (`n = d.len() * 2`).
-    pub fn wgmma_rs_f16_f32(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
-    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with register A fragment and transposed (MN-major) shared B descriptor (`n = d.len() * 2`).
-    pub fn wgmma_rs_f16_f32_trans_b(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
-    /// Issues Hopper SS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with shared A and B descriptors (`n = d.len() * 2`).
-    pub fn wgmma_ss_fp8_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, a_is_e5m2: bool, b_is_e5m2: bool, scale_d: bool) -> Result<(), &'static str>;
-    /// Issues Hopper RS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with register A fragment and shared B descriptor (`n = d.len() * 2`).
-    pub fn wgmma_rs_fp8_f32(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, a_is_e5m2: bool, b_is_e5m2: bool, scale_d: bool) -> Result<(), &'static str>;
-    /// Loads two `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x2.shared.b16`).
-    pub fn ldmatrix_x2_b16(&mut self, smem_addr: Reg32) -> [Reg32; 2];
-    /// Loads two transposed `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16`).
-    pub fn ldmatrix_x2_trans_b16(&mut self, smem_addr: Reg32) -> [Reg32; 2];
-    /// Loads four `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x4.shared.b16`).
-    pub fn ldmatrix_x4_b16(&mut self, smem_addr: Reg32) -> [Reg32; 4];
-    /// Loads four transposed `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16`).
-    pub fn ldmatrix_x4_trans_b16(&mut self, smem_addr: Reg32) -> [Reg32; 4];
-    /// Issues a 16-byte cache-global async copy with dynamic `src_size` zero-fill (`cp.async.cg.shared.global`).
-    pub fn cp_async_16b_zfill(&mut self, smem_addr: Reg32, global_addr: Reg64, src_size: Reg32);
-    /// Performs a relaxed scoped global `f32` atomic add and returns the previous value (`atom.<scope>.global.add.f32`).
-    pub fn atom_add_global_f32(&mut self, scope: AtomicScope, addr: Reg64, val: RegF32) -> RegF32;
-    /// Performs a relaxed scoped global `u32` atomic add and returns the previous value (`atom.<scope>.global.add.u32`).
-    pub fn atom_add_global_u32(&mut self, scope: AtomicScope, addr: Reg64, val: Reg32) -> Reg32;
-    /// Performs a relaxed scoped global `f32` reduction add without returning a value (`red.<scope>.global.add.f32`).
-    pub fn red_add_global_f32(&mut self, scope: AtomicScope, addr: Reg64, val: RegF32);
-    /// Performs a relaxed scoped global `u32` reduction add without returning a value (`red.<scope>.global.add.u32`).
-    pub fn red_add_global_u32(&mut self, scope: AtomicScope, addr: Reg64, val: Reg32);
-    /// Performs a CTA shared-memory `f32` atomic add and returns the previous value (`atom.shared.add.f32`).
-    pub fn atom_add_shared_f32(&mut self, addr: Reg32, val: RegF32) -> RegF32;
-    /// Performs a CTA shared-memory `u32` atomic add and returns the previous value (`atom.shared.add.u32`).
-    pub fn atom_add_shared_u32(&mut self, addr: Reg32, val: Reg32) -> Reg32;
-    /// Materializes a bit-exact `f32` immediate (`mov.f32 %f, 0f...`).
-    pub fn const_f32(&mut self, val: f32) -> RegF32;
-    /// Overwrites an existing `f32` register `dst` with `src` (`mov.f32`).
-    pub fn assign_f32(&mut self, dst: RegF32, src: RegF32);
-    /// Adds two `f32` registers (`add.f32`).
-    pub fn add_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
-    /// Adds a bit-exact `f32` immediate to `a` (`add.f32`).
-    pub fn add_f32_imm(&mut self, a: RegF32, c: f32) -> RegF32;
-    /// Adds `a` and `b` in place into `dst` (`add.f32`).
-    pub fn add_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32);
-    /// Subtracts `b` from `a` (`sub.f32`).
-    pub fn sub_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
-    /// Multiplies two `f32` registers (`mul.f32`).
-    pub fn mul_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
-    /// Multiplies `a` and `b` in place into `dst` (`mul.f32`).
-    pub fn mul_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32);
-    /// Multiplies `a` by a bit-exact `f32` immediate (`mul.f32`).
-    pub fn mul_f32_imm(&mut self, a: RegF32, c: f32) -> RegF32;
-    /// Computes fused multiply-add `a * b + c` with round-to-nearest-even (`fma.rn.f32`).
-    pub fn fma_f32(&mut self, a: RegF32, b: RegF32, c: RegF32) -> RegF32;
-    /// Computes fused multiply-add `dst = a * b + c` in place (`fma.rn.f32`).
-    pub fn fma_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32, c: RegF32);
-    /// Computes IEEE `f32` maximum of `a` and `b` (`max.f32`).
-    pub fn max_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
-    /// Divides `a` by `b` with round-to-nearest-even (`div.rn.f32`).
-    pub fn div_rn_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
-    /// Computes hardware approximate reciprocal square root (`rsqrt.approx.f32`).
-    pub fn rsqrt_approx_f32(&mut self, a: RegF32) -> RegF32;
-    /// Computes hardware approximate base-2 exponential (`ex2.approx.f32`).
-    pub fn ex2_approx_f32(&mut self, a: RegF32) -> RegF32;
-    /// Computes hardware approximate flush-to-zero base-2 exponential (`ex2.approx.ftz.f32`).
-    pub fn ex2_approx_ftz_f32(&mut self, a: RegF32) -> RegF32;
-    /// Computes hardware approximate flush-to-zero reciprocal (`rcp.approx.ftz.f32`).
-    pub fn rcp_approx_ftz_f32(&mut self, a: RegF32) -> RegF32;
-    /// Exchanges one `f32` value with the warp lane at XOR distance `offset` (`shfl.sync.bfly.b32`).
-    pub fn shfl_bfly_f32(&mut self, val: RegF32, offset: u32) -> RegF32;
-    /// Full-warp (`0xffffffff`) 5-step butterfly sum reduction across all 32 lanes.
-    pub fn warp_reduce_sum_f32(&mut self, val: RegF32) -> RegF32;
-    /// Commits all prior `cp.async` transfers into a completion group (`cp.async.commit_group`).
-    pub fn cp_async_commit_group(&mut self);
-    /// Waits until at most `pending` committed `cp.async` groups remain in flight (`cp.async.wait_group`).
-    pub fn cp_async_wait_group(&mut self, pending: u32);
-    /// Issues `fence.proxy.async.shared::cta;` to make prior generic shared-memory writes visible
-    /// to subsequent `cp.async.bulk` / `cp.async.bulk.tensor` shared-to-global transfers.
-    pub fn fence_proxy_async_shared_cta(&mut self);
-    /// Issues `fence.mbarrier_init.release.cluster;` to publish preceding `mbarrier.init` calls.
-    pub fn fence_mbarrier_init_release_cluster(&mut self);
-    /// Issues `fence.proxy.alias;` to order aliased multicast (`multimem`) and unicast generic proxies.
-    pub fn fence_proxy_alias(&mut self);
-    /// Performs a release-ordered scoped global `u32` store (`st.release.<scope>.global.u32`).
-    pub fn st_release_global_u32(&mut self, scope: AtomicScope, addr: Reg64, val: Reg32);
-    /// Emits a wraparound-safe modular `ld.acquire.<scope>.global.u32` spin-wait until `(*addr - target) >= 0` in signed 32-bit arithmetic.
-    pub fn spin_acquire_u32_at_least(&mut self, scope: AtomicScope, addr: Reg64, target: Reg32);
-    /// Performs a Hopper `sm_90a` NVSwitch release-ordered multicast `u32` add reduction (`multimem.red.release.<scope>.global.add.u32`).
-    pub fn multimem_red_release_add_u32(&mut self, scope: AtomicScope, addr: Reg64, val: u32);
-    /// Performs a Hopper `sm_90a` NVSwitch multicast 128-bit `f32` sum load-reduce (`multimem.ld_reduce.relaxed.<scope>.global.add.v4.f32`).
-    pub fn multimem_ld_reduce_add_v4_f32(&mut self, scope: AtomicScope, addr: Reg64) -> [RegF32; 4];
-    /// Performs a Hopper `sm_90a` NVSwitch multicast 128-bit `bf16x2` FP32-accumulated sum load-reduce (`multimem.ld_reduce.relaxed.<scope>.global.add.acc::f32.v4.bf16x2`).
-    pub fn multimem_ld_reduce_add_v4_bf16x2_acc_f32(&mut self, scope: AtomicScope, addr: Reg64) -> [Reg32; 4];
-    /// Performs a Hopper `sm_90a` NVSwitch multicast 128-bit `bf16x2` vector store (`multimem.st.relaxed.<scope>.global.v4.bf16x2`).
-    pub fn multimem_st_v4_bf16x2(&mut self, scope: AtomicScope, addr: Reg64, vals: [Reg32; 4]);
-    /// Commits all prior `bulk_group` TMA S2G transfers into one FIFO completion group.
-    pub fn cp_async_bulk_commit_group(&mut self);
-    /// Waits until at most `max_pending` committed `bulk_group` TMA S2G transfers remain in flight.
-    pub fn cp_async_bulk_wait_group(&mut self, max_pending: u32);
-    /// Waits until shared-memory reads for all but `max_pending` committed `bulk_group` S2G
-    /// transfers have completed, allowing safe shared-memory reuse.
-    pub fn cp_async_bulk_wait_group_read(&mut self, max_pending: u32);
-    /// Waits for prior Programmatic Dependent Launch grid dependencies (`griddepcontrol.wait`).
-    pub fn pdl_wait(&mut self);
-    /// Signals dependent grids to launch under Programmatic Dependent Launch (`griddepcontrol.launch_dependents`).
-    pub fn pdl_launch_dependents(&mut self);
-    /// Synchronizes all threads within the CTA at barrier 0 (`bar.sync 0`).
-    pub fn bar_sync(&mut self);
-    /// Synchronizes `thread_count` threads on named barrier `bar_id` (`bar.sync {bar_id}, {thread_count}`).
-    pub fn bar_sync_named(&mut self, bar_id: u32, thread_count: u32);
-    /// Arrives without waiting on named barrier `bar_id` for `thread_count` participating threads (`bar.arrive {bar_id}, {thread_count}`).
-    pub fn bar_arrive_named(&mut self, bar_id: u32, thread_count: u32);
-    /// Increases the calling warpgroup's register budget to `reg_count` (`setmaxnreg.inc.sync.aligned.u32`).
-    pub fn setmaxnreg_inc(&mut self, reg_count: u32);
-    /// Decreases the calling warpgroup's register budget to `reg_count` (`setmaxnreg.dec.sync.aligned.u32`).
-    pub fn setmaxnreg_dec(&mut self, reg_count: u32);
-    /// Arrives at and waits on the cluster-wide CTA barrier (`barrier.cluster.arrive` + `barrier.cluster.wait`).
-    pub fn cluster_sync(&mut self);
-    /// Compares unsigned `a >= b` into a predicate register (`setp.ge.u32`).
-    pub fn setp_ge_u32(&mut self, a: Reg32, b: Reg32) -> Pred;
-    /// Compares signed `a >= imm` into a predicate register (`setp.ge.s32`).
-    pub fn setp_ge_s32_imm(&mut self, a: Reg32, imm: i32) -> Pred;
-    /// Compares unsigned `a < b` into a predicate register (`setp.lt.u32`).
-    pub fn setp_lt_u32(&mut self, a: Reg32, b: Reg32) -> Pred;
-    /// Compares unsigned `a < c` into a predicate register (`setp.lt.u32`).
-    pub fn setp_lt_u32_imm(&mut self, a: Reg32, c: u32) -> Pred;
-    /// Compares unsigned `a > b` into a predicate register (`setp.gt.u32`).
-    pub fn setp_gt_u32(&mut self, a: Reg32, b: Reg32) -> Pred;
-    /// Compares unsigned `a == b` into a predicate register (`setp.eq.u32`).
-    pub fn setp_eq_u32(&mut self, a: Reg32, b: Reg32) -> Pred;
-    /// Compares unsigned `a == c` into a predicate register (`setp.eq.u32`).
-    pub fn setp_eq_u32_imm(&mut self, a: Reg32, c: u32) -> Pred;
-    /// Compares unsigned `a != c` into a predicate register (`setp.ne.u32`).
-    pub fn setp_ne_u32_imm(&mut self, a: Reg32, c: u32) -> Pred;
-    /// Branches to the kernel exit label `L_DONE` when `cond` is true.
-    pub fn return_if(&mut self, cond: Pred);
-    /// Emits a structured conditional block executed when `cond` is true.
-    pub fn if_then(&mut self, cond: Pred, body: impl FnOnce(&mut Self));
-    /// Emits a structured two-branch conditional selecting `then_body` or `else_body` on `cond`.
-    pub fn if_else(&mut self, cond: Pred, then_body: impl FnOnce(&mut Self), else_body: impl FnOnce(&mut Self));
-    /// Emits a canonical `while (iv <= bound)` signed loop with `iv += 1` back-edge.
-    pub fn while_le_s32(&mut self, iv: Reg32, bound: Reg32, body: impl FnOnce(&mut Self, Reg32));
-    /// Emits a canonical `while (iv < bound)` unsigned loop with `iv += step` back-edge.
-    pub fn while_lt_u32_step(&mut self, iv: Reg32, bound: Reg32, step: u32, body: impl FnOnce(&mut Self, Reg32));
-    /// Finishes construction and emits deterministic canonical `.version 8.7` PTX for the configured target.
-    pub fn finish(self) -> (String, u32);
+    /// Dynamic `.extern .shared` reservation in bytes.
+    pub fn dynamic_smem_bytes(&self) -> u32;
 }
 
-/// Aligned sub-allocator over a module-scope `.extern .shared .align <N> .b8 <name>[]` arena.
-// traits: Clone, Debug, Eq, PartialEq, Send, Sync
-pub struct ExternSmemArena { /* opaque */ }
-impl ExternSmemArena {
-    /// Declares `.extern .shared .align 128 .b8 {name}[];` on `kb` and starts an arena at offset 0.
-    /// Subsequent [`Self::alloc`] calls with stricter alignment automatically promote the emitted
-    /// `.extern .shared .align` directive when [`SmemSlice::addr`] or [`Self::base_addr`] is used.
-    pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Self;
-    /// Declares `.extern .shared .align <align> .b8 {name}[];` on `kb` with an explicit fixed
-    /// arena alignment and starts an arena at offset 0.
-    pub fn declare_aligned(kb: &mut KernelBuilder, name: impl Into<String>, align: SmemAlign) -> Self;
-    /// Returns the PTX symbol name of this `.extern .shared` arena.
-    pub fn name(&self) -> &str;
-    /// Sub-allocates `bytes` aligned to `align`, returning a typed [`SmemSlice`].
-    pub fn alloc(&mut self, bytes: u32, align: SmemAlign) -> SmemSlice;
-    /// Total byte size reserved across all sub-allocations in this arena.
-    pub fn total_bytes(&self) -> u32;
-    /// Loads the 32-bit CTA shared-memory base address of this dynamic arena.
-    pub fn base_addr(&self, kb: &mut KernelBuilder) -> Reg32;
+/// Construction errors are local to the author. They are not counterexamples.
+// traits: Clone, Copy, Debug, Eq, PartialEq, Send, Sync
+pub enum Error {
+    /// Register bank, shared-memory, nesting, or index capacity exceeded.
+    Capacity,
+    /// Operand or register referenced outside its active lexical scope.
+    OutOfScope,
+    /// Loop induction step must be strictly positive.
+    ZeroStep,
+    /// Warp shuffle butterfly lane offset must be in `0..32`.
+    InvalidShuffleOffset(u32),
+    /// Hopper WGMMA instruction requires `TargetArch::Sm90a`.
+    UnsupportedWgmmaTarget(TargetArch),
+    /// `setmaxnreg` requires `TargetArch::Sm90a` or `TargetArch::Sm120a`.
+    UnsupportedSetMaxNRegTarget(TargetArch),
+    /// WGMMA accumulator slot count must be a multiple of 4 in `4..=128`.
+    InvalidWgmmaSlots(usize),
+    /// WGMMA pending group bound must be in `0..=7`.
+    InvalidWgmmaPending(u32),
+    /// Register budget must be a multiple of 8 in the architecture range.
+    InvalidMaxNReg(u32),
+    /// Launch grid expression contains a zero divisor.
+    InvalidGridExpr,
+    /// Shared-memory alignment must be a power of two in `16..=1024`.
+    InvalidSharedAlignment(u32),
+    /// Only one `.extern .shared` arena may be declared per kernel.
+    DuplicateExternShared,
+    /// Multi-slot `mbarrier` ring requires at least two pipeline stages.
+    InvalidRingStages(u32),
+    /// WGMMA shared descriptors do not support `SwizzleKind::Pad16B`.
+    UnsupportedWgmmaSwizzle(SwizzleKind),
+    /// WGMMA descriptor byte delta must be a multiple of 16 bytes.
+    UnalignedDescriptorOffset(u32),
+    /// Swizzled shared-memory row stride violates alignment requirements.
+    InvalidSwizzleStride(u32),
+    /// Multi-output instruction named the same destination register twice.
+    DuplicateDestination,
+    /// Shared-memory declarations are allowed only at top-level kernel scope.
+    NestedSharedDeclaration,
+    /// Tensor-map declarations are allowed only at top-level kernel scope.
+    NestedTensorMapDeclaration,
+    /// Standalone parameter declarations are allowed only at top-level kernel scope.
+    NestedParamDeclaration,
+    /// Tensor-map rank, box dimensions, or element strides are out of range.
+    InvalidTensorMapShape,
+    /// Peer pointer table must name at least one rank.
+    InvalidRankCount(u32),
+    /// Static shared barrier region is smaller than 8 bytes.
+    ShortBarrierRegion,
+    /// Barrier expected arrival count must be in `1..(1 << 20)`.
+    InvalidArrivalCount(u32),
+    /// Barrier transaction byte count must be below `1 << 20`.
+    InvalidTransactionSize(u32),
+    /// Immediate barrier parity must be `0` or `1`.
+    InvalidParity(u32),
+    /// Bulk async wait group bound must be in `0..=7`.
+    InvalidBulkPending(u32),
+    /// Shared-memory region or slice size must be nonzero.
+    EmptySharedRegion,
+    /// Loop carry registers are aliased, invalid, or mismatched at backedge.
+    InvalidLoopState,
+    /// Branch-carried state registers are aliased or mismatched at arm exit.
+    InvalidBranchState,
+    /// Attempted to overwrite a register declared outside the current loop.
+    LoopInvariant,
+    /// Observation hint targeted a nested or non-top-level definition.
+    NestedObservation,
+    /// Scalar parameter binding or dtype is unsupported by the contract ABI.
+    ScalarParameters,
+    /// Standalone named parameter called inside an `OpSpec`-bound kernel.
+    OpBoundAbi,
+    /// Parameter name is not a valid unique PTX identifier.
+    InvalidParamName,
+    /// Pointer parameter storage must be F32, BF16, U32, I32 or U64.
+    UnsupportedPointerStorage(Storage),
+    /// Operator math-interface projection failed.
+    Projection(Error),
+    /// Read of a register definition that was overwritten by a later write.
+    Superseded {
+        /// Site index of the stale definition.
+        definition: u32,
+        /// Site index of the overwriting definition.
+        replacement: u32,
+    },
+    /// Failed to encode or decode the frozen operator specification frame.
+    Contract(WireError),
+    /// Failed to encode or decode the frozen kernel program frame.
+    Program(WireError),
+    /// Failed to encode or decode the frozen launch metadata frame.
+    Launch(WireError),
+    /// Failed to encode the canonical advisory hints frame.
+    Hints(WireError),
+    /// Failed to lower or encode canonical PTX bytes.
+    Emit(EmitError),
 }
 
-/// Handle to a statically declared `.shared` memory symbol and its compile-time layout.
-// traits: Clone, Debug, Eq, PartialEq, Send, Sync
-pub struct SmemRegion { /* opaque */ }
-impl SmemRegion {
-    /// Returns the PTX symbol name of this shared-memory region.
-    pub fn name(&self) -> &str;
-    /// Returns the declared alignment of this region in bytes.
+/// Result alias using the local construction [`Error`].
+pub type Result<T> = Result<T, Error>;
+
+// ============================================================================
+// 2. Typed Kernel Builder, Control Flow & Observations
+// ============================================================================
+
+/// Typed PTX with structured control flow. Hints never mutate the physical body.
+// traits: Send, Sync
+pub struct Kernel<'k> { /* opaque */ }
+impl<'k> Kernel<'k> {
+    /// Append a tensor-map parameter after the ordinary arguments. Axis order is
+    /// descriptor order. This checks field ranges, not layout, alignment, bounds
+    /// or whether a particular hardware descriptor can realize the requested tile.
+    pub fn tensor_map<A, D, const R: usize>(&mut self, port: Port<'k, A, D, R>, box_dims: [u32; R], elem_strides: [u32; R], swizzle: SwizzleKind, oob_zero: bool) -> Result<TensorMap<'k, R>>;
+    /// Declare a 2D unit-stride swizzled TMA tensor-map parameter.
+    pub fn tensor_map_2d<A, D>(&mut self, port: Port<'k, A, D, 2>, box_dims: [u32; 2], swizzle: SwizzleKind, oob_zero: bool) -> Result<TensorMap<'k, 2>>;
+    /// Declare a named by-value TMA tensor-map parameter in a standalone
+    /// `build_unverified` kernel opening. Rejected in `OpSpec`-bound `build`.
+    pub fn param_tensor_map<const R: usize>(&mut self, name: &str, box_dims: [u32; R], elem_strides: [u32; R], swizzle: SwizzleKind, oob_zero: bool) -> Result<TensorMap<'k, R>>;
+    /// Materialize the address of the descriptor parameter, not its first word.
+    pub fn ld_param_tensor_map<const R: usize>(&mut self, dst: Reg<'k, Reg64>, map: TensorMap<'k, R>) -> Result<TensorDescriptor<'k, R>>;
+    /// Issue a TMA global-to-shared bulk tensor copy (`cp.async.bulk.tensor`).
+    pub fn tma_load_g2s<const R: usize>(&mut self, dst: Def<'k, Reg32>, desc: TensorDescriptor<'k, R>, coords: [Def<'k, Reg32>; R], barrier: impl Into<Mbarrier<'k>>) -> Result<()>;
+    /// Issue a TMA shared-to-global bulk tensor store (`cp.async.bulk.tensor`).
+    pub fn tma_store_s2g<const R: usize>(&mut self, desc: TensorDescriptor<'k, R>, coords: [Def<'k, Reg32>; R], src: Def<'k, Reg32>) -> Result<()>;
+    /// Commit prior bulk async shared-to-global stores (`cp.async.bulk.commit_group`).
+    pub fn bulk_commit_group(&mut self) -> Result<()>;
+    /// Wait until at most `max_pending` committed bulk async groups remain.
+    pub fn bulk_wait_group(&mut self, max_pending: u32) -> Result<()>;
+    /// Wait only for source reads, not completion of destination writes.
+    pub fn bulk_wait_group_read(&mut self, max_pending: u32) -> Result<()>;
+    /// Initialize an `mbarrier` object with `expected_arrivals`.
+    pub fn mbarrier_init(&mut self, target: impl Into<Mbarrier<'k>>, expected_arrivals: u32) -> Result<()>;
+    /// Release initialized `mbarrier` state across the cluster (`fence.mbarrier_init.release.cluster`).
+    pub fn fence_mbarrier_init_release_cluster(&mut self) -> Result<()>;
+    /// Arrive at an `mbarrier` while funding `tx_bytes` of expected async transfer bytes.
+    pub fn mbarrier_arrive_expect_tx(&mut self, target: impl Into<Mbarrier<'k>>, tx_bytes: u32) -> Result<()>;
+    /// Signal a single thread arrival on an `mbarrier` (`mbarrier.arrive`).
+    pub fn mbarrier_arrive(&mut self, target: impl Into<Mbarrier<'k>>) -> Result<()>;
+    /// Lowering retries `try_wait.parity` until the returned predicate is true.
+    pub fn mbarrier_wait_parity(&mut self, dst: Reg<'k, Pred>, target: impl Into<Mbarrier<'k>>, parity: impl Into<Source<'k, Reg32>>) -> Result<Def<'k, Pred>>;
+    /// Load a 32-bit unsigned word from global memory (`ld.global.u32`).
+    pub fn ld_global_u32(&mut self, dst: Reg<'k, Reg32>, addr: Def<'k, Reg64>) -> Result<Def<'k, Reg32>>;
+    /// Store a 32-bit unsigned word to global memory (`st.global.u32`).
+    pub fn st_global_u32(&mut self, addr: Def<'k, Reg64>, value: Def<'k, Reg32>) -> Result<()>;
+    /// Load a 64-bit unsigned word, such as one peer base address, from
+    /// global memory (`ld.global.u64`).
+    pub fn ld_global_u64(&mut self, dst: Reg<'k, Reg64>, addr: Def<'k, Reg64>) -> Result<Def<'k, Reg64>>;
+    /// Perform one system-scope acquire load of a 32-bit mailbox word
+    /// (`ld.acquire.sys.global.u32`). It neither polls nor waits for a value.
+    pub fn ld_acquire_sys_global_u32(&mut self, dst: Reg<'k, Reg32>, addr: Def<'k, Reg64>) -> Result<Def<'k, Reg32>>;
+    /// Perform one system-scope release store of a 32-bit mailbox word
+    /// (`st.release.sys.global.u32`).
+    pub fn st_release_sys_global_u32(&mut self, addr: Def<'k, Reg64>, value: Def<'k, Reg32>) -> Result<()>;
+    /// Approximate the reciprocal square root with `rsqrt.approx.ftz.f32`.
+    pub fn rsqrt_approx_ftz_f32(&mut self, dst: Reg<'k, RegF32>, src: Def<'k, RegF32>) -> Result<Def<'k, RegF32>>;
+    /// Append a `.u64` peer pointer table parameter after the ordinary
+    /// arguments and load its address. The table holds `rank_count`
+    /// little-endian 64-bit base addresses of symmetric copies of the
+    /// buffer behind `port`; it is not that buffer.
+    pub fn peer_ptr_table<A, D, const R: usize>(&mut self, dst: Reg<'k, Reg64>, port: Port<'k, A, D, R>, rank_count: u32) -> Result<Def<'k, Reg64>>;
+    /// Declare and load a named peer pointer table parameter in a standalone
+    /// `build_unverified` kernel opening. Rejected in `OpSpec`-bound `build`.
+    pub fn param_peer_ptr_table(&mut self, dst: Reg<'k, Reg64>, name: &str, rank_count: u32) -> Result<Def<'k, Reg64>>;
+    /// Observe an F32 definition for top-level `represents` or scoped
+    /// (`represents_point`, `represents_symbolic`, `represents_prefix`) hints.
+    /// Top-level `represents` on a nested definition fails finalization with
+    /// `NestedObservation`; scoped variants work across `TopLevel`, `LoopHeader`,
+    /// and `LoopBody`.
+    pub fn hint(&mut self, result: Def<'k, RegF32>) -> Hint<'_, 'k>;
+    /// Capture the static `(statement, scope)` handle of the most recently emitted
+    /// statement in the active top-level, loop, or `warpgroup_specialize` scope.
+    pub fn hint_site(&self) -> Result<HintSite<'k>>;
+    /// Attach an advisory [`ReadsFrom`] producer-consumer link with affine
+    /// generation lag `consumer_gen = generation_stride * producer_gen + generation_offset`.
+    /// Emits zero PTX instructions and never mutates the physical body.
+    pub fn hint_reads_from(&mut self, consumer: HintSite<'k>, producer: HintSite<'k>, generation_stride: i32, generation_offset: i32);
+    /// Attach an advisory [`Track`] loop-header invariant DAG to the enclosing
+    /// top-level counted loop. Fails with `OutOfScope` if called outside a loop.
+    pub fn hint_track(&mut self, build: impl FnOnce(&mut TrackBuilder<'k>) -> TrackExpr<'k>) -> Result<()>;
+    /// Attach an advisory [`Track`] loop-header invariant DAG to the loop
+    /// identified by `loop_site` (captured at loop entry or immediately after exit).
+    pub fn hint_track_at(&mut self, loop_site: HintSite<'k>, build: impl FnOnce(&mut TrackBuilder<'k>) -> TrackExpr<'k>) -> Result<()>;
+    /// Allocate a fresh virtual predicate register in the current scope.
+    pub fn pred(&mut self) -> Result<Reg<'k, Pred>>;
+    /// Compare two 32-bit unsigned operands with `setp.<op>.u32`.
+    pub fn setp_u32(&mut self, dst: Reg<'k, Pred>, op: CmpOp, lhs: Def<'k, Reg32>, rhs: impl Into<Source<'k, Reg32>>) -> Result<Def<'k, Pred>>;
+    /// Author both arms from the same incoming definitions. Local declarations
+    /// stay local; write an incoming register again after the join if either
+    /// arm changed it. A failed arm commits neither branch nor its hints.
+    pub fn if_else(&mut self, cond: Def<'k, Pred>, then_arm: impl FnOnce(&mut Self) -> Result<()>, else_arm: impl FnOnce(&mut Self) -> Result<()>) -> Result<()>;
+    /// Author a single-arm conditional statement with an empty else branch.
+    pub fn if_then(&mut self, cond: Def<'k, Pred>, then_arm: impl FnOnce(&mut Self) -> Result<()>) -> Result<()>;
+    /// Author a two-arm conditional that carries live U32 and F32 register state
+    /// across the join without inserting copies. Both arms receive the same
+    /// incoming definitions and must return current definitions of those exact
+    /// registers in order. Returned definitions are fresh at the join site.
+    pub fn if_else_state<const U: usize, const F: usize>(&mut self, cond: Def<'k, Pred>, (words, floats): LoopState<'k, U, F>, then_arm: impl FnOnce(&mut Self, LoopState<'k, U, F>) -> Result<LoopState<'k, U, F>>, else_arm: impl FnOnce(&mut Self, LoopState<'k, U, F>) -> Result<LoopState<'k, U, F>>) -> Result<LoopState<'k, U, F>>;
+    /// Author a single-arm conditional that carries live U32 and F32 register
+    /// state across the join, preserving incoming definitions when `cond` is false.
+    pub fn if_then_state<const U: usize, const F: usize>(&mut self, cond: Def<'k, Pred>, state: LoopState<'k, U, F>, then_arm: impl FnOnce(&mut Self, LoopState<'k, U, F>) -> Result<LoopState<'k, U, F>>) -> Result<LoopState<'k, U, F>>;
+    /// Partition a multi-warpgroup CTA into warpgroup 0 (`producer`) and
+    /// remaining warpgroups (`consumer`), passing `wg = tid_x >> 7` to the
+    /// consumer callback.
+    pub fn warpgroup_specialize(&mut self, tid_x: Def<'k, Reg32>, producer: impl FnOnce(&mut Self) -> Result<()>, consumer: impl FnOnce(&mut Self, Def<'k, Reg32>) -> Result<()>) -> Result<()>;
+    /// Author `while iv < limit { body; iv += step; }` once. The step must
+    /// be positive; construction does not prove absence of wrap or termination.
+    pub fn while_lt_u32<const U: usize, const F: usize>(&mut self, iv: Def<'k, Reg32>, limit: Def<'k, Reg32>, step: u32, (words, floats): LoopState<'k, U, F>, body: impl FnOnce(&mut Self, Def<'k, Reg32>, LoopState<'k, U, F>) -> Result<LoopState<'k, U, F>>) -> Result<(Def<'k, Reg32>, LoopState<'k, U, F>)>;
+    /// Allocate a fresh virtual 32-bit unsigned register in the current scope.
+    pub fn r(&mut self) -> Result<Reg<'k, Reg32>>;
+    /// Allocate a fresh virtual 64-bit unsigned register in the current scope.
+    pub fn rd(&mut self) -> Result<Reg<'k, Reg64>>;
+    /// Allocate a fresh virtual 32-bit floating-point register in the current scope.
+    pub fn f32(&mut self) -> Result<Reg<'k, RegF32>>;
+    /// Declare and load a named 64-bit pointer parameter in a standalone
+    /// `build_unverified` kernel opening. Rejected in `OpSpec`-bound `build`.
+    pub fn param_u64(&mut self, dst: Reg<'k, Reg64>, name: &str) -> Result<Def<'k, Reg64>>;
+    /// Declare and load a named 32-bit unsigned scalar parameter in a standalone
+    /// kernel opening. Rejected in `OpSpec`-bound `build`.
+    pub fn param_u32(&mut self, dst: Reg<'k, Reg32>, name: &str) -> Result<Def<'k, Reg32>>;
+    /// Load a 32-bit unsigned scalar parameter (`Storage::U32`) into a 32-bit register.
+    pub fn ld_param_u32<A>(&mut self, dst: Reg<'k, Reg32>, port: Port<'k, A, Int, 0>) -> Result<Def<'k, Reg32>>;
+    /// Load the global byte address of an F32, BF16, U32 or I32 buffer.
+    /// For a table of 64-bit peer addresses, use `peer_ptr_table` or
+    /// `param_peer_ptr_table`.
+    pub fn ld_param_u64<A, D, const R: usize>(&mut self, dst: Reg<'k, Reg64>, port: Port<'k, A, D, R>) -> Result<Def<'k, Reg64>>;
+    /// Read a PTX special register such as thread or CTA coordinates.
+    pub fn read_special(&mut self, dst: Reg<'k, Reg32>, reg: SpecialReg) -> Result<Def<'k, Reg32>>;
+    /// Copy or materialize a 32-bit unsigned value (`mov.u32`).
+    pub fn mov_u32(&mut self, dst: Reg<'k, Reg32>, src: impl Into<Source<'k, Reg32>>) -> Result<Def<'k, Reg32>>;
+    /// Unsigned 32-bit wrapping addition (`add.u32`).
+    pub fn add_u32(&mut self, dst: Reg<'k, Reg32>, a: Def<'k, Reg32>, b: impl Into<Source<'k, Reg32>>) -> Result<Def<'k, Reg32>>;
+    /// Unsigned 32-bit wrapping subtraction (`sub.u32`).
+    pub fn sub_u32(&mut self, dst: Reg<'k, Reg32>, a: Def<'k, Reg32>, b: impl Into<Source<'k, Reg32>>) -> Result<Def<'k, Reg32>>;
+    /// Low 32 bits of unsigned 32-bit multiplication (`mul.lo.u32`).
+    pub fn mul_lo_u32(&mut self, dst: Reg<'k, Reg32>, a: Def<'k, Reg32>, b: impl Into<Source<'k, Reg32>>) -> Result<Def<'k, Reg32>>;
+    /// Low 32 bits of unsigned multiply-add (`mad.lo.u32`).
+    pub fn mad_lo_u32(&mut self, dst: Reg<'k, Reg32>, a: Def<'k, Reg32>, b: impl Into<Source<'k, Reg32>>, c: Def<'k, Reg32>) -> Result<Def<'k, Reg32>>;
+    /// Unsigned 32-bit minimum (`min.u32`).
+    pub fn min_u32(&mut self, dst: Reg<'k, Reg32>, lhs: Def<'k, Reg32>, rhs: Def<'k, Reg32>) -> Result<Def<'k, Reg32>>;
+    /// Select one 32-bit unsigned source using the current predicate (`selp.u32`).
+    pub fn selp_u32(&mut self, dst: Reg<'k, Reg32>, when_true: impl Into<Source<'k, Reg32>>, when_false: impl Into<Source<'k, Reg32>>, condition: Def<'k, Pred>) -> Result<Def<'k, Reg32>>;
+    /// Shift left, producing zero for counts of 32 or more.
+    pub fn shl_b32(&mut self, dst: Reg<'k, Reg32>, src: Def<'k, Reg32>, shift: u32) -> Result<Def<'k, Reg32>>;
+    /// Shift right logically, producing zero for counts of 32 or more.
+    pub fn shr_u32(&mut self, dst: Reg<'k, Reg32>, src: Def<'k, Reg32>, shift: u32) -> Result<Def<'k, Reg32>>;
+    /// Mask a word with an immediate.
+    pub fn and_b32(&mut self, dst: Reg<'k, Reg32>, src: Def<'k, Reg32>, mask: u32) -> Result<Def<'k, Reg32>>;
+    /// XOR a word with a register or immediate.
+    pub fn xor_b32(&mut self, dst: Reg<'k, Reg32>, lhs: Def<'k, Reg32>, rhs: impl Into<Source<'k, Reg32>>) -> Result<Def<'k, Reg32>>;
+    /// Zero-extend a 32-bit word to a 64-bit register.
+    pub fn cvt_u64_u32(&mut self, dst: Reg<'k, Reg64>, src: Def<'k, Reg32>) -> Result<Def<'k, Reg64>>;
+    /// Bitwise OR with a 64-bit immediate.
+    pub fn or_b64_imm(&mut self, dst: Reg<'k, Reg64>, src: Def<'k, Reg64>, imm64: u64) -> Result<Def<'k, Reg64>>;
+    /// Widening unsigned 32x32 to 64-bit multiplication (`mul.wide.u32`).
+    pub fn mul_wide_u32(&mut self, dst: Reg<'k, Reg64>, a: Def<'k, Reg32>, b: impl Into<Source<'k, Reg32>>) -> Result<Def<'k, Reg64>>;
+    /// Unsigned 64-bit register addition (`add.u64`).
+    pub fn add_u64(&mut self, dst: Reg<'k, Reg64>, a: Def<'k, Reg64>, b: Def<'k, Reg64>) -> Result<Def<'k, Reg64>>;
+    /// Unsigned 64-bit addition with a 64-bit immediate (`add.u64`).
+    pub fn add_u64_imm(&mut self, dst: Reg<'k, Reg64>, a: Def<'k, Reg64>, imm64: u64) -> Result<Def<'k, Reg64>>;
+    /// Load a 32-bit floating-point word from global memory (`ld.global.f32`).
+    pub fn ld_global_f32(&mut self, dst: Reg<'k, RegF32>, addr: Def<'k, Reg64>) -> Result<Def<'k, RegF32>>;
+    /// Store a 32-bit floating-point word to global memory (`st.global.f32`).
+    pub fn st_global_f32(&mut self, addr: Def<'k, Reg64>, value: Def<'k, RegF32>) -> Result<()>;
+    /// Load a BF16 word at a global byte address and widen it to F32.
+    /// The pair defines one observable result.
+    pub fn ld_global_bf16_to_f32(&mut self, dst: Reg<'k, RegF32>, addr: Def<'k, Reg64>) -> Result<Def<'k, RegF32>>;
+    /// Round an F32 value to BF16 with `cvt.rn.bf16.f32` and store the
+    /// resulting word at a global byte address.
+    pub fn st_global_f32_as_bf16(&mut self, addr: Def<'k, Reg64>, value: Def<'k, RegF32>) -> Result<()>;
+    /// Copy or materialize a 32-bit floating-point value (`mov.f32`).
+    pub fn mov_f32(&mut self, dst: Reg<'k, RegF32>, src: impl Into<Source<'k, RegF32>>) -> Result<Def<'k, RegF32>>;
+    /// Select one F32 source using the current predicate. Both sources must
+    /// be live, even if one will not be selected on any lane.
+    pub fn selp_f32(&mut self, dst: Reg<'k, RegF32>, when_true: impl Into<Source<'k, RegF32>>, when_false: Def<'k, RegF32>, condition: Def<'k, Pred>) -> Result<Def<'k, RegF32>>;
+    /// Declare a static `.shared .align 16 .b8` array at kernel scope only.
+    /// Visible in all subsequent bodies. The aligned footprint, including
+    /// inter-array padding, must fit the 48 KiB static (non-opt-in) budget.
+    pub fn shared_b8(&mut self, bytes: u32) -> Result<SharedB8<'k>>;
+    /// Declare a static `.shared .align <align_bytes> .b8` array at kernel
+    /// scope only, where `align_bytes` is a power of two in `16..=1024`.
+    pub fn shared_b8_aligned(&mut self, bytes: u32, align_bytes: u32) -> Result<SharedB8<'k>>;
+    /// Declare the single `.extern .shared .align <align_bytes> .b8` dynamic
+    /// shared-memory region at kernel scope (`> 48 KiB` opt-in capacity up to
+    /// the target hardware limit). A second extern declaration is rejected
+    /// because PTX aliases multiple `.extern .shared` symbols at offset 0.
+    pub fn extern_shared_b8(&mut self, bytes: u32, align_bytes: u32) -> Result<SharedB8<'k>>;
+    /// Declare a single `.extern .shared` dynamic byte arena and return a
+    /// lifetime-branded sub-allocator for disjoint aligned tiles.
+    pub fn shared_arena(&mut self, bytes: u32, align_bytes: u32) -> Result<SharedArena<'k>>;
+    /// Compute a canonical swizzled CTA shared-memory address for `(row, col_bytes)`.
+    pub fn swizzled_smem_addr(&mut self, dst: Reg<'k, Reg32>, base: Def<'k, Reg32>, row: Def<'k, Reg32>, col_bytes: Def<'k, Reg32>, row_bytes: u32, swizzle: SwizzleKind) -> Result<Def<'k, Reg32>>;
+    /// Materialize the region's shared address in a 32-bit register.
+    pub fn smem_base(&mut self, dst: Reg<'k, Reg32>, region: SharedB8<'k>) -> Result<Def<'k, Reg32>>;
+    /// Pack two F32 definitions into BF16 halves, high operand first.
+    pub fn cvt_rn_bf16x2_f32(&mut self, dst: Reg<'k, Reg32>, hi: Def<'k, RegF32>, lo: Def<'k, RegF32>) -> Result<Def<'k, Reg32>>;
+    /// Store four m8n8 B16 matrices to shared memory, optionally transposed.
+    pub fn stmatrix_x4_b16(&mut self, addr: Def<'k, Reg32>, vals: [Def<'k, Reg32>; 4], trans: bool) -> Result<()>;
+    /// Load four m8n8 B16 matrices in destination order, optionally transposed.
+    /// The address may alias one of the four distinct destinations.
+    pub fn ldmatrix_x4_b16(&mut self, dst: [Reg<'k, Reg32>; 4], addr: Def<'k, Reg32>, trans: bool) -> Result<[Def<'k, Reg32>; 4]>;
+    /// Append `bar.sync 0` without checking CTA participation.
+    pub fn bar_sync(&mut self) -> Result<()>;
+    /// Compute D = A × B + C with packed BF16 inputs and F32 accumulators.
+    /// All sources precede writes, so C may overlap the four distinct D
+    /// registers in any order. Returns definitions in D order.
+    pub fn mma_sync_bf16_m16n8k16(&mut self, dst: [Reg<'k, RegF32>; 4], a: [Def<'k, Reg32>; 4], b: [Def<'k, Reg32>; 2], c: [Def<'k, RegF32>; 4]) -> Result<[Def<'k, RegF32>; 4]>;
+    /// Order shared CTA accesses across the generic and asynchronous proxies.
+    pub fn fence_proxy_async_shared_cta(&mut self) -> Result<()>;
+    /// Increase per-thread register allocation for consumer warpgroups
+    /// (`setmaxnreg.inc.sync.aligned.u32`). Requires `Sm90a` or `Sm120a`.
+    pub fn setmaxnreg_inc(&mut self, regs: u32) -> Result<()>;
+    /// Decrease per-thread register allocation for producer warpgroups
+    /// (`setmaxnreg.dec.sync.aligned.u32`). Requires `Sm90a` or `Sm120a`.
+    pub fn setmaxnreg_dec(&mut self, regs: u32) -> Result<()>;
+    /// Encode a canonical 64-bit Hopper WGMMA shared-memory matrix descriptor
+    /// from CTA shared address `smem_addr` and `swizzle` (`Linear`, `Xor32B`,
+    /// `Xor64B`, `Xor128B`).
+    pub fn gmma_smem_desc(&mut self, dst: Reg<'k, Reg64>, smem_addr: Def<'k, Reg32>, swizzle: SwizzleKind) -> Result<Def<'k, Reg64>>;
+    /// Advance a 64-bit Hopper WGMMA descriptor start address by `byte_delta`
+    /// bytes (must be a multiple of 16 bytes).
+    pub fn gmma_desc_add_byte_offset(&mut self, dst: Reg<'k, Reg64>, desc: Def<'k, Reg64>, byte_delta: u32) -> Result<Def<'k, Reg64>>;
+    /// Order prior register accesses before subsequent WGMMA accesses.
+    pub fn wgmma_fence(&mut self) -> Result<()>;
+    /// Commit prior uncommitted WGMMA operations, without waiting for completion.
+    pub fn wgmma_commit_group(&mut self) -> Result<()>;
+    /// Wait until at most `max_pending` (0 through 7) committed groups remain.
+    /// Construction does not track outstanding operations or prove readiness.
+    pub fn wgmma_wait_group(&mut self, max_pending: u32) -> Result<()>;
+    /// Issue BF16 `m64nNk16` with shared descriptors for A and B.
+    /// Returned definitions name issued results in D order, not completion.
+    /// Construction does not check descriptor contents or warpgroup participation.
+    pub fn wgmma_mma_async_ss_bf16<const D: usize>(&mut self, acc: WgmmaAcc<'k, D>, desc_a: Def<'k, Reg64>, desc_b: Def<'k, Reg64>, trans_a: bool, trans_b: bool) -> Result<[Def<'k, RegF32>; D]>;
+    /// Issue BF16 `m64nNk16` with four packed A words and a shared B descriptor.
+    /// Only B can be transposed. Returned definitions name issued results in D
+    /// order; they do not establish that A or D is ready for other accesses.
+    pub fn wgmma_mma_async_rs_bf16<const D: usize>(&mut self, acc: WgmmaAcc<'k, D>, a: [Def<'k, Reg32>; 4], desc_b: Def<'k, Reg64>, trans_b: bool) -> Result<[Def<'k, RegF32>; D]>;
+    /// Shuffle F32 bits from lane `lane_id ^ offset` with all 32 lanes named.
+    /// The offset must be in `0..32`. Construction does not check participation.
+    pub fn shfl_bfly_f32(&mut self, dst: Reg<'k, RegF32>, src: Def<'k, RegF32>, offset: u32) -> Result<Def<'k, RegF32>>;
+    /// Compute `max.f32` from two live registers. Either may also be `dst`.
+    pub fn max_f32(&mut self, dst: Reg<'k, RegF32>, lhs: Def<'k, RegF32>, rhs: Def<'k, RegF32>) -> Result<Def<'k, RegF32>>;
+    /// Approximate the base-two exponential with `ex2.approx.ftz.f32`.
+    pub fn ex2_approx_ftz_f32(&mut self, dst: Reg<'k, RegF32>, src: Def<'k, RegF32>) -> Result<Def<'k, RegF32>>;
+    /// Approximate the reciprocal with `rcp.approx.ftz.f32`.
+    pub fn rcp_approx_ftz_f32(&mut self, dst: Reg<'k, RegF32>, src: Def<'k, RegF32>) -> Result<Def<'k, RegF32>>;
+    /// Fused multiply-add rounded to nearest-even (`fma.rn.f32`).
+    pub fn fma_rn_f32(&mut self, dst: Reg<'k, RegF32>, a: Def<'k, RegF32>, b: Def<'k, RegF32>, c: Def<'k, RegF32>) -> Result<Def<'k, RegF32>>;
+    /// Floating-point addition rounded to nearest-even (`add.rn.f32`).
+    pub fn add_rn_f32(&mut self, dst: Reg<'k, RegF32>, a: Def<'k, RegF32>, b: impl Into<Source<'k, RegF32>>) -> Result<Def<'k, RegF32>>;
+    /// Floating-point subtraction rounded to nearest-even (`sub.rn.f32`).
+    pub fn sub_rn_f32(&mut self, dst: Reg<'k, RegF32>, a: Def<'k, RegF32>, b: Def<'k, RegF32>) -> Result<Def<'k, RegF32>>;
+    /// Floating-point multiplication rounded to nearest-even (`mul.rn.f32`).
+    pub fn mul_rn_f32(&mut self, dst: Reg<'k, RegF32>, a: Def<'k, RegF32>, b: impl Into<Source<'k, RegF32>>) -> Result<Def<'k, RegF32>>;
+}
+
+/// One static definition. Superseded definitions remain valid observations,
+/// but cannot stand for operands read after the register was overwritten.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct Def<'k, T> { /* opaque */ }
+impl<'k, T> Def<'k, T> {
+    /// Underlying virtual register slot targeted by this definition.
+    pub fn reg(self) -> Reg<'k, T>;
+}
+
+/// A reusable destination in one virtual register bank of one kernel.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct Reg<'k, T> { /* opaque */ }
+
+/// Live U32 and F32 definitions, in the same order at entry, backedge and exit.
+pub type LoopState<'k, const U: usize, const F: usize> = ([Def<'k, Reg32>; U], [Def<'k, RegF32>; F]);
+
+/// A register value or an immediate word in the instruction's actual bank.
+// traits: Clone, Copy, Send, Sync
+pub enum Source<'k, T: SourceBank> {
+    /// Live register definition in the matching bank.
+    Def(Def<'k, T>),
+    /// Raw 32-bit immediate word.
+    Bits(u32),
+    /// The F32 word is part of the executable instruction. Its exact source
+    /// is checked during operand validation, not inferred from the word.
+    Rounded {
+        /// Exact symbolic constant rounded into `bits`.
+        value: T::Constant,
+        /// IEEE-754 F32 bit pattern emitted in the PTX instruction.
+        bits: u32,
+    },
+}
+impl<'k, T: SourceBank> From<Def<'k, T>> for Source<'k, T> {}
+impl<T: SourceBank> From<u32> for Source<'_, T> {}
+
+/// The payload of a rounded immediate is fixed by its instruction bank.
+pub trait SourceBank {
+    /// Compile-time rounded constant representation valid for this bank.
+    type Constant: Copy;
+}
+
+/// Build one observation suggestion without inserting an instruction or allocating a register.
+// traits: Send, Sync
+pub struct Hint<'a, 'k> { /* opaque */ }
+impl<'k> Hint<'_, 'k> {
+    /// Suggest equality of a top-level ideal F32 result and one rank-1 frozen math element.
+    pub fn represents(self, value: Reference<'k, Real, 1>, [index]: [u32; 1]);
+    /// Suggest equality of a scoped F32 result (`TopLevel`, `LoopHeader`, or `LoopBody`)
+    /// and a frozen math value at concrete rank-1 coordinate `index`.
+    pub fn represents_point<const R: usize>(self, value: Reference<'k, Real, R>, index: u32);
+    /// Suggest equality of a scoped F32 result (`TopLevel`, `LoopHeader`, or `LoopBody`)
+    /// and a frozen math value at the active symbolic thread coordinate.
+    pub fn represents_symbolic<const R: usize>(self, value: Reference<'k, Real, R>);
+    /// Suggest equality of a scoped F32 loop-header or exit carry and the recurrence
+    /// prefix `[0..iv)` of a frozen `Reduce`/`Fold` math value.
+    pub fn represents_prefix<const R: usize>(self, value: Reference<'k, Real, R>, iv: Def<'k, Reg32>);
+}
+
+/// Static statement and scope handle captured during kernel authoring for
+/// attaching advisory [`ReadsFrom`] and [`Track`] hints without mutating PTX.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct HintSite<'k> { /* opaque */ }
+impl<'k> HintSite<'k> {
+    /// Zero-based statement ordinal within this site's static scope.
+    pub fn statement(self) -> u32;
+    /// Static program scope (`TopLevel`, `LoopHeader`, or `LoopBody`) of this site.
+    pub fn scope(self) -> HintScope;
+}
+
+/// Pure, read-only builder for a hint-local `Track` loop-header invariant DAG.
+/// Emits zero PTX instructions and never mutates the physical kernel body.
+// traits: Send, Sync
+pub struct TrackBuilder<'k> { /* opaque */ }
+impl<'k> TrackBuilder<'k> {
+    /// Bind an F32 register definition with `projection` (`Ideal`, `Decoded`, or `Bits`).
+    pub fn reg(&mut self, def: Def<'k, RegF32>, projection: Projection) -> TrackExpr<'k>;
+    /// Bind an approved value from the frozen operator math graph at the active coordinate.
+    pub fn spec_value<const R: usize>(&mut self, value: Reference<'k, Real, R>) -> TrackExpr<'k>;
+    /// Constant boolean literal node in the hint-local DAG.
+    pub fn bool_lit(&mut self, value: bool) -> TrackExpr<'k>;
+    /// Constant mathematical integer literal node in the hint-local DAG.
+    pub fn int(&mut self, value: i64) -> TrackExpr<'k>;
+    /// Constant exact dyadic real `mantissa * 2^exponent` in the hint-local DAG.
+    pub fn dyadic(&mut self, mantissa: i128, exponent: i64) -> TrackExpr<'k>;
+    /// Arithmetic negation (`-arg`).
+    pub fn neg(&mut self, arg: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Arithmetic sum (`lhs + rhs`).
+    pub fn add(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Arithmetic difference (`lhs - rhs`).
+    pub fn sub(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Arithmetic product (`lhs * rhs`).
+    pub fn mul(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Exact real quotient (`lhs / rhs`).
+    pub fn div(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Equality predicate (`lhs == rhs`).
+    pub fn eq(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Strict less-than predicate (`lhs < rhs`).
+    pub fn lt(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Less-than-or-equal predicate (`lhs <= rhs`).
+    pub fn le(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Strict greater-than predicate (`lhs > rhs`).
+    pub fn gt(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Greater-than-or-equal predicate (`lhs >= rhs`).
+    pub fn ge(&mut self, lhs: TrackExpr<'k>, rhs: TrackExpr<'k>) -> TrackExpr<'k>;
+    /// Conditional selection (`if cond { then_expr } else { else_expr }`).
+    pub fn select(&mut self, cond: TrackExpr<'k>, then_expr: TrackExpr<'k>, else_expr: TrackExpr<'k>) -> TrackExpr<'k>;
+}
+
+/// Lifetime-branded expression handle inside a [`TrackBuilder`] loop-invariant DAG.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct TrackExpr<'k> { /* opaque */ }
+impl<'k> TrackExpr<'k> {
+    /// Topological node identifier within the hint-local `Track` DAG.
+    pub fn id(self) -> ValueId;
+}
+
+/// Ordered F32 destinations for `m64nNk16`, with `D = N / 2` slots per lane.
+/// `D` must be a multiple of four in `4..=128`. Each register occurs once.
+// traits: Clone, Copy, Debug, Send, Sync
+pub enum WgmmaAcc<'k, const D: usize> {
+    /// `scale-d = 0`: write the product without reading D.
+    New([Reg<'k, RegF32>; D]),
+    /// `scale-d = 1`: add the product to these current definitions in place.
+    InPlace([Def<'k, RegF32>; D]),
+}
+
+// ============================================================================
+// 3. Shared Memory, Barriers & TMA Transfers
+// ============================================================================
+
+/// A static, 16-byte-aligned `.shared .b8` array in one kernel opening.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct SharedB8<'k> { /* opaque */ }
+
+/// Monotonic bump allocator over one lifetime-branded `.extern .shared` arena.
+// traits: Debug, Send, Sync
+pub struct SharedArena<'k> { /* opaque */ }
+impl<'k> SharedArena<'k> {
+    /// Underlying `.extern .shared` region handle.
+    pub fn region(&self) -> SharedB8<'k>;
+    /// Total dynamic arena capacity in bytes.
+    pub fn capacity(&self) -> u32;
+    /// Number of bytes allocated so far from the arena.
+    pub fn used(&self) -> u32;
+    /// Base alignment of the arena in bytes.
     pub fn align(&self) -> u32;
-    /// Returns the total byte footprint of this region.
-    pub fn size_bytes(&self) -> u32;
+    /// Reserve a disjoint aligned slice inside the dynamic shared arena.
+    pub fn alloc(&mut self, bytes: u32, align_bytes: u32) -> Result<SharedSlice<'k>>;
 }
 
-/// Typed sub-allocated slice within an [`ExternSmemArena`], carrying its arena symbol,
-/// aligned byte offset, and byte size.
-// traits: Clone, Debug, Eq, PartialEq, Send, Sync
-pub struct SmemSlice { /* opaque */ }
-impl SmemSlice {
-    /// Returns the aligned byte offset of this slice from the start of its arena.
-    pub fn offset(&self) -> u32;
-    /// Returns the byte length reserved for this slice.
-    pub fn size_bytes(&self) -> u32;
-    /// Computes the 32-bit CTA shared-memory address of this slice (`arena_base + offset`).
-    pub fn addr(&self, kb: &mut KernelBuilder) -> Reg32;
-}
-
-/// Handle to a 128-byte `.param .align 64 .b8 <name>[128]` tensor-map descriptor parameter,
-/// materialized into a 64-bit generic pointer register (`cvta.param.u64 %rd, <name>`) as required by
-/// Hopper (`sm_90a`) and Blackwell (`sm_120a`) `cp.async.bulk.tensor`.
-// traits: Clone, Debug, Display, Eq, PartialEq, Send, Sync
-pub struct TensorMapHandle { /* opaque */ }
-impl TensorMapHandle {
-    /// Returns the PTX parameter name of this tensor-map descriptor.
-    pub fn name(&self) -> &str;
-    /// Returns the 64-bit generic pointer register holding this descriptor's address.
-    pub fn reg(&self) -> Reg64;
-    /// Emits a rank-generic (`1..=5` innermost-first coordinates) TMA global-to-shared tile load
-    /// (`cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes`)
-    /// into `dst_smem`, completing transaction bytes on `mbar`.
-    pub fn load_g2s(&self, kb: &mut KernelBuilder, dst_smem: Reg32, coords: &[Reg32], mbar: &Mbarrier) -> Result<(), &'static str>;
-    /// Emits a Hopper cluster-multicast TMA global-to-shared tile load
-    /// (`cp.async.bulk.tensor.{rank}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster`)
-    /// broadcasting into the CTAs selected by `cta_mask` and completing bytes on `mbar`.
-    pub fn load_g2s_multicast(&self, kb: &mut KernelBuilder, dst_smem: Reg32, coords: &[Reg32], mbar: &Mbarrier, cta_mask: u16) -> Result<(), &'static str>;
-    /// Emits a rank-generic (`1..=5` innermost-first coordinates) TMA shared-to-global tile store
-    /// (`cp.async.bulk.tensor.{rank}d.global.shared::cta.tile.bulk_group`) from `src_smem`.
-    pub fn store_s2g(&self, kb: &mut KernelBuilder, coords: &[Reg32], src_smem: Reg32) -> Result<(), &'static str>;
-}
-
-// ============================================================================
-// 2. High-Level PTX Primitives
-// ============================================================================
-
-/// Align-16 asynchronous transaction barrier handle (`mbarrier.shared::cta.b64`),
-/// backed either by a statically declared `.shared` symbol or a CTA shared-memory address
-/// register (e.g., from an `ExternSmemArena` `SmemSlice`).
-// traits: Clone, Debug, Send, Sync
-pub struct Mbarrier { /* opaque */ }
-impl Mbarrier {
-    /// Declares a static `.shared .align 16 .b64 <name>[1];` barrier.
-    pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Self;
-    /// Wraps a CTA shared-memory address register (e.g., from `SmemSlice::addr`) as an `Mbarrier`.
-    pub fn from_addr(addr: Reg32) -> Self;
-    /// Initializes the barrier with `expected_arrivals` without issuing a cluster release fence
-    /// (`mbarrier.init.shared::cta.b64`), for batching multiple initializations before one
-    /// `KernelBuilder::fence_mbarrier_init_release_cluster`.
-    pub fn init_cta_nofence(&self, kb: &mut KernelBuilder, expected_arrivals: u32);
-    /// Initializes the barrier with `expected_arrivals` and issues
-    /// `fence.mbarrier_init.release.cluster;`.
-    pub fn init_cta(&self, kb: &mut KernelBuilder, expected_arrivals: u32);
-    /// Initializes the barrier on elected thread `is_t0`, issues
-    /// `fence.mbarrier_init.release.cluster`, and synchronizes all CTAs in the cluster.
-    pub fn init_and_cluster_sync(&self, kb: &mut KernelBuilder, is_t0: Pred, expected_arrivals: u32);
-    /// Arms this CTA mbarrier to expect `bytes` of asynchronous transaction completions (`mbarrier.arrive.expect_tx.shared::cta.b64`).
-    pub fn expect_tx_cta(&self, kb: &mut KernelBuilder, bytes: u32);
-    /// Signals a plain thread arrival on this CTA mbarrier without modifying expected transaction bytes (`mbarrier.arrive.shared::cta.b64`).
-    pub fn arrive_cta(&self, kb: &mut KernelBuilder);
-    /// Remaps both `local_dst_addr` and `self` to `peer_rank` via `mapa.shared::cluster.u32`
-    /// and issues `st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32`.
-    pub fn st_async_f32_to_rank(&self, kb: &mut KernelBuilder, local_dst_addr: Reg32, val: RegF32, peer_rank: Reg32);
-    /// Spins until this CTA mbarrier completes phase `parity` (`mbarrier.try_wait.parity.shared::cta.b64`).
-    pub fn wait_parity(&self, kb: &mut KernelBuilder, parity: u32);
-    /// Spins until this CTA mbarrier completes the dynamic phase held in `parity` (`mbarrier.try_wait.parity.shared::cta.b64`).
-    pub fn wait_parity_reg(&self, kb: &mut KernelBuilder, parity: Reg32);
-}
-
-/// Shared-memory tile carrying compile-time verified alignment (`align == layout.row_bytes()`)
-/// and byte extent (`rows * layout.row_bytes()`).
-// traits: Clone, Debug, Send, Sync
-pub struct SwizzledTile { /* opaque */ }
-impl SwizzledTile {
-    /// Declares a swizzled shared-memory tile with alignment guaranteed >= swizzle period.
-    pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>, rows: u32, layout: SwizzleLayout) -> Self;
-    /// Emits canonical swizzled address `(base + row * row_bytes) ^ ((row & mask) << 4)`.
-    /// Sound because `region.align == layout.row_bytes()` guarantees the low swizzle bits of `base` are zero.
-    pub fn swizzled_addr(&self, kb: &mut KernelBuilder, row: Reg32) -> Reg32;
-    /// Issues a 16-byte cache-global async copy from `src_global` to swizzled shared address `dst_swiz_addr`.
-    pub fn cp_async_16b(&self, kb: &mut KernelBuilder, dst_swiz_addr: Reg32, src_global: Reg64);
-    /// Loads four `m8n8` `b16` matrices from swizzled shared address `swiz_addr` across the warp.
-    pub fn ldmatrix_x4_b16(&self, kb: &mut KernelBuilder, swiz_addr: Reg32) -> [Reg32; 4];
-}
-
-/// Bank-conflict-free shared-memory XOR swizzle geometries and GMMA descriptor layouts.
-// traits: Clone, Copy, Debug, Eq, PartialEq, Send, Sync
-pub enum SwizzleLayout {
-    /// 32-byte row pitch with 2-row XOR swizzle period (`(row & 1) << 4`).
-    Xor32B,
-    /// 64-byte row pitch with 4-row XOR swizzle period (`(row & 3) << 4`).
-    Xor64B,
-    /// 128-byte row pitch with 8-row XOR swizzle period (`(row & 7) << 4`).
-    Xor128B,
-}
-impl SwizzleLayout {
-    /// Returns the row stride in bytes for this swizzle layout.
-    pub const fn row_bytes(self) -> u32;
-    /// Returns the row-index bitmask used to compute the 16-byte XOR bank offset.
-    pub const fn row_mask(self) -> u32;
-    /// Returns the minimum required shared-memory alignment matching the swizzle row pitch.
-    pub const fn align(self) -> SmemAlign;
-    /// Returns the hardware TMA physical-address swizzle period alignment (`256B` / `512B` / `1024B`)
-    /// required when combining TMA swizzled tiles with tile-relative `ldmatrix`/`stmatrix` XOR addressing.
-    pub const fn tma_align(self) -> SmemAlign;
-    /// Returns the 2-bit Hopper GMMA descriptor `layout_type` field (`bits[62..64]`).
-    pub const fn gmma_layout_type(self) -> u64;
-}
-
-/// Typed 4-register `f32` `m16n8` Tensor Core MMA accumulator tile.
+/// An aligned byte range inside one lifetime-branded `.extern .shared` arena.
 // traits: Clone, Copy, Debug, Send, Sync
-pub struct MmaAcc { /* opaque */ }
-impl MmaAcc {
-    /// Initializes a 4-register `f32` `m16n8` accumulator tile to `0.0`.
-    pub fn zero(kb: &mut KernelBuilder) -> Self;
-    /// Loads `B[8, 16]` bf16 fragment registers for `mma.m16n8k16.row.col` at tile `(n_base, k_base)`.
-    pub fn load_bf16_b_frag(kb: &mut KernelBuilder, b_ptr: Reg64, n_base: Reg32, k_base_bytes: u32, b_row_bytes: u32, coords: MmaLaneCoords) -> [Reg32; 2];
-    /// Accumulates `D += A * B^T` via `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`.
-    pub fn mma_bf16(&mut self, kb: &mut KernelBuilder, a: [Reg32; 4], b: [Reg32; 2]);
-    /// Accumulates unscaled FP8 `m16n8k32` MMA (`e4m3`/`e5m2` operands, `f32` accumulation).
-    pub fn mma_fp8(&mut self, kb: &mut KernelBuilder, a: [Reg32; 4], b: [Reg32; 2], a_is_e5m2: bool, b_is_e5m2: bool);
-    /// Accumulates Blackwell `sm_120a` block-scaled NVFP4 (`e2m1` + `ue4m3`, 4×16 sub-blocks) MMA.
-    pub fn mma_nvfp4(&mut self, kb: &mut KernelBuilder, a: [Reg32; 4], b: [Reg32; 2], sfa: Reg32, sfb: Reg32);
-    /// Accumulates Blackwell `sm_120a` block-scaled MXFP8 (`e4m3` + `ue8m0`, 1×32 sub-block) MMA.
-    pub fn mma_mxfp8(&mut self, kb: &mut KernelBuilder, a: [Reg32; 4], b: [Reg32; 2], sfa: Reg32, sfb: Reg32);
-    /// Returns the four underlying `f32` accumulator registers `[d0, d1, d2, d3]`.
-    pub const fn regs(&self) -> [RegF32; 4];
-    /// Scales row-0 registers (`d0, d1`) by `row0_factor` and row-1 registers (`d2, d3`) by
-    /// `row1_factor` in place (`mul.f32`).
-    pub fn scale_in_place_f32(&mut self, kb: &mut KernelBuilder, row0_factor: RegF32, row1_factor: RegF32);
-    /// Multiplies all four `f32` accumulator registers by `factor` and returns the scaled tile.
-    pub fn scale_f32(&self, kb: &mut KernelBuilder, factor: RegF32) -> Self;
-    /// Stores the 4 `f32` `m16n8` output registers to `C[m_base + gid..+8, n_base + 2*tid4..+1]`.
-    pub fn store_tile_f32(&self, kb: &mut KernelBuilder, c_ptr: Reg64, m_base: Reg32, n_base: Reg32, c_row_bytes: u32, coords: MmaLaneCoords);
+pub struct SharedSlice<'k> { /* opaque */ }
+impl<'k> SharedSlice<'k> {
+    /// Backing `.extern .shared` region owning this slice.
+    pub fn region(self) -> SharedB8<'k>;
+    /// Byte offset of this slice from the start of its backing arena.
+    pub fn offset(self) -> u32;
+    /// Size of this slice in bytes.
+    pub fn bytes(self) -> u32;
+    /// Materialize the CTA shared address of this slice in `dst`.
+    pub fn addr(self, k: &mut Kernel<'k>, dst: Reg<'k, Reg32>) -> Result<Def<'k, Reg32>>;
 }
 
-/// Decomposed lane coordinates (`gid = lane >> 2`, `tid4 = lane & 3`) for `m16n8` MMA tiles.
+/// The base of a static shared region or a computed shared address.
 // traits: Clone, Copy, Debug, Send, Sync
-pub struct MmaLaneCoords {
-    /// Row-group index within the warp (`lane >> 2`, range `0..8`).
-    pub gid: Reg32,
-    /// Thread index within the 4-lane row group (`lane & 3`, range `0..4`).
-    pub tid4: Reg32,
+pub enum Mbarrier<'k> {
+    /// Base address of a declared static shared-memory region.
+    Static(SharedB8<'k>),
+    /// Computed 32-bit CTA shared-memory address register.
+    Indirect(Def<'k, Reg32>),
 }
-impl MmaLaneCoords {
-    /// Decomposes a warp lane index into `m16n8` MMA `gid` and `tid4` coordinates.
-    pub fn from_lane(kb: &mut KernelBuilder, lane: Reg32) -> Self;
+impl<'k> From<Def<'k, Reg32>> for Mbarrier<'k> {}
+impl<'k> From<SharedB8<'k>> for Mbarrier<'k> {}
+
+/// Multi-slot (`stages >= 2`) producer/consumer `mbarrier` ring with paired
+/// `full` and `empty` 8-byte shared arrays and phase parity alternation.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct MbarrierRing<'k> { /* opaque */ }
+impl<'k> MbarrierRing<'k> {
+    /// Declare paired `full` and `empty` static `.shared` barrier arrays at
+    /// kernel scope for `stages >= 2` pipeline slots.
+    pub fn declare(k: &mut Kernel<'k>, stages: u32) -> Result<Self>;
+    /// Number of pipeline stages in this barrier ring.
+    pub fn stages(self) -> u32;
+    /// Static shared array backing the `full` stage barriers.
+    pub fn full_region(self) -> SharedB8<'k>;
+    /// Static shared array backing the `empty` stage barriers.
+    pub fn empty_region(self) -> SharedB8<'k>;
+    /// Initialize every `full[s]` with `full_arrivals` and `empty[s]` with
+    /// `empty_arrivals`, followed by `fence.mbarrier_init.release.cluster`.
+    /// Call on an elected leader thread before a CTA `bar_sync`.
+    pub fn init(self, k: &mut Kernel<'k>, full_arrivals: u32, empty_arrivals: u32) -> Result<()>;
+    /// Compute `(full[slot], empty[slot])` shared addresses from materialized bases.
+    pub fn slot_barriers(self, k: &mut Kernel<'k>, full_base: Def<'k, Reg32>, empty_base: Def<'k, Reg32>, slot: Def<'k, Reg32>) -> Result<(Def<'k, Reg32>, Def<'k, Reg32>)>;
+    /// Advance `(slot, parity)` in place: increment `slot`, wrapping to `0` and
+    /// toggling `parity ^= 1` when `slot + 1 == stages`.
+    pub fn advance_slot(self, k: &mut Kernel<'k>, slot: Def<'k, Reg32>, parity: Def<'k, Reg32>) -> Result<(Def<'k, Reg32>, Def<'k, Reg32>)>;
+    /// Author a counted producer loop over `[iv, limit)` with increment `step`.
+    /// Starts with `(slot = 0, parity = 1)`, waits on `empty[slot]` with the
+    /// current parity before invoking `body(k, iv, slot, full[slot], floats)`,
+    /// and advances `(slot, parity)` on each backedge.
+    pub fn producer_loop<const F: usize>(self, k: &mut Kernel<'k>, iv: Def<'k, Reg32>, limit: Def<'k, Reg32>, step: u32, floats: [Def<'k, RegF32>; F], body: impl FnOnce(&mut Kernel<'k>, Def<'k, Reg32>, Def<'k, Reg32>, Def<'k, Reg32>, [Def<'k, RegF32>; F]) -> Result<[Def<'k, RegF32>; F]>) -> Result<(Def<'k, Reg32>, [Def<'k, RegF32>; F])>;
+    /// Author a counted consumer loop over `[iv, limit)` with increment `step`.
+    /// Starts with `(slot = 0, parity = 0)`, waits on `full[slot]` with the
+    /// current parity before invoking `body(k, iv, slot, empty[slot], floats)`,
+    /// and advances `(slot, parity)` on each backedge. The callback chooses
+    /// when to signal `k.mbarrier_arrive(empty_slot)` after its final read.
+    pub fn consumer_loop<const F: usize>(self, k: &mut Kernel<'k>, iv: Def<'k, Reg32>, limit: Def<'k, Reg32>, step: u32, floats: [Def<'k, RegF32>; F], body: impl FnOnce(&mut Kernel<'k>, Def<'k, Reg32>, Def<'k, Reg32>, Def<'k, Reg32>, [Def<'k, RegF32>; F]) -> Result<[Def<'k, RegF32>; F]>) -> Result<(Def<'k, Reg32>, [Def<'k, RegF32>; F])>;
 }
+
+/// A by-value tensor-map parameter, distinct from its backing buffer pointer.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct TensorMap<'k, const R: usize> { /* opaque */ }
+
+/// The specific definition produced by `cvta.param.u64`, with its map identity.
+/// An ordinary pointer or a different coordinate arity cannot stand in for it.
+// traits: Clone, Copy, Debug, Send, Sync
+pub struct TensorDescriptor<'k, const R: usize> { /* opaque */ }
 
 // ============================================================================
-// 3. Enums & Typed Register Handles
+// 4. Re-exported Target, Register & Frame Types
 // ============================================================================
 
-/// Relaxed memory synchronization scope for global commutative atomics and reductions.
-// traits: Clone, Copy, Debug, Eq, PartialEq, Send, Sync
-pub enum AtomicScope {
-    /// CTA-wide synchronization scope (`.relaxed.cta`).
-    Cta,
-    /// Cluster-wide synchronization scope (`.relaxed.cluster`).
-    Cluster,
-    /// Device-wide synchronization scope (`.relaxed.gpu`).
-    Gpu,
-    /// System-wide synchronization scope (`.relaxed.sys`).
-    Sys,
-}
-impl AtomicScope {
-    /// Returns the canonical PTX relaxed scope modifier suffix (e.g., `.relaxed.gpu`).
-    pub const fn ptx_suffix(self) -> &'static str;
-}
+pub use verikernel_model::launch::TargetArch;
 
-/// Compile-time power-of-2 shared-memory alignment in bytes.
-// traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Send, Sync
-pub enum SmemAlign {
-    /// 4-byte alignment.
-    B4 = 4,
-    /// 8-byte alignment.
-    B8 = 8,
-    /// 16-byte alignment.
-    B16 = 16,
-    /// 32-byte alignment.
-    B32 = 32,
-    /// 64-byte alignment.
-    B64 = 64,
-    /// 128-byte alignment.
-    B128 = 128,
-    /// 256-byte alignment (matches `Xor32B` hardware TMA physical swizzle period).
-    B256 = 256,
-    /// 512-byte alignment (matches `Xor64B` hardware TMA physical swizzle period).
-    B512 = 512,
-    /// 1024-byte alignment (matches `Xor128B` hardware TMA physical swizzle period).
-    B1024 = 1024,
-}
-impl SmemAlign {
-    /// Returns the alignment in bytes.
-    pub const fn bytes(self) -> u32;
-}
+pub use verikernel_model::launch::DimExpr;
 
-/// Typed 1-bit predicate virtual register handle (`%pN`).
-// traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Send, Sync
-pub struct Pred(/* private */);
+pub use verikernel_model::launch::CmpOp;
 
-/// Typed 32-bit integer/bit virtual register handle (`%rN`).
-// traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Send, Sync
-pub struct Reg32(/* private */);
+pub use verikernel_model::launch::SwizzleKind;
 
-/// Typed 64-bit integer/address virtual register handle (`%rdN`).
-// traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Send, Sync
-pub struct Reg64(/* private */);
+pub use verikernel_model::ir::SpecialReg;
 
-/// Typed 32-bit IEEE-754 `f32` virtual register handle (`%fN`).
-// traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Send, Sync
-pub struct RegF32(/* private */);
+pub use verikernel_model::ir::Constant;
+
+pub use verikernel_model::ir::Pred;
+
+pub use verikernel_model::ir::Reg32;
+
+pub use verikernel_model::ir::Reg64;
+
+pub use verikernel_model::ir::RegF32;
+
+pub use verikernel_format::hint::Hints;
+
+pub use verikernel_format::hint::Represents;
+
+pub use verikernel_format::hint::HintScope;
+
+pub use verikernel_format::hint::TargetSlice;
+
+pub use verikernel_format::hint::ScopedRepresents;
+
+pub use verikernel_format::hint::ReadsFrom;
+
+pub use verikernel_format::hint::Projection;
+
+pub use verikernel_format::hint::TrackBinding;
+
+pub use verikernel_format::hint::Track;
+
+pub use verikernel_format::hint::OwnedTrack;
+
+pub use verikernel_format::hint::OwnedHints;
+
+pub use verikernel_format::WireError;
+
+pub use verikernel_format::EmitError;

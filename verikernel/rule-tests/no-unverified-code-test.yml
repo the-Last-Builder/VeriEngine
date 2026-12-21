@@ -4,8 +4,46 @@ valid:
     verus! {
       pub fn ok(x: u32) -> u32 { x }
     }
+  - |
+    verus! {
+      pub proof fn lemma(x: int) requires x > 0, {}
+      pub(crate) fn helper(x: u32) requires x > 0, {}
+    }
+  - |
+    verus! {
+      broadcast use {law1, law2};
+      pub open spec fn half() -> real { 0.5real }
+    }
+  - '#[cfg(test)] mod tests { #[test] fn ordinary_unit_test() {} }'
+  - '#[cfg(verus_only)] mod effects_tests;'
 invalid:
+  - |
+    verus! {
+      pub fn exposed(x: u32) -> (y: u32)
+        requires x > 0,
+        ensures y == x,
+      { x }
+    }
   - |
     pub fn outside_verus(x: u32) -> u32 { x }
   - |
     macro_rules! bad_macro { () => {} }
+  - 'verus! { impl A { pub exec fn check(x: int) requires x > 0, {} } }'
+  - 'verus! { pub trait T { fn check(x: int) requires x > 0; } }'
+  - 'verus! { impl T for A { fn check(x: int) requires x > 0, {} } }'
+  - 'const INJECT: u64 = hidden();'
+  - 'verus! { generate!(); }'
+  - '#[cfg(verus_only)] verus! { pub fn opaque() {} }'
+  - 'use std::include as verus;'
+  - 'verus! { pub fn f() { let v = vec![include!("foo.rs")]; } }'
+  - 'verus! { fn f() -> bool { crate::effects_tests::result() } }'
+  - 'use crate::opspec_proof_tests as backend;'
+  - 'verus! { fn f() { let x = vec![crate::effects_tests::result()]; } }'
+  - '#[cfg(test)] fn unchecked() {}'
+  - '#[cfg(test)] pub mod tests { fn unchecked() {} }'
+  - 'verus! { pub fn f() -> bool { cfg!(verus_only) } }'
+  - 'verus! { pub fn f() -> bool { core::cfg!(test) } }'
+  - 'verus! { pub fn f() { let x = vec![cfg!(verus_only)]; } }'
+  - 'use core::{cfg as enabled}; verus! { pub fn f() { let x = vec![enabled!(verus_only)]; } }'
+  - 'use std::r#cfg as format; verus! { pub fn f() -> bool { format!(verus_only) } }'
+  - 'verus! { pub fn broken( { }'

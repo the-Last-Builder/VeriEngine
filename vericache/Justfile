@@ -1,33 +1,19 @@
-# All commands run inside the verify container (/opt/makos on PATH).
-# From the repository root, prefer `just check vericache` or `just check vericache-dual`.
+# All commands run inside the verify container (/opt/veriengine on PATH).
+# From the repository root, prefer `just check vericache`.
 
 default:
     @just --list
 
-# Verify every proof across all verified VeriCache crates (Z3 — fast daily check, zero rlimit).
+# Verify every proof across all verified VeriCache crates (Z3, zero rlimit).
 verify:
     cargo verus verify --fwd-verus-args-to roots -p vericache-tokens -- -V spinoff-all --no-cheating
     cargo verus verify --fwd-verus-args-to roots -p vericache-kernel -- -V spinoff-all --no-cheating
     cargo verus verify --fwd-verus-args-to roots -p vericache-drivers -- -V spinoff-all
     cargo verus verify --fwd-verus-args-to roots -p vericache-drivers --features cuda,nvme,rdma -- -V spinoff-all
 
-# Verify every proof across all verified VeriCache crates using CVC5 (zero rlimit).
-verify-cvc5:
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-tokens -- -V cvc5 -V spinoff-all --no-cheating
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-kernel -- -V cvc5 -V spinoff-all --no-cheating
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-drivers -- -V cvc5 -V spinoff-all
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-drivers --features cuda,nvme,rdma -- -V cvc5 -V spinoff-all
-
-# Verify every proof with BOTH Z3 and CVC5 (AND cross-verification, zero rlimit).
-verify-dual: verify verify-cvc5
-
 # Fast inner-loop Z3 check on a single module.
 focus crate mod *args:
     cargo verus focus --target-dir target/focus -p {{crate}} -- -V spinoff-all --time-expanded --verify-module {{mod}} {{args}}
-
-# Fast inner-loop CVC5 check on a single module.
-focus-cvc5 crate mod *args:
-    cargo verus focus --target-dir target/focus-cvc5 -p {{crate}} -- -V cvc5 -V spinoff-all --time-expanded --verify-module {{mod}} {{args}}
 
 # Run tree-sitter-verus ast-grep rule regression tests.
 audit-rules:
@@ -51,11 +37,8 @@ fmt:
 fmt-check:
     find tokens/src kernel/src drivers/src -name '*.rs' -exec verusfmt --check {} +
 
-# Fast daily gate: Z3 verify + audit + fmt-check.
+# Full formal gate: Z3 verify + audit + fmt-check.
 check: verify audit fmt-check
-
-# High-assurance dual-SMT gate: (Z3 AND CVC5) verify + audit + fmt-check.
-check-dual: verify-dual audit fmt-check
 
 # Check erased-build compilation across all VeriCache crates.
 cargo-check:

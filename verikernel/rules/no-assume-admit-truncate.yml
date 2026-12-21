@@ -2,14 +2,20 @@ id: no-assume-admit-truncate
 language: verus
 severity: error
 message: "Verifier escapes (`assume`, `assume_`, `admit`, `assume_specification`, `truncate`, `rlimit(infinity)`, `inline_air_stmt`, `skip`, `axiom`, `internal`) are strictly forbidden."
+# A proved implication is only as useful as its premises. An unchecked
+# assumption of false would make any postcondition follow. Look beyond
+# assume expressions: a helper may be called by a qualified path or imported
+# under another name, leaving the original identifier only at the import.
 rule:
   any:
     - kind: assume_expression
     - kind: call_expression
       regex: '^(?:[A-Za-z_][A-Za-z0-9_]*::)*(assume|assume_|admit)\s*\('
     - kind: identifier
-      regex: '^(assume|assume_|admit)$'
+      regex: '^(r#)?(assume|assume_|admit|assume_specification)$'
     - pattern: assume_specification
+    # Check verifier controls separately from terms. This policy also
+    # excludes unbounded solver limits, not just unproved propositions.
     - kind: attribute
       regex: '(?:verifier|verus)\s*::\s*(?:(?:truncate|inline_air_stmt|skip|axiom|internal)\b|rlimit\s*\(\s*infinity\s*\))'
     - kind: identifier

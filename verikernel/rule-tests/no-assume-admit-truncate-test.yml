@@ -18,3 +18,5 @@ invalid:
       #[verifier::rlimit(infinity)]
       pub proof fn bad3() {}
     }
+  - 'verus! { proof fn hidden() { r#admit(); } }'
+  - 'verus! { proof fn hidden() { vstd::prelude::r#assume(false); } }'

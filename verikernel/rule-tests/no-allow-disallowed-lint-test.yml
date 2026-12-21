@@ -17,3 +17,4 @@ invalid:
   - |
     #[allow(warnings)]
     pub fn bad4() {}
+  - '#[allow(clippy :: disallowed_methods)] pub fn hidden() {}'

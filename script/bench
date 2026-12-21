@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MAKOS_ENV_NAME="bench"
-MAKOS_IMAGE="${MAKOS_IMAGE:-${MAKOS_BENCH_IMAGE:-localhost/makos-bench:13.0.2}}"
-MAKOS_CONTAINERFILE="$ROOT/image/Containerfile.bench"
+VERIENGINE_ENV_NAME="bench"
+VERIENGINE_IMAGE="${VERIENGINE_IMAGE:-${VERIENGINE_BENCH_IMAGE:-localhost/veriengine-bench:13.0.2}}"
+VERIENGINE_CONTAINERFILE="$ROOT/image/Containerfile.bench"
 
 # shellcheck source=script/lib/container.sh
 source "$ROOT/script/lib/container.sh"
-makos_container_main "$@"
+veriengine_container_main "$@"

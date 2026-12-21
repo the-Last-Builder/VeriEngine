@@ -1,6 +1,8 @@
 .git/
 .cache/
 archive/
+models/
+**/__pycache__/
 target/
 **/target/
 .verus-solver-log/

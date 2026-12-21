@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use makos::model::{NULL_SLOT_ID, StepBatch};
+use veriengine::model::{NULL_SLOT_ID, StepBatch};
 
 use crate::config::ToyModelConfig;
 use crate::state::{KV_STATE_NAME, REC_STATE_NAME};

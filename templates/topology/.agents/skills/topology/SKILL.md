@@ -1,12 +1,12 @@
-# Makos Multi-GPU Topology & Disaggregated P/D Guide
+# VeriEngine Multi-GPU Topology & Disaggregated P/D Guide
 
-This template demonstrates how to configure and verify multi-GPU parallelism (`TP`, `EP`, `CP`, and heterogeneous `PP`) and single-channel `VeriCache` RDMA Prefill/Decode (`P/D`) handoff using only the curated `makos` public SDK (`makos::app`, `makos::step`, `makos::weights`, `makos::model`, `makos::policy`) and `makos-testing`.
+This template demonstrates how to configure and verify multi-GPU parallelism (`TP`, `EP`, `CP`, and heterogeneous `PP`) and single-channel `VeriCache` RDMA Prefill/Decode (`P/D`) handoff using only the curated `veriengine` public SDK (`veriengine::app`, `veriengine::step`, `veriengine::weights`, `veriengine::model`, `veriengine::policy`) and `veriengine-testing`.
 
 ## Architecture Rules
 
 1. **1-GPU-Per-Process Isolation with Pre-Context NUMA Pinning**:
    - The parent coordinator (`ClusterRunner` / `spawn_gpu_scheduler`) stays pure-CPU with zero CUDA contexts or handles.
-   - Each GPU rank runs in an isolated OS worker process (`makos-worker` or the CLI binary itself via `try_parse_cli_env()`), pinning CPU affinity to its target GPU's Linux NUMA node before creating any `CudaContext` or `VeriCache` host slab.
+   - Each GPU rank runs in an isolated OS worker process (`veriengine-worker` or the CLI binary itself via `try_parse_cli_env()`), pinning CPU affinity to its target GPU's Linux NUMA node before creating any `CudaContext` or `VeriCache` host slab.
 2. **Collectives & State Sharding**:
    - All cross-GPU collectives (`AllReduce`, `AllGather`, `ReduceScatter`, `AllToAll`, `Broadcast`, `Send`, `Recv`) must execute on `lane 0`.
    - `EP` topologies must maintain fixed collective chains (no dynamic collective skipping).
@@ -25,11 +25,11 @@ This template demonstrates how to configure and verify multi-GPU parallelism (`T
 
 ## Verification Commands
 
-- Pure-CPU static & sharding gate: `cargo test -p makos-topology-template --lib && cargo test -p makos-topology-template --test cpu_gate`
+- Pure-CPU static & sharding gate: `cargo test -p veriengine-topology-template --lib && cargo test -p veriengine-topology-template --test cpu_gate`
 - Live 2-GPU + RoCE v2 hardware gate (inside `script/verify hw`):
   ```bash
-  cargo build -p makos-runtime --bin makos-worker
-  cargo test -p makos-topology-template --test gpu_topology -- --test-threads=1 --nocapture
+  cargo build -p veriengine-runtime --bin veriengine-worker
+  cargo test -p veriengine-topology-template --test gpu_topology -- --test-threads=1 --nocapture
   ```
 
 ## Indexed Engineering Lessons

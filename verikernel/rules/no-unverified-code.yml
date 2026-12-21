@@ -1,39 +1,85 @@
 id: no-unverified-code
 language: verus
 severity: error
-message: "Executable items outside `verus!`, runtime-only `cfg(not(verus_only))` logic, `macro_rules!`, and `include!` are forbidden in verified sources."
+message: "Verified sources must not inject unchecked code or require caller proofs on exported executable functions."
 rule:
   any:
-    - all:
-        - any:
-            - kind: function_item
-            - kind: impl_item
-            - kind: trait_item
-            - kind: foreign_mod_item
-            - kind: static_item
-        - not:
-            inside:
-              kind: verus_block
-              stopBy: end
-        - not:
-            inside:
-              kind: declaration_with_attrs
-              has:
-                kind: attribute_item
-                regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
-              stopBy: end
-    - all:
-        - kind: declaration_with_attrs
-        - has:
-            kind: attribute_item
-            regex: '^#\[\s*cfg\s*\([^)]*not\s*\(\s*(verus_only|verus_keep_ghost|verus_keep_ghost_body)\s*\)'
-        - not:
-            has:
-              kind: use_declaration
-    - kind: inner_attribute_item
-      regex: '^#!\[\s*cfg\s*\([^)]*not\s*\(\s*(verus_only|verus_keep_ghost|verus_keep_ghost_body)\s*\)'
-    - kind: macro_definition
-    - kind: macro_invocation
+    # Ordinary Rust callers need not prove a requires clause. For example,
+    # encode_ptx must handle malformed inputs, not assume emittability.
+    # Check trait methods even without a pub token. A proof or spec function
+    # can still state premises; it is not an executable entry point.
+    - kind: function_item
       has:
-        field: macro
-        regex: '^(?:[A-Za-z_][A-Za-z0-9_]*::)?(include|include_str|include_bytes)$'
+        kind: fn_qualifier
+        has: {kind: requires_clause}
+      not:
+        has: {kind: function_mode, regex: '^(proof|spec)$'}
+      any:
+        - has: {kind: visibility_modifier, regex: '^pub$'}
+        - inside: {kind: trait_item, stopBy: end}
+        - inside:
+            kind: impl_item
+            has: {field: trait, regex: '.'}
+            stopBy: end
+    # A signature alone supplies no body to inspect. Likewise, keep item
+    # generation and rebinding of these familiar macro names out of the
+    # source: the scanner sees the spelling, not the resolved expansion.
+    - kind: function_signature_item
+    - kind: macro_definition
+    - kind: use_as_clause
+      has: {field: alias, regex: '^(verus|matches|seq|vec|map|set)$'}
+    # A renamed cfg! could otherwise hide in an allowed macro's token tree.
+    - kind: identifier
+      regex: '^(r#)?cfg$'
+      inside: {kind: use_declaration, stopBy: end}
+    # Private verification suites contain executable test builders. They must
+    # not be referenced as a conditional implementation by production code.
+    - kind: identifier
+      regex: '^(r#)?(effects_tests|opspec_proof_tests)$'
+      not:
+        inside: {kind: mod_item, field: name}
+    # The compiler can accept ordinary Rust beside a verus! block. Being
+    # in the same file does not put a helper under verification. Exempt
+    # only the inline test context here; verified-attributes checks its
+    # contents and spec-purity disallows even that context in specifications.
+    - any:
+        - kind: function_item
+        - kind: impl_item
+        - kind: trait_item
+        - kind: foreign_mod_item
+        - kind: static_item
+        - kind: const_item
+        - kind: macro_invocation
+      not:
+        any:
+          - inside: {kind: verus_block, stopBy: end}
+          - inside:
+              kind: declaration_with_attrs
+              inside: {kind: source_file}
+              all:
+                - has: {kind: attribute_item, regex: '^#\[cfg\(test\)\]$'}
+                - has: {kind: mod_item, regex: '^mod tests\s*\{'}
+              stopBy: end
+    # Verus must be a parsed verus_block, not an opaque token tree. Permit
+    # only value/proof macros inside functions, never item generators.
+    - kind: macro_invocation
+      not:
+        all:
+          - inside: {kind: function_item, stopBy: end}
+          - has:
+              field: macro
+              regex: '^(matches|seq|map|set|vec|vstd::assert_sets_equal|assert|assert_eq|assert_ne|panic|format)$'
+    # An allowed outer invocation does not make its arguments transparent
+    # to item rules. Screen token text as well, even for nested invocations.
+    - kind: token_tree
+      inside: {kind: macro_invocation, stopBy: end}
+      regex: '\b(fn|impl|mod|trait|static|unsafe|include|include_str|include_bytes|cfg|cfg_attr|effects_tests|opspec_proof_tests|assume|admit|verifier|verus|macro_rules)\b'
+    # The pinned grammar splits real literal suffixes and broadcast braces.
+    # Reject all other unparsed verified syntax rather than skip coverage.
+    - kind: ERROR
+      not:
+        any:
+          - regex: '^([0-9]+(\.[0-9]+)?|real)$'
+            inside: {kind: function_item, stopBy: end}
+          - regex: '^[{}]$'
+            inside: {kind: broadcast_use}

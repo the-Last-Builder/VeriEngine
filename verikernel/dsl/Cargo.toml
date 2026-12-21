@@ -1,13 +1,13 @@
 [package]
-name = "verikernel-dsl"
+name = "verikernel"
 version.workspace = true
 edition.workspace = true
-description = "Zero-dependency pure-std Hopper (sm_90/sm_90a) and Blackwell (sm_120a) canonical PTX authoring eDSL (strictly isolated from verifier and core)."
-
-[lib]
-name = "verikernel_dsl"
+description = "Typed PTX authoring over a frozen mathematical interface."
 
 [dependencies]
+verimath.workspace = true
+verikernel-model.workspace = true
+verikernel-format.workspace = true
 
 [lints]
 workspace = true

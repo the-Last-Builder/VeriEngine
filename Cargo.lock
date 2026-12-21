@@ -1271,222 +1271,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
-name = "makos"
-version = "0.1.0"
-dependencies = [
- "makos-cli",
- "makos-contract",
- "makos-pool",
- "makos-runtime",
- "makos-serve",
- "makos-step",
- "makos-weights",
-]
-
-[[package]]
-name = "makos-bench"
-version = "0.1.0"
-dependencies = [
- "makos-contract",
- "makos-opt",
- "makos-step",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "makos-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "makos-bench",
- "makos-contract",
- "makos-cuda",
- "makos-opt",
- "makos-pool",
- "makos-runtime",
- "makos-step",
- "makos-verify",
- "makos-weights",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "makos-contract"
-version = "0.1.0"
-dependencies = [
- "makos-pool",
- "makos-step",
- "makos-weights",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "makos-cuda"
-version = "0.1.0"
-dependencies = [
- "libc",
- "makos-pool",
- "makos-step",
- "makos-weights",
- "serde",
- "serde_json",
- "vericache",
-]
-
-[[package]]
-name = "makos-model-package-template"
-version = "0.1.0"
-dependencies = [
- "makos",
- "makos-testing",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "makos-opt"
-version = "0.1.0"
-dependencies = [
- "makos-step",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "makos-policy-template"
-version = "0.1.0"
-dependencies = [
- "makos",
- "makos-testing",
- "serde",
- "toml",
-]
-
-[[package]]
-name = "makos-pool"
-version = "0.1.0"
-dependencies = [
- "fastrand",
- "serde",
- "sha2",
- "vericache",
-]
-
-[[package]]
-name = "makos-runtime"
-version = "0.1.0"
-dependencies = [
- "makos-contract",
- "makos-cuda",
- "makos-opt",
- "makos-pool",
- "makos-step",
- "makos-weights",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "makos-serve"
-version = "0.1.0"
-dependencies = [
- "axum",
- "clap",
- "http-body-util",
- "makos-contract",
- "makos-runtime",
- "minijinja",
- "minijinja-contrib",
- "openai-protocol",
- "reasoning-parser",
- "serde",
- "serde_json",
- "tokenizers",
- "tokio",
- "tokio-stream",
- "tool-parser",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "makos-sim"
-version = "0.1.0"
-dependencies = [
- "fastrand",
- "makos-contract",
- "makos-pool",
- "makos-step",
- "serde_json",
-]
-
-[[package]]
-name = "makos-step"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "makos-testing"
-version = "0.1.0"
-dependencies = [
- "makos-bench",
- "makos-cli",
- "makos-contract",
- "makos-cuda",
- "makos-opt",
- "makos-pool",
- "makos-runtime",
- "makos-serve",
- "makos-sim",
- "makos-step",
- "makos-verify",
- "makos-weights",
- "vericache",
-]
-
-[[package]]
-name = "makos-topology-template"
-version = "0.1.0"
-dependencies = [
- "makos",
- "makos-testing",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "makos-verify"
-version = "0.1.0"
-dependencies = [
- "makos-contract",
- "makos-opt",
- "makos-step",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "makos-weights"
-version = "0.1.0"
-dependencies = [
- "makos-step",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "malachite"
 version = "0.4.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2942,14 +2726,239 @@ dependencies = [
 ]
 
 [[package]]
-name = "verikernel"
+name = "veriengine"
+version = "0.1.0"
+dependencies = [
+ "veriengine-cli",
+ "veriengine-contract",
+ "veriengine-pool",
+ "veriengine-runtime",
+ "veriengine-serve",
+ "veriengine-step",
+ "veriengine-weights",
+]
+
+[[package]]
+name = "veriengine-bench"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+ "veriengine-contract",
+ "veriengine-opt",
+ "veriengine-step",
+]
+
+[[package]]
+name = "veriengine-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "veriengine-bench",
+ "veriengine-contract",
+ "veriengine-cuda",
+ "veriengine-opt",
+ "veriengine-pool",
+ "veriengine-runtime",
+ "veriengine-step",
+ "veriengine-verify",
+ "veriengine-weights",
+]
+
+[[package]]
+name = "veriengine-contract"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+ "veriengine-pool",
+ "veriengine-step",
+ "veriengine-weights",
+]
+
+[[package]]
+name = "veriengine-cuda"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "vericache",
+ "veriengine-pool",
+ "veriengine-step",
+ "veriengine-weights",
+]
+
+[[package]]
+name = "veriengine-model-package-template"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "veriengine",
+ "veriengine-testing",
+]
+
+[[package]]
+name = "veriengine-opt"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+ "veriengine-step",
+]
+
+[[package]]
+name = "veriengine-policy-template"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+ "veriengine",
+ "veriengine-testing",
+]
+
+[[package]]
+name = "veriengine-pool"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "serde",
+ "sha2",
+ "vericache",
+]
+
+[[package]]
+name = "veriengine-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "veriengine-contract",
+ "veriengine-cuda",
+ "veriengine-opt",
+ "veriengine-pool",
+ "veriengine-step",
+ "veriengine-weights",
+]
+
+[[package]]
+name = "veriengine-serve"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "http-body-util",
+ "minijinja",
+ "minijinja-contrib",
+ "openai-protocol",
+ "reasoning-parser",
+ "serde",
+ "serde_json",
+ "tokenizers",
+ "tokio",
+ "tokio-stream",
+ "tool-parser",
+ "tower",
+ "tracing",
+ "veriengine-contract",
+ "veriengine-runtime",
+]
+
+[[package]]
+name = "veriengine-sim"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "serde_json",
+ "veriengine-contract",
+ "veriengine-pool",
+ "veriengine-step",
+]
+
+[[package]]
+name = "veriengine-step"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "verikernel-core",
- "verikernel-dsl",
+]
+
+[[package]]
+name = "veriengine-testing"
+version = "0.1.0"
+dependencies = [
+ "vericache",
+ "veriengine-bench",
+ "veriengine-cli",
+ "veriengine-contract",
+ "veriengine-cuda",
+ "veriengine-opt",
+ "veriengine-pool",
+ "veriengine-runtime",
+ "veriengine-serve",
+ "veriengine-sim",
+ "veriengine-step",
+ "veriengine-verify",
+ "veriengine-weights",
+]
+
+[[package]]
+name = "veriengine-topology-template"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "veriengine",
+ "veriengine-testing",
+]
+
+[[package]]
+name = "veriengine-verify"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "veriengine-contract",
+ "veriengine-opt",
+ "veriengine-step",
+]
+
+[[package]]
+name = "veriengine-weights"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "veriengine-step",
+]
+
+[[package]]
+name = "verikernel"
+version = "0.1.0"
+dependencies = [
+ "verikernel-format",
+ "verikernel-model",
+ "verimath",
+]
+
+[[package]]
+name = "verikernel-check"
+version = "0.1.0"
+dependencies = [
+ "verikernel-format",
+ "verikernel-model",
+ "verimath-check",
+ "verimath-model",
+ "vstd",
 ]
 
 [[package]]
@@ -2957,23 +2966,77 @@ name = "verikernel-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "makos-opt",
- "makos-step",
  "serde",
  "serde_json",
+ "sha2",
  "verikernel",
+ "verikernel-check",
+ "verikernel-format",
+ "verikernel-model",
+ "verimath",
+ "verimath-check",
+ "verimath-model",
 ]
 
 [[package]]
-name = "verikernel-core"
+name = "verikernel-format"
 version = "0.1.0"
 dependencies = [
+ "verikernel-model",
+ "verimath-model",
  "vstd",
 ]
 
 [[package]]
-name = "verikernel-dsl"
+name = "verikernel-model"
 version = "0.1.0"
+dependencies = [
+ "verimath-model",
+ "vstd",
+]
+
+[[package]]
+name = "verikernel-sim"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "verikernel",
+ "verikernel-model",
+]
+
+[[package]]
+name = "verimath"
+version = "0.1.0"
+dependencies = [
+ "verimath-macros",
+ "verimath-model",
+]
+
+[[package]]
+name = "verimath-check"
+version = "0.1.0"
+dependencies = [
+ "verimath-model",
+ "vstd",
+]
+
+[[package]]
+name = "verimath-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "verimath-model"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
 
 [[package]]
 name = "version_check"
@@ -2984,10 +3047,14 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "verus_builtin"
 version = "0.0.0-2026-11-01-0251"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5cecde3e49b95f670dee0000707b0fe24d3894ffec56d9e6c49f404878b30e9"
 
 [[package]]
 name = "verus_builtin_macros"
 version = "0.0.0-2026-11-01-0251"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94dbd5043818524d73436d4dd20a8f67f8f8c13dc00d2662d643ce994ff2dbb5"
 dependencies = [
  "convert_case",
  "proc-macro2",
@@ -3001,6 +3068,8 @@ dependencies = [
 [[package]]
 name = "verus_prettyplease"
 version = "0.0.0-2026-11-01-0251"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b2cf0618d8d5ed0cde78122effaf56f5be0a0d0e0f9066735fa9f17d6ba6a4a"
 dependencies = [
  "proc-macro2",
  "verus_syn",
@@ -3009,6 +3078,8 @@ dependencies = [
 [[package]]
 name = "verus_state_machines_macros"
 version = "0.0.0-2026-11-01-0251"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36b7a87f62a49719385cad07ad58ad9d17af29642dd331a5cdc25eba2423b716"
 dependencies = [
  "indexmap 2.14.2",
  "proc-macro2",
@@ -3019,6 +3090,8 @@ dependencies = [
 [[package]]
 name = "verus_syn"
 version = "0.0.0-2026-11-01-0251"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "461620a5ec0fb547ba398e42fb25a017bd8764798a32099eed73c77dd979ac39"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3028,6 +3101,8 @@ dependencies = [
 [[package]]
 name = "vstd"
 version = "0.0.0-2026-11-01-0251"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cfcc2fc379ffbcda31111f1a7da2a34d00bd984407cfa85d1edcf64da38dbd2"
 dependencies = [
  "verus_builtin",
  "verus_builtin_macros",

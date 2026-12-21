@@ -1,440 +1,639 @@
-//! Zero-dependency pure-`std` authoring eDSL for canonical NVIDIA Hopper (`sm_90`/`sm_90a`)
-//! and Blackwell (`sm_120a`) PTX kernels.
+//! Author typed PTX against the positions of a frozen Rust function.
+//! Construction is not verification. Only the three complete frames enter
+//! the authoritative problem; suggestions are optional and untrusted.
 //!
-//! Mechanically enforced by `verikernel/scripts/audit-tcb.sh` (`cargo tree` + manifest audit)
-//! to carry **zero** dependencies — sharing neither verification code nor JSON schemas with
-//! `verikernel-core`, `verikernel`, or `makos-*`. Emitted `.ptx` is verified independently as
-//! an untrusted artifact.
-
+//! ```
+//! use verimath::{function, Contract, Real, Tensor, Value};
+//! use verikernel::{build, Launch, TargetArch};
+//!
+//! #[function(outputs(y))]
+//! fn copy(x: Value<Real, 1>) -> Value<Real, 1> { x }
+//!
+//! # fn main() -> verikernel::Result<()> {
+//! let t = Tensor::f32([1]);
+//! let op = copy::freeze(copy::Tensors { x: t, y: t }, Contract::exact_bits()).unwrap();
+//! let candidate = build(&op, Launch::scalar("copy_word", TargetArch::Sm90a), |k, op| {
+//!     let (src, dst) = (k.rd()?, k.rd()?);
+//!     let src = k.ld_param_u64(src, op.ports().x)?;
+//!     let dst = k.ld_param_u64(dst, op.ports().y)?;
+//!     let reg = k.f32()?;
+//!     let word = k.ld_global_f32(reg, src)?;
+//!     k.hint(word).represents(op.math().y, [0]);
+//!     k.st_global_f32(dst, word)
+//! })?;
+//! assert_eq!(candidate.hints().observations.len(), 1);
+//! # Ok(()) }
+//! ```
+//!
+//! A register or definition from another opening cannot become an operand.
+//!
+//! ```compile_fail
+//! use verikernel::Kernel;
+//! fn mix<'a, 'b>(a: &mut Kernel<'a>, b: &mut Kernel<'b>) -> verikernel::Result<()> {
+//!     let r = a.f32()?;
+//!     b.mov_f32(r, 0)?;
+//!     Ok(())
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! An approved port from a different opening cannot become a parameter.
+//!
+//! ```compile_fail
+//! use verikernel::Kernel;
+//! use verimath::{Input, Port, Real};
+//! fn rebind<'a, 'b>(k: &mut Kernel<'a>, foreign: Port<'b, Input, Real, 1>) -> verikernel::Result<()> {
+//!     let p = k.rd()?;
+//!     k.ld_param_u64(p, foreign)?;
+//!     Ok(())
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! The instruction bank is part of an operand's type.
+//!
+//! ```compile_fail,E0308
+//! use verikernel::Kernel;
+//! fn wrong_bank(k: &mut Kernel<'_>) -> verikernel::Result<()> {
+//!     let r = k.r()?;
+//!     k.mov_f32(r, 0)?;
+//!     Ok(())
+//! }
+//! # fn main() {}
+//! ```
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::todo,
-        clippy::unimplemented,
-        clippy::dbg_macro,
-        clippy::print_stdout,
-    )
-)]
 
-mod builder;
-mod primitives;
+mod instructions;
 
-pub use builder::{
-    AtomicScope, ExternSmemArena, KernelBuilder, Pred, Reg32, Reg64, RegF32, SmemAlign, SmemRegion,
-    SmemSlice, TensorMapHandle,
+pub use instructions::{
+    Def, Hint, HintSite, Kernel, LoopState, Mbarrier, MbarrierRing, Reg, SharedArena, SharedB8,
+    SharedSlice, Source, SourceBank, TensorDescriptor, TensorMap, TrackBuilder, TrackExpr,
+    WgmmaAcc,
 };
-pub use primitives::{Mbarrier, MmaAcc, MmaLaneCoords, SwizzleLayout, SwizzledTile};
+pub use verikernel_format::hint::{
+    HintScope, Hints, OwnedHints, OwnedTrack, Projection, ReadsFrom, Represents, ScopedRepresents,
+    TargetSlice, Track, TrackBinding,
+};
+pub use verikernel_format::{EmitError, WireError};
+use verikernel_format::{
+    encode_ptx, freeze_hints, freeze_launch, freeze_program, freeze_spec, read_launch, read_program,
+};
+pub use verikernel_model::ir::{Constant, Pred, Reg32, Reg64, RegF32, SpecialReg};
+pub use verikernel_model::launch::{CmpOp, DimExpr, SwizzleKind, TargetArch};
+use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind};
+use verimath::{Frozen, OpSpec, Storage, definition::Function};
+
+/// Construction errors are local to the author. They are not counterexamples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Register bank, shared-memory, nesting, or index capacity exceeded.
+    Capacity,
+    /// Operand or register referenced outside its active lexical scope.
+    OutOfScope,
+    /// Loop induction step must be strictly positive.
+    ZeroStep,
+    /// Warp shuffle butterfly lane offset must be in `0..32`.
+    InvalidShuffleOffset(u32),
+    /// Hopper WGMMA instruction requires `TargetArch::Sm90a`.
+    UnsupportedWgmmaTarget(TargetArch),
+    /// `setmaxnreg` requires `TargetArch::Sm90a` or `TargetArch::Sm120a`.
+    UnsupportedSetMaxNRegTarget(TargetArch),
+    /// WGMMA accumulator slot count must be a multiple of 4 in `4..=128`.
+    InvalidWgmmaSlots(usize),
+    /// WGMMA pending group bound must be in `0..=7`.
+    InvalidWgmmaPending(u32),
+    /// Register budget must be a multiple of 8 in the architecture range.
+    InvalidMaxNReg(u32),
+    /// Launch grid expression contains a zero divisor.
+    InvalidGridExpr,
+    /// Shared-memory alignment must be a power of two in `16..=1024`.
+    InvalidSharedAlignment(u32),
+    /// Only one `.extern .shared` arena may be declared per kernel.
+    DuplicateExternShared,
+    /// Multi-slot `mbarrier` ring requires at least two pipeline stages.
+    InvalidRingStages(u32),
+    /// WGMMA shared descriptors do not support `SwizzleKind::Pad16B`.
+    UnsupportedWgmmaSwizzle(SwizzleKind),
+    /// WGMMA descriptor byte delta must be a multiple of 16 bytes.
+    UnalignedDescriptorOffset(u32),
+    /// Swizzled shared-memory row stride violates alignment requirements.
+    InvalidSwizzleStride(u32),
+    /// Multi-output instruction named the same destination register twice.
+    DuplicateDestination,
+    /// Shared-memory declarations are allowed only at top-level kernel scope.
+    NestedSharedDeclaration,
+    /// Tensor-map declarations are allowed only at top-level kernel scope.
+    NestedTensorMapDeclaration,
+    /// Standalone parameter declarations are allowed only at top-level kernel scope.
+    NestedParamDeclaration,
+    /// Tensor-map rank, box dimensions, or element strides are out of range.
+    InvalidTensorMapShape,
+    /// Peer pointer table must name at least one rank.
+    InvalidRankCount(u32),
+    /// Static shared barrier region is smaller than 8 bytes.
+    ShortBarrierRegion,
+    /// Barrier expected arrival count must be in `1..(1 << 20)`.
+    InvalidArrivalCount(u32),
+    /// Barrier transaction byte count must be below `1 << 20`.
+    InvalidTransactionSize(u32),
+    /// Immediate barrier parity must be `0` or `1`.
+    InvalidParity(u32),
+    /// Bulk async wait group bound must be in `0..=7`.
+    InvalidBulkPending(u32),
+    /// Shared-memory region or slice size must be nonzero.
+    EmptySharedRegion,
+    /// Loop carry registers are aliased, invalid, or mismatched at backedge.
+    InvalidLoopState,
+    /// Branch-carried state registers are aliased or mismatched at arm exit.
+    InvalidBranchState,
+    /// Attempted to overwrite a register declared outside the current loop.
+    LoopInvariant,
+    /// Observation hint targeted a nested or non-top-level definition.
+    NestedObservation,
+    /// Scalar parameter binding or dtype is unsupported by the contract ABI.
+    ScalarParameters,
+    /// Standalone named parameter called inside an `OpSpec`-bound kernel.
+    OpBoundAbi,
+    /// Parameter name is not a valid unique PTX identifier.
+    InvalidParamName,
+    /// Pointer parameter storage must be F32, BF16, U32, I32 or U64.
+    UnsupportedPointerStorage(Storage),
+    /// Operator math-interface projection failed.
+    Projection(verimath::Error),
+    /// Read of a register definition that was overwritten by a later write.
+    Superseded {
+        /// Site index of the stale definition.
+        definition: u32,
+        /// Site index of the overwriting definition.
+        replacement: u32,
+    },
+    /// Failed to encode or decode the frozen operator specification frame.
+    Contract(WireError),
+    /// Failed to encode or decode the frozen kernel program frame.
+    Program(WireError),
+    /// Failed to encode or decode the frozen launch metadata frame.
+    Launch(WireError),
+    /// Failed to encode the canonical advisory hints frame.
+    Hints(WireError),
+    /// Failed to lower or encode canonical PTX bytes.
+    Emit(EmitError),
+}
+
+/// Result alias using the local construction [`Error`].
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) fn arch_max_smem_bytes(target: TargetArch) -> u32 {
+    match target {
+        TargetArch::Sm90 | TargetArch::Sm90a => 232_448,
+        TargetArch::Sm120 | TargetArch::Sm120a => 101_376,
+    }
+}
+
+/// The entry name is an external symbol, never a buffer or formula lookup key.
+#[derive(Clone, Copy, Debug)]
+pub struct Launch<'a> {
+    /// PTX `.visible .entry` symbol name.
+    pub entry: &'a str,
+    /// Target Hopper or Blackwell architecture.
+    pub target: TargetArch,
+    /// Static 3D CTA grid dimensions.
+    pub grid: [u64; 3],
+    /// Static 3D CTA thread-block dimensions.
+    pub block: [u32; 3],
+}
+
+impl<'a> Launch<'a> {
+    /// Construct a single-CTA, single-thread launch configuration.
+    pub fn scalar(entry: &'a str, target: TargetArch) -> Self {
+        Self {
+            entry,
+            target,
+            grid: [1; 3],
+            block: [1; 3],
+        }
+    }
+
+    /// Promote to a [`LaunchConfig`] with symbolic grid expressions.
+    pub fn with_symbolic_grid(self, grid: [DimExpr; 3]) -> LaunchConfig<'a> {
+        LaunchConfig::from(self).with_grid(grid)
+    }
+
+    /// Promote to a [`LaunchConfig`] with a dynamic shared-memory reservation.
+    pub fn with_dynamic_smem(self, bytes: u32) -> LaunchConfig<'a> {
+        LaunchConfig::from(self).with_dynamic_smem(bytes)
+    }
+
+    /// Promote to a [`LaunchConfig`] with an explicit `.maxnreg` bound.
+    pub fn with_maxnreg(self, regs: u32) -> LaunchConfig<'a> {
+        LaunchConfig::from(self).with_maxnreg(regs)
+    }
+}
+
+/// Full launch configuration supporting symbolic `DimExpr` grid extents,
+/// dynamic shared-memory reservations (`> 48 KiB`), and `.maxnreg` bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchConfig<'a> {
+    /// PTX `.visible .entry` symbol name.
+    pub entry: &'a str,
+    /// Target Hopper or Blackwell architecture.
+    pub target: TargetArch,
+    /// Symbolic or constant 3D CTA grid dimensions.
+    pub grid: [DimExpr; 3],
+    /// Static 3D CTA thread-block dimensions.
+    pub block: [u32; 3],
+    /// Dynamic shared-memory reservation in bytes.
+    pub dynamic_smem_bytes: u32,
+    /// Optional `.maxnreg` per-thread register cap.
+    pub maxnreg: Option<u32>,
+}
+
+impl<'a> LaunchConfig<'a> {
+    /// Construct a launch configuration with zero dynamic shared memory and no `.maxnreg`.
+    pub fn new(entry: &'a str, target: TargetArch, grid: [DimExpr; 3], block: [u32; 3]) -> Self {
+        Self {
+            entry,
+            target,
+            grid,
+            block,
+            dynamic_smem_bytes: 0,
+            maxnreg: None,
+        }
+    }
+
+    /// Replace the 3D grid expressions.
+    pub fn with_grid(mut self, grid: [DimExpr; 3]) -> Self {
+        self.grid = grid;
+        self
+    }
+
+    /// Set the dynamic shared-memory reservation in bytes.
+    pub fn with_dynamic_smem(mut self, bytes: u32) -> Self {
+        self.dynamic_smem_bytes = bytes;
+        self
+    }
+
+    /// Set the `.maxnreg` per-thread register cap.
+    pub fn with_maxnreg(mut self, regs: u32) -> Self {
+        self.maxnreg = Some(regs);
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        for expr in self.grid {
+            if matches!(
+                expr,
+                DimExpr::DivConst { divisor: 0, .. } | DimExpr::CdivConst { divisor: 0, .. }
+            ) {
+                return Err(Error::InvalidGridExpr);
+            }
+        }
+        if let Some(limit) = self.maxnreg
+            && (!(24..=255).contains(&limit) || !limit.is_multiple_of(8))
+        {
+            return Err(Error::InvalidMaxNReg(limit));
+        }
+        if self.dynamic_smem_bytes > arch_max_smem_bytes(self.target) {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+
+    fn unbound(self) -> Result<CoreLaunch> {
+        self.validate()?;
+        Ok(CoreLaunch {
+            entry_name: self.entry.as_bytes().to_vec(),
+            target_arch: self.target,
+            grid: self.grid,
+            block: self.block,
+            static_smem_bytes: 0,
+            dynamic_smem_bytes: self.dynamic_smem_bytes,
+            max_smem_limit: self.dynamic_smem_bytes,
+            maxnreg: self.maxnreg,
+            params: vec![],
+            tensor_maps: vec![],
+            shared_regions: vec![],
+        })
+    }
+
+    fn bind(self, s: &OpSpec) -> Result<(CoreLaunch, u32)> {
+        self.validate()?;
+        let buf_count = u32::try_from(s.domain.buffers.len()).map_err(|_| Error::Capacity)?;
+        let total_params = s
+            .domain
+            .buffers
+            .len()
+            .checked_add(s.domain.scalars.len())
+            .ok_or(Error::Capacity)?;
+        let mut params = Vec::with_capacity(total_params);
+        for i in 0..s.domain.buffers.len() {
+            let param_id = u32::try_from(i).map_err(|_| Error::Capacity)?;
+            params.push(parameter(
+                self.entry.as_bytes(),
+                param_id,
+                CoreParamKind::Ptr { buf_id: param_id },
+            ));
+        }
+        for (j, scalar) in s.domain.scalars.iter().enumerate() {
+            if scalar.dtype != Storage::U32 {
+                return Err(Error::ScalarParameters);
+            }
+            let scalar_id = u32::try_from(j).map_err(|_| Error::Capacity)?;
+            let param_id = buf_count.checked_add(scalar_id).ok_or(Error::Capacity)?;
+            let dim_id = match scalar.binds_dim {
+                Some(id) => id,
+                None if s.domain.dims.is_empty() => scalar_id,
+                None => return Err(Error::ScalarParameters),
+            };
+            params.push(parameter(
+                self.entry.as_bytes(),
+                param_id,
+                CoreParamKind::ScalarDim { dim_id },
+            ));
+        }
+        Ok((
+            CoreLaunch {
+                entry_name: self.entry.as_bytes().to_vec(),
+                target_arch: self.target,
+                grid: self.grid,
+                block: self.block,
+                static_smem_bytes: 0,
+                dynamic_smem_bytes: self.dynamic_smem_bytes,
+                max_smem_limit: self.dynamic_smem_bytes,
+                maxnreg: self.maxnreg,
+                params,
+                tensor_maps: vec![],
+                shared_regions: vec![],
+            },
+            buf_count,
+        ))
+    }
+}
+
+impl<'a> From<Launch<'a>> for LaunchConfig<'a> {
+    fn from(launch: Launch<'a>) -> Self {
+        Self {
+            entry: launch.entry,
+            target: launch.target,
+            grid: launch.grid.map(|val| DimExpr::Const { val }),
+            block: launch.block,
+            dynamic_smem_bytes: 0,
+            maxnreg: None,
+        }
+    }
+}
+
+fn parameter(entry: &[u8], param_id: u32, kind: CoreParamKind) -> CoreParamDecl {
+    let mut name = format!("arg_{param_id}");
+    if name.as_bytes() == entry {
+        name.push('_');
+    }
+    CoreParamDecl {
+        param_id,
+        name: name.into_bytes(),
+        kind,
+    }
+}
+
+pub(crate) fn is_valid_ptx_symbol(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let first = name[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !name[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+    {
+        return false;
+    }
+    if name.len() >= 3
+        && name[0] == b'L'
+        && name[1] == b'_'
+        && (name == b"L_DONE" || name[2..].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    true
+}
+
+/// An immutable submission. No process identity or handle escapes the builder.
+pub struct Submission {
+    contract: Vec<u8>,
+    program: Vec<u8>,
+    launch: Vec<u8>,
+    observations: Vec<Represents>,
+    scoped: Vec<ScopedRepresents>,
+    reads_from: Vec<ReadsFrom>,
+    tracks: Vec<OwnedTrack>,
+}
+
+impl Submission {
+    /// S, P and L respectively. Approve S independently of the kernel author.
+    pub fn frames(&self) -> (&[u8], &[u8], &[u8]) {
+        (&self.contract, &self.program, &self.launch)
+    }
+
+    /// Borrow untrusted advisory observations, scoped observations, and `ReadsFrom`
+    /// hints attached during authoring. Use [`Submission::with_hints`] or
+    /// [`Submission::hints_bytes`] to also include attached `Track` invariant DAGs.
+    pub fn hints(&self) -> Hints<'_> {
+        Hints {
+            contract: &self.contract,
+            program: &self.program,
+            launch: &self.launch,
+            observations: &self.observations,
+            scoped: &self.scoped,
+            reads_from: &self.reads_from,
+            tracks: &[],
+        }
+    }
+
+    /// Borrow the complete 3-primitive [`Hints`] envelope (including all attached
+    /// [`Track`] invariant DAGs) for the duration of `use_hints`.
+    pub fn with_hints<R>(&self, use_hints: impl FnOnce(&Hints<'_>) -> R) -> R {
+        let track_slices: Vec<Track<'_>> = self.tracks.iter().map(OwnedTrack::as_track).collect();
+        let hints = Hints {
+            contract: &self.contract,
+            program: &self.program,
+            launch: &self.launch,
+            observations: &self.observations,
+            scoped: &self.scoped,
+            reads_from: &self.reads_from,
+            tracks: &track_slices,
+        };
+        use_hints(&hints)
+    }
+
+    /// Clone all attached 3-primitive advisory hints into an owned [`OwnedHints`] value.
+    pub fn owned_hints(&self) -> OwnedHints {
+        OwnedHints {
+            contract: self.contract.clone(),
+            program: self.program.clone(),
+            launch: self.launch.clone(),
+            observations: self.observations.clone(),
+            scoped: self.scoped.clone(),
+            reads_from: self.reads_from.clone(),
+            tracks: self
+                .tracks
+                .iter()
+                .map(|t| OwnedTrack {
+                    loop_statement: t.loop_statement,
+                    bindings: t.bindings.clone(),
+                    nodes: t.nodes.clone(),
+                    root: t.root,
+                })
+                .collect(),
+        }
+    }
+
+    /// Freeze all attached 3-primitive advisory hints into canonical `'H'` v1 wire bytes
+    /// suitable for passing to `verikernel verify --hints` or `verikernel package --hints`.
+    pub fn hints_bytes(&self) -> Result<Vec<u8>> {
+        self.with_hints(freeze_hints).map_err(Error::Hints)
+    }
+
+    /// Lower and encode the submission's canonical PTX preview bytes.
+    /// Preview bytes are unverified and must not bypass formal verification.
+    pub fn ptx_bytes(&self) -> Result<Vec<u8>> {
+        let launch = read_launch(&self.launch).map_err(Error::Launch)?;
+        let program = read_program(&self.program).map_err(Error::Program)?;
+        encode_ptx(&launch, &program).map_err(Error::Emit)
+    }
+}
+
+/// Unverified canonical PTX preview emitted from a standalone kernel opening.
+/// Preview bytes carry no verification proof and cannot bypass formal checking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxPreview {
+    ptx: String,
+    static_smem_bytes: u32,
+    dynamic_smem_bytes: u32,
+}
+
+impl PtxPreview {
+    /// Canonical PTX bytes emitted by the verified structural encoder.
+    pub fn ptx_bytes(&self) -> &[u8] {
+        self.ptx.as_bytes()
+    }
+
+    /// Canonical PTX text emitted by the verified structural encoder.
+    pub fn ptx_text(&self) -> &str {
+        &self.ptx
+    }
+
+    /// Total static `.shared` footprint in bytes, including inter-array padding.
+    pub fn static_smem_bytes(&self) -> u32 {
+        self.static_smem_bytes
+    }
+
+    /// Dynamic `.extern .shared` reservation in bytes.
+    pub fn dynamic_smem_bytes(&self) -> u32 {
+        self.dynamic_smem_bytes
+    }
+}
+
+/// Open a fresh physical owner together with the approved interface. Freezing
+/// never runs the math body again or translates through textual PTX.
+pub fn build<'a, F: Function>(
+    op: &Frozen<F>,
+    launch: impl Into<LaunchConfig<'a>>,
+    author: impl for<'k> FnOnce(&mut Kernel<'k>, F::Op<'k>) -> Result<()>,
+) -> Result<Submission> {
+    let (bound, scalar_param_base) = launch.into().bind(op.data())?;
+    let (program, bound, hints) = op
+        .with(|ports| {
+            let mut k = Kernel::new(bound, scalar_param_base, true);
+            author(&mut k, ports)?;
+            k.finish()
+        })
+        .map_err(Error::Projection)??;
+    Ok(Submission {
+        contract: freeze_spec(op.data()).map_err(Error::Contract)?,
+        program: freeze_program(&program).map_err(Error::Program)?,
+        launch: freeze_launch(&bound).map_err(Error::Launch)?,
+        observations: hints.observations,
+        scoped: hints.scoped,
+        reads_from: hints.reads_from,
+        tracks: hints.tracks,
+    })
+}
+
+/// Author a standalone typed PTX kernel without a frozen operator contract,
+/// lowering directly to canonical PTX preview bytes for simulation or assembly.
+pub fn build_unverified<'a>(
+    launch: impl Into<LaunchConfig<'a>>,
+    author: impl for<'k> FnOnce(&mut Kernel<'k>) -> Result<()>,
+) -> Result<PtxPreview> {
+    let bound = launch.into().unbound()?;
+    let mut k = Kernel::new(bound, 0, false);
+    author(&mut k)?;
+    let (program, bound, _) = k.finish()?;
+    let bytes = encode_ptx(&bound, &program).map_err(Error::Emit)?;
+    let ptx = String::from_utf8(bytes).map_err(|_| Error::Emit(EmitError::InvalidSymbolName))?;
+    Ok(PtxPreview {
+        ptx,
+        static_smem_bytes: bound.static_smem_bytes,
+        dynamic_smem_bytes: bound.dynamic_smem_bytes,
+    })
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use verikernel_format::read_spec;
+    use verimath::{Contract, Int, Real, Tensor, Value, function};
 
-    #[test]
-    fn extern_smem_arena_and_slices_emit_aligned_addresses() {
-        let mut kb = KernelBuilder::new("k_arena");
-        let mut arena = ExternSmemArena::declare(&mut kb, "smem");
-        assert_eq!(arena.name(), "smem");
-
-        // Idempotent re-declaration with the same name retains max(align); distinct names are
-        // preserved rather than silently dropped.
-        kb.declare_extern_shared("smem", SmemAlign::B16);
-        kb.declare_extern_shared("smem_aux", SmemAlign::B32);
-
-        let s0 = arena.alloc(256, SmemAlign::B128);
-        let s1 = arena.alloc(12, SmemAlign::B16);
-        let s2 = arena.alloc(8, SmemAlign::B16);
-        assert_eq!(s0.offset(), 0);
-        assert_eq!(s0.size_bytes(), 256);
-        assert_eq!(s1.offset(), 256);
-        assert_eq!(s1.size_bytes(), 12);
-        assert_eq!(s2.offset(), 272);
-        assert_eq!(s2.size_bytes(), 8);
-        assert_eq!(arena.total_bytes(), 280);
-
-        let r_base = arena.base_addr(&mut kb);
-        let r_s0 = s0.addr(&mut kb);
-        let r_s2 = s2.addr(&mut kb);
-        let (ptx, static_smem) = kb.finish();
-
-        assert_eq!(static_smem, 0);
-        assert!(ptx.contains(".extern .shared .align 128 .b8 smem[];"));
-        assert!(ptx.contains(".extern .shared .align 32 .b8 smem_aux[];"));
-        assert!(ptx.contains(&format!("mov.u32 {r_base}, smem;")));
-        assert!(ptx.contains(&format!("mov.u32 {r_s0}, smem;")));
-        assert!(ptx.contains(&format!("add.u32 {r_s2}, %r2, 272;")));
+    #[function(outputs(y))]
+    fn with_scalar(x: Value<Real, 1>, _n: Value<Int, 0>) -> Value<Real, 1> {
+        x
     }
 
     #[test]
-    fn unified_mbarrier_and_tma_methods_emit_canonical_ptx() {
-        let mut kb = KernelBuilder::new("k_tma");
-        let tmap_in = kb.param_tensor_map("tmap_in");
-        let tmap_out = kb.param_tensor_map(String::from("tmap_out"));
-        let mut arena = ExternSmemArena::declare(&mut kb, "arena");
-        let tile = arena.alloc(256, SmemAlign::B128);
-        let mbar_slice = arena.alloc(8, SmemAlign::B16);
+    fn bind_rejects_unbound_u32_scalar_when_symbolic_dims_exist() {
+        let v = Tensor::f32([16]);
+        let op = with_scalar::freeze(
+            with_scalar::Tensors {
+                x: v,
+                _n: Tensor::<Int, 0>::new(Storage::U32, []),
+                y: v,
+            },
+            Contract::exact_bits(),
+        )
+        .unwrap();
+        let cfg = LaunchConfig::from(Launch::scalar("k", TargetArch::Sm120a));
 
-        let r_tile = tile.addr(&mut kb);
-        let r_mbar = mbar_slice.addr(&mut kb);
-        let mbar_dyn = Mbarrier::from_addr(r_mbar);
-        let mbar_static = Mbarrier::declare(&mut kb, "mb_static");
-
-        let c0 = kb.const_u32(0);
-        let c1 = kb.ctaid_x();
-        let peer_rank = kb.const_u32(1);
-        let v = kb.const_f32(1.0);
-
-        mbar_dyn.init_cta(&mut kb, 1);
-        mbar_dyn.expect_tx_cta(&mut kb, tile.size_bytes());
-        tmap_in
-            .load_g2s(&mut kb, r_tile, &[c0, c1], &mbar_dyn)
-            .expect("2D TMA load");
-        mbar_dyn.wait_parity(&mut kb, 0);
-        mbar_dyn.st_async_f32_to_rank(&mut kb, r_tile, v, peer_rank);
-
-        tmap_in
-            .load_g2s(&mut kb, r_tile, &[c0], &mbar_static)
-            .expect("1D TMA load");
-
-        // Invalid TMA ranks (0 or > 5) must fail closed without emitting broken PTX.
-        assert!(tmap_in.load_g2s(&mut kb, r_tile, &[], &mbar_dyn).is_err());
-        assert!(
-            tmap_in
-                .load_g2s(&mut kb, r_tile, &[c0, c1, c0, c1, c0, c1], &mbar_dyn)
-                .is_err()
-        );
-        assert!(tmap_out.store_s2g(&mut kb, &[], r_tile).is_err());
-        assert!(
-            tmap_out
-                .store_s2g(&mut kb, &[c0, c1, c0, c1, c0, c1], r_tile)
-                .is_err()
+        // Concrete domain (`dims` empty) permits `binds_dim: None` and assigns `dim_id = 0`.
+        let (bound_concrete, base) = cfg.bind(op.data()).unwrap();
+        assert_eq!(base, 2);
+        assert_eq!(
+            bound_concrete.params[2].kind,
+            CoreParamKind::ScalarDim { dim_id: 0 }
         );
 
-        kb.fence_proxy_async_shared_cta();
-        tmap_out
-            .store_s2g(&mut kb, &[c0, c1], r_tile)
-            .expect("2D TMA store");
-        kb.cp_async_bulk_commit_group();
-        kb.cp_async_bulk_wait_group_read(0);
-        kb.cp_async_bulk_wait_group(0);
+        // Inject one symbolic dimension (`min=1, max=128, multiple_of=1`) into the frozen spec
+        // while keeping the scalar unbound (`binds_dim: None`).
+        let raw = freeze_spec(op.data()).unwrap();
+        assert_eq!(&raw[..6], &[b'S', 1, 0, 0, 0, 0]);
+        let mut patched = Vec::with_capacity(raw.len() + 24);
+        patched.extend_from_slice(&[b'S', 1]);
+        patched.extend_from_slice(&1u32.to_le_bytes());
+        patched.extend_from_slice(&1u64.to_le_bytes());
+        patched.extend_from_slice(&128u64.to_le_bytes());
+        patched.extend_from_slice(&1u64.to_le_bytes());
+        patched.extend_from_slice(&raw[6..]);
+        let mut sym_spec = read_spec(&patched).unwrap();
+        assert_eq!(sym_spec.domain.dims.len(), 1);
+        assert_eq!(sym_spec.domain.scalars[0].binds_dim, None);
 
-        let (ptx, static_smem) = kb.finish();
-        assert_eq!(static_smem, 8);
-        assert!(
-            ptx.contains(".param .align 64 .b8 tmap_in[128], .param .align 64 .b8 tmap_out[128]")
+        assert_eq!(cfg.bind(&sym_spec).err(), Some(Error::ScalarParameters));
+        sym_spec.domain.scalars[0].binds_dim = Some(0);
+        let (bound_sym, _) = cfg.bind(&sym_spec).unwrap();
+        assert_eq!(
+            bound_sym.params[2].kind,
+            CoreParamKind::ScalarDim { dim_id: 0 }
         );
-        assert!(ptx.contains(&format!("cvta.param.u64 {}, tmap_in;", tmap_in.reg())));
-        assert!(ptx.contains(&format!("cvta.param.u64 {}, tmap_out;", tmap_out.reg())));
-        assert!(ptx.contains(&format!("mbarrier.init.shared::cta.b64 [{r_mbar}], 1;")));
-        assert!(ptx.contains("fence.mbarrier_init.release.cluster;"));
-        assert!(ptx.contains(&format!(
-            "mbarrier.arrive.expect_tx.shared::cta.b64 _, [{r_mbar}], 256;"
-        )));
-        assert!(ptx.contains(&format!(
-            "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{r_tile}], [{}, {{{c0}, {c1}}}], [{r_mbar}];",
-            tmap_in.reg()
-        )));
-        assert!(ptx.contains(&format!(
-            "cp.async.bulk.tensor.1d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{r_tile}], [{}, {{{c0}}}], [mb_static];",
-            tmap_in.reg()
-        )));
-        assert!(ptx.contains("L_MBWAIT_0:"));
-        assert!(ptx.contains(&format!(
-            "mbarrier.try_wait.parity.shared::cta.b64 %p0, [{r_mbar}], 0;"
-        )));
-        assert!(ptx.contains(&format!(
-            "mapa.shared::cluster.u32 %r7, {r_mbar}, {peer_rank};"
-        )));
-        assert!(ptx.contains(&format!(
-            "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32 [%r6], {v}, [%r7];"
-        )));
-        assert!(ptx.contains("fence.proxy.async.shared::cta;"));
-        assert!(ptx.contains(&format!(
-            "cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [{}, {{{c0}, {c1}}}], [{r_tile}];",
-            tmap_out.reg()
-        )));
-        assert!(ptx.contains("cp.async.bulk.commit_group;"));
-        assert!(ptx.contains("cp.async.bulk.wait_group.read 0;"));
-        assert!(ptx.contains("cp.async.bulk.wait_group 0;"));
-    }
-
-    #[test]
-    fn typed_atomics_and_scopes_emit_canonical_ptx() {
-        assert_eq!(AtomicScope::Cta.ptx_suffix(), ".relaxed.cta");
-        assert_eq!(AtomicScope::Cluster.ptx_suffix(), ".relaxed.cluster");
-        assert_eq!(AtomicScope::Gpu.ptx_suffix(), ".relaxed.gpu");
-        assert_eq!(AtomicScope::Sys.ptx_suffix(), ".relaxed.sys");
-
-        let mut kb = KernelBuilder::new("k_atomics");
-        let g_ptr = kb.param_ptr("g");
-        let s_reg = kb.declare_shared("s", SmemAlign::B16, "b32", 4, 4);
-        let s_addr = kb.smem_base(&s_reg);
-        let f_val = kb.const_f32(1.5);
-        let u_val = kb.const_u32(7);
-
-        let f_g = kb.atom_add_global_f32(AtomicScope::Cta, g_ptr, f_val);
-        let u_g = kb.atom_add_global_u32(AtomicScope::Cluster, g_ptr, u_val);
-        kb.red_add_global_f32(AtomicScope::Gpu, g_ptr, f_val);
-        kb.red_add_global_u32(AtomicScope::Sys, g_ptr, u_val);
-        let f_s = kb.atom_add_shared_f32(s_addr, f_val);
-        let u_s = kb.atom_add_shared_u32(s_addr, u_val);
-
-        let (ptx, _) = kb.finish();
-        assert!(ptx.contains(&format!(
-            "atom.relaxed.cta.global.add.f32 {f_g}, [{g_ptr}], {f_val};"
-        )));
-        assert!(ptx.contains(&format!(
-            "atom.relaxed.cluster.global.add.u32 {u_g}, [{g_ptr}], {u_val};"
-        )));
-        assert!(ptx.contains(&format!(
-            "red.relaxed.gpu.global.add.f32 [{g_ptr}], {f_val};"
-        )));
-        assert!(ptx.contains(&format!(
-            "red.relaxed.sys.global.add.u32 [{g_ptr}], {u_val};"
-        )));
-        assert!(ptx.contains(&format!("atom.shared.add.f32 {f_s}, [{s_addr}], {f_val};")));
-        assert!(ptx.contains(&format!("atom.shared.add.u32 {u_s}, [{s_addr}], {u_val};")));
-    }
-
-    #[test]
-    fn remaining_builder_primitives_and_smem_region_getters_emit_canonical_ptx() {
-        let mut kb = KernelBuilder::new("k_primitives");
-        let g_ptr = kb.param_ptr("g");
-        let smem = kb.declare_shared("tile", SmemAlign::B128, "b8", 256, 1);
-        assert_eq!(smem.name(), "tile");
-        assert_eq!(smem.align(), 128);
-        assert_eq!(smem.size_bytes(), 256);
-
-        let cz = kb.ctaid_z();
-        let nx = kb.nctaid_x();
-        let ny = kb.nctaid_y();
-        let nz = kb.nctaid_z();
-        let prod = kb.mul_wide_u32(cz, nx);
-        let acc = kb.mad_wide_u32(ny, nz, prod);
-        let p = kb.setp_lt_u32_imm(cz, 4);
-        let sel_r = kb.selp_u32(nx, ny, p);
-        let sel_imm = kb.selp_u32_imm(16, 0, p);
-
-        let f_hi = kb.const_f32(1.0);
-        let f_lo = kb.const_f32(2.0);
-        let packed = kb.cvt_rn_bf16x2_f32(f_hi, f_lo);
-        let dst_ptr = kb.add_u64(g_ptr, acc);
-        kb.st_global_b32(dst_ptr, packed);
-
-        let s_addr = kb.smem_base(&smem);
-        kb.cp_async_16b_zfill(s_addr, dst_ptr, sel_imm);
-        let m2 = kb.ldmatrix_x2_b16(s_addr);
-        let m2t = kb.ldmatrix_x2_trans_b16(s_addr);
-        let m4t = kb.ldmatrix_x4_trans_b16(s_addr);
-
-        let (ptx, static_smem) = kb.finish();
-        assert_eq!(static_smem, 256);
-        assert!(ptx.contains(&format!("mov.u32 {cz}, %ctaid.z;")));
-        assert!(ptx.contains(&format!("mov.u32 {nx}, %nctaid.x;")));
-        assert!(ptx.contains(&format!("mov.u32 {ny}, %nctaid.y;")));
-        assert!(ptx.contains(&format!("mov.u32 {nz}, %nctaid.z;")));
-        assert!(ptx.contains(&format!("mul.wide.u32 {prod}, {cz}, {nx};")));
-        assert!(ptx.contains(&format!("mad.wide.u32 {acc}, {ny}, {nz}, {prod};")));
-        assert!(ptx.contains(&format!("selp.u32 {sel_r}, {nx}, {ny}, {p};")));
-        assert!(ptx.contains(&format!("selp.u32 {sel_imm}, 16, 0, {p};")));
-        assert!(ptx.contains(&format!("cvt.rn.bf16x2.f32 {packed}, {f_hi}, {f_lo};")));
-        assert!(ptx.contains(&format!("st.global.b32 [{dst_ptr}], {packed};")));
-        assert!(ptx.contains(&format!(
-            "cp.async.cg.shared.global [{s_addr}], [{dst_ptr}], 16, {sel_imm};"
-        )));
-        assert!(ptx.contains(&format!(
-            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{}, {}}}, [{s_addr}];",
-            m2[0], m2[1]
-        )));
-        assert!(ptx.contains(&format!(
-            "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {{{}, {}}}, [{s_addr}];",
-            m2t[0], m2t[1]
-        )));
-        assert!(ptx.contains(&format!(
-            "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{}, {}, {}, {}}}, [{s_addr}];",
-            m4t[0], m4t[1], m4t[2], m4t[3]
-        )));
-    }
-
-    #[test]
-    fn hopper_wgmma_multicast_named_bar_and_e5m2_emit_canonical_ptx() {
-        assert_eq!(SwizzleLayout::Xor128B.gmma_layout_type(), 1);
-        assert_eq!(SwizzleLayout::Xor64B.gmma_layout_type(), 2);
-        assert_eq!(SwizzleLayout::Xor32B.gmma_layout_type(), 3);
-
-        let mut kb = KernelBuilder::new_sm90a("k_hopper");
-        let tmap = kb.param_tensor_map("tmap_a");
-        let out_ptr = kb.param_ptr("out");
-        let mut arena = ExternSmemArena::declare(&mut kb, "smem");
-        let a_tile = arena.alloc(2048, SmemAlign::B128);
-        let b_tile = arena.alloc(2048, SmemAlign::B128);
-        let mb_slice = arena.alloc(8, SmemAlign::B16);
-
-        let wg = kb.warpgroup_id();
-        let r_a = a_tile.addr(&mut kb);
-        let r_b = b_tile.addr(&mut kb);
-        let mbar = Mbarrier::from_addr(mb_slice.addr(&mut kb));
-        let c0 = kb.const_u32(0);
-
-        kb.setmaxnreg_dec(40);
-        kb.setmaxnreg_inc(168);
-        mbar.init_cta(&mut kb, 128);
-        mbar.expect_tx_cta(&mut kb, 2048);
-        tmap.load_g2s_multicast(&mut kb, r_a, &[c0, c0], &mbar, 0b11)
-            .expect("multicast TMA");
-        assert!(
-            tmap.load_g2s_multicast(&mut kb, r_a, &[c0, c0], &mbar, 0)
-                .is_err()
-        );
-        mbar.arrive_cta(&mut kb);
-        mbar.wait_parity_reg(&mut kb, c0);
-        kb.bar_arrive_named(1, 128);
-        kb.bar_sync_named(1, 128);
-
-        let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor128B);
-        let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor64B);
-        let a_desc_next = kb.gmma_desc_add_byte_offset(a_desc, 32);
-
-        let d = [
-            kb.const_f32(0.0),
-            kb.const_f32(0.0),
-            kb.const_f32(0.0),
-            kb.const_f32(0.0),
-        ];
-        kb.wgmma_fence();
-        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, false)
-            .expect("wgmma ss bf16");
-        kb.wgmma_ss_bf16_f32_trans(&d, a_desc, b_desc, true, false, true)
-            .expect("wgmma ss bf16 trans");
-        kb.wgmma_rs_bf16_f32(&d, [c0, c0, c0, c0], b_desc, true)
-            .expect("wgmma rs bf16");
-        kb.wgmma_rs_bf16_f32_trans_b(&d, [c0, c0, c0, c0], b_desc, true)
-            .expect("wgmma rs bf16 trans b");
-        kb.wgmma_ss_f16_f32(&d, a_desc_next, b_desc, true)
-            .expect("wgmma ss f16");
-        kb.wgmma_ss_f16_f32_trans(&d, a_desc_next, b_desc, true, true, false)
-            .expect("wgmma ss f16 trans");
-        kb.wgmma_rs_f16_f32(&d, [c0, c0, c0, c0], b_desc, true)
-            .expect("wgmma rs f16");
-        kb.wgmma_rs_f16_f32_trans_b(&d, [c0, c0, c0, c0], b_desc, true)
-            .expect("wgmma rs f16 trans b");
-        kb.wgmma_ss_fp8_f32(&d, a_desc, b_desc, true, false, true)
-            .expect("wgmma ss fp8");
-        kb.wgmma_rs_fp8_f32(&d, [c0, c0, c0, c0], b_desc, false, true, true)
-            .expect("wgmma rs fp8");
-        kb.wgmma_commit_group();
-        kb.wgmma_wait_group(0);
-
-        kb.stmatrix_x1_b16(r_a, c0, false);
-        kb.stmatrix_x2_b16(r_a, [c0, c0], true);
-        kb.stmatrix_x4_b16(r_a, [c0, c0, c0, c0], false);
-
-        let mut acc = MmaAcc::zero(&mut kb);
-        acc.mma_fp8(&mut kb, [c0, c0, c0, c0], [c0, c0], true, false);
-        kb.st_global_f32x2_as_e5m2x2(out_ptr, d[0], d[1]);
-        let _f16x2 = kb.ld_global_e5m2x2_as_f16x2(out_ptr);
-
-        let (ptx, _) = kb.finish();
-        assert!(ptx.contains(".target sm_90a"));
-        assert!(ptx.contains(&format!("shr.u32 {wg},")));
-        assert!(ptx.contains("setmaxnreg.dec.sync.aligned.u32 40;"));
-        assert!(ptx.contains("setmaxnreg.inc.sync.aligned.u32 168;"));
-        assert!(ptx.contains(".multicast::cluster"));
-        assert!(ptx.contains("mbarrier.arrive.shared::cta.b64 _,"));
-        assert!(ptx.contains("bar.arrive 1, 128;"));
-        assert!(ptx.contains("bar.sync 1, 128;"));
-        assert!(ptx.contains("wgmma.fence.sync.aligned;"));
-        assert!(ptx.contains("wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16"));
-        assert!(ptx.contains("wgmma.mma_async.sync.aligned.m64n8k32.f32.e5m2.e4m3"));
-        assert!(ptx.contains("wgmma.commit_group.sync.aligned;"));
-        assert!(ptx.contains("wgmma.wait_group.sync.aligned 0;"));
-        assert!(ptx.contains("stmatrix.sync.aligned.m8n8.x4.shared.b16"));
-        assert!(ptx.contains("mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e4m3.f32"));
-        assert!(ptx.contains("cvt.rn.satfinite.e5m2x2.f32"));
-        assert!(ptx.contains("cvt.rn.f16x2.e5m2x2"));
-    }
-
-    #[test]
-    fn warpid_computes_logical_cta_warp_from_tid_x() {
-        let mut kb = KernelBuilder::new_sm90a("k_warpid");
-        let wid = kb.warpid();
-        let (ptx, _) = kb.finish();
-        assert!(ptx.contains("mov.u32 %r0, %tid.x;"));
-        assert!(ptx.contains(&format!("shr.u32 {wid}, %r0, 5;")));
-        assert!(!ptx.contains("%warpid"));
-    }
-
-    #[test]
-    fn extern_smem_arena_declare_auto_promotes_alignment_while_declare_aligned_stays_fixed() {
-        let mut kb = KernelBuilder::new("k_auto_promote");
-        let mut arena = ExternSmemArena::declare(&mut kb, "smem_auto");
-        let s1024 = arena.alloc(1024, SmemAlign::B1024);
-        let _r = s1024.addr(&mut kb);
-        let (ptx, _) = kb.finish();
-        assert!(ptx.contains(".extern .shared .align 1024 .b8 smem_auto[];"));
-
-        let mut kb2 = KernelBuilder::new("k_explicit_align");
-        let mut fixed = ExternSmemArena::declare_aligned(&mut kb2, "smem_fixed", SmemAlign::B128);
-        let s_fixed = fixed.alloc(1024, SmemAlign::B1024);
-        let _r2 = s_fixed.addr(&mut kb2);
-        let (ptx2, _) = kb2.finish();
-        assert!(ptx2.contains(".extern .shared .align 128 .b8 smem_fixed[];"));
-    }
-
-    #[test]
-    fn multigpu_vector_sync_and_multimem_methods_emit_canonical_ptx() {
-        let mut kb = KernelBuilder::new_sm90a("k_multigpu_dsl");
-        let peers = kb.param_ptr("p_peers");
-        let mc_x = kb.param_ptr("p_mc_x");
-        let mc_cnt = kb.param_ptr("p_mc_cnt");
-        let local_cnt = kb.param_ptr("p_local_cnt");
-        let epoch_target = kb.param_u32("p_target");
-
-        let peer0 = kb.ld_global_u64(peers, 0);
-        let peer1 = kb.ld_global_u64(peers, 8);
-        let idx_s32 = kb.ld_global_s32(peer0, 4);
-        let p_valid = kb.setp_ge_s32_imm(idx_s32, 0);
-        let _ = p_valid;
-
-        let v4_b = kb.ld_global_v4_b32(peer1, 16);
-        let (f_lo, f_hi) = kb.unpack_bf16x2_to_f32(v4_b[0]);
-        let _ = (f_lo, f_hi);
-        kb.st_global_v4_b32(peer0, 16, v4_b);
-
-        let v4_f = kb.ld_global_v4_f32(peer0, 0);
-        kb.st_global_v4_f32(peer1, 0, v4_f);
-
-        kb.st_release_global_u32(AtomicScope::Sys, local_cnt, epoch_target);
-        kb.spin_acquire_u32_at_least(AtomicScope::Sys, local_cnt, epoch_target);
-        kb.multimem_red_release_add_u32(AtomicScope::Sys, mc_cnt, 1);
-        let _mm_f = kb.multimem_ld_reduce_add_v4_f32(AtomicScope::Sys, mc_x);
-        let mm_bf = kb.multimem_ld_reduce_add_v4_bf16x2_acc_f32(AtomicScope::Sys, mc_x);
-        kb.multimem_st_v4_bf16x2(AtomicScope::Sys, mc_x, mm_bf);
-        kb.fence_proxy_alias();
-
-        let (ptx, _) = kb.finish();
-        assert!(ptx.contains("ld.global.u64 %rd4, [%rd0];"));
-        assert!(ptx.contains("ld.global.u64 %rd5, [%rd0 + 8];"));
-        assert!(ptx.contains("ld.global.s32 %r1, [%rd4 + 4];"));
-        assert!(ptx.contains("setp.ge.s32 %p0, %r1, 0;"));
-        assert!(ptx.contains("ld.global.v4.b32"));
-        assert!(ptx.contains("st.global.v4.b32"));
-        assert!(ptx.contains("ld.global.v4.f32"));
-        assert!(ptx.contains("st.global.v4.f32"));
-        assert!(ptx.contains("mov.b32 {%h0, %h1},"));
-        assert!(ptx.contains("cvt.f32.bf16"));
-        assert!(ptx.contains("st.release.sys.global.u32"));
-        assert!(ptx.contains("ld.acquire.sys.global.u32"));
-        assert!(ptx.contains("sub.u32"));
-        assert!(ptx.contains("setp.lt.s32"));
-        assert!(ptx.contains("multimem.red.release.sys.global.add.u32"));
-        assert!(ptx.contains("multimem.ld_reduce.relaxed.sys.global.add.v4.f32"));
-        assert!(ptx.contains("multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.bf16x2"));
-        assert!(ptx.contains("multimem.st.relaxed.sys.global.v4.bf16x2"));
-        assert!(ptx.contains("fence.proxy.alias;"));
     }
 }

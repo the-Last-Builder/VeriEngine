@@ -1,0 +1,61 @@
+id: spec-purity
+language: verus
+severity: error
+message: "Specifications allow data and pure declarative spec functions only (no proof or exec functions), including under cfg."
+# Apply to both VeriMath and VeriKernel models before cfg
+# selection. Models are pure declarative specifications: every function must
+# carry the explicit `spec` mode (all proof lemmas live in the checker crates).
+# An unmarked fn is executable even inside verus!, so rejecting only an
+# explicit exec keyword would be insufficient.
+rule:
+  any:
+    - kind: function_item
+      not:
+        has:
+          kind: function_mode
+          regex: '^spec$'
+    - kind: function_signature_item
+    - kind: function_modifiers
+    # A function-only check misses computations in initializers. Inside a
+    # function the mode check above already constrains the enclosing item.
+    - any:
+        - kind: call_expression
+        - kind: closure_expression
+        - kind: block
+      not:
+        inside: {kind: function_item, stopBy: end}
+    - kind: static_item
+    - kind: foreign_mod_item
+    - kind: trait_item
+    - kind: impl_item
+      has: {field: trait, regex: '.'}
+    - kind: macro_definition
+    - kind: macro_invocation
+      not:
+        all:
+          - has: {field: macro, regex: '^(seq|set|map|matches)$'}
+          - inside: {kind: function_item, stopBy: end}
+    # Data constants are literals, not calls, computations, closures or blocks.
+    # Search all descendants for a disallowed node: permitting the outer
+    # struct expression must not exempt the value of a nested field.
+    - kind: const_assign_or_spec
+      has:
+        stopBy: end
+        not:
+          any:
+            - regex: '^[=,:;{}-]$'
+            - kind: integer_literal
+            - kind: boolean_literal
+            - kind: unary_expression
+              regex: '^-\s*[0-9]'
+            - kind: struct_expression
+            - kind: type_identifier
+            - kind: field_initializer_list
+            - kind: field_initializer
+            - kind: field_identifier
+            - kind: line_comment
+            - kind: block_comment
+    # The inline CPU test exception in verified-attributes is not available
+    # here. These sources stay declarative in test builds too.
+    - kind: attribute
+      regex: '^(test\b|cfg\s*\(\s*test\b)'

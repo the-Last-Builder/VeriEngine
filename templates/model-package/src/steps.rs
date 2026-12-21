@@ -1,11 +1,11 @@
 //! Pure-Rust typed-ID `StepBuilder` construction of the 2-layer Toy `StepGraph` (`Init` + `Step`),
 //! external [`ServingBindings`], and dynamic `plan_step` input staging.
 
-use makos::Diagnostic;
-use makos::model::{
+use veriengine::Diagnostic;
+use veriengine::model::{
     BatchRole, InputRole, OutputRole, ServingBindings, StepBatch, StepDispatch, StepInputs,
 };
-use makos::step::{
+use veriengine::step::{
     Access, DType, DimExpr, KernelArg, ModuleKind, ResourceSlice, StepBuilder, StepGraph,
 };
 

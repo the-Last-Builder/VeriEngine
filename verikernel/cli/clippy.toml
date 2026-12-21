@@ -6,4 +6,10 @@ disallowed-types = [
     { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic iteration order across processes." },
     { path = "std::collections::hash_map::RandomState", reason = "Avoid non-deterministic hash seeds." },
     { path = "std::hash::RandomState", reason = "Avoid non-deterministic hash seeds." },
+    { path = "std::time::SystemTime", reason = "Only monotonic elapsed durations may be reported." },
+]
+
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Only monotonic elapsed durations may be reported." },
+    { path = "std::time::SystemTime::elapsed", reason = "Only monotonic elapsed durations may be reported." },
 ]

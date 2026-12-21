@@ -8,22 +8,22 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use makos::app::{run_weightless_with_package, try_parse_cli_from};
-use makos::model::{
+use veriengine::app::{run_weightless_with_package, try_parse_cli_from};
+use veriengine::model::{
     MediaModality, MediaSpan, ModelPackage, SamplingParams, SpeculativeVerifyResult, StepBatch,
     StepInputs, verify_speculative_tokens,
 };
-use makos::policy::{PoolError, StateSpec};
-use makos::step::{CallId, StateKind, StepGraph, verify, verify_swap_graph_compatible};
-use makos_model_package_template::{
+use veriengine::policy::{PoolError, StateSpec};
+use veriengine::step::{CallId, StateKind, StepGraph, verify, verify_swap_graph_compatible};
+use veriengine_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, TOY_STEP_PROGRAM, ToyKernelBundle, ToyModelConfig,
     ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
 };
-use makos_testing::opt::{
+use veriengine_testing::opt::{
     GraphRoleBindings, OpCandidate, ProfileKind, apply_patch, compile_recipe, graph_state_kinds,
     load_recipe_file, program_call_schedule, resolve_profile,
 };
-use makos_testing::pool::{
+use veriengine_testing::pool::{
     KeyNamespace, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolConfig, close_cpu_test_cache,
     evict_and_reclaim_cpu_dram, layout_fingerprint, open_cpu_test_cache, recommended_frame_size,
     recommended_per_seq_frame_size, register_cpu_test_stream, state_specs_from_graph,
@@ -130,7 +130,7 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
     let cfg = ToyModelConfig::default();
     let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::cpu_placeholder("sm_120"))
         .expect("default ToyModelConfig must validate");
-    assert_eq!(pkg.package_id(), "makos-model-package-template");
+    assert_eq!(pkg.package_id(), "veriengine-model-package-template");
 
     let default_graph = pkg.reference_graph();
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -189,19 +189,26 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
         assert_eq!(actual_kind, expected_kind);
     }
 
-    // Pure-CPU `makos verify` CLI pass without `--check-artifacts`.
-    let args_ok = try_parse_cli_from(["makos", "verify", "--profile", opt_path.to_str().unwrap()])
-        .expect("verify args must parse");
-    let empty_dir =
-        std::env::temp_dir().join(format!("makos-toy-empty-artifacts-{}", std::process::id()));
+    // Pure-CPU `veriengine verify` CLI pass without `--check-artifacts`.
+    let args_ok = try_parse_cli_from([
+        "veriengine",
+        "verify",
+        "--profile",
+        opt_path.to_str().unwrap(),
+    ])
+    .expect("verify args must parse");
+    let empty_dir = std::env::temp_dir().join(format!(
+        "veriengine-toy-empty-artifacts-{}",
+        std::process::id()
+    ));
     assert_eq!(
         run_weightless_with_package(&pkg, std::slice::from_ref(&empty_dir), &args_ok),
         0
     );
 
-    // Pure-CPU `makos verify --check-artifacts` must fail with exit code 1 when cubins are absent.
+    // Pure-CPU `veriengine verify --check-artifacts` must fail with exit code 1 when cubins are absent.
     let args_art = try_parse_cli_from([
-        "makos",
+        "veriengine",
         "verify",
         "--profile",
         opt_path.to_str().unwrap(),
@@ -266,10 +273,10 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
 
 #[test]
 fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
-    use makos::step::{
+    use veriengine::step::{
         Access, CollectiveOp, DType, DimExpr, KernelArg, ModuleKind, ResourceSlice, StepBuilder,
     };
-    use makos::weights::{RankAssignment, WeightBind, WeightBindings};
+    use veriengine::weights::{RankAssignment, WeightBind, WeightBindings};
 
     let mut sb = StepBuilder::new();
     let m_var = sb.var("m", 64);
@@ -418,9 +425,9 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
     assert_eq!(span.end_pos(), 6);
 
     // Exercise public RuntimeController and RuntimeStatusSnapshot SDK app exports.
-    let rt_ctrl = makos::app::RuntimeController::new();
+    let rt_ctrl = veriengine::app::RuntimeController::new();
     assert!(!rt_ctrl.is_attached());
-    let rt_snap: makos::app::RuntimeStatusSnapshot = rt_ctrl.status();
+    let rt_snap: veriengine::app::RuntimeStatusSnapshot = rt_ctrl.status();
     assert_eq!(rt_snap.weight_epoch, 0);
     assert!(!rt_snap.draining);
 

@@ -2,19 +2,19 @@
 # Shared container build and execution engine sourced by thin wrappers in script/.
 # Callers must define:
 #   ROOT                Absolute path to the repository root.
-#   MAKOS_ENV_NAME      Short wrapper name (e.g., "dev", "bench").
-#   MAKOS_IMAGE         Default or overridden container image tag.
-#   MAKOS_CONTAINERFILE Path to the Containerfile for `build`.
+#   VERIENGINE_ENV_NAME      Short wrapper name (e.g., "dev", "bench").
+#   VERIENGINE_IMAGE         Default or overridden container image tag.
+#   VERIENGINE_CONTAINERFILE Path to the Containerfile for `build`.
 # Optional:
-#   MAKOS_EXTRA_PODMAN_ARGS  Array of extra `podman run` flags for this environment.
+#   VERIENGINE_EXTRA_PODMAN_ARGS  Array of extra `podman run` flags for this environment.
 
-CARGO_CACHE="${MAKOS_CARGO_CACHE:-$ROOT/.cache/cargo}"
-MODELS_ROOT="${MAKOS_MODELS_ROOT:-/data/nvme2/lvjf/models}"
-GID_INDEX="${VERICACHE_RDMA_GID_INDEX:-${MAKOS_RDMA_GID_INDEX:-3}}"
-ONLINE="${MAKOS_ONLINE:-1}"
-PROXY="${MAKOS_BUILD_PROXY:-${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}}"
+CARGO_CACHE="${VERIENGINE_CARGO_CACHE:-$ROOT/.cache/cargo}"
+MODELS_ROOT="${VERIENGINE_MODELS_ROOT:-/data/nvme2/lvjf/models}"
+GID_INDEX="${VERICACHE_RDMA_GID_INDEX:-${VERIENGINE_RDMA_GID_INDEX:-3}}"
+ONLINE="${VERIENGINE_ONLINE:-1}"
+PROXY="${VERIENGINE_BUILD_PROXY:-${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}}"
 NO_PROXY_VAL="${no_proxy:-${NO_PROXY:-localhost,127.0.0.1,::1}}"
-NETWORK="${MAKOS_BUILD_NETWORK:-}"
+NETWORK="${VERIENGINE_BUILD_NETWORK:-}"
 
 # Rootless containers cannot reach a proxy bound only to the host loopback.
 # When online with a loopback host proxy, temporarily relay it onto the local
@@ -28,7 +28,42 @@ fi
 build_args=()
 FORWARD_PID=""
 PROXY_PORT_FILE=""
+ACTIVE_CIDDIR=""
+ACTIVE_CIDFILE=""
+ACTIVE_PODMAN_PID=""
+
+stop_active_container() {
+  local cid=""
+  if [[ -n "$ACTIVE_CIDFILE" && -s "$ACTIVE_CIDFILE" ]]; then
+    cid="$(<"$ACTIVE_CIDFILE")"
+  elif [[ -n "$ACTIVE_PODMAN_PID" ]] && kill -0 "$ACTIVE_PODMAN_PID" 2>/dev/null; then
+    kill -TERM "$ACTIVE_PODMAN_PID" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      if [[ -n "$ACTIVE_CIDFILE" && -s "$ACTIVE_CIDFILE" ]]; then
+        cid="$(<"$ACTIVE_CIDFILE")"
+        break
+      fi
+      kill -0 "$ACTIVE_PODMAN_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+  fi
+  if [[ -n "$cid" ]]; then
+    podman stop -t 2 "$cid" >/dev/null 2>&1 || podman kill "$cid" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$ACTIVE_PODMAN_PID" ]]; then
+    kill -TERM "$ACTIVE_PODMAN_PID" 2>/dev/null || true
+    wait "$ACTIVE_PODMAN_PID" 2>/dev/null || true
+    ACTIVE_PODMAN_PID=""
+  fi
+  if [[ -n "$ACTIVE_CIDDIR" ]]; then
+    rm -rf "$ACTIVE_CIDDIR" 2>/dev/null || true
+    ACTIVE_CIDDIR=""
+  fi
+  ACTIVE_CIDFILE=""
+}
+
 cleanup_forward() {
+  stop_active_container
   if [[ -n "$FORWARD_PID" ]]; then
     kill "$FORWARD_PID" 2>/dev/null || true
     wait "$FORWARD_PID" 2>/dev/null || true
@@ -40,15 +75,37 @@ cleanup_forward() {
   fi
 }
 trap cleanup_forward EXIT
+trap 'trap "" TERM INT HUP; cleanup_forward; exit 143' TERM
+trap 'trap "" TERM INT HUP; cleanup_forward; exit 130' INT
+trap 'trap "" TERM INT HUP; cleanup_forward; exit 129' HUP
+
+run_podman_managed() {
+  local tty_flag="$1"; shift
+  if [[ -n "$tty_flag" ]]; then
+    podman run --rm --init $tty_flag "$@"
+    return $?
+  fi
+  ACTIVE_CIDDIR="$(mktemp -d "${TMPDIR:-/tmp}/veriengine-cid.XXXXXX")"
+  ACTIVE_CIDFILE="$ACTIVE_CIDDIR/cid"
+  podman run --rm --init --cidfile "$ACTIVE_CIDFILE" "$@" <&0 &
+  ACTIVE_PODMAN_PID=$!
+  local rc=0
+  wait "$ACTIVE_PODMAN_PID" || rc=$?
+  ACTIVE_PODMAN_PID=""
+  rm -rf "$ACTIVE_CIDDIR" 2>/dev/null || true
+  ACTIVE_CIDDIR=""
+  ACTIVE_CIDFILE=""
+  return "$rc"
+}
 
 RELAY_PROXY_URL=""
 start_loopback_proxy_relay() {
-  local listen_host="${MAKOS_PROXY_LISTEN_HOST:-172.17.0.1}"
-  local listen_port="${MAKOS_PROXY_LISTEN_PORT:-0}"
+  local listen_host="${VERIENGINE_PROXY_LISTEN_HOST:-172.17.0.1}"
+  local listen_port="${VERIENGINE_PROXY_LISTEN_PORT:-0}"
   local target_port="${PROXY##*:}"
   target_port="${target_port%/}"
   if [[ -z "$FORWARD_PID" ]]; then
-    PROXY_PORT_FILE="$(mktemp "${TMPDIR:-/tmp}/makos-proxy-port.XXXXXX")"
+    PROXY_PORT_FILE="$(mktemp "${TMPDIR:-/tmp}/veriengine-proxy-port.XXXXXX")"
     rm -f "$PROXY_PORT_FILE"
     python3 "$ROOT/script/proxy-forward" \
       --listen-host "$listen_host" --listen-port "$listen_port" \
@@ -58,7 +115,7 @@ start_loopback_proxy_relay() {
     local waited=0
     while [[ ! -s "$PROXY_PORT_FILE" ]]; do
       if ! kill -0 "$FORWARD_PID" 2>/dev/null; then
-        echo "error: loopback proxy relay failed to bind on $listen_host:$listen_port (override with MAKOS_PROXY_LISTEN_HOST)" >&2
+        echo "error: loopback proxy relay failed to bind on $listen_host:$listen_port (override with VERIENGINE_PROXY_LISTEN_HOST)" >&2
         exit 1
       fi
       if (( waited >= 100 )); then
@@ -110,30 +167,31 @@ build_image() {
 usage() {
   cat >&2 <<USAGE
 Usage:
-  script/${MAKOS_ENV_NAME} build
-  script/${MAKOS_ENV_NAME} shell
-  script/${MAKOS_ENV_NAME} exec <cmd...>
-  script/${MAKOS_ENV_NAME} gpu <gpus> <cmd...>
-  script/${MAKOS_ENV_NAME} gpu-shell [gpus]
-  script/${MAKOS_ENV_NAME} hw <gpus> <uverbs_dev> <rdma_dev> <cmd...>
+  script/${VERIENGINE_ENV_NAME} build
+  script/${VERIENGINE_ENV_NAME} shell
+  script/${VERIENGINE_ENV_NAME} exec <cmd...>
+  script/${VERIENGINE_ENV_NAME} gpu <gpus> <cmd...>
+  script/${VERIENGINE_ENV_NAME} gpu-shell [gpus]
+  script/${VERIENGINE_ENV_NAME} hw <gpus> <uverbs_dev> <rdma_dev> <cmd...>
 
 Environment:
-  MAKOS_IMAGE / MAKOS_${MAKOS_ENV_NAME^^}_IMAGE override the container image tag (default: ${MAKOS_IMAGE}).
-  MAKOS_ONLINE=0 disables network access inside containers; default is online (1).
-  MAKOS_MODELS_ROOT is mounted read-only at /models when present.
-  MAKOS_EXTRA_MOUNTS=/host/a:/host/b adds explicit same-path mounts.
-  MAKOS_PROXY_LISTEN_HOST / MAKOS_PROXY_LISTEN_PORT (default 0 = ephemeral) control
+  VERIENGINE_IMAGE / VERIENGINE_${VERIENGINE_ENV_NAME^^}_IMAGE override the container image tag (default: ${VERIENGINE_IMAGE}).
+  VERIENGINE_ONLINE=0 disables network access inside containers; default is online (1).
+  VERIENGINE_MODELS_ROOT is mounted read-only at /models when present.
+  VERIENGINE_EXTRA_MOUNTS=/host/a:/host/b adds explicit same-path mounts.
+  VERIENGINE_PROXY_LISTEN_HOST / VERIENGINE_PROXY_LISTEN_PORT (default 0 = ephemeral) control
   the temporary relay used when the host proxy is bound to loopback.
 USAGE
 }
 
 ensure_cargo_cache() {
   mkdir -p "$CARGO_CACHE/registry"
-  if [[ ! -f "$CARGO_CACHE/registry/.makos-seeded" ]]; then
+  if [[ ! -f "$CARGO_CACHE/registry/.veriengine-seeded" ]]; then
     podman run --rm \
+      --entrypoint "" \
       --security-opt=label=disable \
-      -v "$CARGO_CACHE/registry:/makos-host-cargo-registry" \
-      "$MAKOS_IMAGE" bash -c 'cp -a /opt/makos/cargo/registry/. /makos-host-cargo-registry/ 2>/dev/null || true; touch /makos-host-cargo-registry/.makos-seeded'
+      -v "$CARGO_CACHE/registry:/veriengine-host-cargo-registry" \
+      "$VERIENGINE_IMAGE" bash -c 'cp -a /opt/veriengine/cargo/registry/. /veriengine-host-cargo-registry/ 2>/dev/null || true; touch /veriengine-host-cargo-registry/.veriengine-seeded'
   fi
 }
 
@@ -162,8 +220,17 @@ common_env() {
   else
     _out+=(-e CARGO_NET_OFFLINE=true -e HF_HUB_OFFLINE=1)
   fi
+  local default_jobs=24
+  if command -v nproc >/dev/null 2>&1; then
+    local host_cpus
+    host_cpus="$(nproc)"
+    if (( host_cpus > 0 && host_cpus < default_jobs )); then
+      default_jobs="$host_cpus"
+    fi
+  fi
   _out+=(
     -e HF_HOME=/workspace/.cache/huggingface
+    -e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$default_jobs}"
   )
 }
 
@@ -171,13 +238,32 @@ common_mounts() {
   local -n _out=$1
   _out+=(
     -v "$ROOT:/workspace"
-    -v "$CARGO_CACHE/registry:/opt/makos/cargo/registry"
+    -v "$CARGO_CACHE/registry:/opt/veriengine/cargo/registry"
   )
+  # When running from a git worktree, mount the host git common dir read-only
+  # so diff-aware commands (`just check affected`, `git diff`) work inside containers.
+  if [[ -f "$ROOT/.git" ]]; then
+    local gitdir git_mount commondir
+    gitdir="$(sed -n 's/^gitdir:[[:space:]]*//p' "$ROOT/.git")"
+    if [[ -n "$gitdir" ]]; then
+      [[ "$gitdir" == /* ]] || gitdir="$ROOT/$gitdir"
+      git_mount="$gitdir"
+      if [[ -f "$gitdir/commondir" ]]; then
+        commondir="$(<"$gitdir/commondir")"
+        [[ "$commondir" == /* ]] || commondir="$gitdir/$commondir"
+        git_mount="$commondir"
+      fi
+      if [[ -d "$git_mount" ]]; then
+        git_mount="$(cd "$git_mount" && pwd)"
+        _out+=(-v "$git_mount:$git_mount:ro")
+      fi
+    fi
+  fi
   if [[ -d "$MODELS_ROOT" ]]; then
     _out+=(-v "$MODELS_ROOT:/models:ro")
   fi
-  if [[ -n "${MAKOS_EXTRA_MOUNTS:-}" ]]; then
-    IFS=':' read -ra mount_list <<< "$MAKOS_EXTRA_MOUNTS"
+  if [[ -n "${VERIENGINE_EXTRA_MOUNTS:-}" ]]; then
+    IFS=':' read -ra mount_list <<< "$VERIENGINE_EXTRA_MOUNTS"
     for d in "${mount_list[@]}"; do
       if [[ -n "$d" && -d "$d" ]]; then
         _out+=(-v "$d:$d")
@@ -192,15 +278,19 @@ run_cpu() {
   local mounts=() envs=() extra=()
   common_mounts mounts
   common_env envs
-  if declare -p MAKOS_EXTRA_PODMAN_ARGS >/dev/null 2>&1; then
-    extra=("${MAKOS_EXTRA_PODMAN_ARGS[@]}")
+  if declare -p VERIENGINE_EXTRA_PODMAN_ARGS >/dev/null 2>&1; then
+    extra=("${VERIENGINE_EXTRA_PODMAN_ARGS[@]}")
   fi
   # CPU mode intentionally has no GPU devices, no host IPC, and no seccomp relaxation.
-  podman run --rm $tty_flag \
+  # Bypass /opt/nvidia/nvidia_entrypoint.sh (which only prints the NGC banner and
+  # missing-GPU warning) while preserving all image ENV and PATH settings.
+  run_podman_managed "$tty_flag" \
+    --entrypoint "" \
     --security-opt=label=disable \
-    "${extra[@]}" \
     "${mounts[@]}" \
     "${envs[@]}" \
+    -e NVIDIA_CPU_ONLY=1 \
+    "${extra[@]}" \
     -w /workspace \
     "$image" "$@"
 }
@@ -213,25 +303,25 @@ run_gpu() {
   for g in "${gpu_list[@]}"; do
     dev_args+=(--device "nvidia.com/gpu=$g")
   done
-  if [[ -n "${MAKOS_PUBLISH_PORT:-}" ]]; then
-    dev_args+=(-p "$MAKOS_PUBLISH_PORT")
+  if [[ -n "${VERIENGINE_PUBLISH_PORT:-}" ]]; then
+    dev_args+=(-p "$VERIENGINE_PUBLISH_PORT")
   fi
   common_mounts mounts
   common_env envs
-  if declare -p MAKOS_EXTRA_PODMAN_ARGS >/dev/null 2>&1; then
-    extra=("${MAKOS_EXTRA_PODMAN_ARGS[@]}")
+  if declare -p VERIENGINE_EXTRA_PODMAN_ARGS >/dev/null 2>&1; then
+    extra=("${VERIENGINE_EXTRA_PODMAN_ARGS[@]}")
   fi
   # GPU mode is explicit: no --privileged; host IPC/seccomp relaxation are scoped
   # to CUDA/benchmark commands only because some CUDA/NCCL workloads require them.
-  podman run --rm $tty_flag \
+  run_podman_managed "$tty_flag" \
     --ipc=host \
     "${dev_args[@]}" \
     --ulimit memlock=-1 \
     --security-opt seccomp=unconfined \
     --security-opt=label=disable \
-    "${extra[@]}" \
     "${mounts[@]}" \
     "${envs[@]}" \
+    "${extra[@]}" \
     -w /workspace \
     "$image" "$@"
 }
@@ -250,10 +340,10 @@ run_hw() {
   done
   common_mounts mounts
   common_env envs
-  if declare -p MAKOS_EXTRA_PODMAN_ARGS >/dev/null 2>&1; then
-    extra=("${MAKOS_EXTRA_PODMAN_ARGS[@]}")
+  if declare -p VERIENGINE_EXTRA_PODMAN_ARGS >/dev/null 2>&1; then
+    extra=("${VERIENGINE_EXTRA_PODMAN_ARGS[@]}")
   fi
-  podman run --rm $tty_flag \
+  run_podman_managed "$tty_flag" \
     --net=host \
     --ipc=host \
     "${dev_args[@]}" \
@@ -261,45 +351,45 @@ run_hw() {
     --ulimit memlock=-1 \
     --security-opt seccomp=unconfined \
     --security-opt=label=disable \
-    "${extra[@]}" \
     "${mounts[@]}" \
     "${envs[@]}" \
-    -w /workspace \
-    -e MAKOS_REQUIRE_HW=1 \
+    -e VERIENGINE_REQUIRE_HW=1 \
     -e VERICACHE_REQUIRE_HW=1 \
     -e VERICACHE_RDMA_DEVICE="$rdma_dev" \
     -e VERICACHE_RDMA_GID_INDEX="$GID_INDEX" \
+    "${extra[@]}" \
+    -w /workspace \
     "$image" "$@"
 }
 
-makos_container_main() {
+veriengine_container_main() {
   local cmd="${1:-help}"
   if [[ $# -gt 0 ]]; then shift; fi
 
   case "$cmd" in
     build)
-      build_image "$MAKOS_IMAGE" "$MAKOS_CONTAINERFILE"
+      build_image "$VERIENGINE_IMAGE" "$VERIENGINE_CONTAINERFILE"
       ;;
     shell)
-      run_cpu "$MAKOS_IMAGE" -it bash
+      run_cpu "$VERIENGINE_IMAGE" -it bash
       ;;
     exec)
       [[ $# -gt 0 ]] || { usage; exit 2; }
-      run_cpu "$MAKOS_IMAGE" "" "$@"
+      run_cpu "$VERIENGINE_IMAGE" "" "$@"
       ;;
     gpu)
       [[ $# -ge 2 ]] || { usage; exit 2; }
       local gpus="$1"; shift
-      run_gpu "$MAKOS_IMAGE" "$gpus" "" "$@"
+      run_gpu "$VERIENGINE_IMAGE" "$gpus" "" "$@"
       ;;
     gpu-shell)
       local gpus="${1:-0}"
-      run_gpu "$MAKOS_IMAGE" "$gpus" -it bash
+      run_gpu "$VERIENGINE_IMAGE" "$gpus" -it bash
       ;;
     hw)
       [[ $# -ge 4 ]] || { usage; exit 2; }
       local gpus="$1" uverbs="$2" rdma_dev="$3"; shift 3
-      run_hw "$MAKOS_IMAGE" "$gpus" "$uverbs" "$rdma_dev" "" "$@"
+      run_hw "$VERIENGINE_IMAGE" "$gpus" "$uverbs" "$rdma_dev" "" "$@"
       ;;
     help|--help|-h)
       usage

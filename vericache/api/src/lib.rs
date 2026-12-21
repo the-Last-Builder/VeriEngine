@@ -19,7 +19,7 @@
 //! All safety-critical state (slot lifecycle, lease refcounting via move-only tickets,
 //! timeline/event-fence reclamation, tenant catalog isolation, `ValueCertificate` provenance,
 //! `ReadOnlySlab` bounds, and Type-2B RDMA memory window revocation) is enforced inside the
-//! dual-SMT (`Z3 ∧ CVC5`) verified lower layers. This crate adds a pure-CPU `#![forbid(unsafe_code)]`
+//! Verus-verified (Z3) lower layers. This crate adds a pure-CPU `#![forbid(unsafe_code)]`
 //! Sans-IO staging/eviction/quota controller and zero-CUDA-in-`Drop` RAII handles.
 
 mod cache;

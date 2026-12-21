@@ -1,0 +1,16 @@
+id: no-dynamic-cuda-alloc
+language: rust
+severity: error
+message: "Dynamic/stream-ordered CUDA allocations and CUDA Runtime allocation APIs (cuMemAllocAsync, cuMemPool*, cuMemAllocManaged, cudaMalloc*) are forbidden everywhere in VeriEngine."
+rule:
+  any:
+    - kind: identifier
+      regex: '^(cuMem(AllocAsync|AllocFromPoolAsync|FreeAsync|PoolCreate|PoolDestroy|PoolSetAttribute|PoolTrimTo|AllocManaged|AllocPitch)(_v\d+)?|cuda(Malloc|MallocAsync|MallocFromPoolAsync|MallocPitch|Malloc3D|MallocArray|Malloc3DArray|MallocHost|MallocManaged|HostAlloc|HostRegister|HostUnregister|Free|FreeAsync|FreeHost))$'
+    - kind: field_identifier
+      regex: '^(cuMem(AllocAsync|AllocFromPoolAsync|FreeAsync|PoolCreate|PoolDestroy|PoolSetAttribute|PoolTrimTo|AllocManaged|AllocPitch)(_v\d+)?|cuda(Malloc|MallocAsync|MallocFromPoolAsync|MallocPitch|Malloc3D|MallocArray|Malloc3DArray|MallocHost|MallocManaged|HostAlloc|HostRegister|HostUnregister|Free|FreeAsync|FreeHost))$'
+    - kind: shorthand_field_identifier
+      regex: '^(cuMem(AllocAsync|AllocFromPoolAsync|FreeAsync|PoolCreate|PoolDestroy|PoolSetAttribute|PoolTrimTo|AllocManaged|AllocPitch)(_v\d+)?|cuda(Malloc|MallocAsync|MallocFromPoolAsync|MallocPitch|Malloc3D|MallocArray|Malloc3DArray|MallocHost|MallocManaged|HostAlloc|HostRegister|HostUnregister|Free|FreeAsync|FreeHost))$'
+    - kind: string_literal
+      regex: '\b(cuMem(AllocAsync|AllocFromPoolAsync|FreeAsync|PoolCreate|PoolDestroy|PoolSetAttribute|PoolTrimTo|AllocManaged|AllocPitch)(_v\d+)?|cuda(Malloc|MallocAsync|MallocFromPoolAsync|MallocPitch|Malloc3D|MallocArray|Malloc3DArray|MallocHost|MallocManaged|HostAlloc|HostRegister|HostUnregister|Free|FreeAsync|FreeHost))\b'
+    - kind: raw_string_literal
+      regex: '\b(cuMem(AllocAsync|AllocFromPoolAsync|FreeAsync|PoolCreate|PoolDestroy|PoolSetAttribute|PoolTrimTo|AllocManaged|AllocPitch)(_v\d+)?|cuda(Malloc|MallocAsync|MallocFromPoolAsync|MallocPitch|Malloc3D|MallocArray|Malloc3DArray|MallocHost|MallocManaged|HostAlloc|HostRegister|HostUnregister|Free|FreeAsync|FreeHost))\b'

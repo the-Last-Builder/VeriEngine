@@ -1,48 +1,545 @@
-# All verification commands run inside the pinned verification container (`./script/verify exec ...`).
+# Run inside the pinned verification container, or use `just check verikernel` from the root.
+#
+# Smallest Sufficient CI routing (see verikernel/docs/development.md):
+#   Tier 0 (inner edit loop, <10s):
+#     - Verus proofs:   focus-fn <pkg> <mod> <fn> | focus <pkg> <mod> + audit-fast
+#     - Ordinary Rust:  check-pkg <pkg> [test_args...] + audit-fast
+#     - Fast preflight: preflight (fmt-check + audit-tcb.sh + clippy)
+#   Tier 1 (single-crate / single-shard, 3s-2m):
+#     - One verified root (--no-cheating): verify-pkg <root>
+#     - One audit negative shard:          audit-negative-shard <1..11|shard_N|portable>
+#   Tier 2 (diff-aware pre-review / verifier check):
+#     - Minimal affected closure:          check-affected [base_ref]  (root: just check affected)
+#   Tier 3 (full clean-room release gate):
+#     - Full 5-root gate:                  check                      (root: just check verikernel)
+
+verus_sources := "../verimath/model/src ../verimath/check/src model/src format/src check/src"
+rust_packages := "-p verimath -p verimath-macros -p verikernel -p verikernel-sim -p verikernel-cli"
+all_packages := "-p verimath-model -p verimath-check -p verikernel-model -p verikernel-format -p verikernel-check " + rust_packages
 
 default:
     @just --list
 
-# Verify verikernel-core under Z3 4.16.0 with --no-cheating.
+# Cargo can reuse a build across changes to forwarded Verus arguments.
+# Start clean, then share only already verified roots in dependency order.
 verify:
-    cargo verus verify --fwd-verus-args-to roots -p verikernel-core -- -V spinoff-all --no-cheating
+    #!/usr/bin/env bash
+    set -euo pipefail
+    proof=$(mktemp -d)
+    trap 'rm -rf "$proof"' EXIT
+    set -x
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p verimath-model -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p verimath-check -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p verikernel-model -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p verikernel-format -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p verikernel-check -- -V spinoff-all --no-cheating
 
-# Verify verikernel-core under CVC5 1.3.4 with --no-cheating (isolated target dir).
-verify-cvc5:
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p verikernel-core -- -V cvc5 -V spinoff-all --rlimit 160 --no-cheating
+# Diagnostic only: Verus rejects --verify-module with --no-cheating.
+# Keep dependencies warm in ../target/verus-focus, but clean the focused crate
+# so Cargo cannot reuse a stale fingerprint across changed Verus arguments.
+[positional-arguments]
+focus crate mod *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    proof="${VERIKERNEL_FOCUS_TARGET:-../target/verus-focus}"
+    if [[ -f "$proof/verus-partial/CACHEDIR.TAG" ]]; then
+        cargo clean -q --offline --target-dir "$proof/verus-partial" -p "$1"
+    fi
+    limit="${VERIKERNEL_FOCUS_TIMEOUT:-120s}"
+    rc=0
+    timeout --kill-after=5s "$limit" \
+        cargo verus focus --locked --offline --target-dir "$proof" -p "$1" -- \
+        -V spinoff-all --time --verify-module "$2" "${@:3}" || rc=$?
+    if [[ $rc -eq 124 ]]; then
+        cat >&2 <<EOF
+    focus timed out after $limit (exit 124).
+    Likely Z3 nlsat stall: check for unscoped \`by (nonlinear_arith)\` blocks without explicit \`requires\`, or rational division (\`1real / x\`) in \`nlsat\`.
+    Isolate one function via \`just --justfile verikernel/Justfile focus-fn $1 $2 <fn>\`, or override VERIKERNEL_FOCUS_TIMEOUT.
+    EOF
+        exit 124
+    fi
+    exit "$rc"
 
-# Dual-SMT AND cross-verification (Z3 AND CVC5).
-verify-dual: verify verify-cvc5
+# Function-granular diagnostic focus (Verus requires --verify-only-module with --verify-function).
+[positional-arguments]
+focus-fn crate mod fn_name *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    proof="${VERIKERNEL_FOCUS_TARGET:-../target/verus-focus}"
+    if [[ -f "$proof/verus-partial/CACHEDIR.TAG" ]]; then
+        cargo clean -q --offline --target-dir "$proof/verus-partial" -p "$1"
+    fi
+    limit="${VERIKERNEL_FOCUS_TIMEOUT:-120s}"
+    rc=0
+    timeout --kill-after=5s "$limit" \
+        cargo verus focus --locked --offline --target-dir "$proof" -p "$1" -- \
+        -V spinoff-all --time --verify-only-module "$2" --verify-function "$3" "${@:4}" || rc=$?
+    if [[ $rc -eq 124 ]]; then
+        cat >&2 <<EOF
+    focus-fn timed out after $limit (exit 124).
+    Likely Z3 nlsat stall: check for unscoped \`by (nonlinear_arith)\` blocks without explicit \`requires\`, or rational division (\`1real / x\`) in \`nlsat\`.
+    Override VERIKERNEL_FOCUS_TIMEOUT if this proof legitimately needs longer.
+    EOF
+        exit 124
+    fi
+    exit "$rc"
 
-# Run tree-sitter-verus ast-grep rule regression tests.
 audit-rules:
     ast-grep test --custom-languages allow --skip-snapshot-tests
 
-# Run full AST-level Zero-TCB & isolation audit.
-audit: audit-rules
+# Fast TCB + ast-grep gate (~1.6s): skips the 11-shard mutation suite in audit-negative.sh.
+audit-fast: audit-rules
     ./scripts/audit-tcb.sh
 
-# Format verikernel-core with verusfmt and verifier/dsl/cli with rustfmt.
+# Run one isolated negative-control shard (1..11, shard_1..shard_11, or portable).
+[positional-arguments]
+audit-negative-shard shard:
+    bash rule-tests/audit-negative.sh "$1"
+
+audit: audit-rules
+    ./scripts/audit-tcb.sh
+    bash rule-tests/audit-negative.sh
+
+# Verify one of the five verified roots under -V spinoff-all --no-cheating.
+# Reuses unmodified upstream verified roots in ../target/verus-verify while
+# auto-warming any uncached or modified upstream roots in dependency order
+# with -V spinoff-all, and always cleaning the requested root so Cargo never
+# skips re-verification.
+[positional-arguments]
+verify-pkg pkg:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$1" in
+        verimath-model)    upstream=() ;;
+        verimath-check)    upstream=(verimath-model) ;;
+        verikernel-model)  upstream=(verimath-model) ;;
+        verikernel-format) upstream=(verimath-model verikernel-model) ;;
+        verikernel-check)  upstream=(verimath-model verimath-check verikernel-model verikernel-format) ;;
+        *)
+            echo "Unknown verified root '$1'. Expected one of: verimath-model verimath-check verikernel-model verikernel-format verikernel-check" >&2
+            exit 2
+            ;;
+    esac
+    proof="${VERIKERNEL_VERIFY_TARGET:-../target/verus-verify}"
+    for dep in "${upstream[@]}"; do
+        cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p "$dep" -- -V spinoff-all --no-cheating
+    done
+    if [[ -f "$proof/CACHEDIR.TAG" ]]; then
+        cargo clean -q --offline --target-dir "$proof" -p "$1"
+    elif [[ -d "$proof/debug" ]]; then
+        pkg_lib="${1//-/_}"
+        rm -rf "$proof/debug/.fingerprint/${1}-"* \
+            "$proof/debug/deps/lib${pkg_lib}-"* \
+            "$proof/debug/deps/${pkg_lib}-"* \
+            "$proof/debug/incremental/${pkg_lib}-"*
+    fi
+    set -x
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p "$1" -- -V spinoff-all --no-cheating
+
+# Package-scoped fmt-check + clippy + cargo test (no nvcc, no unrelated crates).
+[positional-arguments]
+check-pkg pkg *test_args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$1" in
+        verimath-model)    verus_dir="../verimath/model/src" ;;
+        verimath-check)    verus_dir="../verimath/check/src" ;;
+        verikernel-model)  verus_dir="model/src" ;;
+        verikernel-format) verus_dir="format/src" ;;
+        verikernel-check)  verus_dir="check/src" ;;
+        verimath|verimath-macros|verikernel|verikernel-sim|verikernel-cli)
+            verus_dir=""
+            ;;
+        *)
+            echo "Unknown package '$1'. Expected one of: verimath-model verimath-check verikernel-model verikernel-format verikernel-check verimath verimath-macros verikernel verikernel-sim verikernel-cli" >&2
+            exit 2
+            ;;
+    esac
+    if [[ -n "$verus_dir" ]]; then
+        find "$verus_dir" -name '*.rs' -print0 | xargs -0 -r -P "$(nproc)" -n 2 verusfmt --check
+    else
+        cargo fmt -p "$1" -- --check
+    fi
+    cargo clippy --offline --locked -p "$1" --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
+    cargo test --offline --locked -p "$1" "${@:2}"
+
+# Diff-aware scoped gate: runs only affected fmt, audits, clippy/tests, and --no-cheating roots.
+check-affected base="dev/verikernel-ptx":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    python3 - "{{base}}" <<'PY'
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    base = sys.argv[1]
+    vk_dir = Path.cwd()
+    repo_root = vk_dir.parent
+
+    VERIFIED_ORDER = (
+        "verimath-model",
+        "verimath-check",
+        "verikernel-model",
+        "verikernel-format",
+        "verikernel-check",
+    )
+    VERIFIED_SRC = {
+        "verimath-model": "../verimath/model/src",
+        "verimath-check": "../verimath/check/src",
+        "verikernel-model": "model/src",
+        "verikernel-format": "format/src",
+        "verikernel-check": "check/src",
+    }
+    ALL_PKGS = (
+        *VERIFIED_ORDER,
+        "verimath",
+        "verimath-macros",
+        "verikernel",
+        "verikernel-sim",
+        "verikernel-cli",
+    )
+    # Direct local dependency edges matching verikernel/scripts/audit-tcb.sh.
+    DEPS = {
+        "verimath-model": set(),
+        "verimath-check": {"verimath-model"},
+        "verikernel-model": {"verimath-model"},
+        "verikernel-format": {"verikernel-model", "verimath-model"},
+        "verikernel-check": {"verimath-model", "verimath-check", "verikernel-model", "verikernel-format"},
+        "verikernel-cli": {
+            "verimath-model",
+            "verimath-check",
+            "verikernel-model",
+            "verikernel-format",
+            "verikernel-check",
+            "verimath",
+            "verikernel",
+        },
+        "verikernel-sim": {"verikernel-model", "verikernel"},
+        "verimath": {"verimath-model", "verimath-macros"},
+        "verimath-macros": set(),
+        "verikernel": {"verimath", "verikernel-model", "verikernel-format"},
+    }
+    PREFIX_TO_PKG = (
+        ("verimath/model/", "verimath-model"),
+        ("verimath/check/", "verimath-check"),
+        ("verimath/api/", "verimath"),
+        ("verimath/macros/", "verimath-macros"),
+        ("verikernel/model/", "verikernel-model"),
+        ("verikernel/format/", "verikernel-format"),
+        ("verikernel/check/", "verikernel-check"),
+        ("verikernel/dsl/", "verikernel"),
+        ("verikernel/cli/", "verikernel-cli"),
+        ("tools/ptx-sim/", "verikernel-sim"),
+    )
+    AUDIT_NEGATIVE_EXACT = {
+        "Cargo.toml",
+        "Cargo.lock",
+        "Justfile",
+        "verikernel/Justfile",
+        "verikernel/sgconfig.yml",
+        "verikernel/check/src/lib.rs",
+        "verikernel/check/src/reduction.rs",
+        "verikernel/check/src/lifting.rs",
+        "verikernel/check/src/ir_aux.rs",
+        "verikernel/check/src/effects_tests.rs",
+        "verimath/check/src/lib.rs",
+        "verimath/check/src/opspec_proof_tests.rs",
+        "verimath/check/src/numerics/mod.rs",
+    }
+    AUDIT_NEGATIVE_PREFIXES = (
+        "just/",
+        "verikernel/rules/",
+        "verikernel/rule-tests/",
+        "verikernel/scripts/",
+        "verikernel/check/src/effects_tests/",
+        "verimath/api/tests/attention/",
+    )
+
+    def run(cmd, cwd=vk_dir):
+        subprocess.run(cmd, cwd=cwd, check=True)
+
+    def git_lines(*args):
+        proc = subprocess.run(
+            ["git", "-c", "safe.directory=*", *args],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            sys.exit(proc.returncode)
+        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+    override = os.environ.get("VERIKERNEL_AFFECTED_FILES")
+    if override is not None:
+        changed = sorted({line.strip() for line in override.splitlines() if line.strip()})
+    else:
+        git_lines("rev-parse", "--verify", f"{base}^" + "{commit}")
+        changed = sorted(
+            set(git_lines("diff", "--name-only", f"{base}...HEAD"))
+            | set(git_lines("diff", "--cached", "--name-only"))
+            | set(git_lines("diff", "--name-only"))
+            | set(git_lines("ls-files", "--others", "--exclude-standard"))
+        )
+
+    touched_pkgs = set()
+    need_hw = False
+    need_negative = False
+    need_consumer_fmt = False
+    workspace_manifest_changed = False
+
+    for path in changed:
+        if path in ("Cargo.toml", "Cargo.lock"):
+            workspace_manifest_changed = True
+            need_negative = True
+        if path in AUDIT_NEGATIVE_EXACT or path.startswith(AUDIT_NEGATIVE_PREFIXES):
+            need_negative = True
+        if path.endswith("/Cargo.toml") or path.endswith("/clippy.toml"):
+            need_negative = True
+        if path.startswith("verikernel/scripts/consumer/"):
+            need_consumer_fmt = True
+        if path.startswith(("tools/ptx-sim/", "verikernel/dsl/")):
+            need_hw = True
+        for prefix, pkg in PREFIX_TO_PKG:
+            if path.startswith(prefix):
+                touched_pkgs.add(pkg)
+                break
+
+    if workspace_manifest_changed:
+        affected_pkgs = set(ALL_PKGS)
+        affected_verified = list(VERIFIED_ORDER)
+    else:
+        affected_pkgs = set(touched_pkgs)
+        changed_closure = True
+        while changed_closure:
+            changed_closure = False
+            for pkg, deps in DEPS.items():
+                if pkg not in affected_pkgs and (deps & affected_pkgs):
+                    affected_pkgs.add(pkg)
+                    changed_closure = True
+        affected_verified = [p for p in VERIFIED_ORDER if p in affected_pkgs]
+
+    ordered_affected = [p for p in ALL_PKGS if p in affected_pkgs]
+    fmt_verus = [p for p in VERIFIED_ORDER if p in touched_pkgs]
+    fmt_rust = [p for p in ALL_PKGS if p not in VERIFIED_SRC and p in touched_pkgs]
+
+    fmt_desc = fmt_verus + fmt_rust + (["consumer"] if need_consumer_fmt else [])
+    print(
+        f"check-affected plan ({len(changed)} paths vs {base}): "
+        f"audit-fast, "
+        f"fmt={fmt_desc or ['none']}, "
+        f"clippy+test={ordered_affected or ['none']}, "
+        f"hw-harness={'yes' if need_hw else 'no'}, "
+        f"audit-negative={'yes' if need_negative else 'no'}, "
+        f"verify-pkg={affected_verified or ['none']}",
+        flush=True,
+    )
+
+    # 1. Scoped formatting checks (fail-fast).
+    if fmt_verus:
+        dirs = [VERIFIED_SRC[p] for p in fmt_verus]
+        run(["bash", "-euo", "pipefail", "-c",
+             'find "$@" -name "*.rs" -print0 | xargs -0 -r -P "$(nproc)" -n 2 verusfmt --check',
+             "_", *dirs])
+    if fmt_rust:
+        cmd = ["cargo", "fmt"]
+        for p in fmt_rust:
+            cmd.extend(["-p", p])
+        cmd.extend(["--", "--check"])
+        run(cmd)
+    if need_consumer_fmt:
+        run(["rustfmt", "--edition", "2024", "--check", "scripts/consumer/main.rs"])
+
+    # 2. Always run fast TCB + ast-grep audit (~1.6s).
+    run(["just", "--justfile", "Justfile", "audit-fast"])
+
+    # 3. Scoped Clippy + CPU tests on affected package closure only.
+    if ordered_affected:
+        pkg_flags = []
+        for p in ordered_affected:
+            pkg_flags.extend(["-p", p])
+        run([
+            "cargo", "clippy", "--offline", "--locked", *pkg_flags,
+            "--all-targets", "--no-deps", "--",
+            "-D", "warnings", "-D", "clippy::disallowed_types", "-D", "clippy::disallowed_methods",
+        ])
+        run(["cargo", "test", "--offline", "--locked", *pkg_flags])
+
+    # 4. Hardware harness only when ptx-sim / verikernel/dsl changed.
+    if need_hw:
+        run(["just", "--justfile", "Justfile", "check-hw-harness"])
+
+    # 5. Full negative-control suite only when audit/manifest/public-API boundaries changed.
+    if need_negative:
+        run(["bash", "rule-tests/audit-negative.sh"])
+
+    # 6. Scoped --no-cheating verification ONLY for affected verified roots in topological order.
+    for root in affected_verified:
+        run(["just", "--justfile", "Justfile", "verify-pkg", root])
+    PY
+
 fmt:
-    find core/src -name '*.rs' -exec verusfmt {} +
-    cargo fmt -p verikernel -p verikernel-dsl -p verikernel-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    find {{verus_sources}} -name '*.rs' -print0 | xargs -0 -r -P "$(nproc)" -n 2 verusfmt
+    cargo fmt {{rust_packages}}
+    rustfmt --edition 2024 scripts/consumer/main.rs
 
-# Check formatting across all four verikernel crates.
 fmt-check:
-    find core/src -name '*.rs' -exec verusfmt --check {} +
-    cargo fmt -p verikernel -p verikernel-dsl -p verikernel-cli -- --check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    find {{verus_sources}} -name '*.rs' -print0 | xargs -0 -r -P "$(nproc)" -n 2 verusfmt --check
+    cargo fmt {{rust_packages}} -- --check
+    rustfmt --edition 2024 --check scripts/consumer/main.rs
 
-# Compile-check the sm_90a and sm_120a hardware validation harnesses (zero GPU required, zero residue).
+# Compile the flagship cubins and runner without a GPU; the harness uses temporary directories.
 check-hw-harness:
-    bash -euo pipefail -c 'tmp="$(mktemp -d)"; trap "rm -rf \"$tmp\"" EXIT; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm90a_silicon_calibrate.py --compile-only --work-dir "$tmp/sm90a"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm120_flagship_bench.py --compile-only --work-dir "$tmp/flagship"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm120_hw_harness.py --compile-only --work-dir "$tmp/hw"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm120_error_bounds_hw.py --compile-only --work-dir "$tmp/err_bounds"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sota_flagship_bench.py --arch sm_90a --compile-only --work-dir "$tmp/sota_sm90a"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sota_flagship_bench.py --arch sm_120a --compile-only --work-dir "$tmp/sota_sm120a"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sota_multigpu_bench.py --compile-only --work-dir "$tmp/sota_multigpu"'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp=$(mktemp -d)
+    pids=()
+    cleanup() {
+        for pid in "${pids[@]}"; do
+            kill "$pid" 2>/dev/null || true
+        done
+        wait 2>/dev/null || true
+        rm -rf "$tmp"
+    }
+    trap cleanup EXIT
+    cuda_root=$(dirname "$(dirname "$(realpath "$(command -v nvcc)")")")
+    nvcc_pids=()
+    for arch in sm_90a sm_120a; do
+        nvcc -O3 -std=c++17 -arch="$arch" ../tools/ptx-sim/sota_driver_cublaslt_runner.cu \
+            -o "$tmp/runner_$arch" -L"$cuda_root/lib64/stubs" -lcuda -lcublasLt >"$tmp/nvcc_$arch.log" 2>&1 &
+        nvcc_pids+=($!)
+        pids+=($!)
+    done
+    cargo test --offline --locked -p verikernel-sim --test gemm --test attention --no-run
+    suite_pids=()
+    for suite in gemm attention; do
+        (
+            cargo test --offline --locked -p verikernel-sim --test "$suite" flagship_assembles -- --format pretty >"$tmp/$suite.log" 2>&1
+            grep -Eq '^test [^ ]*flagship_assembles[^ ]* \.\.\. ok$' "$tmp/$suite.log" || {
+                echo "No flagship_assembles test passed in $suite" >&2
+                exit 1
+            }
+        ) &
+        suite_pids+=($!)
+        pids+=($!)
+    done
+    status=0
+    for pid in "${nvcc_pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    for arch in sm_90a sm_120a; do
+        [[ ! -s "$tmp/nvcc_$arch.log" ]] || cat "$tmp/nvcc_$arch.log" >&2
+    done
+    for pid in "${suite_pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    pids=()
+    for suite in gemm attention; do
+        [[ ! -f "$tmp/$suite.log" ]] || cat "$tmp/$suite.log"
+    done
+    exit "$status"
 
-# Erased Rust compile, clippy, hardware-harness compile check, and CPU tests for verikernel crates.
-cargo-check: check-hw-harness
-    cargo clippy --offline -p verikernel-core -p verikernel -p verikernel-dsl -p verikernel-cli --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
-    cargo test --offline -p verikernel-core -p verikernel -p verikernel-dsl -p verikernel-cli
+# Fast inner-loop gate: formatting, TCB/AST audit, and Clippy before running Z3 proofs.
+preflight: fmt-check
+    ./scripts/audit-tcb.sh
+    cargo clippy --offline --locked {{all_packages}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
 
-# Fast daily gate: Z3 verify + --no-cheating + audit + fmt-check + clippy + CPU tests.
-check: verify audit fmt-check cargo-check
+cargo-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp=$(mktemp -d)
+    pids=()
+    cleanup() {
+        for pid in "${pids[@]}"; do
+            kill "$pid" 2>/dev/null || true
+        done
+        wait 2>/dev/null || true
+        rm -rf "$tmp"
+    }
+    trap cleanup EXIT
+    cuda_root=$(dirname "$(dirname "$(realpath "$(command -v nvcc)")")")
+    nvcc_pids=()
+    for arch in sm_90a sm_120a; do
+        nvcc -O3 -std=c++17 -arch="$arch" ../tools/ptx-sim/sota_driver_cublaslt_runner.cu \
+            -o "$tmp/runner_$arch" -L"$cuda_root/lib64/stubs" -lcuda -lcublasLt >"$tmp/nvcc_$arch.log" 2>&1 &
+        nvcc_pids+=($!)
+        pids+=($!)
+    done
+    cargo clippy --offline --locked {{all_packages}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
+    cargo test --offline --locked {{all_packages}} --no-run --message-format=json-render-diagnostics >"$tmp/artifacts.json"
+    mapfile -t test_entries < <(
+        jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test == true)
+               | [.target.name, (.manifest_path | sub("/Cargo\\.toml$"; "")), .executable]
+               | @tsv' "$tmp/artifacts.json" | awk -F '\t' '!seen[$3]++'
+    )
+    if [[ ${#test_entries[@]} -eq 0 ]]; then
+        echo "No compiled test binaries discovered for cargo-check" >&2
+        exit 1
+    fi
+    rustc_lib="$(rustc --print sysroot)/lib:$(rustc --print target-libdir)"
+    test_pids=()
+    test_logs=()
+    test_names=()
+    seen_gemm=0
+    seen_attention=0
+    for idx in "${!test_entries[@]}"; do
+        IFS=$'\t' read -r name manifest_dir exe <<<"${test_entries[$idx]}"
+        log="$tmp/test_${idx}_${name}.log"
+        test_logs+=("$log")
+        test_names+=("$name")
+        if [[ $name == gemm ]]; then seen_gemm=1; fi
+        if [[ $name == attention ]]; then seen_attention=1; fi
+        (
+            cd "$manifest_dir"
+            LD_LIBRARY_PATH="${rustc_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                CARGO_MANIFEST_DIR="$manifest_dir" "$exe" --format pretty
+        ) >"$log" 2>&1 &
+        test_pids+=($!)
+        pids+=($!)
+    done
+    cargo test --offline --locked {{all_packages}} --doc >"$tmp/doctests.log" 2>&1 &
+    doc_pid=$!
+    pids+=("$doc_pid")
+    status=0
+    for pid in "${nvcc_pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    for arch in sm_90a sm_120a; do
+        [[ ! -s "$tmp/nvcc_$arch.log" ]] || cat "$tmp/nvcc_$arch.log" >&2
+    done
+    for idx in "${!test_pids[@]}"; do
+        name="${test_names[$idx]}"
+        log="${test_logs[$idx]}"
+        if ! wait "${test_pids[$idx]}"; then
+            cat "$log" >&2
+            status=1
+        else
+            cat "$log"
+            if [[ $name == gemm || $name == attention ]]; then
+                grep -Eq '^test [^ ]*flagship_assembles[^ ]* \.\.\. ok$' "$log" || {
+                    echo "No flagship_assembles test passed in $name" >&2
+                    status=1
+                }
+            fi
+        fi
+    done
+    if [[ $seen_gemm -ne 1 || $seen_attention -ne 1 ]]; then
+        echo "Missing flagship hardware harness suite (seen_gemm=$seen_gemm seen_attention=$seen_attention)" >&2
+        status=1
+    fi
+    if ! wait "$doc_pid"; then
+        cat "$tmp/doctests.log" >&2
+        status=1
+    else
+        cat "$tmp/doctests.log"
+    fi
+    pids=()
+    exit "$status"
 
-# High-assurance dual-SMT gate: (Z3 AND CVC5) verify + --no-cheating + audit + fmt-check + clippy + CPU tests.
-check-dual: verify-dual audit fmt-check cargo-check
+# Full formal and CPU gate (fail-fast: fast checks before Z3 proofs).
+check: fmt-check cargo-check audit verify

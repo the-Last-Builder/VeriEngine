@@ -1,0 +1,19 @@
+[package]
+name = "veriengine-cli"
+version.workspace = true
+edition.workspace = true
+description = "Frontend-free CLI runner and model-agnostic GPU verification and benchmark driver (verify, logits, diff, sandbox, workload, bench, run)."
+
+[dependencies]
+clap.workspace = true
+veriengine-bench.workspace = true
+veriengine-contract.workspace = true
+veriengine-cuda.workspace = true
+veriengine-opt.workspace = true
+veriengine-pool.workspace = true
+veriengine-runtime.workspace = true
+veriengine-step.workspace = true
+veriengine-verify.workspace = true
+veriengine-weights.workspace = true
+serde.workspace = true
+serde_json.workspace = true

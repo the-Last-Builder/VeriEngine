@@ -6,15 +6,15 @@ description: StepGraph topology optimization, declarative OptRecipe authoring, s
 # StepGraph Optimization Skill (`templates/step-graph/`)
 
 **Read the compiler-verified wire schema reference first**:
-- `makos/sdk/api/schemas.md` — Section 2 (`OptRecipe` / `GraphPass`), Section 3 (`ProfileManifest`), and Section 5 (embedded `StepGraph` IR wire types).
+- `veriengine/sdk/api/schemas.md` — Section 2 (`OptRecipe` / `GraphPass`), Section 3 (`ProfileManifest`), and Section 5 (embedded `StepGraph` IR wire types).
 
 ## 1. Scope & Allowed Paths
 
-Operate strictly within a step-graph optimization workspace (`recipes/`, `profiles/`, `graphs/`, and `splice_and_tile.py`). Never alter `makos/*` runtime internals, `vericache/*`, or model weight bindings. Every graph transformation MUST preserve `swap_graph` compatibility so `makos bench` and online runtime profile switching incur zero safetensors disk reads and preserve permanent VMM state-pool addresses.
+Operate strictly within a step-graph optimization workspace (`recipes/`, `profiles/`, `graphs/`, and `splice_and_tile.py`). Never alter `veriengine/*` runtime internals, `vericache/*`, or model weight bindings. Every graph transformation MUST preserve `swap_graph` compatibility so `veriengine bench` and online runtime profile switching incur zero safetensors disk reads and preserve permanent VMM state-pool addresses.
 
 ## 2. Non-Negotiable `swap_graph` Compatibility Contract
 
-A compiled `OptRecipe` or optimized `StepGraph` is `swap_graph`-compatible (`makos::step::verify_swap_graph_compatible`) if and only if it leaves the following identical to the reference graph:
+A compiled `OptRecipe` or optimized `StepGraph` is `swap_graph`-compatible (`veriengine::step::verify_swap_graph_compatible`) if and only if it leaves the following identical to the reference graph:
 - All `BufferKind::Weight` and `BufferKind::Staging` declarations (dtype, shape, `WeightOrigin`).
 - All `StateDecl` declarations (`StateKind::{Paged, PerSeq}` geometry, export flag, and sharding).
 - All `ProgramKind::Init` programs (and their referenced init ops/modules).
@@ -23,7 +23,7 @@ Only `ProgramKind::Step` programs, `Workspace` buffers, step `OpDecl` implementa
 
 ## 3. Declarative `OptRecipe` DSL
 
-Compile and verify recipes with `makos verify --profile profiles/reference.toml --recipe recipes/optimize.toml --emit-graph graphs/optimized.json` (or validate without emitting via `makos verify --recipe recipes/optimize.toml`).
+Compile and verify recipes with `veriengine verify --profile profiles/reference.toml --recipe recipes/optimize.toml --emit-graph graphs/optimized.json` (or validate without emitting via `veriengine verify --recipe recipes/optimize.toml`).
 
 Supported passes (`[[passes]]`, tagged by `kind`, snake_case):
 1. `replace_op`: splice an `OpPatch` (inline, `patch_path`, or `use_baseline = true`) onto an existing op.
@@ -35,9 +35,9 @@ Supported passes (`[[passes]]`, tagged by `kind`, snake_case):
 ## 4. End-to-End Optimization Loop
 
 1. **Synthesize Traffic Pricing** (budget: <= 30 s):
-   `makos workload --trace step_trace.jsonl --out workload.toml` (verifies `fidelity` self-check before benchmarking).
+   `veriengine workload --trace step_trace.jsonl --out workload.toml` (verifies `fidelity` self-check before benchmarking).
 2. **Profile & Screen** (budget: <= 5 min):
-   `makos bench --profile profiles/reference.toml --workload workload.toml --candidate c1.json --candidate c2.json --out-profile-analysis profile.json --json > bench.json`
+   `veriengine bench --profile profiles/reference.toml --workload workload.toml --candidate c1.json --candidate c2.json --out-profile-analysis profile.json --json > bench.json`
    Inspect `profile.json` (`ProfileSummary`) for:
    - `op_hotspots`: dominant kernel time;
    - `top_bubbles` / `bubble_pct`: launch gaps addressable by CUDA Graph capture or `set_pdl`;
@@ -46,15 +46,15 @@ Supported passes (`[[passes]]`, tagged by `kind`, snake_case):
 3. **Generate `when` Tiles**:
    `python3 splice_and_tile.py --bench-json bench.json --op <op_name> --candidate-map candidates.json --out recipes/tiled.toml` converts minimal DP `when_intervals` (including `baseline` fallback intervals via `use_baseline = true`) into a declarative `OptRecipe`.
 4. **Compile, Verify & Gate** (budget: <= 5 min):
-   - `makos verify --profile profiles/reference.toml --recipe recipes/optimize.toml --emit-graph graphs/optimized.json`
-   - `makos verify --profile profiles/optimized.toml --check-artifacts --check-baselines`
-   - `makos bench --profile profiles/reference.toml --recipe recipes/optimize.toml --workload workload.toml --export-table bench_table.json`
-   - `makos logits check --profile profiles/optimized.toml` (frozen `.logits` gate)
-   - On any numerical mismatch: `makos diff --profile-a profiles/reference.toml --profile-b profiles/optimized.toml` localizes the exact first diverging call via 64-byte write-set Span replay.
+   - `veriengine verify --profile profiles/reference.toml --recipe recipes/optimize.toml --emit-graph graphs/optimized.json`
+   - `veriengine verify --profile profiles/optimized.toml --check-artifacts --check-baselines`
+   - `veriengine bench --profile profiles/reference.toml --recipe recipes/optimize.toml --workload workload.toml --export-table bench_table.json`
+   - `veriengine logits check --profile profiles/optimized.toml` (frozen `.logits` gate)
+   - On any numerical mismatch: `veriengine diff --profile-a profiles/reference.toml --profile-b profiles/optimized.toml` localizes the exact first diverging call via 64-byte write-set Span replay.
 
 ## 5. Five Non-Negotiable Engineering Rules
 
-1. **Never split `when` intervals inside measurement noise**: trust `makos bench`'s exact DP interval solver rather than hand-tuning dozens of micro-buckets.
+1. **Never split `when` intervals inside measurement noise**: trust `veriengine bench`'s exact DP interval solver rather than hand-tuning dozens of micro-buckets.
 2. **Inspect `shape_gap_warning` before shipping**: any >2x unsampled shape jump must be covered either by `workload.toml` or `guard` tail checks.
 3. **Keep collectives and `peer` accesses strictly on `lane 0`**: only local compute/memory branches may move onto `lane > 0`.
 4. **One `target_sm` per repository**: keep `sm_90a` and `sm_120` profiles in separate hardware-specific model repositories so kernel binaries and tuning curves never silently cross architectures.

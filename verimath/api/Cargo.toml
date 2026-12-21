@@ -1,0 +1,12 @@
+[package]
+name = "verimath"
+version.workspace = true
+edition.workspace = true
+description = "Typed Rust functions over the canonical mathematical value graph."
+
+[dependencies]
+verimath-model.workspace = true
+verimath-macros.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "veriengine-runtime"
+version.workspace = true
+edition.workspace = true
+description = "Model-agnostic online GPU execution runtime and continuous-batching scheduler (zero CLI, HTTP, or debug APIs)."
+
+[dependencies]
+veriengine-contract.workspace = true
+veriengine-cuda.workspace = true
+veriengine-opt.workspace = true
+veriengine-pool.workspace = true
+veriengine-step.workspace = true
+veriengine-weights.workspace = true
+serde.workspace = true
+serde_json.workspace = true

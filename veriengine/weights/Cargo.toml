@@ -1,0 +1,11 @@
+[package]
+name = "veriengine-weights"
+version.workspace = true
+edition.workspace = true
+description = "Pure-CPU checkpoint weight binding resolution and zero-mmap multi-threaded pread safetensors I/O."
+
+[dependencies]
+veriengine-step.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

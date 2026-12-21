@@ -21,13 +21,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use makos::Diagnostic;
-use makos::app::{
+use veriengine::Diagnostic;
+use veriengine::app::{
     ModelRuntimeBundle, run_cli_args, run_weightless_with_package, try_parse_cli_env,
 };
-use makos::model::{ChatMessage, ModelTokenizer};
-use makos::step::{ModuleKind, sha256_hex};
-use makos_topology_template::{
+use veriengine::model::{ChatMessage, ModelTokenizer};
+use veriengine::step::{ModuleKind, sha256_hex};
+use veriengine_topology_template::{
     TopologyKernelArtifact, TopologyModelConfig, TopologyModelPackage, TopologyWeights,
 };
 
@@ -90,12 +90,12 @@ fn main() -> ExitCode {
         Ok(args) => args,
         Err(code) => return ExitCode::from(code as u8),
     };
-    let tp_world = std::env::var("MAKOS_TP_WORLD")
+    let tp_world = std::env::var("VERIENGINE_TP_WORLD")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(1);
-    let target_sm = std::env::var("MAKOS_TARGET_ARCH").unwrap_or_else(|_| "sm_90".to_owned());
-    let artifact_dir = std::env::var("MAKOS_TOPO_ARTIFACTS")
+    let target_sm = std::env::var("VERIENGINE_TARGET_ARCH").unwrap_or_else(|_| "sm_90".to_owned());
+    let artifact_dir = std::env::var("VERIENGINE_TOPO_ARTIFACTS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("kernels/out"));
 
@@ -117,7 +117,7 @@ fn main() -> ExitCode {
     }
 
     let weights_path = std::env::temp_dir().join(format!(
-        "makos-topology-weights-{}.safetensors",
+        "veriengine-topology-weights-{}.safetensors",
         std::process::id()
     ));
     let weights = TopologyWeights::deterministic(&cfg);

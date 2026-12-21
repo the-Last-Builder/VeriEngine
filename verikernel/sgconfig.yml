@@ -1,7 +1,13 @@
+# Rule discovery for ast-grep test is separate from enforcement. Follow the
+# scan calls in scripts/audit-tcb.sh to see which rule runs on which crates
+# and where the shared VeriEngine rule enters the audit.
 ruleDirs:
   - rules
 testConfigs:
   - testDir: rule-tests
+# Parse .rs files with the pinned Verus grammar so rules can inspect items
+# inside verus! rather than seeing only a Rust macro's argument tokens.
+# This is a syntax tree of the source, not expanded or type-checked Rust.
 customLanguages:
   verus:
     libraryPath: /opt/vericache/lib/libtree-sitter-verus.so

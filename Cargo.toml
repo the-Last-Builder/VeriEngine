@@ -5,27 +5,33 @@ members = [
     "vericache/kernel",
     "vericache/drivers",
     "vericache/api",
-    "makos/pool",
-    "makos/step",
-    "makos/weights",
-    "makos/opt",
-    "makos/contract",
-    "makos/cuda",
-    "makos/runtime",
-    "makos/verify",
-    "makos/bench",
-    "makos/sim",
-    "makos/cli",
-    "makos/serve",
-    "makos/sdk",
-    "makos/testing",
+    "veriengine/pool",
+    "veriengine/step",
+    "veriengine/weights",
+    "veriengine/opt",
+    "veriengine/contract",
+    "veriengine/cuda",
+    "veriengine/runtime",
+    "veriengine/verify",
+    "veriengine/bench",
+    "veriengine/sim",
+    "veriengine/cli",
+    "veriengine/serve",
+    "veriengine/sdk",
+    "veriengine/testing",
     "templates/model-package",
     "templates/policy",
     "templates/topology",
-    "verikernel/core",
-    "verikernel/verifier",
+    "verimath/model",
+    "verimath/check",
+    "verimath/api",
+    "verimath/macros",
+    "verikernel/model",
+    "verikernel/format",
+    "verikernel/check",
     "verikernel/dsl",
     "verikernel/cli",
+    "tools/ptx-sim",
 ]
 # Keep the verified core fast to check by default; use --workspace for edge crates.
 default-members = [
@@ -43,24 +49,30 @@ vericache-tokens = { path = "vericache/tokens" }
 vericache-kernel = { path = "vericache/kernel" }
 vericache-drivers = { path = "vericache/drivers", default-features = false }
 vericache = { path = "vericache/api", default-features = false }
-makos-pool = { path = "makos/pool" }
-makos-step = { path = "makos/step" }
-makos-weights = { path = "makos/weights" }
-makos-opt = { path = "makos/opt" }
-makos-contract = { path = "makos/contract" }
-makos-cuda = { path = "makos/cuda" }
-makos-runtime = { path = "makos/runtime" }
-makos-verify = { path = "makos/verify" }
-makos-bench = { path = "makos/bench" }
-makos-sim = { path = "makos/sim" }
-makos-cli = { path = "makos/cli" }
-makos-serve = { path = "makos/serve" }
-makos = { path = "makos/sdk" }
-makos-testing = { path = "makos/testing" }
-verikernel-core = { path = "verikernel/core" }
-verikernel = { path = "verikernel/verifier" }
-verikernel-dsl = { path = "verikernel/dsl" }
+veriengine-pool = { path = "veriengine/pool" }
+veriengine-step = { path = "veriengine/step" }
+veriengine-weights = { path = "veriengine/weights" }
+veriengine-opt = { path = "veriengine/opt" }
+veriengine-contract = { path = "veriengine/contract" }
+veriengine-cuda = { path = "veriengine/cuda" }
+veriengine-runtime = { path = "veriengine/runtime" }
+veriengine-verify = { path = "veriengine/verify" }
+veriengine-bench = { path = "veriengine/bench" }
+veriengine-sim = { path = "veriengine/sim" }
+veriengine-cli = { path = "veriengine/cli" }
+veriengine-serve = { path = "veriengine/serve" }
+veriengine = { path = "veriengine/sdk" }
+veriengine-testing = { path = "veriengine/testing" }
+verimath-model = { path = "verimath/model" }
+verimath-check = { path = "verimath/check" }
+verimath = { path = "verimath/api" }
+verimath-macros = { path = "verimath/macros" }
+verikernel-model = { path = "verikernel/model" }
+verikernel-format = { path = "verikernel/format" }
+verikernel-check = { path = "verikernel/check" }
+verikernel = { path = "verikernel/dsl" }
 verikernel-cli = { path = "verikernel/cli" }
+verikernel-sim = { path = "tools/ptx-sim" }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 libc = "0.2"
@@ -68,9 +80,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 fastrand = { version = "2", default-features = false, features = ["alloc"] }
-# Pinned Verus source baked into the development container image (/opt/makos).
-vstd = { path = "/opt/makos/verus/source/vstd" }
-verus_state_machines_macros = { path = "/opt/makos/verus/source/state_machines_macros" }
+# Match the verifier release without requiring a local Verus checkout.
+vstd = "=0.0.0-2026-11-01-0251"
+verus_state_machines_macros = "=0.0.0-2026-11-01-0251"
 
 [workspace.lints.rust]
 # Verus erases ghost code; ghost-only imports are gated on cfg(verus_only).

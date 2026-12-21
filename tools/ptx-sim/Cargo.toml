@@ -1,0 +1,17 @@
+[package]
+name = "verikernel-sim"
+version.workspace = true
+edition.workspace = true
+description = "Pure-CPU Hopper and Blackwell PTX simulator and numerical codecs."
+
+[dependencies]
+verikernel-model.workspace = true
+
+[dev-dependencies]
+verikernel.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+
+[lints]
+workspace = true

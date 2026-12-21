@@ -2,11 +2,15 @@ id: no-allow-disallowed-lint
 language: verus
 severity: error
 message: "Suppressing or downgrading required clippy redline lints (disallowed_types, disallowed_methods, clippy::style, clippy::restriction, clippy::all, warnings) is forbidden."
+# audit-tcb.sh requires deny at each Cargo target root. Unlike forbid,
+# deny can be lowered locally. Check both attribute positions and macro
+# definitions, including group names rather than just individual lints.
+# Even warn is a downgrade when a violation must stop the build.
 rule:
   any:
     - kind: attribute_item
-      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy::(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'
+      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy\s*::\s*(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'
     - kind: inner_attribute_item
-      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy::(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'
+      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy\s*::\s*(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'
     - kind: macro_definition
-      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy::(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'
+      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy\s*::\s*(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'

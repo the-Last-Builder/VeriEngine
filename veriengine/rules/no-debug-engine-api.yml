@@ -1,0 +1,17 @@
+id: no-debug-engine-api
+language: rust
+severity: error
+message: "Synchronous EngineDebug and StatePoolDebug helpers are confined to veriengine/cuda/src/, debug/span drivers, and integration tests."
+rule:
+  any:
+    - kind: use_declaration
+      regex: '\b(EngineDebug|StatePoolDebug)\b'
+    - kind: type_identifier
+      regex: '^(EngineDebug|StatePoolDebug)$'
+    - kind: identifier
+      regex: '^(EngineDebug|StatePoolDebug)$'
+    - kind: scoped_identifier
+      has:
+        field: name
+        kind: identifier
+        regex: '^(EngineDebug|StatePoolDebug)$'

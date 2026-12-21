@@ -1,23 +1,23 @@
 set working-directory := '..'
 
-makos_pkgs := "-p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-cli -p makos-model-package-template"
+veriengine_pkgs := "-p veriengine-pool -p veriengine-step -p veriengine-weights -p veriengine-opt -p veriengine-contract -p veriengine-cuda -p veriengine-runtime -p veriengine-verify -p veriengine-bench -p veriengine-sim -p veriengine-cli -p veriengine -p veriengine-testing -p veriengine-model-package-template -p veriengine-policy-template -p veriengine-topology-template"
 
 [private]
 default:
     @just --list fmt
 
-# Format all makos runtime crates and gated starter templates.
-makos:
-    script/dev exec cargo fmt {{makos_pkgs}}
+# Format all VeriEngine runtime crates and gated starter templates.
+veriengine:
+    script/dev exec cargo fmt {{veriengine_pkgs}}
 
-# Format the optional makos-serve edge crate.
+# Format the optional veriengine-serve edge crate.
 serve:
-    script/dev exec cargo fmt -p makos-serve
+    script/dev exec cargo fmt -p veriengine-serve
 
-# Format every Rust/Verus source and test file across VeriCache (runs in makos-verify).
+# Format every Rust/Verus source and test file across VeriCache (runs in veriengine-verify).
 vericache:
     script/verify exec just --justfile vericache/Justfile fmt
 
-# Format every Rust/Verus source and test file across verikernel (runs in makos-verify).
+# Format every Rust/Verus source and test file across verikernel (runs in veriengine-verify).
 verikernel:
     script/verify exec bash -c 'cd verikernel && just fmt'

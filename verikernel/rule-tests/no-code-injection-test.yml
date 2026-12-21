@@ -1,0 +1,11 @@
+id: no-code-injection
+valid:
+  - 'mod conventional;'
+  - 'const FIXTURE: &str = include_str!("data.txt");'
+invalid:
+  - '#[path = "../../other.rs"] mod hidden;'
+  - '#[cfg_attr(test, path = "other.rs")] mod hidden;'
+  - 'std::include!("other.rs");'
+  - 'use std::include as other;'
+  - '#[link(name = "native")] extern "C" {}'
+  - '#[path /* alternate */ = "file.rs"] mod other;'

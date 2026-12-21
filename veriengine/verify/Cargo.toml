@@ -1,0 +1,13 @@
+[package]
+name = "veriengine-verify"
+version.workspace = true
+edition.workspace = true
+description = "Pure-CPU correctness verification core: self-calibrated logits baselines (.logits), pinned corpora, 64-byte write-set Span differential replay, and isolated op sandboxing."
+
+[dependencies]
+veriengine-contract.workspace = true
+veriengine-opt.workspace = true
+veriengine-step.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

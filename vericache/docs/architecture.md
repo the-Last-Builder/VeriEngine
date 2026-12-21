@@ -1,56 +1,56 @@
-# Architecture & Memory Model
+# VeriCache Architecture & Layer Model
 
-VeriCache separates formally verified concurrency, storage-slot ownership, and runtime-loaded hardware I/O across four workspace crates:
+VeriCache separates formally verified safety mechanisms from unverified eviction, staging, and serving policies across four unidirectional crates:
 
 ```text
-  vericache          Sans-IO multi-arena 4-tier facade (`#![forbid(unsafe_code)]`),
-                     move-only RAII handles (`MutBlock`, `BlockRef`, `EventFence`),
-                     `StageDag`, 2-band LRU & `TenantQuota`, zero-CUDA-in-`Drop` `DropInbox`
-         │
-         ▼
-  vericache-drivers  Verified `DriverGate` + `CudaGate`, `NvmeGate`, `RdmaGate`,
-                     lock-free `SlotStateView`, and 5 pure-Rust runtime-`dlopen` FFI
-                     modules under `src/sys/{bootstrap,host,cuda,nvme,rdma}_ffi.rs`
-                     (0 C files, 0 `build.rs`, 0 build-time driver `DT_NEEDED`)
-         │
-         ▼
-  vericache-kernel   Hardware-free verified `SlotMonitor` state machine (`--no-cheating`),
-                     open-addressed tenant-scoped `Catalog`, `EventFenceTable`,
-                     `ReadOnlySlab` bounds, `ValueCertificate` provenance,
-                     and RDMA Type-2B MW capability wire framing
-         │
-         ▼
-  vericache-tokens   Verified linear/fractional ownership tokens (`--no-cheating`),
-                     `SlotLoc`/`SlotRef` frame geometry, shard allocators,
-                     and pure-host `DropInbox` contracts
+vericache (api/)          Safe Sans-IO facade, move-only handles, policy & quotas
+        │
+        ▼
+vericache-drivers         Verified DriverGate + 5 pure-Rust dlopen/syscall FFI modules
+        │
+        ▼
+vericache-kernel          Hardware-free SlotMonitor, provenance, timeline, catalog, RO slab, RDMA caps
+        │
+        ▼
+vericache-tokens          Fenced async History, race-freedom/read-last-write theorems, TransferDomain
 ```
 
----
+## 1. `vericache-tokens` (`tokens/`)
 
-## 1. Linear Ticket Ownership & Zero-CUDA-in-`Drop`
+Defines the hardware-agnostic formal concurrency model (`#![forbid(unsafe_code)]`, verified with `--no-cheating`):
 
-- **Move-only linear tickets**: `SlotMonitor` issues unforgeable `MutTicket` (exclusive writable access) and `PinTicket` (shared read lease) capabilities tied to `(SlotId, frame_index)` and verified refcounts (`active_local_pins`, `active_fenced_leases`).
-- **Zero-CUDA `DropInbox`**: `vericache::api` wraps `MutTicket`, `PinTicket`, and `FenceId` in RAII handles (`MutBlock`, `BlockRef`, `EventFence`) whose `Drop` implementations only enqueue pure-host notices into `DropInbox` — never invoking any CUDA Driver, NVMe, or RDMA API inside `Drop`.
-- **Opaque hardware fences**: Raw `CUevent` handles are never exposed; GPU stream ordering flows strictly through `VeriCache::stream_wait_fences` against generation-checked `EventFence` handles.
+- **`domain`, `space`, `order`**: Abstract locations, read/write access sets, conflict relations, strict partial orders, and predecessor-closed sets.
+- **`history` & `value`**: Asynchronous fenced access `History` state machine proving `race_free`, `every_event_isolated`, and `read_returns_last_write` even under unilateral read fencing.
+- **`tracked` & `write_once`**: VerusSync tokenized state machines (`HistoryTokens`, `WriteOnceTokens`) turning history obligations into linear ghost tokens.
+- **`storage_domain`**: Concrete slot-level storage instantiation (`TransferDomain`, `SlotLoc`, `SlotRef`, byte-sequence values) avoiding per-byte quantifier blowup across multi-megabyte KV blocks.
 
----
+## 2. `vericache-kernel` (`kernel/`)
 
-## 2. Four-Tier Data Plane & Pure-Rust `dlopen` Drivers
+Implements the hardware-free verified storage kernel (`#![forbid(unsafe_code)]`, verified with `--no-cheating`):
 
-All `unsafe` and platform/driver FFI is confined strictly to the 5 whitelisted files under `vericache/drivers/src/sys/*_ffi.rs`:
+- **`slot` & `monitor`**: `SlotMonitor` state machine governing physical frame lifecycle across all four tiers, ensuring dirty or actively leased frames cannot be reclaimed or overwritten.
+- **`provenance`**: Inductive `ValueCertificate` binding resident slot bytes to immutable `(TenantId, ObjectKey, VersionId)` identities.
+- **`timeline`**: Ticket-based asynchronous completion retirement across independent CPU, CUDA stream, NVMe `io_uring`, and RNIC timelines.
+- **`catalog`**: Tenant-isolated key-to-slot index with bounded capacity and eviction coordination.
+- **`ro_slab`**: Bounds-checked read-only slab descriptors for immutable shared regions.
+- **`rdma`**: Quarantine-on-revoke IBTA Type-2B Memory Window capability protocol (`GrantCapFrame`, `ReleaseCapFrame`, `RevokeFenceFrame`), ensuring revoked remote leases cannot observe torn refills.
 
-1. **`bootstrap_ffi.rs`**: Process-unique node identity and `DmaKeepAlive` lifetime anchoring.
-2. **`host_ffi.rs`**: 4 KiB-aligned owned/external Host DRAM slabs (`posix_memalign`) and coalesced host row gather.
-3. **`cuda_ffi.rs`**: Runtime `dlopen("libcuda.so.1")` Driver API bindings for external VMM slabs, owned VRAM slabs, host DMA registration, async `cuMemcpy*Async`, and `CUevent` fences.
-4. **`nvme_ffi.rs`**: `O_DIRECT` temporary/persistent files and raw Linux `io_uring` syscalls (`io_uring_setup` / `io_uring_enter`, zero `liburing` linkage), including out-of-order CQE deferred publish tracking.
-5. **`rdma_ffi.rs`**: Runtime `dlopen("libibverbs.so.1")` RC QP handshake (`INIT -> RTR -> RTS`), Host & GPUDirect RDMA MRs, Type-2B memory window `BIND_MW` / `RDMA_READ` / fenced `LOCAL_INV`, and CRC32-checked non-blocking `TcpChannel` control frames.
+## 3. `vericache-drivers` (`drivers/`)
 
----
+Bridges `SlotMonitor` proofs to real OS and device operations without any C shims or `build.rs`:
 
-## 3. Sans-IO Policy & Multi-Hop Staging (`vericache/api`)
+- **Verified gates (`gate`, `data_gate`, `cuda_gate`, `nvme_gate`, `rdma_gate`)**: Enforce linear token handoff, post-CQE GPUDirect BAR1 write ordering, aligned `O_DIRECT` I/O geometry, and RDMA MW bind/local-invalidate/quarantine sequencing.
+- **Trusted FFI boundary (`src/sys/*_ffi.rs`)**: Five pure-Rust modules (`bootstrap_ffi`, `host_ffi`, `cuda_ffi`, `nvme_ffi`, `rdma_ffi`) that load `libcuda`, `libibverbs`, and Linux `io_uring` syscalls strictly at runtime via `dlopen` / direct syscalls so CPU-only hosts can compile and test the entire workspace.
 
-`vericache/api` (`#![forbid(unsafe_code)]`) layers deterministic policy above `DriverGate`:
+## 4. `vericache` (`api/`)
 
-- **Deterministic 2-band LRU & `TenantQuota`**: Pure `BTreeMap`/`BTreeSet` policy controller enforcing `min_guaranteed <= soft_limit <= hard_limit` and cascading demotions (`GPU -> DRAM -> NVMe`) without ever evicting pinned blocks.
-- **Non-blocking `StageDag`**: Drives 0-hop, 1-hop (`Dram -> Gpu`, `Nvme -> Dram`, GPUDirect `Peer -> Gpu`), and 2-hop (`Nvme -> Dram -> Gpu`, `Peer -> Dram -> Gpu`) promotions with automatic transient-frame cleanup and truthful `StageOrigin::{Local, Remote}` attribution.
-- **Read-Only Slabs (`ReadOnlySlab`)**: Supports immutable host-DRAM and `O_DIRECT` NVMe row-indexed tables with synchronous host gather and asynchronous `io_uring` gather.
+Public Sans-IO facade consumed by `veriengine-pool` and `veriengine-cuda` (`#![forbid(unsafe_code)]`, zero direct CUDA in `Drop`):
+
+- **`VeriCache` (`cache.rs`)**: Multi-arena 4-tier controller coordinating GPU VRAM, pinned Host DRAM, local NVMe, and remote RDMA peers.
+- **Move-only RAII handles (`handles.rs`)**: `BlockRef`, `MutBlock`, `StageHandle`, `PullHandle`, and `EventFence` keep lease lifetimes and cross-stream synchronization explicit and type-checked.
+- **Unverified policy & quotas (`policy.rs`, `staging.rs`, `config.rs`)**: Pluggable eviction heuristics, `TenantQuota` enforcement, and staging orchestration remain outside the verified kernel so policies can evolve without re-proving safety invariants.
+
+## 5. Integration Boundary With `veriengine`
+
+- `veriengine/*` crates depend only on public exports of `vericache` (`vericache/api`), never on `vericache-tokens`, `vericache-kernel`, or `vericache-drivers`.
+- Direct `VeriCache` construction and GPU stream fence bridging are isolated to `veriengine-pool` and `veriengine/cuda/src/cache.rs`, keeping all pure-CPU `veriengine` crates free of `vericache/cuda` activation.
