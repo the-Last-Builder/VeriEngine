@@ -18,8 +18,10 @@ STRICT ARCHITECTURAL BOUNDARIES:
    - `<CHECKER_SUBDIR>/**`
    - `<CLI_OR_TEST_SUBDIR>/**`
    - Do NOT edit shared root files (`verikernel/check/src/lib.rs`, `verikernel/cli/tests/package.rs`, `verikernel/scripts/**`) unless explicitly listed above.
-3. PARAMETRICITY, MODULARITY & PROOF HYGIENE:
+3. PARAMETRICITY, ORTHOGONAL MECHANISMS & PROOF HYGIENE:
    - Certify the general mechanism family (parametric widths, warp counts, dynamic extents, guarded non-divisible tails) — NEVER hardcode concrete model widths/tiles (`4096`, `12288`, `151936`, fixed `32x4` blocks) or concrete model/operator names or planning/milestone tags.
+   - **Orthogonal mechanism composition over AST templates**: Factor proof obligations through general primitives (`sym_int`, `linear`, `partition*`, `swizzle`, `concurrency`, `reduction`, `lifting`) and support pluggable scalar prologue/epilogue DAGs, hoisted loop-invariant addressing, and unrolled step sizes + guarded tails — do NOT match rigid single-order PTX AST sequences or add one-off per-operator families.
+   - **Zero SOTA compromise & actionable diagnostics**: Never weaken or slow down a target SOTA schedule to fit a restrictive recognizer, and never escape to unverified `build_unverified` or `0%-certified` wrapper fallbacks; emit specific `Pending`/`Inconclusive` reasons identifying the candidate skeleton, failing stage, and violated invariant.
    - New/edited `.rs` files `<= 300` LOC, `<= 12` `proof fn`s/file, `<= 6` params per `proof fn` (pack state into named ghost structs and write clear wrapper `requires`/`ensures` lemmas).
    - Bounded function-level `#[verifier::rlimit(N <= 100)]` (relax moderately on tail obligations rather than deadlocking), ZERO global `--rlimit`, ZERO `assume`/`admit`/`external_body`/`unsafe`, ZERO multicast instructions (`MULTIMEM`/`LDGMC`/`STGMC`/`REDGMC`/`ATOMGMC`) in unicast peer kernels.
 4. CONTAINER & GIT RULES:
@@ -89,8 +91,9 @@ STRICT FROZEN BOUNDARY:
 
 GOAL:
 - Author strictly unseen positive schedules + negative twins across `<TARGET_FAMILIES>` using strictly unseen widths, warp counts, non-divisible tails, slice lengths, and multi-stage compositions (not duplicates of existing unit tests).
+- Include **equivalent PTX instruction reorderings, hoisted outer-loop address computations, unrolled inner steps with guarded odd tails, and fused scalar epilogue variations** to stress-test semantic normalization vs. syntactic AST fragility.
 - Certify all positive schedules through the frozen public verifier (`Verdict::Pass` / `CheckedGraph` / `CheckedExchange` / `CheckedStep`) and package via official `verikernel-cli` certified packagers on BOTH `sm_90a` and `sm_120a` asserting `0B` stack, `0B` spill, and `0` forbidden SASS.
-- STOP CONDITION: If any well-formed unseen schedule returns `Inconclusive`/`Unsupported` because the frozen checker hardcoded a width, tile, or contract assumption, DO NOT narrow your test to fit the checker and DO NOT edit `verikernel/check`. Preserve a minimal failing reproducer commit on `<BLIND_BRANCH>`, cite the exact checker lines, and stop immediately.
+- STOP CONDITION: If any well-formed unseen or algebraically equivalent schedule returns `Inconclusive`/`Unsupported` because the frozen checker hardcoded a width, tile, rigid instruction order, or contract assumption, DO NOT narrow or slow down your schedule to fit the checker and DO NOT edit `verikernel/check`. Preserve a minimal failing reproducer commit on `<BLIND_BRANCH>`, cite the exact checker lines, and stop immediately.
 
 VERIFICATION & COMMIT (when all blind cases pass):
 1. `just audit verikernel`
@@ -107,9 +110,9 @@ Use whenever proposing a TCB/spec change or auditing a major new proof surface. 
 ```text
 Perform a read-only adversarial soundness, vacuity, and generality review of `<TARGET_PATHS>` (commit `<SHA>`).
 Focus ONLY on concrete issues with exact file:line citations and a falsifying witness or counterexample:
-1. Vacuous preconditions, missing domain/range assumptions, or unreachable/unconstrained execution models;
-2. Semantics drift between ideal OpSpec math, physical PTX/hardware modeling, and real sm_90a/sm_120a behavior;
-3. Hidden fixed-dimension/tile hardcoding or unverified bypasses between checker certificates and CLI packagers/runtime consumers.
+1. Vacuous preconditions, missing domain/range assumptions (including real checkpoint weight outliers outside `CoreValueRange`), or unreachable/unconstrained execution models;
+2. Semantics drift between ideal OpSpec math, physical PTX/hardware modeling, and real sm_90a/sm_120a behavior — specifically checking intermediate BF16 quantization vs. F32 internal accumulation drift, full-buffer `InOut` write obligations vs. sparse write-set/frame preservation, and signed-zero (`-0.0`) preservation in bit-exact copies;
+3. Hidden fixed-dimension/tile hardcoding, syntactic AST-template fragility or fusion bottlenecks, and unverified bypasses between checker certificates and CLI packagers/runtime consumers.
 Do NOT list speculative stylistic nits or low-ROI hypotheticals without a concrete exploit or blocking consumer scenario.
 ```
 

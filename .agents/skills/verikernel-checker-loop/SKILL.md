@@ -4,8 +4,9 @@ description: >-
   Use when implementing, extending, generalizing, auditing, integrating, or
   blind-testing verikernel-check, verimath-check, or verikernel-cli certified
   packagers and step bindings with Antigravity (Agy) and Codex CLI. Enforces
-  frozen TCB isolation, mechanism-family parametricity, proof modularity,
-  non-fast Codex delegation, diff-level patrol, and frozen-checker blind trials.
+  frozen TCB isolation, orthogonal composable mechanism checkers, zero SOTA
+  performance compromise, proof modularity, non-fast Codex delegation,
+  diff-level patrol, and frozen-checker blind trials.
 ---
 
 # VeriKernel Checker Development Loop (Agy + Codex CLI)
@@ -22,21 +23,40 @@ Operational runbook for driving `verimath-check`, `verikernel-check`, and `verik
   - Default model is `${CODEX_MODEL:-gpt-6.3-astra}` invoked through [run_codex_nonfast.sh](./scripts/run_codex_nonfast.sh).
   - Non-fast execution (dedicated `CODEX_HOME` without `service_tier = "fast"`) is mandatory by default. Pass `--allow-fast` only with explicit user authorization or for an approved `>15 min` surgical proof deadlock.
   - Keep patrol cadence at `3 min` during active sprints and `10 min` during long verification runs or tight orchestrator quota. Never call `swarm_wait` on a turn that outputs user-visible text.
+  - **Orchestrator capability floor & fail-closed review**: Never run a lightweight `flash`-tier model as the top-level orchestrator. Any independent spec/TCB or pre-freeze review returning `FAIL` with a concrete counterexample (e.g., intermediate BF16 rounding collapse vs. F32 internal accumulation, sparse write-set vs. full-buffer `InOut` obligation, or real checkpoint weight outliers outside `CoreValueRange`) mechanically blocks freeze and merge — never mark a failed review complete and never delete or overwrite frozen `.spec` files to bypass immutability guards.
 
-## 2. Six Non-Negotiable Checker & Proof Redlines
+## 2. Orthogonal Mechanism Architecture (Anti-Template Rules)
+
+`verikernel/check/src/` is an untrusted, Verus-verified proof producer (zero lines in TCB) factored strictly into two layers:
+
+- **Bottom layer — Operator-agnostic proof primitives**: `sym_int`, `linear`, `farkas`, `partition`, `partition_nd`, `swizzle`, `spans`, `access`, `concurrency`, `reduction`, `lifting`, and `advice`.
+- **Top layer — Five orthogonal physical concurrency skeletons + pluggable scalar DAGs**:
+  1. Affine/indirect map & sparse-frame scatter;
+  2. Warp/CTA tree reduction;
+  3. Pipelined Tensor-Core (`wgmma`/`mma.sync`) contraction;
+  4. Online-rescaling streaming/split reduction;
+  5. Peer system-barrier exchange.
+- **Ban per-operator family proliferation**: Never create a dedicated checker family per ML operator name or fused pair (`rmsnorm_rope`, `gemm_swiglu`, `allreduce_rmsnorm`). Support operator fusion by composing a general scalar Prologue/Epilogue expression DAG and normalized affine/indirect addressing around one of the five concurrency skeletons.
+- **Ban rigid instruction-order AST matching (Syntactic Fragility)**: Normalize affine address arithmetic (`sym_int`/`linear`), associative register accumulation, hoisted outer-loop invariants (e.g., page-table lookups hoisted per page), and multi-step unrolled loops (`step = 2/4` + guarded tail) semantically so algebraically equivalent PTX schedules do not spuriously return `Inconclusive`.
+
+## 3. Six Non-Negotiable Checker & Proof Redlines
 
 Enforce mechanically with [audit_slice.sh](./scripts/audit_slice.sh):
 
 1. **Physical TCB Freeze**: `verimath/model/src`, `verikernel/model/src`, `verikernel/format/src`, `vericache/**`, and `verikernel/scripts/audit-tcb.sh` are **read-only** during checker loops (verified by directory SHA-256 and empty `git diff`). Any TCB expansion must land first as an isolated, human-readable spec commit audited by an independent adversarial Codex review (see [prompt-templates.md](./references/prompt-templates.md#4-independent-adversarial-spec-and-tcb-review)). Absorb review findings critically: discard low-ROI hypotheticals and act only on concrete soundness, vacuity, or generality witnesses.
-2. **Mechanism-Family Parametricity**: Certify parametric mechanism families (e.g., `width = 32 * gx`, `1..=8` warps/CTA, dynamic extents, guarded non-divisible tails). Never hardcode concrete model widths/tiles (`4096`, `12288`, `151936`, fixed `32x4` blocks), concrete model/operator names, or planning/milestone tags in checker code, tests, or commit messages.
-3. **End-to-End Packager & Consumer Closure**: Every proof-carrying certificate (`CheckedKernel`, `CheckedGraph`, `CheckedExchange`, `CheckedStep`) must pass through `verikernel-cli` certified packagers (`sm_90a` + `sm_120a` `ptxas` `0B` stack / `0B` spill + SASS forbidden-instruction scan) and bind cleanly to its downstream `StepGraph` / `model-package` consumer. Tests must never bypass certified packagers with raw `ptxas`. Per `AGENTS.md` §5.1, stop and fix upstream contract gaps instead of hacking around them downstream.
+2. **Mechanism-Family Parametricity & Zero SOTA Performance Compromise**:
+   - Certify parametric mechanism families (e.g., `width = 32 * gx`, `1..=8` warps/CTA, dynamic extents, guarded non-divisible tails, unroll factors, and pluggable scalar epilogues). Never hardcode concrete model widths/tiles (`4096`, `12288`, `151936`, fixed `32x4` blocks), concrete model/operator names, or planning/milestone tags in checker code, tests, or commit messages.
+   - **Generalize the checker, never degrade the kernel**: Certified verification has `0%` runtime overhead. When a faster zero-spill SOTA PTX schedule (loop unrolling, invariant hoisting, warpgroup overlap, fused epilogue) returns `Inconclusive`, **never rewrite a fast SOTA kernel into a slower schedule to fit a narrow recognizer**, and **never ship an unverified `build_unverified` or `0%-certified` `Inconclusive` wrapper fallback**. Loop back to generalize the orthogonal mechanism skeleton so the SOTA schedule certifies at full hardware speed.
+3. **End-to-End Packager, Consumer & Authoring DX Closure**:
+   - Every proof-carrying certificate (`CheckedKernel`, `CheckedGraph`, `CheckedExchange`, `CheckedStep`) must pass through `verikernel-cli` certified packagers (`sm_90a` + `sm_120a` `ptxas` `0B` stack / `0B` spill + SASS forbidden-instruction scan) and bind cleanly to its downstream `StepGraph` / `model-package` consumer. Tests must never bypass certified packagers with raw `ptxas`. Per `AGENTS.md` §5.1, stop and fix upstream contract gaps instead of hacking around them downstream.
+   - **Dual-sided authoring DX**: Emit actionable, structured `Inconclusive` diagnostics (naming the closest candidate skeleton, failing stage, and violated shape/loop/address/error invariant rather than an opaque catch-all) and keep parametric DSL schedule builders and generated `PUBLIC_API.rs` aligned so baseline bring-up obtains `Verdict::Pass` without blind AST guessing.
 4. **Readable Proof Modularity & Time Budgets**:
    - New or modified checker `.rs` files: `<= 300` LOC, `<= 12` `proof fn`s per file, `<= 6` parameters per `proof fn`. Bundle state into named ghost context structs and expose concise wrapper `proof fn`s with clear `requires`/`ensures` clauses for human readability.
    - Verification time target: **mean `< 1 min`, max `< 10 min`**. Use bounded function-level `#[verifier::rlimit(N)]` (`N <= 100`). Relax `N` moderately on long-tail obligations rather than burning hours minimizing rlimits; **never pass global `--rlimit`**.
 5. **Zero Cheats**: Zero `assume`, `admit`, `external_body`, `external_fn_specification`, `external_type_specification`, `unsafe`, lint suppressions, or multicast instructions (`MULTIMEM`, `LDGMC`, `STGMC`, `REDGMC`, `ATOMGMC`) in unicast peer kernels. All five verified roots must pass `-V spinoff-all --no-cheating`.
 6. **Positive + Negative Twins + Frozen Blind Trial**: Every positive dual-SM schedule requires negative twins (omitted tail guard, broken wait group, altered mask/rescale, unguarded page indirection, multicast SASS), followed by an isolated **Frozen-Checker Blind Authoring Trial** (`0` edits outside `verikernel/cli/tests/`) exercising unseen widths, warp counts, and compositions.
 
-## 3. Five-Phase Execution Loop
+## 4. Five-Phase Execution Loop
 
 ### Phase 1 — Disjoint Worktree Slicing
 - Freeze the base SHA on `main`. Partition parallel tracks into **100% file-disjoint write scopes** (e.g., `check/src/indexed/**` vs. `check/src/collective/**` vs. `check/src/step_cert/**`).
@@ -62,5 +82,6 @@ Enforce mechanically with [audit_slice.sh](./scripts/audit_slice.sh):
 
 ### Phase 5 — Frozen-Checker Blind Trial & Consumer Gate
 - Launch an isolated non-fast Codex session off updated `main` (Template 3 in [prompt-templates.md](./references/prompt-templates.md)) editing **only** `verikernel/cli/tests/package.rs` and `verikernel/cli/tests/<blind_suite>/**`.
+- Exercise not only unseen widths and warp counts, but also **algebraically equivalent instruction reorderings, hoisted outer-loop invariants, multi-step unrolls with guarded tails, and fused scalar epilogues** to catch syntactic AST-template fragility before downstream authors hit it.
 - Validate with `audit_slice.sh --blind-only`, `just audit verikernel`, and `cargo test --offline --locked -p verikernel-cli --tests --release`, then `--ff-only` merge onto `main`.
-- If the blind trial or a downstream consumer exposes hardcoded dimensions or an unbridged packager/step contract, stop immediately, preserve the minimal reproducer, and loop back to Phase 1 to fix the upstream checker or CLI cleanly.
+- If the blind trial or a downstream consumer exposes hardcoded dimensions, syntactic rigidity on a valid SOTA schedule, or an unbridged packager/step contract, stop immediately, preserve the minimal reproducer, and loop back to Phase 1 to fix the upstream checker or CLI cleanly.

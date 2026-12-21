@@ -38,3 +38,13 @@ Empirical failure modes encountered during VeriKernel checker development and th
 - **Symptom**: `just check verikernel` fails at `./scripts/audit-tcb.sh` with `unexpected Cargo target ('test', '<suite>', '.../verikernel/cli/tests/<suite>.rs')`.
 - **Root Cause**: `verikernel/scripts/audit-tcb.sh` allowlists only `tests/package.rs` for `verikernel-cli`.
 - **Permanent Rule**: Never modify `audit-tcb.sh` to add test targets. Mount every new CLI test suite as `verikernel/cli/tests/<suite>/mod.rs` (removing crate-root `#![...]` attributes and unwrapping any outer `mod <suite> { ... }` block) and register `mod <suite>;` in `verikernel/cli/tests/package.rs`.
+
+## 7. Syntactic AST-Template Fragility & Per-Operator Family Proliferation
+- **Symptom**: An algebraically equivalent, zero-spill optimized PTX schedule (e.g., hoisting page-table translation to an outer page loop with `step = 2` paired-key unrolling + guarded odd tail, or fusing an elementwise prologue/epilogue) fails with `Inconclusive`, or supporting fused operators causes combinatorial growth in checker modules.
+- **Root Cause**: The recognizer matched a rigid instruction sequence or named operator AST instead of normalizing affine addressing (`sym_int`/`linear`), hoisted loop invariants, unroll factors, and pluggable scalar DAGs around an orthogonal concurrency skeleton.
+- **Permanent Rule**: Restrict top-level recognizers to the five orthogonal concurrency skeletons with pluggable scalar prologue/epilogue DAGs and semantic address/loop normalization; test invariance to equivalent instruction orderings, hoisted invariants, unrolls, and epilogue fusions in Phase-5 blind trials.
+
+## 8. Degrading SOTA Kernels or Escaping into `0%-Certified` DSL Wrapper Fallbacks
+- **Symptom**: Faced with `Inconclusive`, an agent either slows down a fast kernel schedule to fit a narrow checker template or routes blocks through `build_unverified` / `Inconclusive` `gap_fallback` while downstream CLI gates still report `PASS` (`0 / N` certified calls).
+- **Root Cause**: Treating `Inconclusive` or unverified PTX packaging as an acceptable delivery state rather than an upstream mechanism-checker gap, or running a lightweight `flash` orchestrator that overrides `FAIL` pre-freeze reviews and deletes frozen `.spec` baselines.
+- **Permanent Rule**: Never degrade SOTA kernel schedules to fit an under-parameterized checker, never use `build_unverified` or `0%-certified` gap fallbacks as production delivery, never run a `flash`-tier top-level orchestrator, and hard-block freeze and merge on any concrete Reviewer `FAIL`.
