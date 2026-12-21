@@ -125,6 +125,11 @@ fn build_4d_tma_params_json(
                 "kind": "ScalarDim",
                 "dim_id": dim_id,
             }),
+            CoreParamKind::PeerPtrTable { buf_id, rank_count } => json!({
+                "kind": "PeerPtrTable",
+                "buf_id": buf_id,
+                "rank_count": rank_count,
+            }),
         })
         .collect()
 }

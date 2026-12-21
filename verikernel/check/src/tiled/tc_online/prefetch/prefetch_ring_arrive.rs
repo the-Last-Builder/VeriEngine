@@ -143,30 +143,6 @@ proof fn lemma_pf_empty_bars_arrive(
         assert(pre.barriers[mb].generation == lap_prev && pre.barriers[mb].pending == rs.rem_arrive
             && rs.slots[s_prev as int].lap < lap_prev + 1);
         assert(phase::change(pre.barriers[mb], phase::Change::Arrive(0)) is Some);
-        assert forall|si: nat|
-            #![trigger pf_empty_bar(&rc.l, rc.place, rc.lay, si)]
-            #![trigger rs2.slots[si as int]]
-            #![trigger pf_cons_laps_done(rs2.cons_k, stgs, si)]
-            si < stgs implies {
-            let mbi = pf_empty_bar(&rc.l, rc.place, rc.lay, si);
-            let done_c = pf_cons_laps_done(rs2.cons_k, stgs, si);
-            let sl = rs2.slots[si as int];
-            let b = post.barriers[mbi];
-            &&& b.address == mbi && b.expected == n && b.debt == 0
-            &&& if rs2.cons_k > 0 && si == ((rs2.cons_k - 1) as nat) % stgs && rs2.rem_arrive > 0 {
-                done_c > 0 && sl.lap < done_c && b.generation == (done_c - 1) as nat && b.pending
-                    == rs2.rem_arrive && b.observed
-            } else {
-                b.generation == done_c && b.pending == n && ((done_c == 0 || (!sl.active
-                    && sl.waited_empty && sl.lap == done_c) || (sl.active && sl.lap == done_c))
-                    ==> b.observed)
-            }
-        } by {
-            let mbi = pf_empty_bar(&rc.l, rc.place, rc.lay, si);
-            if si != s_prev {
-                assert(mbi != mb && post.barriers[mbi] == pre.barriers[mbi]);
-            }
-        }
         assert forall|si: nat, g: nat|
             #![trigger post.barrier_phase_vclock.dom().contains((pf_empty_bar(&rc.l, rc.place, rc.lay, si), g))]
             #![trigger post.barrier_phase_tma.dom().contains((pf_empty_bar(&rc.l, rc.place, rc.lay, si), g))]
@@ -195,6 +171,44 @@ proof fn lemma_pf_empty_bars_arrive(
                 assert(pre.barrier_phase_vclock.dom().contains((mbi, g))
                     && pre.barrier_phase_tma.dom().contains((mbi, g)));
                 assert((mbi, g) != key);
+            }
+        }
+        assert forall|si: nat|
+            #![trigger pf_empty_bar(&rc.l, rc.place, rc.lay, si)]
+            #![trigger rs2.slots[si as int]]
+            #![trigger pf_cons_laps_done(rs2.cons_k, stgs, si)]
+            si < stgs implies {
+            let mbi = pf_empty_bar(&rc.l, rc.place, rc.lay, si);
+            let done_c = pf_cons_laps_done(rs2.cons_k, stgs, si);
+            let sl = rs2.slots[si as int];
+            let b = post.barriers[mbi];
+            &&& b.address == mbi && b.expected == n && b.debt == 0
+            &&& if rs2.cons_k > 0 && si == ((rs2.cons_k - 1) as nat) % stgs && rs2.rem_arrive > 0 {
+                done_c > 0 && sl.lap < done_c && b.generation == (done_c - 1) as nat && b.pending
+                    == rs2.rem_arrive && b.observed
+            } else {
+                b.generation == done_c && b.pending == n && ((done_c == 0 || (!sl.active
+                    && sl.waited_empty && sl.lap == done_c) || (sl.active && sl.lap == done_c))
+                    ==> b.observed)
+            }
+            &&& (forall|g: nat|
+                #![trigger post.barrier_phase_vclock.dom().contains((mbi, g))]
+                #![trigger post.barrier_phase_tma.dom().contains((mbi, g))]
+                g < b.generation ==> {
+                    let key = (mbi, g);
+                    &&& post.barrier_phase_vclock.dom().contains(key)
+                    &&& post.barrier_phase_vclock[key].len() == n
+                    &&& post.barrier_phase_tma.dom().contains(key)
+                    &&& tma_has_acquired(
+                        post.barrier_phase_tma[key],
+                        pf_full_bar(&rc.l, rc.place, rc.lay, si),
+                        g,
+                    )
+                })
+        } by {
+            let mbi = pf_empty_bar(&rc.l, rc.place, rc.lay, si);
+            if si != s_prev {
+                assert(mbi != mb && post.barriers[mbi] == pre.barriers[mbi]);
             }
         }
     }

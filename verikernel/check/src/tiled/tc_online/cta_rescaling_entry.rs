@@ -220,39 +220,21 @@ proof fn lemma_hopper_entry(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int)
     hide(tc_o_row);
     hide(tc_o_col);
     hide(tc_s_col);
+    hide(Storage::decode);
+    hide(TcCtaCtx::row_vecs);
+    hide(verimath_model::analysis::exponential_weighted::Samples::fold);
+    hide(tc_bf16_tile_valid);
     lemma_rescaling_plan(ctx);
     lemma_prologue_geo_facts(ctx);
     reveal(tc_hopper_s2_entry_ok);
     let leader = 128 * ctx.t_wg(t);
     let p = ctx.plan.pcs;
-    let th = st.threads[t];
     let gt = g.th[t];
-    let regs = &ctx.plan.regs;
     let o_len = ctx.geo().o_reg_count() as int;
-    let q_cta = ctx.q_cta_row0();
-
-    let iv = IdealValues { regs: st.ideal_regs[t], words: st.global_ideal };
-    assert forall|oi: int|
-        #![trigger gt.o_tile[oi]]
-        #![trigger regs.o_regs@[oi]]
-        #![trigger tc_o_row(ctx,t,oi)]
-        #![trigger gt.o_acc[oi]]
-        0 <= oi < o_len implies {
+    assert forall|oi: int| 0 <= oi < o_len implies {
         let row = tc_o_row(ctx, t, oi);
-        let col = tc_o_col(ctx, t, oi);
-        let rv = ctx.row_vecs(row, col, g.row_scores[row - q_cta]);
-        let tile = gt.o_tile[oi];
-        let acc = gt.o_acc[oi];
-        &&& spec_current_f(th, regs.o_regs@[oi]) == Ok(tile.num_rescaled)
-        &&& ideal_reg(th, iv, regs.o_regs@[oi]) == Some(
-            rv.samples().fold(0, tile.lo, tile.m_new_ideal).numerator,
-        )
-        &&& ((acc.mass_ge_one && Storage::F32.decode(acc.m_word) == Storage::F32.decode(tile.m_new))
-            || exists|j: int|
-            tile.lo <= j < tile.hi && j <= row && Storage::F32.decode(
-                #[trigger] g.row_scores[row - q_cta][j],
-            ) == Storage::F32.decode(tile.m_new))
-        &&& (forall|u: int, si: int|
+        let tile = #[trigger] gt.o_tile[oi];
+        forall|u: int, si: int|
             0 <= u < 128 && 0 <= si < 32 && st.threads[leader + u].pc
                 >= ctx.plan.pcs.stage2_pc as nat && st.threads[leader + u].pc
                 < ctx.plan.pcs.advance_pc as nat && g.th[leader + u].iter == gt.iter && tc_o_row(
@@ -270,16 +252,10 @@ proof fn lemma_hopper_entry(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int)
                     leader + u,
                     si,
                 )] && mi_u == tile.m_new_ideal
-            })
+            }
     } by {
         let x = rescaling_lane(st, g, t);
         touch((x.gt.o_tile[oi], g.th[t].o_tile[oi]));
-        let tile = g.th[t].o_tile[oi];
-        let rv = output_row(ctx, x, t, oi);
-        assert(spec_current_f(th, regs.o_regs@[oi]) == Ok(tile.num_rescaled));
-        assert(ideal_reg(th, iv, regs.o_regs@[oi]) == Some(
-            rv.samples().fold(0, tile.lo, tile.m_new_ideal).numerator,
-        ));
         assert(x.gt.o_tile[oi].p_bf16 == x.gt.o_tile[2 * tc_s_row_bit(oi)].p_bf16);
         assert forall|u: int, i: int|
             0 <= u < 128 && 0 <= i < 32 && p.stage2_pc <= st.threads[leader + u].pc < p.advance_pc
@@ -299,7 +275,6 @@ proof fn lemma_hopper_entry(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int)
             }
         }
     }
-    assert(tc_hopper_s2_entry_ok(ctx, st, g, t));
 }
 
 pub proof fn lemma_rescaling_stage2_entry(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, t: int)

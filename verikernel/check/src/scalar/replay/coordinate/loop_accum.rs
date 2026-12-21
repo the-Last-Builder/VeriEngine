@@ -1264,6 +1264,7 @@ proof fn lemma_load_cell_facts(
 }
 
 /// Isolated 1-step `LdGlobalF32` or `LdGlobalBf16ToF32` transition.
+#[verifier::rlimit(40)]
 proof fn lemma_step_load_elem(
     s: &OpSpec,
     l: &CoreLaunch,

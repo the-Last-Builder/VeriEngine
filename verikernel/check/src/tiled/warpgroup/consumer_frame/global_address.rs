@@ -47,6 +47,40 @@ proof fn lemma_address(d: Storage, base: int, i: int)
     }
 }
 
+proof fn lemma_output_buffer(ctx: WgCtx, plan: WgPlan)
+    requires
+        ctx.wf(),
+        wg_plan_valid(&ctx.s, &ctx.p, &ctx.l, plan),
+    ensures
+        ({
+            let lay = plan.layout;
+            &&& lay.m_val > 0 && lay.n_val > 0
+            &&& lay.out_param_id == lay.out_buf && lay.out_buf < ctx.s.domain.buffers@.len()
+            &&& element::supported(lay.out_dtype)
+            &&& buffer_dtype_at(&ctx.s, lay.out_buf as int) == lay.out_dtype
+            &&& buffer_shape(&ctx.s, &ctx.inp, lay.out_buf as int) == seq![
+                lay.m_val as int,
+                lay.n_val as int,
+            ]
+            &&& ctx.ctx0().params_u64 == ctx.base.params_u64
+            &&& buffer_interval(&ctx.s, &ctx.l, &ctx.inp, ctx.ctx0(), lay.out_buf)
+        }),
+{
+    reveal(WgCtx::wf);
+    reveal(wg_plan_valid);
+    reveal(wg_prelude_valid);
+    reveal(wg_layout_valid);
+    reveal(ContractionSpec::valid);
+    reveal(binding);
+    let lay = plan.layout;
+    lemma_wg_plan_env_valid(ctx, plan, 0, 0);
+    assert(buffer_interval(&ctx.s, &ctx.l, &ctx.inp, ctx.base, lay.out_buf));
+    assert(buffer_shape(&ctx.s, &ctx.inp, lay.out_buf as int) =~= seq![
+        lay.m_val as int,
+        lay.n_val as int,
+    ]);
+}
+
 /// Helper: `WgSymU64::OutAddr` evaluates to `cell_address(..., out_buf, [row, col])` with alignment & 64-bit bounds.
 #[verifier::rlimit(40)]
 pub proof fn lemma_wg_out_addr_eq(ctx: WgCtx, plan: WgPlan, ct: int, k: int)
@@ -104,44 +138,15 @@ pub proof fn lemma_wg_out_addr_eq(ctx: WgCtx, plan: WgPlan, ct: int, k: int)
     }
     assert(0 <= row < (lay.m_val as int) && 0 <= col < (lay.n_val as int)) by {
         reveal(WgEvalEnv::valid);
-        reveal(wg_plan_valid);
-        reveal(wg_layout_valid);
         let cy = ctx.ctx0().coords.cta_y as int;
         let cx = ctx.ctx0().coords.cta_x as int;
         assert((cy + 1) * (lay.tile_m as int) == cy * (lay.tile_m as int) + (lay.tile_m as int) && (
         cx + 1) * (lay.tile_n as int) == cx * (lay.tile_n as int) + (lay.tile_n as int))
             by (nonlinear_arith);
     }
-    lemma_wg_plan_env_valid(ctx, plan, 0, 0);
-    assert(lay.m_val > 0 && lay.n_val > 0) by {
-        reveal(wg_plan_valid);
-        reveal(wg_layout_valid);
-    }
+    lemma_output_buffer(ctx, plan);
     let sh = seq![lay.m_val as int, lay.n_val as int];
     let pos = seq![row, col];
-    assert(buffer_shape(&ctx.s, &ctx.inp, lay.out_buf as int) =~= sh && buffer_dtype_at(
-        &ctx.s,
-        lay.out_buf as int,
-    ) == lay.out_dtype && (lay.out_dtype is F32 || lay.out_dtype is Bf16) && lay.out_param_id
-        == lay.out_buf && (lay.out_buf as int) < ctx.s.domain.buffers@.len() && buffer_interval(
-        &ctx.s,
-        &ctx.l,
-        &ctx.inp,
-        ctx.ctx0(),
-        lay.out_buf,
-    )) by {
-        reveal(WgCtx::wf);
-        reveal(wg_plan_valid);
-        reveal(wg_prelude_valid);
-        reveal(wg_layout_valid);
-        reveal(binding);
-        reveal(ContractionSpec::valid);
-        assert(buffer_interval(&ctx.s, &ctx.l, &ctx.inp, ctx.base, lay.out_buf));
-        assert(buffer_shape(&ctx.s, &ctx.inp, lay.out_buf as int) =~= seq![
-            lay.m_val as int,
-            lay.n_val as int,
-        ]);
-    }
     let eb = lay.elem_bytes() as int;
     assert(offset(sh, pos) == row * (lay.n_val as int) + col && size(sh) == (lay.m_val as nat) * (
     lay.n_val as nat)) by {
@@ -224,14 +229,7 @@ pub proof fn lemma_unique_cell(ctx: WgCtx, plan: WgPlan, ct: int, k: int, ct2: i
     let (r2, c2) = wg_cell_coord(ctx, plan, ct2, j);
     if r != r2 || c != c2 {
         reveal(WgCtx::wf);
-        reveal(wg_plan_valid);
-        reveal(wg_prelude_valid);
-        reveal(wg_layout_valid);
-        reveal(ContractionSpec::valid);
-        assert(buffer_shape(&ctx.s, &ctx.inp, lay.out_buf as int) =~= seq![
-            lay.m_val as int,
-            lay.n_val as int,
-        ]);
+        lemma_output_buffer(ctx, plan);
         assert(seq![r, c] != seq![r2, c2]);
         crate::tiled::cta_family::lemma_binding_cells_disjoint(
             &ctx.s,

@@ -71,7 +71,7 @@ pub proof fn lemma_s1_live(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, t: int)
     assert(tc_th_loop_ok(ctx, pre, g, t));
 }
 
-#[verifier::rlimit(20)]
+#[verifier::rlimit(50)]
 proof fn lemma_score_header(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, t: int) -> (post: CtaState)
     requires
         s1_ready(ctx, pre, g, t),
@@ -196,21 +196,27 @@ pub proof fn lemma_score_mask_inputs(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost
             ))
         }),
 {
+    hide(TcCtaCtx::row_dot);
+    hide(scaled_score_ideal);
+    hide(TcCtaCtx::q_cta_row0);
     lemma_rescaling_plan(ctx);
     lemma_s1_live(ctx, pre, g, t);
     lemma_score_mask_lines(ctx, i);
     let x = rescaling_lane(pre, g, t);
     let lp = &ctx.plan.lp;
     reveal(lane_s1_ok);
-    touch(lp.s_regs@[i]);
+    assert(score_element(ctx, x, t, i));
+    assert(ctx.t_lane(t) % 4 == t % 4);
     assert(0 <= 8 * (i / 4) + i % 2 < 64);
     assert((8 * (i / 4) + i % 2 == 0) == (i == 0 || i == 2));
     if ctx.geo().backend == TcBackend::Wgmma {
         assert(x.th.pc >= ctx.plan.pcs.scale_pc + 36);
-    } else {
     }
+    assert(spec_current_r(x.th, lp.lsc@[0]) == Ok(
+        weight_position(ctx, g, t, i) - (8 * (i / 4) + i % 2),
+    ));
     if i == 0 || i == 2 {
-    } else {
+        assert(compare_regs(ctx, i).1 == lp.lsc@[0]);
     }
 }
 

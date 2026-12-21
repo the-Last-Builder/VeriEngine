@@ -192,6 +192,7 @@ proof fn lemma_add_coord_sound(
             )
         }),
 {
+    hide(spec_exec_inst);
     reveal(wg_step_sym_u32_alu);
     lemma_env_coord_bounds(env);
     let (lay, epi_off) = (env.layout, env.epi_off);
@@ -237,6 +238,8 @@ proof fn lemma_add_coord_sound(
                     tm > 0,
                     tn > 0,
             ;
+            assert(lval + rval == res_val);
+            assert(0 <= res_val < 4294967296);
             assert(spec_wrap32(lval + rval) == res_val);
             lemma_exec_u32_alu_commit(env.ctx, th, inst, dst_r.id, res_val);
             lemma_wf_update_r(lay, epi_off, pre_sym, dst_r.id, res_sym);
@@ -759,6 +762,7 @@ proof fn lemma_selp_sound(
                 let (stgs, it) = (lay.stages as int, env.iter as int);
                 let (q, r) = (it / stgs, it % stgs);
                 lemma_fundamental_div_mod(it, stgs);
+                vstd::arithmetic::mul::lemma_mul_is_commutative(q, stgs);
                 lemma_mod_bound(it, stgs);
                 if r + 1 == stgs {
                     assert(it + 1 == (q + 1) * stgs) by (nonlinear_arith)

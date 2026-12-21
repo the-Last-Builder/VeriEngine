@@ -309,6 +309,7 @@ proof fn lemma_wgmma_tile_half_bits(
 
 /// Single-`(line, k)` helper for `lemma_wgmma_tile_elems_ok` (isolates `tile_*_loaded` &
 /// `lemma_general_wgmma_row_swizzled` from `general_wgmma_tile_readable`).
+#[verifier::rlimit(60)]
 proof fn lemma_wgmma_tile_one_coord(
     pc: PipelineStepCtx,
     pre: CtaState,
@@ -1569,6 +1570,9 @@ proof fn lemma_wgmma_issue_cell_ok(
     hide(smem_ideal_typed);
     hide(f_slots_exact_acc);
     hide(real_dy);
+    hide(Storage::decode);
+    hide(Cut::point);
+    hide(quantity::sum_cuts);
     let l = &pc.vc.l;
     let inp = &pc.vc.inp;
     let svc = pc.vc.svc;
@@ -1673,6 +1677,7 @@ proof fn lemma_wgmma_issue_cell_ok(
 
 /// Isolated per-`(row, col)` proof establishing opaque `wgmma_cell_ready` from opaque
 /// `wgmma_half_elem_ok`.
+#[verifier::rlimit(60)]
 proof fn lemma_wgmma_issue_cell_ready(
     pc: PipelineStepCtx,
     pre: CtaState,

@@ -831,6 +831,26 @@ pub proof fn lemma_step(
     }
 }
 
+/// An address calculation also succeeds on empty memory and leaves it empty.
+/// A word load would fault there, and a successful store would initialize bytes.
+proof fn lemma_no_word_access(inst: KernelInst, ctx: ThreadContext, pre: ThreadState)
+    requires
+        pre.mem == Map::empty(),
+        spec_exec_inst(inst, ctx, pre) is Ok,
+        spec_exec_inst(inst, ctx, pre)->Ok_0.mem == pre.mem,
+    ensures
+        word::spec_access(inst) is None,
+{
+    if let Some((reg, write, width)) = word::spec_access(inst) {
+        let addr = word::spec_address(pre, reg, width)->Ok_0;
+        if write {
+            assert(spec_exec_inst(inst, ctx, pre)->Ok_0.mem.dom().contains(addr));
+        } else {
+            assert(spec_first_uninit_byte(pre.mem, addr, width) == Some(addr));
+        }
+    }
+}
+
 pub proof fn lemma_next(
     s: &OpSpec,
     before: &AddrBank,
@@ -867,7 +887,11 @@ pub proof fn lemma_next(
             &&& !(inst is SetpU32) ==> post.p == pre.p
         }),
 {
+    hide(spec_exec_inst);
     lemma_step(s, before, after, inst, inp, params, ctx, mem, pre, v);
+    let empty = ThreadState { mem: Map::empty(), ..pre };
+    lemma_step(s, before, after, inst, inp, params, ctx, mem, empty, v);
+    lemma_no_word_access(inst, ctx, empty);
     lemma_frame(
         s,
         after,

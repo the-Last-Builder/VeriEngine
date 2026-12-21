@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
+mod word;
+
 use verikernel::{CmpOp, Error, Launch, Reg64, SwizzleKind, TargetArch, build};
 use verikernel_format::{
     emit::lower_and_encode_ptx, freeze_launch, freeze_program, freeze_spec, read_launch,

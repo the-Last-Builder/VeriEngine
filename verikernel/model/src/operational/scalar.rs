@@ -43,7 +43,8 @@ pub open spec fn spec_scalar_dst(inst: KernelInst) -> Option<RegF32> {
         | KernelInst::FmaRnF32 { dst_f, .. }
         | KernelInst::MaxF32 { dst_f, .. }
         | KernelInst::Ex2ApproxF32 { dst_f, ftz: true, .. }
-        | KernelInst::RcpApproxFtzF32 { dst_f, .. } => Some(dst_f),
+        | KernelInst::RcpApproxFtzF32 { dst_f, .. }
+        | KernelInst::RsqrtApproxFtzF32 { dst_f, .. } => Some(dst_f),
         _ => None,
     }
 }
@@ -106,6 +107,10 @@ pub open spec fn spec_scalar_result(inst: KernelInst, arch: TargetArch, s: Threa
                     rcp_approx_ftz_f32(arch, x)
                 },
             ),
+        },
+        KernelInst::RsqrtApproxFtzF32 { src_f, .. } => match spec_current_f(s, src_f) {
+            Err(f) => Err(f),
+            Ok(x) => Ok(crate::hardware::rsqrt::rsqrt_approx_ftz_f32(arch, x)),
         },
         _ => Err(StepFault::UnsupportedInstruction),
     }

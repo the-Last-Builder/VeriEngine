@@ -107,10 +107,18 @@ pub proof fn lemma_store_event(
         }),
 {
     hide(wg_out_bytes_ok);
+    hide(wg_cell_coord);
+    hide(cell_address);
+    hide(contraction_exact_cut);
+    hide(event_at);
+    hide(valid_event_data);
     lemma_cons_wg_pc_order(ctx, plan);
-    reveal(wg_cta_inv);
+    assert(wg_epi_inv(ctx, plan, pre, g) && pre.events.len() == ctx.n_threads() && pre.threads.len()
+        == ctx.n_threads()) by {
+        reveal(wg_cta_inv);
+        reveal(wg_prologue_inv);
+    }
     reveal(wg_epi_inv);
-    reveal(wg_prologue_inv);
     let lay = plan.layout;
     let ct = t - 128;
     let k = g.epi.stores_done[ct] as int;
@@ -194,7 +202,14 @@ pub proof fn lemma_store_event(
     } by {
         let t2 = 128 + ct2;
         let sd = g2.epi.stores_done[ct2];
+        assert(128 <= t2 < ctx.n_threads());
         assert(g.epi.stores_done[ct2] <= lay.num_acc());
+        if ct2 == ct {
+            assert(sd == k + 1 && post.events[t2] == pre.events[t2].push(ev));
+        } else {
+            assert(sd == g.epi.stores_done[ct2]);
+            assert(post.threads[t2] == pre.threads[t2] && post.events[t2] == pre.events[t2]);
+        }
         assert(sd <= lay.num_acc() && post.events[t2].len() == sd);
         assert forall|j: int| 0 <= j < stores.len() implies (j < sd <==> post.threads[t2].pc > (
         #[trigger] stores[j]).pc) by {
@@ -208,6 +223,8 @@ pub proof fn lemma_store_event(
                         lemma_stores_strict(stores, k, j);
                     }
                 }
+            } else {
+                assert(j < g.epi.stores_done[ct2] <==> pre.threads[t2].pc > stores[j].pc);
             }
         }
         assert forall|j: nat| j < sd implies {
@@ -232,16 +249,20 @@ pub proof fn lemma_store_event(
         } by {
             if ct2 == ct && j == k as nat {
                 assert(post.events[t][k] == ev);
+                assert(g2.epi.store_ev_idx[ct2].dom().contains(j));
+                assert(post.global_ideal.dom().contains(ga));
             } else {
                 let (r2, c2) = wg_cell_coord(ctx, plan, ct2, j as int);
                 let addr2 = cell_address(&ctx.s, &ctx.inp, ctx.ctx0(), lay.out_buf, seq![r2, c2]);
                 assert(j < g.epi.stores_done[ct2]);
                 assert(g.epi.store_ev_idx[ct2].dom().contains(j) && post.events[t2][j as int]
                     == pre.events[t2][j as int]);
+                assert(g.epi.store_ev_idx[ct2][j] == j as int);
+                assert(g2.epi.store_ev_idx[ct2].get(j) == g.epi.store_ev_idx[ct2].get(j));
                 if addr2 == ga {
-                    assert(j < g.epi.stores_done[ct2]);
                     lemma_unique_cell(ctx, plan, ct, k, ct2, j as int);
                 }
+                assert(post.global_ideal.get(addr2) == pre.global_ideal.get(addr2));
             }
         }
     }

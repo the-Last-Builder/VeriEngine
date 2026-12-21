@@ -272,6 +272,7 @@ pub(super) proof fn lemma_exec_rescale(
     (tr5, num1, mass1)
 }
 
+#[verifier::rlimit(30)]
 proof fn lemma_epilogue_store_and_ret(
     oc: OnlineStepCtx,
     ep: EpilogueProg,

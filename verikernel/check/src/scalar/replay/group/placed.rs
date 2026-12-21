@@ -169,7 +169,9 @@ fn destination(line: &FlatPtxLine) -> (out: Option<Reg32>)
         | KernelInst::ShlB32 { dst_r, .. }
         | KernelInst::ShrU32 { dst_r, .. }
         | KernelInst::AndB32 { dst_r, .. }
-        | KernelInst::XorB32 { dst_r, .. } => Some(*dst_r),
+        | KernelInst::XorB32 { dst_r, .. }
+        | KernelInst::LdGlobalU32 { dst_r, .. }
+        | KernelInst::LdAcquireSysGlobalU32 { dst_r, .. } => Some(*dst_r),
         _ => None,
     }
 }

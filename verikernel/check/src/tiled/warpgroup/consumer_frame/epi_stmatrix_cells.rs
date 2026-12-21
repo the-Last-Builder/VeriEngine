@@ -221,6 +221,9 @@ pub proof fn lemma_stmatrix_rows_ok(
                 fp.contains(a) ==> a % 2 == 0 && !fp.contains(a + 1) && !fp.contains(a - 1))
         }),
 {
+    hide(WgEpiGeom::stmatrix_row);
+    hide(wgmma_reg_hazard_free);
+    hide(smem_byte_writable);
     reveal(stmatrix_step_pre);
     let w = 4 + 4 * sc.cwg + sc.warp;
     let leader = 32 * w;
@@ -234,18 +237,21 @@ pub proof fn lemma_stmatrix_rows_ok(
         traces: pre.events.subrange(leader, leader + 32),
     };
     let r_seq = Seq::new(32, |p: int| sc.geom.stmatrix_row(sc.cwg, sc.warp, sc.chunk, p));
-    assert(warp_mat::rows(w_ws, addr_r) =~= r_seq);
     let range = placement::general_binding(&sc.l, sc.place, sc.region_id)->Some_0;
     assert forall|p: int| 0 <= p < 32 implies {
         let a = #[trigger] r_seq[p];
         spec_current_r(w_pre[p], addr_r) == Ok(a) && a % 16 == 0 && range.base <= a && a + 16
             <= range.base + range.bytes
     } by {
+        assert(w_pre[p] == pre.threads[leader + p]);
+        assert(r_seq[p] == sc.geom.stmatrix_row(sc.cwg, sc.warp, sc.chunk, p));
         let l0 = 4 * (p % 8);
         let i0 = p / 8;
         assert(warp_mat::matrix_coord(false, l0, i0, 0) == (p, 0int));
         lemma_stmatrix_coord_bijection(sc.geom, sc.cwg, sc.warp, sc.chunk, l0, i0, 0);
     }
+    assert(warp_mat::rows(w_ws, addr_r) =~= r_seq);
+    assert(warp_mat::valid_rows(range, w_ws, addr_r));
     assert forall|p: int, q: int| 0 <= p < 32 && 0 <= q < 32 && p != q implies r_seq[p] + 16
         <= r_seq[q] || r_seq[q] + 16 <= r_seq[p] by {
         lemma_stmatrix_rows_disjoint(
@@ -260,11 +266,13 @@ pub proof fn lemma_stmatrix_rows_ok(
         let p = choose|p: int| #[trigger] warp_mat::in_row(r_seq, p, a);
         assert(a % 2 == 0);
     }
-    assert forall|lane: int, i: int| 0 <= lane < 32 && 0 <= i < 4 implies spec_current_r(
+    assert forall|lane: int, i: int| 0 <= lane < 32 && 0 <= i < 4 implies #[trigger] spec_current_r(
         w_ws.threads[lane],
         vals_r4[i],
     ) is Ok by {
-        let _ = sc.geom.stmatrix_row(sc.cwg, sc.warp, sc.chunk, lane);
+        assert(spec_current_r(pre.threads[leader + lane], addr_r) == Ok(
+            sc.geom.stmatrix_row(sc.cwg, sc.warp, sc.chunk, lane),
+        ));
     }
 }
 

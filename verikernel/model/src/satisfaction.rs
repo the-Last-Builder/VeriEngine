@@ -39,6 +39,7 @@ pub mod grouped_realization;
 pub mod grouped_realization_dispatch;
 pub mod grouped_work;
 pub mod guards;
+pub mod peer;
 pub mod schedule;
 
 verus! {

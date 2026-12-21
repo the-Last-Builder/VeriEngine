@@ -34,6 +34,7 @@ proof fn lemma_pf_box_bytes(rows: u32)
 }
 
 /// Isolated layout/bounds helper for `TmaLoadG2S` so `cta_step_single_thread` never sees `PrefetchLayout::valid`.
+#[verifier::rlimit(30)]
 proof fn lemma_pf_tma_load_bounds(rc: PfRingCtx, site: PfTmaIssueSite, k0: int)
     requires
         pf_ring_ctx_ok(rc),
@@ -135,6 +136,8 @@ proof fn lemma_pf_tma_load_bounds(rc: PfRingCtx, site: PfTmaIssueSite, k0: int)
         int,
     >::empty());
     assert(sh.len() == 2 && sh[0] == lim && sh[1] == rc.lay.k_val as int);
+    assert(m.box_dims@[0] == 64u32 && m.elem_strides@[0] == 1u32 && m.box_dims@[1] == rows
+        && m.elem_strides@[1] == 1u32);
     assert(tma_axis_count(m.box_dims@[0], m.elem_strides@[0]) == 64nat && tma_axis_count(
         m.box_dims@[1],
         m.elem_strides@[1],

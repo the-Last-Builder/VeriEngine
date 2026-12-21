@@ -506,6 +506,8 @@ pub proof fn lemma_g2s_load_facts(
             } else {
                 assert(issued == si && ep == 0);
             }
+            vstd::arithmetic::mul::lemma_mul_is_commutative(ep as int, stgs as int);
+            assert(k == issued);
         } else {
             assert(slot_laps_done(issued, stgs, si) == ep + 1 && issued > si);
             lemma_fundamental_div_mod((issued - 1 - si) as int, stgs as int);

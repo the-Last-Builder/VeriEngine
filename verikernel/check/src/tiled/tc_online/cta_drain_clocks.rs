@@ -224,6 +224,8 @@ pub proof fn lemma_reduction_clocks(
     reveal(tc_wgmma_local_inv);
     reveal(tc_clock_frame);
     lemma_shuffle_clocks(ctx, pre, post, w);
+    assert(tc_hopper_vclock_wf(ctx, pre));
+    assert(tc_hopper_vclock_wf(ctx, post));
     assert forall|v: int|
         0 <= v < ctx.geo().n_wgs && (forall|l: int|
             0 <= l < 128 ==> hopper_pc(ctx, (#[trigger] pre.threads[128 * v + l]).pc)) implies {
@@ -231,6 +233,7 @@ pub proof fn lemma_reduction_clocks(
         &&& post.wgmma_unfenced_r[v] == pre.wgmma_unfenced_r[v]
     } by {
         if v == 32 * w / 128 {
+            assert(0 <= 32 * w - 128 * v < 128);
             assert(pre.threads[128 * v + (32 * w - 128 * v)] == pre.threads[32 * w]);
         }
     }

@@ -55,6 +55,9 @@ pub open spec fn grid_threads(l: &CoreLaunch, inp: &InputState) -> nat {
 }
 
 /// Symbolic 1D-3D grid and CTA geometry evaluated against one legal `InputState`.
+/// An empty extent is not a launch: a dynamic `M == 0` must be skipped by the
+/// host, so a contract over a `CdivConst` grid declares `M >= 1`. A partial
+/// final tile is handled by guarded stores and zero-filled TMA boxes instead.
 #[verifier::opaque]
 pub open spec fn grid_geometry(s: &OpSpec, l: &CoreLaunch, inp: &InputState) -> bool {
     let gx = spec_eval_dim_expr(l.grid[0], inp.dims);
@@ -152,7 +155,7 @@ pub open spec fn grid_contexts(
 // ============================================================================
 pub open spec fn param_align(kind: CoreParamKind) -> nat {
     match kind {
-        CoreParamKind::Ptr { .. } => 8,
+        CoreParamKind::Ptr { .. } | CoreParamKind::PeerPtrTable { .. } => 8,
         CoreParamKind::ScalarDim { .. } => 4,
         CoreParamKind::TensorMap { .. } => 64,
     }
@@ -160,7 +163,7 @@ pub open spec fn param_align(kind: CoreParamKind) -> nat {
 
 pub open spec fn param_size(kind: CoreParamKind) -> nat {
     match kind {
-        CoreParamKind::Ptr { .. } => 8,
+        CoreParamKind::Ptr { .. } | CoreParamKind::PeerPtrTable { .. } => 8,
         CoreParamKind::ScalarDim { .. } => 4,
         CoreParamKind::TensorMap { .. } => 128,
     }
@@ -324,6 +327,15 @@ pub open spec fn scalar_dim_param_value(s: &OpSpec, inp: &InputState, dim_id: u3
 /// `TensorMap` parameters within the 32,764-byte kernel parameter limit.
 #[verifier::opaque]
 pub open spec fn parameters_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
+    parameters_valid_for_ranks(s, l, None)
+}
+
+/// Only a multi-rank launch can bind an extra table of peer buffer addresses.
+pub open spec fn parameters_valid_for_ranks(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    ranks: Option<nat>,
+) -> bool {
     let hw = spec_hw_profile(l.target_arch);
     &&& hw.target_arch == l.target_arch
     &&& kernel_symbol(l.entry_name@)
@@ -333,7 +345,7 @@ pub open spec fn parameters_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
     &&& forall|b: int|
         0 <= b < s.domain.buffers@.len() ==> {
             let param = #[trigger] l.params@[b];
-            &&& element::supported(s.domain.buffers@[b].dtype)
+            &&& element::transferable(s.domain.buffers@[b].dtype)
             &&& param.kind == (CoreParamKind::Ptr { buf_id: b as u32 })
         }
     &&& forall|i: int|
@@ -346,6 +358,9 @@ pub open spec fn parameters_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
                 CoreParamKind::ScalarDim { dim_id } => scalar_dim_param_valid(s, dim_id),
                 CoreParamKind::TensorMap { map_id } => map_id < l.tensor_maps@.len()
                     && l.tensor_maps@[map_id as int].map_id == map_id,
+                CoreParamKind::PeerPtrTable { buf_id, rank_count } => {
+                    buf_id < s.domain.buffers@.len() && ranks == Some(rank_count as nat)
+                },
             }
         }
     &&& forall|i: int, j: int|
@@ -400,7 +415,7 @@ pub open spec fn tma_rank_matches(l: &CoreLaunch, map_id: u32, rank: nat) -> boo
 pub open spec fn inst_launch_bound(l: &CoreLaunch, inst: KernelInst) -> bool {
     match inst {
         KernelInst::LoadParamU64 { param_id, .. } => match spec_find_param_decl(l, param_id) {
-            Some(d) => d.kind is Ptr,
+            Some(d) => d.kind is Ptr || d.kind is PeerPtrTable,
             None => false,
         },
         KernelInst::LoadParamU32 { param_id, .. } => match spec_find_param_decl(l, param_id) {
@@ -523,7 +538,7 @@ pub open spec fn buffer_interval(
     let d = buffer_dtype_at(s, b as int);
     let sh = buffer_shape(s, inp, b as int);
     &&& ctx.params_u64.dom().contains(b)
-    &&& element::supported(d)
+    &&& element::transferable(d)
     &&& positive(sh)
     &&& ctx.params_u64[b] as int % element::width(d) as int == 0
     &&& (buffer_uses_tma(l, b) ==> ctx.params_u64[b] as int % 16 == 0)
@@ -555,6 +570,7 @@ pub open spec fn binding(
             CoreParamKind::TensorMap { .. } => ctx.params_u64.dom().contains(i as u32)
                 && ctx.params_u64[i as u32] as int % 64 == 0,
             CoreParamKind::Ptr { .. } => ctx.params_u64.dom().contains(i as u32),
+            CoreParamKind::PeerPtrTable { .. } => false,
         }
     &&& forall|id: u32| #[trigger]
         ctx.params_u64.dom().contains(id) <==> (id < l.params@.len() && !(
@@ -661,7 +677,7 @@ pub open spec fn observation(
     Execution {
         acc_dtype,
         bits: |b: u32, p: Shape|
-            if cell(s, inp, b, p) && element::supported(buffer_dtype_at(s, b as int)) {
+            if cell(s, inp, b, p) && element::transferable(buffer_dtype_at(s, b as int)) {
                 element::load(buffer_dtype_at(s, b as int), after, cell_address(s, inp, ctx, b, p))
             } else {
                 -1
@@ -670,6 +686,8 @@ pub open spec fn observation(
     }
 }
 
+/// Only floating outputs carry ideal provenance. `run_obligations` checks
+/// integer outputs bit-exactly.
 pub open spec fn ideal_image_matches(
     s: &OpSpec,
     inp: &InputState,
@@ -684,9 +702,9 @@ pub open spec fn ideal_image_matches(
             let bid = o.target as int;
             let d = buffer_dtype_at(s, bid);
             &&& bid < s.domain.buffers@.len()
-            &&& element::supported(d)
+            &&& element::transferable(d)
             &&& ctx.params_u64.dom().contains(o.target)
-            &&& forall|pos: Shape| #[trigger]
+            &&& element::supported(d) ==> forall|pos: Shape| #[trigger]
                 inside(buffer_shape(s, inp, bid), pos) ==> {
                     let reference = eval_expr(s, inp, pos, Seq::empty(), &o.body);
                     &&& reference_value_defined(d, reference)
@@ -930,7 +948,9 @@ pub open spec fn inst_dst_r(inst: KernelInst) -> Option<u32> {
         | KernelInst::ShrU32 { dst_r, .. }
         | KernelInst::AndB32 { dst_r, .. }
         | KernelInst::XorB32 { dst_r, .. }
-        | KernelInst::SelpU32 { dst_r, .. } => Some(dst_r.id),
+        | KernelInst::SelpU32 { dst_r, .. }
+        | KernelInst::LdGlobalU32 { dst_r, .. }
+        | KernelInst::LdAcquireSysGlobalU32 { dst_r, .. } => Some(dst_r.id),
         _ => None,
     }
 }
@@ -1017,6 +1037,10 @@ pub open spec fn inst_touches_r(inst: KernelInst, id: u32) -> bool {
         | KernelInst::MbarrierArrive { target } => mbar_is_r(target, id),
         KernelInst::MbarrierWaitParity { target, parity, .. } => mbar_is_r(target, id)
             || parity_is_r(parity, id),
+        KernelInst::LdGlobalU32 { dst_r, .. }
+        | KernelInst::LdAcquireSysGlobalU32 { dst_r, .. } => dst_r.id == id,
+        KernelInst::StGlobalU32 { val_r, .. }
+        | KernelInst::StReleaseSysGlobalU32 { val_r, .. } => val_r.id == id,
         _ => false,
     }
 }
@@ -1036,6 +1060,7 @@ pub open spec fn inst_touches_f(inst: KernelInst, id: u32) -> bool {
             || b_f.id == id,
         KernelInst::Ex2ApproxF32 { dst_f, src_f, .. }
         | KernelInst::RcpApproxFtzF32 { dst_f, src_f }
+        | KernelInst::RsqrtApproxFtzF32 { dst_f, src_f }
         | KernelInst::ShflSyncBflyF32 { dst_f, src_f, .. } => dst_f.id == id || src_f.id == id,
         KernelInst::CvtRnBf16x2F32 { hi_f, lo_f, .. } => hi_f.id == id || lo_f.id == id,
         KernelInst::LdGlobalF32 { dst_f, .. }

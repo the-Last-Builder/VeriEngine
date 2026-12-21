@@ -140,6 +140,10 @@ pub open spec fn kind(v: CoreParamKind, t: Seq<u8>) -> Seq<u8> {
         CoreParamKind::Ptr { buf_id } => tag(0, word(buf_id, t)),
         CoreParamKind::ScalarDim { dim_id } => tag(1, word(dim_id, t)),
         CoreParamKind::TensorMap { map_id } => tag(2, word(map_id, t)),
+        CoreParamKind::PeerPtrTable { buf_id, rank_count } => tag(
+            3,
+            word(buf_id, word(rank_count, t)),
+        ),
     }
 }
 
@@ -163,6 +167,11 @@ pub(super) fn put_kind(out: &mut Vec<u8>, v: CoreParamKind, Ghost(t): Ghost<Seq<
             put_tag(out, 2, Ghost(word(map_id, t)))?;
             put_word(out, map_id, Ghost(t))
         },
+        CoreParamKind::PeerPtrTable { buf_id, rank_count } => {
+            put_tag(out, 3, Ghost(word(buf_id, word(rank_count, t))))?;
+            put_word(out, buf_id, Ghost(word(rank_count, t)))?;
+            put_word(out, rank_count, Ghost(t))
+        },
     }
 }
 
@@ -184,6 +193,11 @@ pub(super) fn get_kind(s: &[u8]) -> (r: Result<(CoreParamKind, &[u8]), WireError
         2 => {
             let (map_id, s) = get_word(s)?;
             Ok((CoreParamKind::TensorMap { map_id }, s))
+        },
+        3 => {
+            let (buf_id, s) = get_word(s)?;
+            let (rank_count, s) = get_word(s)?;
+            Ok((CoreParamKind::PeerPtrTable { buf_id, rank_count }, s))
         },
         _ => Err(WireError::InvalidTag),
     }

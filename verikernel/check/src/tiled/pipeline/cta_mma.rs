@@ -525,9 +525,12 @@ proof fn lemma_mma_step_preserves(
             reveal(pipe_phase0_threads_ok);
             reveal(pipe_phase1_ok);
         }
-        assert forall|t: int| 0 <= t < 32 implies (#[trigger] post.threads[t]).pc
-            == plan.barsync_pc as nat + 1 && g2.t_iter[t] == 0 && g2.acc_steps[t].len()
-            == plan.kind.num_acc() && (forall|ai: int|
+        assert forall|t: int|
+            #![trigger post.threads[t]]
+            #![trigger g2.t_iter[t]]
+            #![trigger g2.acc_steps[t]]
+            0 <= t < 32 implies post.threads[t].pc == plan.barsync_pc as nat + 1 && g2.t_iter[t]
+            == 0 && g2.acc_steps[t].len() == plan.kind.num_acc() && (forall|ai: int|
             0 <= ai < plan.kind.num_acc() ==> g2.acc_steps[t][ai] == 0) by {
             reveal(pipe_ghost_ok);
             reveal(pipe_phase0_threads_ok);

@@ -158,10 +158,12 @@ proof fn lemma_row_addr(base: int, ld: PfLdSite, p: int)
                 ))
         }),
 {
+    hide(tma_swizzle_addr);
     let kind = SwizzleKind::Xor128B;
     let row = 16 * (ld.panel as int) + p % 16;
     let col = 16 * (ld.ks as int) + 8 * (p / 16);
     let lin = base + row_offset(ld, p);
+    assert(lin == base + row * 128 + 2 * col);
     lemma_tma_tile_swizzle_match(kind, base, row, 2 * col, 32, 128);
     lemma_tma_tile_swizzle_match(kind, 0, row, 2 * col, 32, 128);
     lemma_swizzle_row_in_range(kind, base, 32, 64, row, col);

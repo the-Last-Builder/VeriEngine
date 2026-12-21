@@ -151,7 +151,8 @@ pub(crate) proof fn lemma_append_event(prior: Seq<MemoryEvent>, e: MemoryEvent)
     requires
         lane_events(prior, e.step_index),
         valid_event_data(e),
-        (e.width == 2 && e.addr % 2 == 0) || (e.width == 4 && e.addr % 4 == 0),
+        (e.width == 2 && e.addr % 2 == 0) || (e.width == 4 && e.addr % 4 == 0) || (e.width == 8
+            && e.addr % 8 == 0),
     ensures
         lane_events(prior.push(e), e.step_index + 1),
 {
@@ -159,7 +160,8 @@ pub(crate) proof fn lemma_append_event(prior: Seq<MemoryEvent>, e: MemoryEvent)
     assert forall|i: int| 0 <= i < events.len() implies {
         let f = #[trigger] events[i];
         &&& valid_event_data(f)
-        &&& (f.width == 2 && f.addr % 2 == 0) || (f.width == 4 && f.addr % 4 == 0)
+        &&& (f.width == 2 && f.addr % 2 == 0) || (f.width == 4 && f.addr % 4 == 0) || (f.width == 8
+            && f.addr % 8 == 0)
         &&& f.step_index < e.step_index + 1
         &&& forall|j: int| i < j < events.len() ==> f.step_index < #[trigger] events[j].step_index
     } by {

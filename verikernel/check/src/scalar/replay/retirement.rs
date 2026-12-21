@@ -308,10 +308,17 @@ fn scalar(op: &KernelInst) -> (words: Option<[u64; 4]>)
         SelpF32 { dst_f, a_f32, b_f, .. } => Some([f(*dst_f), float(*a_f32), f(*b_f), 0]),
         Ex2ApproxF32 { dst_f, src_f, .. }
         | RcpApproxFtzF32 { dst_f, src_f }
+        | RsqrtApproxFtzF32 { dst_f, src_f }
         | ShflSyncBflyF32 { dst_f, src_f, .. } => Some([f(*dst_f), f(*src_f), 0, 0]),
         CvtRnBf16x2F32 { dst_r, hi_f, lo_f } => Some([r(*dst_r), f(*hi_f), f(*lo_f), 0]),
         LdGlobalF32 { dst_f, .. } | LdGlobalBf16ToF32 { dst_f, .. } => Some([f(*dst_f), 0, 0, 0]),
         StGlobalF32 { val_f, .. } | StGlobalF32AsBf16 { val_f, .. } => Some([f(*val_f), 0, 0, 0]),
+        LdGlobalU32 { dst_r, .. } | LdAcquireSysGlobalU32 { dst_r, .. } => {
+            Some([r(*dst_r), 0, 0, 0])
+        },
+        StGlobalU32 { val_r, .. } | StReleaseSysGlobalU32 { val_r, .. } => {
+            Some([r(*val_r), 0, 0, 0])
+        },
         MbarrierInit { target, .. }
         | MbarrierArriveExpectTx { target, .. }
         | MbarrierArrive { target } => Some([barrier(*target), 0, 0, 0]),
@@ -379,6 +386,7 @@ impl Operands {
             | WgmmaFence
             | WgmmaCommitGroup
             | LoadParamU64 { .. }
+            | LdGlobalU64 { .. }
             | LoadParamTensorMap { .. }
             | OrB64Imm { .. }
             | AddU64 { .. }

@@ -76,28 +76,30 @@ pub proof fn lemma_cons_setmaxnreg_inc_ready(
     )) by {
         reveal(wg_cta_inv);
     }
-    assert(cta_state_shapes(pre, ctx.n_threads()) && pre.threads.len() % 128 == 0
-        && !pre.wg_reg_cap.dom().contains(wg as nat) && g.wg_reg_done.len() == lay.n_wgs() && (
-    forall|t: int|
-        128 * wg <= t < 128 * wg + 128 ==> (#[trigger] pre.threads[t]).pc == pcs.cons_inc_pc
-            && pre.wg_branch_history[t] == pre.wg_branch_history[128 * wg])) by {
+    assert(cta_state_shapes(pre, ctx.n_threads())) by {
         reveal(wg_prologue_inv);
-        reveal(wg_reg_inv);
+    }
+    assert(pre.threads.len() == 128 * lay.n_wgs() && pre.threads.len() % 128 == 0);
+    assert(!g.wg_reg_done[wg]) by {
         reveal(wg_cons_inv);
-        assert(128 + 128 * (wg - 1) == 128 * wg && pre.threads[128 * wg + 0] == pre.threads[128
-            * wg]);
-        let _ = pre.threads[128 + 128 * (wg - 1)];
-        assert forall|t: int| 128 * wg <= t < 128 * wg + 128 implies (#[trigger] pre.threads[t]).pc
-            == pcs.cons_inc_pc && pre.wg_branch_history[t] == pre.wg_branch_history[128 * wg] by {
-            let lt = t - 128 * wg;
-            assert(pre.threads[128 * wg + lt] == pre.threads[t] && pre.threads[128 * wg + 0]
-                == pre.threads[128 * wg]);
-            assert(128 + (128 * (wg - 1) + lt) == t && 128 + (128 * (wg - 1)) == 128 * wg);
-            assert(pre.threads[128 + (128 * (wg - 1) + lt)].pc == pcs.cons_inc_pc);
-            assert(pre.threads[128 + (128 * (wg - 1))].pc == pcs.cons_inc_pc);
-            assert(g.cons_iter[128 * (wg - 1) + lt] == 0 && g.cons_iter[128 * (wg - 1)] == 0);
-            reveal(expected_branch_hist);
-        }
+        assert(pre.threads[128 * wg + 0].pc == pcs.cons_inc_pc);
+        assert(pre.threads[128 + 128 * (wg - 1)].pc == pcs.cons_inc_pc);
+        assert((128 * (wg - 1)) / 128 == wg - 1);
+    }
+    assert(!pre.wg_reg_cap.dom().contains(wg as nat) && g.wg_reg_done.len() == lay.n_wgs()) by {
+        reveal(wg_reg_inv);
+    }
+    assert forall|t: int| 128 * wg <= t < 128 * wg + 128 implies (#[trigger] pre.threads[t]).pc
+        == pcs.cons_inc_pc && pre.wg_branch_history[t] == pre.wg_branch_history[128 * wg] by {
+        reveal(wg_cons_inv);
+        let lt = t - 128 * wg;
+        assert(pre.threads[128 * wg + lt] == pre.threads[t] && pre.threads[128 * wg + 0]
+            == pre.threads[128 * wg]);
+        assert(128 + (128 * (wg - 1) + lt) == t && 128 + (128 * (wg - 1)) == 128 * wg);
+        assert(pre.threads[128 + (128 * (wg - 1) + lt)].pc == pcs.cons_inc_pc);
+        assert(pre.threads[128 + (128 * (wg - 1))].pc == pcs.cons_inc_pc);
+        assert(g.cons_iter[128 * (wg - 1) + lt] == 0 && g.cons_iter[128 * (wg - 1)] == 0);
+        reveal(expected_branch_hist);
     }
     assert(ctx.lines()[pcs.cons_inc_pc as int] == (FlatPtxLine::Inst {
         inst: KernelInst::SetMaxNReg { regs: lay.cons_regs, is_inc: true },

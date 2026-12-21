@@ -408,6 +408,10 @@ fn check_tensor_map_valid(s: &OpSpec, l: &CoreLaunch, idx: usize) -> (ok: bool)
 pub fn check_parameters_valid(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
     ensures
         ok ==> general::parameters_valid(s, l),
+        ok ==> forall|b: int|
+            0 <= b < s.domain.buffers@.len() ==> element::supported(
+                (#[trigger] s.domain.buffers@[b]).dtype,
+            ),
 {
     let caps = hw_profile(l.target_arch).caps;
     if !valid_symbol(&l.entry_name) || l.max_smem_limit > caps.max_smem_bytes {
@@ -437,6 +441,7 @@ pub fn check_parameters_valid(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
                         ),
                         CoreParamKind::TensorMap { map_id } => map_id < l.tensor_maps@.len()
                             && l.tensor_maps@[map_id as int].map_id == map_id,
+                        CoreParamKind::PeerPtrTable { .. } => false,
                     }
                 },
             forall|a: int, b: int|
@@ -479,6 +484,9 @@ pub fn check_parameters_valid(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
                     return false;
                 }
                 (64, 128)
+            },
+            CoreParamKind::PeerPtrTable { .. } => {
+                return false;
             },
         };
         let Some(aligned) = align_up_u64(area, align) else {
@@ -532,6 +540,11 @@ pub fn check_parameters_valid(s: &OpSpec, l: &CoreLaunch) -> (ok: bool)
             return false;
         }
         b += 1;
+    }
+    assert forall|k: int| 0 <= k < s.domain.buffers@.len() implies element::supported(
+        (#[trigger] s.domain.buffers@[k]).dtype,
+    ) by {
+        assert(l.params@[k].kind == (CoreParamKind::Ptr { buf_id: k as u32 }));
     }
     let mut tm: usize = 0;
     while tm < l.tensor_maps.len()
@@ -628,7 +641,13 @@ fn inst_is_general_supported(inst: &KernelInst) -> (ok: bool)
         | KernelInst::LdGlobalF32 { .. }
         | KernelInst::LdGlobalBf16ToF32 { .. }
         | KernelInst::StGlobalF32 { .. }
-        | KernelInst::StGlobalF32AsBf16 { .. } => true,
+        | KernelInst::StGlobalF32AsBf16 { .. }
+        | KernelInst::RsqrtApproxFtzF32 { .. }
+        | KernelInst::LdGlobalU32 { .. }
+        | KernelInst::StGlobalU32 { .. }
+        | KernelInst::LdGlobalU64 { .. }
+        | KernelInst::LdAcquireSysGlobalU32 { .. }
+        | KernelInst::StReleaseSysGlobalU32 { .. } => true,
         KernelInst::ShflSyncBflyF32 { offset, clamp, membermask, .. } => *offset < 32 && *clamp
             == 31 && *membermask == u32::MAX,
         KernelInst::Ex2ApproxF32 { ftz, .. } => *ftz,
@@ -783,7 +802,12 @@ fn check_inst_launch_bound(l: &CoreLaunch, inst: &KernelInst) -> (ok: bool)
 {
     match inst {
         KernelInst::LoadParamU64 { param_id, .. } => match find_param_exact(l, *param_id) {
-            Some(d) => matches!(d.kind, CoreParamKind::Ptr { .. }),
+            Some(
+                d,
+            ) => matches!(
+                d.kind,
+                CoreParamKind::Ptr { .. } | CoreParamKind::PeerPtrTable { .. }
+            ),
             None => false,
         },
         KernelInst::LoadParamU32 { param_id, .. } => match find_param_exact(l, *param_id) {
@@ -871,6 +895,10 @@ pub(crate) fn check_abi_valid(
     ensures
         ok ==> general::abi_valid(s, p, l),
         ok ==> general::parameters_valid(s, l),
+        ok ==> forall|b: int|
+            0 <= b < s.domain.buffers@.len() ==> element::supported(
+                (#[trigger] s.domain.buffers@[b]).dtype,
+            ),
 {
     if !check_parameters_valid(s, l) {
         return false;
@@ -1449,7 +1477,7 @@ proof fn lemma_offset_bounds_and_coord(sh: Shape, p: Shape)
         ;
         lemma_fundamental_div_mod_converse(off, s_tail, p[0], off_tail);
         lemma_small_mod(p[0] as nat, sh[0] as nat);
-        assert forall|j: int| 0 <= j < sh.len() implies coord(sh, off)[j] == p[j] by {
+        assert forall|j: int| 0 <= j < sh.len() implies #[trigger] coord(sh, off)[j] == p[j] by {
             if j == 0 {
                 assert(sh.skip(1) =~= tail);
                 assert((off / s_tail) % sh[0] == p[0]);
@@ -1486,12 +1514,15 @@ proof fn lemma_offset_bounds_and_coord(sh: Shape, p: Shape)
                 assert(off / s_j == p[0] * q + off_tail / s_j);
                 let r_q = q / sh[j];
                 lemma_fundamental_div_mod(q, sh[j]);
-                assert(p[0] * q == (p[0] * r_q) * sh[j]) by (nonlinear_arith)
+                assert(p[0] * q == sh[j] * (p[0] * r_q)) by (nonlinear_arith)
                     requires
                         q == sh[j] * r_q,
                 ;
                 lemma_mod_multiples_vanish(p[0] * r_q, off_tail / s_j, sh[j]);
+                assert((off / s_j) % sh[j] == (off_tail / s_j) % sh[j]);
+                assert(tail[j - 1] == sh[j] && ptail[j - 1] == p[j]);
                 assert(coord(tail, off_tail)[j - 1] == ptail[j - 1]);
+                assert(coord(tail, off_tail)[j - 1] == (off_tail / s_j) % sh[j]);
             }
         }
     }
@@ -1601,7 +1632,7 @@ spec fn general_input_byte(s: &OpSpec, inp: &InputState, ctx: ThreadContext, a: 
 
 proof fn lemma_load_from_bytes(d: Storage, mem: Map<int, int>, a: int, word: int)
     requires
-        element::supported(d),
+        element::transferable(d),
         d.finite(word),
         forall|k: int|
             0 <= k < element::width(d) ==> #[trigger] mem.dom().contains(a + k) && mem[a + k]
@@ -1629,8 +1660,8 @@ proof fn lemma_load_from_bytes(d: Storage, mem: Map<int, int>, a: int, word: int
                 b1 == (word / 256) % 256,
         ;
     } else {
-        assert(d is F32);
-        assert(Storage::F32.bits() == 32 && pow2(32) == 4294967296) by (compute_only);
+        assert(d.bits() == 32);
+        assert(pow2(32) == 4294967296) by (compute_only);
         assert(0 <= word < 4294967296);
         assert(element::width(d) == 4);
         assert(mem.dom().contains(a + 0) && mem.dom().contains(a + 1) && mem.dom().contains(a + 2)
@@ -1857,6 +1888,7 @@ proof fn lemma_construct_general_binding(
         CoreParamKind::TensorMap { .. } => ctx.params_u64.dom().contains(i as u32)
             && ctx.params_u64[i as u32] as int % 64 == 0,
         CoreParamKind::Ptr { .. } => ctx.params_u64.dom().contains(i as u32),
+        CoreParamKind::PeerPtrTable { .. } => false,
     } by {
         assert(l.params@[i].param_id == i);
         assert(i <= u32::MAX);
@@ -1882,7 +1914,7 @@ proof fn lemma_construct_general_binding(
                 assert(ctx.params_u64[i as u32] as int == (i + 1) * 64);
                 lemma_mod_multiples_basic(i + 1, 64);
             },
-            CoreParamKind::Ptr { .. } => {},
+            CoreParamKind::Ptr { .. } | CoreParamKind::PeerPtrTable { .. } => {},
         }
     }
     assert forall|b: u32| b < s.domain.buffers@.len() implies #[trigger] general::buffer_interval(
@@ -1897,7 +1929,7 @@ proof fn lemma_construct_general_binding(
         assert(ctx.params_u64[b] == bases[b as int]);
         assert(buffer_input_ok(s, inp, b as int));
         let d = buffer_dtype_at(s, b as int);
-        assert(element::supported(d));
+        assert(element::transferable(d));
         let sh = buffer_shape(s, inp, b as int);
         assert(positive(sh));
         assert(element::width(d) == 2 || element::width(d) == 4);

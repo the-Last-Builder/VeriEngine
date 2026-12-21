@@ -157,7 +157,8 @@ pub open spec fn spec_encode_params(l: CoreLaunch, n: nat) -> Seq<u8>
         };
         let p = l.params@[n - 1];
         match p.kind {
-            CoreParamKind::Ptr { .. } => pre + b".param .u64 "@ + p.name@,
+            CoreParamKind::Ptr { .. } | CoreParamKind::PeerPtrTable { .. } => pre + b".param .u64 "@
+                + p.name@,
             CoreParamKind::ScalarDim { .. } => pre + b".param .u32 "@ + p.name@,
             CoreParamKind::TensorMap { .. } => pre + b".param .align 64 .b8 "@ + p.name@
                 + b"[128]"@,
@@ -607,6 +608,11 @@ pub open spec fn spec_encode_inst(l: CoreLaunch, inst: KernelInst) -> Seq<u8> {
             spec_f(dst_f),
             spec_f(src_f),
         ),
+        KernelInst::RsqrtApproxFtzF32 { dst_f, src_f } => spec_two_operands(
+            b"rsqrt.approx.ftz.f32"@,
+            spec_f(dst_f),
+            spec_f(src_f),
+        ),
         KernelInst::CvtRnBf16x2F32 { dst_r, hi_f, lo_f } => spec_three_operands(
             b"cvt.rn.bf16x2.f32"@,
             spec_r(dst_r),
@@ -630,6 +636,31 @@ pub open spec fn spec_encode_inst(l: CoreLaunch, inst: KernelInst) -> Seq<u8> {
             b"st.global.f32"@,
             spec_pointer(addr_rd),
             spec_f(val_f),
+        ),
+        KernelInst::LdGlobalU32 { dst_r, addr_rd } => spec_two_operands(
+            b"ld.global.u32"@,
+            spec_r(dst_r),
+            spec_pointer(addr_rd),
+        ),
+        KernelInst::StGlobalU32 { addr_rd, val_r } => spec_two_operands(
+            b"st.global.u32"@,
+            spec_pointer(addr_rd),
+            spec_r(val_r),
+        ),
+        KernelInst::LdGlobalU64 { dst_rd, addr_rd } => spec_two_operands(
+            b"ld.global.u64"@,
+            spec_rd(dst_rd),
+            spec_pointer(addr_rd),
+        ),
+        KernelInst::LdAcquireSysGlobalU32 { dst_r, addr_rd } => spec_two_operands(
+            b"ld.acquire.sys.global.u32"@,
+            spec_r(dst_r),
+            spec_pointer(addr_rd),
+        ),
+        KernelInst::StReleaseSysGlobalU32 { addr_rd, val_r } => spec_two_operands(
+            b"st.release.sys.global.u32"@,
+            spec_pointer(addr_rd),
+            spec_r(val_r),
         ),
         // Each of these two variants occupies one flat position but prints
         // two PTX rows. The internal separator belongs here so spec_encode_line

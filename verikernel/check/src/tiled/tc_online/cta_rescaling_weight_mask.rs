@@ -134,16 +134,24 @@ proof fn lemma_mask_registers(ctx: TcCtaCtx, x: RescalingLane, t: int, i: int)
             ) == Ok(tc_o_row(ctx, t, i)))
         }),
 {
+    hide(ExpInput::accepts);
+    hide(ExpInput::valid);
+    hide(lane_sums);
+    hide(butterfly_sums);
+    hide(TcCtaCtx::q_cta_row0);
     lemma_weight_mask_lines(ctx, i);
     lemma_rescaling_plan(ctx);
     reveal(lane_ex2_ok);
     assert(weight_band(ctx, x, t));
     assert(weight_element(ctx, x, t, i));
+    assert(ctx.t_lane(t) % 4 == t % 4);
     if ctx.geo().backend == TcBackend::Wgmma {
         assert(x.th.pc >= ctx.plan.pcs.ex2_pc + 99);
     }
+    let j = (x.gt.iter * (ctx.geo().bc as nat)) as int + tc_s_col(ctx, t, i);
+    assert(spec_current_r(x.th, ctx.plan.lp.lsc@[0]) == Ok(j - (8 * (i / 4) + i % 2)));
     if i == 0 || i == 2 {
-    } else {
+        assert(8 * (i / 4) + i % 2 == 0);
     }
 }
 

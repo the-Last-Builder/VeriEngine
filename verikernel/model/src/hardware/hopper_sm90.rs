@@ -86,6 +86,10 @@ pub open spec fn spec_hopper_profile(arch: TargetArch) -> HwNumericProfile {
         ex2_approx_abs: HOPPER_EX2_APPROX_ABS,
         rcp_approx_rel: HOPPER_RCP_APPROX_REL,
         rcp_approx_abs: HOPPER_RCP_APPROX_ABS,
+        // PTX ISA bounds rsqrt.approx.f32 by 2^-22.9 relative error; the
+        // profile assumes 2^-22 plus the smallest subnormal step.
+        rsqrt_approx_rel: CoreDy { m: 1i128, e: -22i64 },
+        rsqrt_approx_abs: CoreDy { m: 1i128, e: -149i64 },
         // Half the spacing at one (2^-8) and half a subnormal step (2^-134)
         // for a BF16 destination with seven stored fraction bits.
         bf16_cast_rel: CoreDy { m: 1i128, e: -8i64 },

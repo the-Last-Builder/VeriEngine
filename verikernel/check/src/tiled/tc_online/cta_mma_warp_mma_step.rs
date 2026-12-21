@@ -386,6 +386,10 @@ pub proof fn lemma_mma_sync_unique(
 {
     hide(Bf16Dot::permits);
     hide(product::ideal_dot);
+    hide(mma_dot);
+    hide(resolve_bf16_dot);
+    hide(product::ideal_inputs);
+    hide(product::ideal_commit);
     reveal(cta_step_warp);
     let leader = 32 * gw;
     let post = mma_sync_post(env, args, pre, gw, pc);

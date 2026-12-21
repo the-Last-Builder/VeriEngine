@@ -50,7 +50,13 @@ fn supported(inst: &KernelInst) -> (ok: bool)
         | KernelInst::FmaRnF32 { .. }
         | KernelInst::MaxF32 { .. }
         | KernelInst::Ex2ApproxF32 { ftz: true, .. }
-        | KernelInst::RcpApproxFtzF32 { .. } => true,
+        | KernelInst::RcpApproxFtzF32 { .. }
+        | KernelInst::RsqrtApproxFtzF32 { .. }
+        | KernelInst::LdGlobalU32 { .. }
+        | KernelInst::StGlobalU32 { .. }
+        | KernelInst::LdGlobalU64 { .. }
+        | KernelInst::LdAcquireSysGlobalU32 { .. }
+        | KernelInst::StReleaseSysGlobalU32 { .. } => true,
         _ => super::control::block_instruction(inst),
     }
 }

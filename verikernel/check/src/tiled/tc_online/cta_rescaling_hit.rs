@@ -128,6 +128,11 @@ pub proof fn lemma_max_hit(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, t: int, 
                 ) == f.decode(v.m_new)
         }),
 {
+    hide(Storage::decode);
+    hide(TcCtaCtx::row_vecs);
+    hide(tc_th_persist_ok);
+    hide(tc_th_loop_s2_ok);
+    hide(ExpInput::accepts);
     lemma_rescaling_plan(ctx);
     lemma_prologue_geo_facts(ctx);
     let x = rescaling_lane(pre, g, t);
@@ -152,8 +157,11 @@ pub proof fn lemma_max_hit(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhost, t: int, 
     assert(mass_witness(ctx, pre, g, t, i)) by {
         reveal(rescaling_history);
     }
-    reveal(vstd::arithmetic::power::pow);
-    assert(Storage::F32.decode(0xc1800000) == -16real) by (compute);
+    assert(Storage::F32.decode(0xc1800000) == -16real) by {
+        reveal(Storage::decode);
+        reveal(vstd::arithmetic::power::pow);
+        assert(Storage::F32.decode(0xc1800000) == -16real) by (compute);
+    }
     if x.gt.iter == 0 {
         lemma_first_tile(ctx, pre, g, t, rb, m);
     }

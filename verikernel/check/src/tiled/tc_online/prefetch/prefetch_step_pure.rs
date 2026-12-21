@@ -134,6 +134,8 @@ proof fn lemma_pf_phase1_pure_ctrl(
     lemma_pf_pure_slots(se, p, plan, g, sp, t);
     assert(pf_slots_match_pc0(plan, g, sp.post));
     let pc2 = sp.post.threads[t].pc;
+    assert((comp_lo < pc2 <= comp_hi) == (comp_lo < pc <= comp_hi));
+    assert((pc2 <= plan.loop_back_pc) == (pc <= plan.loop_back_pc));
     let w = plan.wait_full_pc + 1;
     let passed = (pc2 == w && g.th_wf_passed[t]) || w < pc2 <= plan.loop_back_pc;
     assert(passed == ((pc == w && g.th_wf_passed[t]) || w < pc <= plan.loop_back_pc));

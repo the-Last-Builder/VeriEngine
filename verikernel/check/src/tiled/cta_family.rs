@@ -132,13 +132,8 @@ pub proof fn lemma_binding_cells_disjoint(
         }),
 {
     reveal(binding);
-    reveal(parameters_valid);
     assert(buffer_interval(s, l, inp, base, b1));
     assert(buffer_interval(s, l, inp, base, b2));
-    assert(element::supported(s.domain.buffers@[b1 as int].dtype));
-    assert(element::supported(s.domain.buffers@[b2 as int].dtype));
-    let _p1 = l.params@[b1 as int];
-    let _p2 = l.params@[b2 as int];
     let sh1 = buffer_shape(s, inp, b1 as int);
     let sh2 = buffer_shape(s, inp, b2 as int);
     let w1 = element::width(buffer_dtype_at(s, b1 as int)) as int;
@@ -842,6 +837,7 @@ proof fn lemma_cta_family_completion_obligations(
     }
 }
 
+#[verifier::rlimit(40)]
 proof fn lemma_cta_family_effects(
     s: &OpSpec,
     l: &CoreLaunch,
@@ -913,6 +909,7 @@ proof fn lemma_cta_family_effects(
     reveal(binding);
     assert forall|bi: u32, pos: Shape|
         #![trigger (obs.writes)(bi, pos)]
+        #![trigger (obs.bits)(bi, pos)]
         {
             if (bi as int) < s.domain.buffers@.len() && inside(
                 buffer_shape(s, inp, bi as int),
@@ -990,11 +987,8 @@ proof fn lemma_cta_family_effects(
                     assert(element::width(buffer_dtype_at(s, bi as int)) > 0 && element::width(
                         buffer_dtype_at(s, out_buf as int),
                     ) > 0) by {
-                        reveal(parameters_valid);
-                        let _p_bi = l.params@[bi as int];
-                        let _p_out = l.params@[out_buf as int];
-                        assert(element::supported(s.domain.buffers@[bi as int].dtype));
-                        assert(element::supported(s.domain.buffers@[out_buf as int].dtype));
+                        assert(buffer_interval(s, l, inp, base, bi));
+                        assert(buffer_interval(s, l, inp, base, out_buf));
                     }
                     assert(false);
                 }
@@ -1012,11 +1006,8 @@ proof fn lemma_cta_family_effects(
                 let ga = cell_address(s, inp, base, bi, pos);
                 let d_bi = buffer_dtype_at(s, bi as int);
                 let wd = element::width(d_bi);
-                assert(d_bi is Bf16 || d_bi is F32) by {
-                    reveal(parameters_valid);
-                    let _p_bi = l.params@[bi as int];
-                    assert(element::supported(s.domain.buffers@[bi as int].dtype));
-                }
+                assert(buffer_interval(s, l, inp, base, bi));
+                assert(element::transferable(d_bi));
                 assert(spec_bytes_initialized(mem, ga, wd));
                 reveal_with_fuel(spec_bytes_initialized, 5);
                 if d_bi is Bf16 {

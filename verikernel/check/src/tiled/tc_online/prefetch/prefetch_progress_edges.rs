@@ -120,6 +120,11 @@ proof fn lemma_epi_line(se: PfStepEnv, plan: &PrefetchPlan, pc: nat)
                 let k = choose|k: int| 0 <= k < sites.len() && (#[trigger] sites[k]).pc == pc;
                 lemma_issue_inst(se, plan, k);
             } else {
+                assert(pc == plan.flavor->WgmmaTmaEpi_epi_fence_pc || pc
+                    == plan.flavor->WgmmaTmaEpi_epi_arrive_pc || pc
+                    == plan.flavor->WgmmaTmaEpi_epi_wait_pc || pc
+                    == plan.flavor->WgmmaTmaEpi_epi_commit_pc || pc
+                    == plan.flavor->WgmmaTmaEpi_epi_bulk_wait_pc);
                 reveal(pf_epi_valid);
             }
         }

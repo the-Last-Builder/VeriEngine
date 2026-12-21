@@ -166,7 +166,8 @@ pub open spec fn lane_events(events: Seq<MemoryEvent>, n: nat) -> bool {
         0 <= i < events.len() ==> {
             let e = #[trigger] events[i];
             &&& valid_event_data(e)
-            &&& (e.width == 2 && e.addr % 2 == 0) || (e.width == 4 && e.addr % 4 == 0)
+            &&& (e.width == 2 && e.addr % 2 == 0) || (e.width == 4 && e.addr % 4 == 0) || (e.width
+                == 8 && e.addr % 8 == 0)
             &&& e.step_index < n
             &&& forall|j: int|
                 i < j < events.len() ==> e.step_index < #[trigger] events[j].step_index
@@ -283,7 +284,9 @@ pub open spec fn definition(inst: KernelInst, s: ThreadState) -> Option<(Reg32, 
         | KernelInst::ShlB32 { dst_r, .. }
         | KernelInst::ShrU32 { dst_r, .. }
         | KernelInst::AndB32 { dst_r, .. }
-        | KernelInst::XorB32 { dst_r, .. } => Some((dst_r, None)),
+        | KernelInst::XorB32 { dst_r, .. }
+        | KernelInst::LdGlobalU32 { dst_r, .. }
+        | KernelInst::LdAcquireSysGlobalU32 { dst_r, .. } => Some((dst_r, None)),
         _ => None,
     }
 }

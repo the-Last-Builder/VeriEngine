@@ -175,6 +175,17 @@ pub proof fn lemma_tma_2d_box_in_bounds(
     let st = seq![1u32, 1u32];
     let coords = seq![c0, c1];
     lemma_tma_box_2d_3d(false, box1, box0, 0, c1, c0, 0, 0);
+    assert(tma_box_in_bounds(sh, coords, bd, st)) by {
+        assert forall|d: int| 0 <= d < 2 implies {
+            let cnt = tma_axis_count(bd[d], st[d]) as int;
+            &&& cnt >= 1
+            &&& 0 <= #[trigger] coords[d]
+            &&& coords[d] + (cnt - 1) * (st[d] as int) < sh[1 - d]
+        } by {
+            assert(d == 0 || d == 1);
+            assert(st[d] == 1 && tma_axis_count(bd[d], st[d]) == bd[d]);
+        }
+    }
     assert forall|ei: int| 0 <= ei < (box1 as int) * (box0 as int) implies {
         let pos = #[trigger] tma_global_pos(bd, st, coords, ei);
         &&& pos == seq![c1 + ei / (box0 as int), c0 + ei % (box0 as int)]
@@ -192,6 +203,7 @@ pub proof fn lemma_tma_2d_box_in_bounds(
                 box0 > 0,
         ;
         lemma_tma_box_2d_3d(false, box1, box0, 0, c1, c0, r, c);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(r, box0 as int);
         assert(tma_global_pos(bd, st, coords, ei) =~= seq![c1 + r, c0 + c]);
         assert(inside(sh, seq![c1 + r, c0 + c]));
     };

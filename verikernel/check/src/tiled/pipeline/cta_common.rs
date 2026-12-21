@@ -739,6 +739,7 @@ proof fn lemma_grid_ctx_valid_ec(
         CoreParamKind::ScalarDim { dim_id } => ctx.params_u32.dom().contains(i as u32) && (
         ctx.params_u32[i as u32] as int) == scalar_dim_param_value(s, inp, dim_id),
         CoreParamKind::TensorMap { .. } => ctx.params_u64.dom().contains(i as u32),
+        CoreParamKind::PeerPtrTable { .. } => false,
     } by {
         reveal(binding);
         reveal(parameters_valid);

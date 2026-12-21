@@ -159,6 +159,11 @@ pub proof fn lemma_prologue_q_wait_step(
         lemma_branch_non_controlling(ctx, qw + 2, qw, CollectiveScope::Warpgroup);
         let p_det = lemma_exec_branch_if(env, pre, t, qw as nat, cond);
         assert(post == p_det);
+        assert forall|u: int| 0 <= u < ctx.n_threads() && u != t implies (
+        #[trigger] post.threads[u]) == pre.threads[u] && post.ideal_regs[u] == pre.ideal_regs[u]
+            && post.packed_regs[u] == pre.packed_regs[u] by {
+            assert(p_det.threads[u] == pre.threads[u]);
+        }
         lemma_prologue_single_frame(ctx, pre, post, g, g, t);
         lemma_load_threads_preserve(ctx, pre, post, g, g, t);
         lemma_scratch_control(ctx, pre, post, g, g);
@@ -167,6 +172,7 @@ pub proof fn lemma_prologue_q_wait_step(
 }
 
 /// A successful symbolic instruction has already passed the register hazard check.
+#[verifier::rlimit(50)]
 proof fn lemma_prologue_register_step(
     ctx: TcCtaCtx,
     pre: CtaState,

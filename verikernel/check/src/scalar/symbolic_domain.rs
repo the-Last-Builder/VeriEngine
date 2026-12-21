@@ -799,6 +799,9 @@ pub fn check_symbolic_submission(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) 
                 }
                 (64, 128)
             },
+            CoreParamKind::PeerPtrTable { .. } => {
+                return Err(SymbolicDomainError::InvalidParamAbi { index: pi });
+            },
         };
         let rem = area % align;
         let pad = if rem == 0 {

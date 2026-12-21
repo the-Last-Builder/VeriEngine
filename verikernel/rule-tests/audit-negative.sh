@@ -323,6 +323,13 @@ shard_5() {
     reject 'no-unverified-code'
     rm "$dir/src/.hidden.rs"
   done
+  # Peer exchange stays unicast: no multicast instruction even in a comment or test.
+  for file in model/src/encoding.rs format/src/emit.rs dsl/src/instructions.rs cli/tests/package.rs; do
+    cp "$file" "$tmp/original"
+    echo '// multimem.ld_reduce.global.add.f32' >>"$file"
+    reject 'multicast or in-switch reduction instruction'
+    mv "$tmp/original" "$file"
+  done
 }
 
 shard_6() {

@@ -416,6 +416,18 @@ reject_matches() {
   fi
 }
 
+# Peer traffic is direct NVLink P2P through peer pointer tables. Multicast and
+# in-switch reduction instructions, which veriengine-cuda rejects in SASS, must
+# not enter the models, encoder, checker, authoring API or CLI either.
+reject_multicast() {
+  if rg -j 1 -ain --no-ignore --hidden -g '*.rs' '\bmultimem\b|\b(ld|st|red|atom)gmc\b' "$@"; then
+    echo 'TCB AUDIT FAILED: multicast or in-switch reduction instruction' >&2
+    exit 1
+  else
+    [[ $? == 1 ]] || exit 1
+  fi
+}
+
 # Keep file discovery consistent with the coverage scan above. Running a rule
 # with default ignore filters could silently skip a file counted as covered.
 scan_args=(--custom-languages allow -c sgconfig.yml -j "${VERIKERNEL_AUDIT_THREADS:-0}" --no-ignore hidden --no-ignore vcs --no-ignore dot --no-ignore global --no-ignore exclude)
@@ -498,6 +510,7 @@ run_check reject_matches -g '*.rs' -g Cargo.toml '\bverikernel[-_]sim\b|(veriker
 run_check reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|dsl|format))\b' ../tools/ptx-sim
 run_check reject_matches -g '*.rs' '\bverikernel[-_](spec[-_]model|hardware[-_]numerics|ptx[-_]semantics|certified)\b' "${sources[@]}"
 run_check reject_matches -g '*.rs' '\bverikernel[-_](model|check|format|cli|dsl|sim)\b' ../verimath
+run_check reject_multicast ../verimath/model/src ../verimath/check/src ../verimath/api/src ../verimath/api/tests ../verimath/macros/src model/src format/src check/src dsl/src dsl/tests cli/src cli/tests scripts/consumer
 
 run_check scan rules/spec-purity.yml "${specs[@]/%//src}"
 for rule in no-assume-admit-truncate no-external-escape no-external-body no-unverified-code verified-attributes; do

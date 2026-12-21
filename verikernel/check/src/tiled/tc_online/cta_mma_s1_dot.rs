@@ -253,6 +253,10 @@ pub proof fn lemma_s1_cell_dot_ok(
         }),
 {
     hide(Bf16Dot::permits);
+    hide(resolve_bf16_dot);
+    hide(product::ideal_product);
+    hide(mma_s1_afrag_cell);
+    hide(mma_s1_bfrag_cell);
     hide(mma_dot);
     hide(Storage::decode);
     hide(Storage::finite);

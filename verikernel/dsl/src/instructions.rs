@@ -14,11 +14,12 @@ use verikernel_model::ir::{
 use verikernel_model::launch::{
     CoreLaunch, CoreParamDecl, CoreParamKind, CoreSharedDecl, SharedElemKind,
 };
-use verimath::{Int, Location, Port, Real};
+use verimath::{Int, Location, Port};
 
 mod hints;
 mod pipeline;
 mod transfer;
+mod word;
 pub use hints::{Hint, HintSite, TrackBuilder, TrackExpr};
 pub use pipeline::{MbarrierRing, SharedArena, SharedSlice};
 pub use transfer::{Mbarrier, TensorDescriptor, TensorMap};
@@ -1146,14 +1147,18 @@ impl<'k> Kernel<'k> {
         )
     }
 
-    /// Load the global byte address of an F32 or BF16 tensor parameter.
-    /// Address arithmetic and the choice of transfer instruction remain explicit.
-    pub fn ld_param_u64<A, const R: usize>(
+    /// Load the global byte address of an F32, BF16, U32 or I32 buffer.
+    /// For a table of 64-bit peer addresses, use `peer_ptr_table` or
+    /// `param_peer_ptr_table`.
+    pub fn ld_param_u64<A, D, const R: usize>(
         &mut self,
         dst: Reg<'k, Reg64>,
-        port: Port<'k, A, Real, R>,
+        port: Port<'k, A, D, R>,
     ) -> Result<Def<'k, Reg64>> {
-        if !matches!(port.storage(), Storage::F32 | Storage::Bf16) {
+        if !matches!(
+            port.storage(),
+            Storage::F32 | Storage::Bf16 | Storage::U32 | Storage::I32
+        ) {
             return Err(Error::UnsupportedPointerStorage(port.storage()));
         }
         let Location::Buffer(param_id) = port.location() else {

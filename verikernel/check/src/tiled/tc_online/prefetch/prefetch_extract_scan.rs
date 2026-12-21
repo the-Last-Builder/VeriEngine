@@ -117,6 +117,8 @@ pub(super) fn pf_exec_inst_writes_r(inst: &KernelInst, id: u32) -> (w: bool)
         | KernelInst::AndB32 { dst_r, .. }
         | KernelInst::XorB32 { dst_r, .. }
         | KernelInst::SelpU32 { dst_r, .. }
+        | KernelInst::LdGlobalU32 { dst_r, .. }
+        | KernelInst::LdAcquireSysGlobalU32 { dst_r, .. }
         | KernelInst::CvtRnBf16x2F32 { dst_r, .. } => dst_r.id == id,
         KernelInst::LdMatrixX4B16 { dst_r4, .. } => dst_r4[0].id == id || dst_r4[1].id == id
             || dst_r4[2].id == id || dst_r4[3].id == id,

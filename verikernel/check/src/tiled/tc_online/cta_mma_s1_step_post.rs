@@ -329,6 +329,8 @@ pub proof fn lemma_s1_mma_post_threads(ctx: TcCtaCtx, f: MmaWarpFrame, p0: int)
             let lane = u - leader;
             assert(f.post.threads[32 * f.gw + lane].pc == f.pc + 1);
             assert(f.pre.threads[u].pc == f.pc);
+            assert(tc_th_persist_ok(ctx, f.pre, f.g, u));
+            assert(tc_th_loop_ok(ctx, f.pre, f.g, u));
             assert(f.g.th[u].o_acc[0].t == f.g.th[u].iter as int && f.g.th[u].o_acc[2].t
                 == f.g.th[u].iter as int);
             assert(f.post.threads[u].f[regs.m0.id as int] == f.pre.threads[u].f[regs.m0.id as int]
@@ -390,6 +392,7 @@ pub proof fn lemma_s1_mma_post_threads(ctx: TcCtaCtx, f: MmaWarpFrame, p0: int)
                         ctx.geo().feat_dim as nat,
                     );
                 }
+                assert(tc_th_loop_s1_ok(ctx, f.post, f.g2, u));
             }
         }
     }

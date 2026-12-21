@@ -34,7 +34,7 @@ pub open spec fn scalar(ctx: WgCtx, pc: nat) -> bool {
     &&& !line_in_scope(line, CollectiveScope::Warpgroup)
 }
 
-#[verifier::rlimit(40)]
+#[verifier::rlimit(80)]
 proof fn lemma_init(ctx: WgCtx, plan: WgPlan, pc: nat)
     requires
         ctx.wf(),

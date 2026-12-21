@@ -145,23 +145,21 @@ pub proof fn lemma_cta_ctx_coords(ctx: TcCtaCtx)
     assert((g.br == 64 && g.bc == 64) || (g.br == 128 && g.bc == 64) || (g.br == 64 && g.bc == 32));
     let fac = (g.br / g.bc) as int;
     assert(fac * (g.bc as int) == g.br as int && (fac == 1 || fac == 2));
-    assert(ctx.kv_limit() == ((ctx.cta_q_tile() + 1) * fac) * (g.bc as int)) by (nonlinear_arith)
-        requires
-            ctx.q_cta_row0() == ctx.cta_q_tile() * (g.br as int),
-            ctx.kv_limit() == ctx.q_cta_row0() + (g.br as int),
-            fac * (g.bc as int) == g.br as int,
-    ;
+    assert(ctx.kv_limit() == ((ctx.cta_q_tile() + 1) * fac) * (g.bc as int)) by {
+        vstd::arithmetic::mul::lemma_mul_is_associative(ctx.cta_q_tile() + 1, fac, g.bc as int);
+        vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(
+            g.br as int,
+            ctx.cta_q_tile(),
+            1,
+        );
+    }
     lemma_fundamental_div_mod_converse(
         ctx.kv_limit(),
         g.bc as int,
         (ctx.cta_q_tile() + 1) * fac,
         0,
     );
-    assert(g.seq_len as int == (qb * fac) * (g.bc as int)) by (nonlinear_arith)
-        requires
-            qb * (g.br as int) == g.seq_len as int,
-            fac * (g.bc as int) == g.br as int,
-    ;
+    vstd::arithmetic::mul::lemma_mul_is_associative(qb, fac, g.bc as int);
     lemma_fundamental_div_mod_converse(g.seq_len as int, g.bc as int, qb * fac, 0);
     assert(1 <= ctx.num_iters() <= g.max_kv_iters()) by (nonlinear_arith)
         requires

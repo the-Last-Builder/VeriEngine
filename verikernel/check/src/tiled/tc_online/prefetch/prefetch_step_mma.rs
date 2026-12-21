@@ -17,7 +17,6 @@ use super::prefetch_step_mma_reads::*;
 use super::prefetch_step_mma_sites::*;
 use super::prefetch_step_mma_sym::*;
 use super::prefetch_step_mma_sync::*;
-use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
@@ -285,40 +284,20 @@ proof fn lemma_warp_requires_shape(
         }
         let bad = CtaState { threads: post.threads.push(post.threads[0]), ..post };
         assert(bad.threads.subrange(0, 32) =~= post.threads.subrange(0, 32));
-        assert(cta_step_warp(
-            &rc.l,
-            se.svc,
-            se.c,
-            rc.place,
-            se.lines,
-            se.contexts,
-            sp.pre,
-            bad,
-            0,
-            pc,
-        )) by {
-            assert(cta_step_warp(
-                &rc.l,
-                se.svc,
-                se.c,
-                rc.place,
-                se.lines,
-                se.contexts,
-                sp.pre,
-                post,
-                0,
-                pc,
-            ));
-            let gi = 0int;
-            assert(Seq::new(
-                32,
-                |t: int| IdealValues { regs: bad.ideal_regs[32 * gi + t], words: bad.global_ideal },
-            ) =~= Seq::new(
-                32,
-                |t: int|
-                    IdealValues { regs: post.ideal_regs[32 * gi + t], words: post.global_ideal },
-            ));
+        let step = |out: CtaState|
+            cta_step_warp(&rc.l, se.svc, se.c, rc.place, se.lines, se.contexts, sp.pre, out, 0, pc);
+        assert(step(bad)) by {
+            assert(step(post));
             reveal(cta_step_warp);
+            if let KernelInst::LdMatrixX4B16 { dst_r4: d, .. } = se.lines[pc as int]->Inst_inst {
+                // Instantiate the lane rule for every untouched packed-register entry.
+                assert forall|t: int, k: (u32, int)|
+                    0 <= t < 32 && k.0 != d[0].id && k.0 != d[1].id && k.0 != d[2].id && k.0
+                        != d[3].id implies (#[trigger] post.packed_regs[t].get(k))
+                    == sp.pre.packed_regs[t].get(k) by {
+                    assert(post.threads.subrange(0, 32)[t] == post.threads[t]);
+                }
+            }
         }
         let g = choose|g: PrefetchGhost| pf_cta_inv(se, plan, g, bad);
         assert(bad.threads.len() == 32) by {

@@ -92,6 +92,23 @@ pub(super) proof fn lemma_s2_pending_group(
     let wgp0 = wg_pending(pre.pending_wgmmas, wg as nat);
     assert(wgp0.len() == kb);
     let wgp1 = wg_pending(post.pending_wgmmas, wg as nat);
+    assert(wgp1 == wgp0.push(pw));
+    assert forall|pi: int| 0 <= pi < kb + 1 implies {
+        let entry = #[trigger] wgp1[pi];
+        &&& entry.warpgroup == wg as nat && entry.n_dim == ctx.geo().feat_dim
+        &&& entry.d_reg_ids == regf32_seq_set(ctx.plan.regs.o_regs@)
+        &&& entry.group_id == None
+        &&& entry.result_words.len() == 128 && entry.result_ideals.len() == 128
+        &&& (forall|r: int| #[trigger]
+            entry.smem_rows.contains(r) ==> ctx.vt_base() <= r && r + 16 <= ctx.vt_base() + n_dim
+                * 128)
+    } by {
+        if pi < kb {
+            assert(wgp1[pi] == wgp0[pi]);
+        } else {
+            assert(wgp1[pi] == pw);
+        }
+    }
     assert forall|pi: int| #![trigger wgp1[pi]] 0 <= pi < kb + 1 implies forall|lt: int, oi: int|
         #![trigger wgp1[pi].result_words[lt][ctx.plan.regs.o_regs@[oi].id]]
         0 <= lt < 128 && 0 <= oi < o_len ==> {

@@ -42,6 +42,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Pass 2 body part 2b (3 steps): mul(inv_log2) + ex2 + zero selp.
+#[verifier::rlimit(50)]
 proof fn lemma_pass2_ex2(
     s: &OpSpec,
     l: &CoreLaunch,

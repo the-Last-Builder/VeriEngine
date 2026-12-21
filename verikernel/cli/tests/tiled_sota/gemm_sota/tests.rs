@@ -185,6 +185,11 @@ fn gemm_sota_sm90a_and_sm120a_ptxas_zero_spill() {
                         "kind": "ScalarDim",
                         "dim_id": dim_id,
                     }),
+                    CoreParamKind::PeerPtrTable { buf_id, rank_count } => json!({
+                        "kind": "PeerPtrTable",
+                        "buf_id": buf_id,
+                        "rank_count": rank_count,
+                    }),
                 })
                 .collect();
             let grid = [

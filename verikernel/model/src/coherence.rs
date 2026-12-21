@@ -9,6 +9,7 @@ use crate::visibility::*;
 use vstd::prelude::*;
 
 pub mod observation;
+pub mod sys;
 
 verus! {
 

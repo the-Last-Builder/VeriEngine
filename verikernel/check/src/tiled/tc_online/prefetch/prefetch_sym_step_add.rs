@@ -92,6 +92,9 @@ fn pf_step_add_imm_smem(
                     ;
                 }
             }
+            let v = pf_eval_u32(l, place, ctx, ec, val)->Some_0;
+            assert(0 <= v < 4294967296);
+            assert(spec_eval_add_u32(th, lhs_r, U32Operand::Imm { val: d }) == Ok(v));
             lemma_pf_agrees_set_r(*st, next, ac, th, iv, dst_r);
         }
     }
@@ -166,6 +169,7 @@ fn pf_step_add_imm(
     Some(next)
 }
 
+#[verifier::rlimit(40)]
 fn pf_step_add_reg(
     st: &PfSymFile,
     dst_r: Reg32,
@@ -246,6 +250,9 @@ fn pf_step_add_reg(
                 let slot = pf_eval_slot(slot_kind, ec.stages, ec.iter);
                 assert(slot * 8 < (ec.stages as int) * 8);
             }
+            let v = pf_eval_u32(l, place, ctx, ec, val)->Some_0;
+            assert(0 <= v < 4294967296);
+            assert(spec_eval_add_u32(th, lhs_r, U32Operand::Reg { reg: rr }) == Ok(v));
             lemma_pf_agrees_set_r(*st, next, ac, th, iv, dst_r);
         }
     }
@@ -327,6 +334,7 @@ fn pf_step_mad_smem(
     Some(next)
 }
 
+#[verifier::rlimit(40)]
 fn pf_step_mad_row(
     st: &PfSymFile,
     dst_r: Reg32,

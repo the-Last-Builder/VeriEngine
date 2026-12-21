@@ -144,14 +144,14 @@ pub proof fn lemma_wg_distinct_regions_disjoint(l: &CoreLaunch, place: Placement
     assert(placement::region_bytes(l, d1) > 0 && placement::region_bytes(l, d2) > 0) by {
         assert((d1.elem_bytes as nat) >= 1 && (d2.elem_bytes as nat) >= 1);
         if !d1.is_extern {
-            assert((d1.count as nat) * (d1.elem_bytes as nat) >= 1) by (nonlinear_arith)
+            assert((d1.elem_bytes as nat) * (d1.count as nat) >= 1) by (nonlinear_arith)
                 requires
                     d1.count >= 1,
                     d1.elem_bytes >= 1,
             ;
         }
         if !d2.is_extern {
-            assert((d2.count as nat) * (d2.elem_bytes as nat) >= 1) by (nonlinear_arith)
+            assert((d2.elem_bytes as nat) * (d2.count as nat) >= 1) by (nonlinear_arith)
                 requires
                     d2.count >= 1,
                     d2.elem_bytes >= 1,
@@ -425,7 +425,14 @@ pub proof fn lemma_wg_loop_backedge_matches(
         Some(v) => th.r[i] == Some(v),
         None => true,
     } by {
-        let _ = back.r[i].eval(env_i);
+        if !(hdr.r[i] is Unknown) {
+            if let WgSymU32::SmemAddr { slot_stride, .. } = hdr.r[i] {
+                assert(slot_stride == 0);
+                assert(env_i.cur_slot() * slot_stride == 0 && env_next.cur_slot() * slot_stride
+                    == 0);
+            }
+            assert(back.r[i].eval(env_i) == hdr.r[i].eval(env_next));
+        }
     };
     assert forall|i: int| 0 <= i < hdr.rd.len() implies match #[trigger] hdr.rd[i].eval(env_next) {
         Some(v) => th.rd[i] == Some(v),

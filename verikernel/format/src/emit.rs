@@ -651,6 +651,30 @@ fn copy_inst(inst: &KernelInst) -> (out: KernelInst)
         KernelInst::WgmmaWaitGroup { max_pending } => KernelInst::WgmmaWaitGroup {
             max_pending: *max_pending,
         },
+        KernelInst::RsqrtApproxFtzF32 { dst_f, src_f } => KernelInst::RsqrtApproxFtzF32 {
+            dst_f: *dst_f,
+            src_f: *src_f,
+        },
+        KernelInst::LdGlobalU32 { dst_r, addr_rd } => KernelInst::LdGlobalU32 {
+            dst_r: *dst_r,
+            addr_rd: *addr_rd,
+        },
+        KernelInst::StGlobalU32 { addr_rd, val_r } => KernelInst::StGlobalU32 {
+            addr_rd: *addr_rd,
+            val_r: *val_r,
+        },
+        KernelInst::LdGlobalU64 { dst_rd, addr_rd } => KernelInst::LdGlobalU64 {
+            dst_rd: *dst_rd,
+            addr_rd: *addr_rd,
+        },
+        KernelInst::LdAcquireSysGlobalU32 { dst_r, addr_rd } => KernelInst::LdAcquireSysGlobalU32 {
+            dst_r: *dst_r,
+            addr_rd: *addr_rd,
+        },
+        KernelInst::StReleaseSysGlobalU32 { addr_rd, val_r } => KernelInst::StReleaseSysGlobalU32 {
+            addr_rd: *addr_rd,
+            val_r: *val_r,
+        },
     }
 }
 
@@ -1282,7 +1306,9 @@ impl<'a> Encoder<'a> {
                 self.text(b", ");
             }
             match param.kind {
-                CoreParamKind::Ptr { .. } => self.text(b".param .u64 "),
+                CoreParamKind::Ptr { .. } | CoreParamKind::PeerPtrTable { .. } => self.text(
+                    b".param .u64 ",
+                ),
                 CoreParamKind::ScalarDim { .. } => self.text(b".param .u32 "),
                 CoreParamKind::TensorMap { .. } => self.text(b".param .align 64 .b8 "),
             }
@@ -1952,6 +1978,36 @@ impl<'a> Encoder<'a> {
                 self.text(b"wgmma.wait_group.sync.aligned ");
                 self.num(*max_pending);
             },
+            KernelInst::RsqrtApproxFtzF32 { dst_f, src_f } => self.two_operands(
+                b"rsqrt.approx.ftz.f32",
+                F(*dst_f),
+                F(*src_f),
+            ),
+            KernelInst::LdGlobalU32 { dst_r, addr_rd } => self.two_operands(
+                b"ld.global.u32",
+                R(*dst_r),
+                Pointer(*addr_rd),
+            ),
+            KernelInst::StGlobalU32 { addr_rd, val_r } => self.two_operands(
+                b"st.global.u32",
+                Pointer(*addr_rd),
+                R(*val_r),
+            ),
+            KernelInst::LdGlobalU64 { dst_rd, addr_rd } => self.two_operands(
+                b"ld.global.u64",
+                Rd(*dst_rd),
+                Pointer(*addr_rd),
+            ),
+            KernelInst::LdAcquireSysGlobalU32 { dst_r, addr_rd } => self.two_operands(
+                b"ld.acquire.sys.global.u32",
+                R(*dst_r),
+                Pointer(*addr_rd),
+            ),
+            KernelInst::StReleaseSysGlobalU32 { addr_rd, val_r } => self.two_operands(
+                b"st.release.sys.global.u32",
+                Pointer(*addr_rd),
+                R(*val_r),
+            ),
         }
     }
 

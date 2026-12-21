@@ -13,6 +13,7 @@
 //! Executable profile construction and its verified refinement live in `verikernel-check`.
 pub mod blackwell_sm120;
 pub mod hopper_sm90;
+pub mod rsqrt;
 pub mod scalar;
 pub mod scalar_envelope;
 pub mod tensor;
@@ -62,6 +63,8 @@ pub struct HwNumericProfile {
     pub ex2_approx_abs: CoreDy,
     pub rcp_approx_rel: CoreDy,
     pub rcp_approx_abs: CoreDy,
+    pub rsqrt_approx_rel: CoreDy,
+    pub rsqrt_approx_abs: CoreDy,
     pub bf16_cast_rel: CoreDy,
     pub bf16_cast_abs: CoreDy,
     pub f32_max_finite: CoreDy,

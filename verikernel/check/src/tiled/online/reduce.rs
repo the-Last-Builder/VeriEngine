@@ -430,6 +430,10 @@ proof fn lemma_general_implies_static_prelude(s: &OpSpec, p: &KernelProgram, l: 
         general::program_valid(p, l),
         general::block_register_budget(p, l),
         l.params@.len() == s.domain.buffers@.len(),
+        forall|b: int|
+            0 <= b < s.domain.buffers@.len() ==> verikernel_model::effects::element::supported(
+                (#[trigger] s.domain.buffers@[b]).dtype,
+            ),
         l.grid[1] == (DimExpr::Const { val: 1 }) && l.grid[2] == (DimExpr::Const { val: 1 }),
         l.block[0] == 128 && l.block[1] == 1 && l.block[2] == 1,
         forall|inp: InputState| #[trigger]

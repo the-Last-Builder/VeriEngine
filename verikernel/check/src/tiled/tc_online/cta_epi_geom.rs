@@ -250,12 +250,16 @@ pub proof fn lemma_epi_written(ctx: TcCtaCtx, e: TcEpiGhost, pos: (int, int, int
     let a = tc_swz_half_addr(ctx.q_tile_addr(w, d), r, c);
     let k = tma_swizzle_addr(a, SwizzleKind::Xor128B) - ctx.arena_base();
     assert(k == (w * h + d) * 8192 + 128 * r + 2 * c);
+    assert(tma_swizzle_addr(a + 1, SwizzleKind::Xor128B) - ctx.arena_base() == k + 1);
+    assert(k % 8192 == 128 * r + 2 * c && (k + 1) % 8192 == 128 * r + 2 * c + 1);
+    assert(k % 128 == 2 * c && (k + 1) % 128 == 2 * c + 1);
     assert(k / 8192 == w * h + d && (k + 1) / 8192 == w * h + d);
     assert((k % 8192) / 2048 == r / 16 && ((k + 1) % 8192) / 2048 == r / 16);
     assert((k % 128) / 32 == c / 16 && ((k + 1) % 128) / 32 == c / 16);
 
     lemma_prologue_geo_facts(ctx);
     if h == 1 {
+        assert(d == 0);
         assert(w * h == w) by (nonlinear_arith)
             requires
                 h == 1,
@@ -266,6 +270,7 @@ pub proof fn lemma_epi_written(ctx: TcCtaCtx, e: TcEpiGhost, pos: (int, int, int
             requires
                 h == 2,
         ;
+        lemma_fundamental_div_mod_converse(w * h + d, 2, w, d);
     }
 }
 

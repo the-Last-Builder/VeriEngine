@@ -502,6 +502,9 @@ pub proof fn lemma_next(
     }
     assert(bases(s, ctx));
     assert(active(l, ctx.coords));
+    let empty = ThreadState { mem: Map::empty(), ..pre };
+    assert(represented(s, before, ctx, empty));
+    lemma_no_word_access(inst, ctx, empty);
     lemma_frame(
         s,
         after,

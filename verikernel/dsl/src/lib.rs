@@ -129,6 +129,8 @@ pub enum Error {
     NestedParamDeclaration,
     /// Tensor-map rank, box dimensions, or element strides are out of range.
     InvalidTensorMapShape,
+    /// Peer pointer table must name at least one rank.
+    InvalidRankCount(u32),
     /// Static shared barrier region is smaller than 8 bytes.
     ShortBarrierRegion,
     /// Barrier expected arrival count must be in `1..(1 << 20)`.
@@ -155,7 +157,7 @@ pub enum Error {
     OpBoundAbi,
     /// Parameter name is not a valid unique PTX identifier.
     InvalidParamName,
-    /// Pointer parameter storage must be F32 or BF16.
+    /// Pointer parameter storage must be F32, BF16, U32, I32 or U64.
     UnsupportedPointerStorage(Storage),
     /// Operator math-interface projection failed.
     Projection(verimath::Error),

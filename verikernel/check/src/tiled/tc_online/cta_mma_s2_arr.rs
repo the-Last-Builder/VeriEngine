@@ -309,6 +309,15 @@ pub proof fn lemma_mma_s2_arrive_step(ctx: TcCtaCtx, pre: CtaState, g: TcCtaGhos
     }
     assert(tc_inv_pending(ctx, post, g2)) by {
         reveal(tc_inv_pending);
+        assert(g.q_phase is Ready) by {
+            reveal(tc_mma_local_inv);
+            reveal(mma_global_inv);
+            assert(ctx.plan.pcs.loop_hdr_pc <= pc <= ctx.plan.pcs.epi_bar0_pc);
+        }
+        if pre.pending_stores.len() > 0 {
+            assert(tc_pending_store_ok(ctx, g, pre.pending_stores[0]));
+        }
+        assert(post.pending_stores.len() == 0);
         assert forall|i: int| 0 <= i < post.pending_loads.len() implies tc_pending_load_ok(
             ctx,
             g2,

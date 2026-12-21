@@ -211,7 +211,7 @@ pub(crate) proof fn lemma_rank1_observation_eq(
     requires
         forall|bid: int|
             0 <= bid < s.domain.buffers@.len() ==> (#[trigger] s.domain.buffers@[bid]).shape@.len()
-                == 1,
+                == 1 && element::supported(s.domain.buffers@[bid].dtype),
     ensures
         general::observation(s, inp, ctx, after, traces, acc_dtype) == cells::image::observation(
             s,
@@ -289,7 +289,7 @@ pub proof fn lemma_observation(
         grid_completion(mem, after, events),
         (static_abi_launch(s, l) || forall|bid: int|
             0 <= bid < s.domain.buffers@.len() ==> (#[trigger] s.domain.buffers@[bid]).shape@.len()
-                == 1) ==> run_obligations(
+                == 1 && element::supported(s.domain.buffers@[bid].dtype)) ==> run_obligations(
             s,
             inp,
             &cells::image::observation(s, inp, contexts[0], after, events, Storage::F32),
@@ -329,7 +329,7 @@ pub proof fn lemma_observation(
             };
         if forall|bid: int|
             0 <= bid < s.domain.buffers@.len() ==> (#[trigger] s.domain.buffers@[bid]).shape@.len()
-                == 1 {
+                == 1 && element::supported(s.domain.buffers@[bid].dtype) {
             lemma_rank1_observation_eq(s, inp, contexts[0], after, events, Storage::F32);
         }
         events

@@ -84,6 +84,32 @@ pub(crate) proof fn lemma_extend_trace(
     }
 }
 
+proof fn lemma_committed_load_bytes(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    k: nat,
+    e: MemoryEvent,
+)
+    requires
+        spec_step_mem_event(lines, ctx, s, k) == Some(e),
+        !e.is_write,
+    ensures
+        e.width == 2 || e.width == 4 || e.width == 8,
+        spec_bytes_initialized(s.mem, e.addr, e.width),
+        spec_access_bytes(s.mem, e.addr, e.width) == e.bytes,
+{
+    hide(spec_step);
+    hide(spec_step_mem_event);
+    lemma_step_mem_event_fields(lines, ctx, s, k, e);
+    if let FlatPtxLine::Inst { inst } = lines[s.pc as int] {
+        if word::spec_access(inst) is Some {
+            assert(spec_first_uninit_byte(s.mem, e.addr, e.width) is None);
+            lemma_first_uninit_byte_none_iff_initialized(s.mem, e.addr, e.width);
+        }
+    }
+}
+
 pub(crate) proof fn lemma_visible_load(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -114,11 +140,14 @@ pub(crate) proof fn lemma_visible_load(
         spec_access_bytes(states[k as int].mem, e.addr, e.width) == e.bytes,
 {
     hide(spec_step);
-    reveal_with_fuel(spec_bytes_initialized, 5);
+    hide(spec_step_mem_event);
+    hide(spec_fetched_access);
+    hide(spec_trace_state_after);
+    reveal_with_fuel(spec_bytes_initialized, 9);
     let view = states[k as int];
     let reference = spec_trace_state_after(lines, ctx, init, k);
     let events = spec_collect_trace_events(lines, ctx, init, k);
-    lemma_step_mem_event_fields(lines, ctx, reference, k, e);
+    lemma_committed_load_bytes(lines, ctx, reference, k, e);
     assert(spec_attempted_load(lines, view) == Some((e.addr, e.width)));
     assert forall|a: int| e.addr <= a < e.addr + e.width implies #[trigger] byte_unchanged(
         reference.mem,
@@ -130,9 +159,20 @@ pub(crate) proof fn lemma_visible_load(
     }
     assert(byte_unchanged(reference.mem, view.mem, e.addr));
     assert(byte_unchanged(reference.mem, view.mem, e.addr + 1));
-    if e.width == 4 {
+    if e.width >= 4 {
         assert(byte_unchanged(reference.mem, view.mem, e.addr + 2));
         assert(byte_unchanged(reference.mem, view.mem, e.addr + 3));
+    }
+    if e.width == 8 {
+        assert(byte_unchanged(reference.mem, view.mem, e.addr + 4));
+        assert(byte_unchanged(reference.mem, view.mem, e.addr + 5));
+        assert(byte_unchanged(reference.mem, view.mem, e.addr + 6));
+        assert(byte_unchanged(reference.mem, view.mem, e.addr + 7));
+        assert(spec_access_bytes(view.mem, e.addr, 8) =~= spec_access_bytes(
+            reference.mem,
+            e.addr,
+            8,
+        ));
     }
 }
 
@@ -223,7 +263,12 @@ pub proof fn lemma_visible_replay(
         init,
         k,
     ));
-    lemma_access_prefix(lines, ctx, init, n, ctx.scalar_choices, states, k);
+    assert(k <= n) by {
+        if k > 0 {
+            assert(spec_is_next(lines, ctx, states[k - 1]));
+        }
+    }
+    lemma_access_prefix(lines, ctx, init, n, states, k);
     lemma_ret_iff(lines, ctx, s);
     if let Some(e) = spec_step_mem_event(lines, ctx, reference, k) {
         if !e.is_write {

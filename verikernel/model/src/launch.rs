@@ -80,12 +80,16 @@ pub enum DimExpr {
     CdivConst { dim_id: u32, divisor: u64 },
 }
 
+// A `PeerPtrTable` is a `.u64` pointer to a read-only table of `rank_count`
+// little-endian 64-bit base addresses, one per rank of a symmetric copy of
+// buffer `buf_id`. The table itself is not that buffer.
 /// Kernel entry parameter ABI binding.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum CoreParamKind {
     Ptr { buf_id: u32 },
     ScalarDim { dim_id: u32 },
     TensorMap { map_id: u32 },
+    PeerPtrTable { buf_id: u32, rank_count: u32 },
 }
 
 // Distinguish the parameter position from the object named by its kind.

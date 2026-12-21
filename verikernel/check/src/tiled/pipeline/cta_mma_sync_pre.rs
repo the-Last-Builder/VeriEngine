@@ -993,6 +993,10 @@ pub proof fn lemma_mma_sync_pre_cells(pc: PipelineStepCtx, pre: CtaState, g: Pip
     hide(fragments::mma_dot);
     hide(resolve_bf16_dot);
     hide(warp_mma::ideal_dot);
+    hide(contraction_exact_real);
+    hide(Storage::decode);
+    hide(Cut::point);
+    hide(real_dy);
     lemma_pipeline_ctx_elim(pc);
     let s = &pc.vc.s;
     let p = &pc.vc.p;

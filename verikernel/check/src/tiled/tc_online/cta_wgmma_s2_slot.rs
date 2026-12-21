@@ -59,8 +59,10 @@ proof fn lemma_a_forward(ctx: TcCtaCtx, wg: int, kb: int, u: int, j: int, h: int
             &&& tc_s_col(ctx, 128 * wg + u, si) == 16 * kb + wg::a_coord(u, j, h).1
         }),
 {
+    hide(TcCtaCtx::q_cta_row0);
     let si = 2 * (4 * kb + j) + h;
     assert(si / 4 == 2 * kb + j / 2 && si % 4 == 2 * (j % 2) + h && si % 2 == h);
+    assert((si % 4 < 2) == (j % 2 == 0));
     assert(ctx.t_wg(128 * wg + u) == wg && ctx.t_warp(128 * wg + u) == u / 32);
     assert(ctx.t_lane(128 * wg + u) == u % 32);
 }

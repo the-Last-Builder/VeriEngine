@@ -139,9 +139,16 @@ pub open spec fn scalar_words(op: KernelInst) -> Option<[u64; 4]> {
         },
         Ex2ApproxF32 { dst_f, src_f, .. }
         | RcpApproxFtzF32 { dst_f, src_f }
+        | RsqrtApproxFtzF32 { dst_f, src_f }
         | ShflSyncBflyF32 { dst_f, src_f, .. } => Some([f_word(dst_f), f_word(src_f), 0, 0]),
         CvtRnBf16x2F32 { dst_r, hi_f, lo_f } => {
             Some([r_word(dst_r), f_word(hi_f), f_word(lo_f), 0])
+        },
+        LdGlobalU32 { dst_r, .. } | LdAcquireSysGlobalU32 { dst_r, .. } => {
+            Some([r_word(dst_r), 0, 0, 0])
+        },
+        StGlobalU32 { val_r, .. } | StReleaseSysGlobalU32 { val_r, .. } => {
+            Some([r_word(val_r), 0, 0, 0])
         },
         LdGlobalF32 { dst_f, .. } | LdGlobalBf16ToF32 { dst_f, .. } => Some(
             [f_word(dst_f), 0, 0, 0],
@@ -238,6 +245,7 @@ pub open spec fn register_supported(op: KernelInst) -> bool {
         WgmmaFence
         | WgmmaCommitGroup
         | LoadParamU64 { .. }
+        | LdGlobalU64 { .. }
         | LoadParamTensorMap { .. }
         | OrB64Imm { .. }
         | AddU64 { .. }

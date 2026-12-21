@@ -583,9 +583,8 @@ pub(super) fn match_single_pass(
         tile_end_r,
         m_f,
     )?;
-    proof {
+    assert(max_loop.end_pc() <= lines@.len()) by {
         reveal(MaxLoopProg::valid_in);
-        reveal(DotBlock::valid_in);
     }
     let rs_pc = max_loop.end_pc_exec();
     let rescale = match_rescale_prog(lines, rs_pc, m_prev_f, m_f, num_f, mass_f)?;
@@ -617,7 +616,7 @@ pub(super) fn match_single_pass(
         num_f,
         mass_f,
     )?;
-    proof {
+    assert(acc_loop.end_pc() <= lines@.len()) by {
         reveal(AccLoopProg::valid_in);
     }
     let latch_pc = acc_loop.end_pc_exec();

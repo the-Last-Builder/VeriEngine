@@ -232,7 +232,7 @@ pub proof fn lemma_cta_step_tma_store_s2g_exists(
         FlatPtxLine::Inst { inst } => inst,
         _ => KernelInst::BulkCommitGroup,
     };
-    CtaState {
+    let post = CtaState {
         threads: pre.threads.update(a.leader, spec_with_pc(th, th.pc + 1)),
         pending_stores: pre.pending_stores.push(
             PendingTmaStore {
@@ -250,7 +250,21 @@ pub proof fn lemma_cta_step_tma_store_s2g_exists(
         ),
         wgmma_unfenced_r: mark_unfenced_r(pre.wgmma_unfenced_r, a.leader, inst),
         ..pre
-    }
+    };
+    assert(cta_state_shapes(post, ctx.contexts.len()));
+    assert(wgmma_reg_hazard_free(pre.pending_wgmmas, a.leader, inst));
+    assert(cta_step_single_thread(
+        &ctx.s,
+        &ctx.l,
+        &ctx.inp,
+        ctx.place,
+        ctx.lines,
+        ctx.contexts,
+        pre,
+        post,
+        a.leader,
+    ));
+    post
 }
 
 /// Isolated `BulkCommitGroup` extraction and existence.
@@ -327,12 +341,26 @@ pub proof fn lemma_cta_step_bulk_commit(ctx: TmaEpiCtx, pre: CtaState, leader: i
     reveal(spec_thread_bulk_group);
     let gid = spec_thread_bulk_group(pre.next_bulk_group, leader as nat);
     let th = pre.threads[leader];
-    CtaState {
+    let post = CtaState {
         threads: pre.threads.update(leader, spec_with_pc(th, th.pc + 1)),
         pending_stores: spec_bulk_commit_stores(pre.pending_stores, leader as nat, gid),
         next_bulk_group: pre.next_bulk_group.insert(leader as nat, gid + 1),
         ..pre
-    }
+    };
+    assert(cta_state_shapes(post, ctx.contexts.len()));
+    assert(cta_step_single_thread(
+        &ctx.s,
+        &ctx.l,
+        &ctx.inp,
+        ctx.place,
+        ctx.lines,
+        ctx.contexts,
+        pre,
+        post,
+        leader,
+    ));
+    assert(spec_step(ctx.lines, ctx.contexts[leader], th) is Faulted);
+    post
 }
 
 /// Isolated `BulkWaitGroup { max_pending: 0, read_only: false }` extraction.

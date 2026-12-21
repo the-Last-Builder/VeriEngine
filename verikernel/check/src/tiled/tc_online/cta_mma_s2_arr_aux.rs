@@ -341,6 +341,10 @@ pub proof fn lemma_s2_arr_barriers_ok(
     assert(tma_has_acquired(pre.tma_acquired[t], fm, ep));
     assert(post.barrier_phase_tma.dom().contains(key));
     assert(tma_has_acquired(post.barrier_phase_tma[key], fm, ep));
+    assert(tc_bar_slot_ok(ctx, post, g2, cs)) by {
+        assert(tc_bar_slot_ok(ctx, pre, g, cs));
+        assert(post.barriers[fm] == pre.barriers[fm]);
+    }
     assert forall|si: nat| si < geo.stages implies {
         let fsi = #[trigger] ctx.full_bar_addr(si);
         let esi = ctx.empty_bar_addr(si);
@@ -373,17 +377,8 @@ pub proof fn lemma_s2_arr_barriers_ok(
             assert forall|u: int| 0 <= u < 128 implies post.vclock[0][u] >= pre.vclock[0][u] by {}
         }
     }
-    assert forall|u: int| 0 <= u < 128 implies {
-        let gt = #[trigger] g2.th[u];
-        post.threads[u].pc > ctx.plan.pcs.bar0_pc as nat ==> barrier_visible_to(
-            post,
-            u,
-            ctx.q_bar_addr(),
-        ) && (forall|si: nat|
-            si < geo.stages ==> barrier_visible_to(post, u, #[trigger] ctx.full_bar_addr(si))
-                && barrier_visible_to(post, u, ctx.empty_bar_addr(si)))
-    } by {
-        assert(g.th[u].iter <= ctx.num_iters());
+    assert forall|u: int| 0 <= u < 128 implies #[trigger] tc_bar_thread_ok(ctx, post, g2, u) by {
+        assert(tc_bar_thread_ok(ctx, pre, g, u));
         if u == t {
             assert(barrier_visible_to(pre, t, ctx.q_bar_addr()));
             let q_own = pre.barrier_init_owner[ctx.q_bar_addr()] as int;

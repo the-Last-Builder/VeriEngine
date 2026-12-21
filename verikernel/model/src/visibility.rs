@@ -82,7 +82,7 @@ pub open spec fn spec_same_load_bytes(
     addr: int,
     width: nat,
 ) -> bool {
-    &&& width == 2 || width == 4
+    &&& width == 2 || width == 4 || width == 8
     &&& spec_bytes_initialized(view.mem, addr, width)
     &&& spec_bytes_initialized(reference.mem, addr, width)
     &&& spec_access_bytes(view.mem, addr, width) == spec_access_bytes(reference.mem, addr, width)

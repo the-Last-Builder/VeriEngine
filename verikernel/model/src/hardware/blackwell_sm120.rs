@@ -94,6 +94,10 @@ pub open spec fn spec_blackwell_profile(arch: TargetArch) -> HwNumericProfile {
         ex2_approx_abs: BLACKWELL_EX2_APPROX_ABS,
         rcp_approx_rel: BLACKWELL_RCP_APPROX_REL,
         rcp_approx_abs: BLACKWELL_RCP_APPROX_ABS,
+        // PTX ISA bounds rsqrt.approx.f32 by 2^-22.9 relative error; the
+        // profile assumes 2^-22 plus the smallest subnormal step.
+        rsqrt_approx_rel: CoreDy { m: 1i128, e: -22i64 },
+        rsqrt_approx_abs: CoreDy { m: 1i128, e: -149i64 },
         // BF16 has eight significant bits for normals. Half of its smallest
         // step (2^-126 times 2^-7) is 2^-134 in the result's units.
         bf16_cast_rel: CoreDy { m: 1i128, e: -8i64 },

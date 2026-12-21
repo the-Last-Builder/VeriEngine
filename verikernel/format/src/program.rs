@@ -923,6 +923,30 @@ mod tests {
             },
             WgmmaCommitGroup,
             WgmmaWaitGroup { max_pending: 8 },
+            RsqrtApproxFtzF32 {
+                dst_f: f(1),
+                src_f: f(2),
+            },
+            LdGlobalU32 {
+                dst_r: r(3),
+                addr_rd: rd(2),
+            },
+            StGlobalU32 {
+                addr_rd: rd(7),
+                val_r: r(2),
+            },
+            LdGlobalU64 {
+                dst_rd: rd(4),
+                addr_rd: rd(2),
+            },
+            LdAcquireSysGlobalU32 {
+                dst_r: r(5),
+                addr_rd: rd(3),
+            },
+            StReleaseSysGlobalU32 {
+                addr_rd: rd(6),
+                val_r: r(1),
+            },
         ];
         for (tag, inst) in instructions.into_iter().enumerate() {
             let bytes = round_trip(&program(vec![at(inst)]));

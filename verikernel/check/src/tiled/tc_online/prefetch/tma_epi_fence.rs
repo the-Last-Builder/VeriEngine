@@ -166,6 +166,13 @@ pub proof fn lemma_cta_step_fence_proxy_async(
     reveal(spec_smem_write_observed);
     let clk = pre.vclock[t][t] + 1;
     assert(post.vclock[t][t] == clk);
+    assert forall|u: int, r: int|
+        0 <= u < ctx.contexts.len() && 0 <= r
+            < ctx.contexts.len() implies #[trigger] post.vclock[u][r] >= pre.vclock[u][r] by {
+        if u != t {
+            assert(post.vclock[u] == pre.vclock[u]);
+        }
+    }
     assert forall|a: int, fenced: Set<int>, owner_warp: int| #[trigger]
         tma_epi_byte_causal_ok(
             pre,
@@ -188,6 +195,11 @@ pub proof fn lemma_cta_step_fence_proxy_async(
                     let (w, wclk) = pre.smem_last_write[a];
                     assert(pre.vclock[t][w as int] >= wclk);
                     assert(spec_smem_write_observed(pre, t, a));
+                }
+                let (w, wclk) = pre.smem_last_write[a];
+                assert forall|u: int| 32 * owner_warp <= u < 32 * owner_warp + 32 implies (
+                #[trigger] post.vclock[u])[w as int] >= wclk && !fenced.insert(t).contains(u) by {
+                    assert(u != t && post.vclock[u] == pre.vclock[u]);
                 }
             }
         }

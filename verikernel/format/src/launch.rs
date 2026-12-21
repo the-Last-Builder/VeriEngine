@@ -237,6 +237,10 @@ mod tests {
             CoreParamKind::Ptr { buf_id: 17 },
             CoreParamKind::ScalarDim { dim_id: 10 },
             CoreParamKind::TensorMap { map_id: 21 },
+            CoreParamKind::PeerPtrTable {
+                buf_id: 17,
+                rank_count: 8,
+            },
         ]
         .into_iter()
         .enumerate()

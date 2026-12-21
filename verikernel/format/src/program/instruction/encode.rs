@@ -390,6 +390,48 @@ pub(crate) fn put_inst(out: &mut Vec<u8>, v: &KernelInst, Ghost(t): Ghost<Seq<u8
         } => put_wgmma_rs(out, d_regs, *a_r4, desc_b.id, *n_dim, *scale_d, *trans_b, Ghost(t)),
         KernelInst::WgmmaCommitGroup => put_tag(out, 55, Ghost(t)),
         KernelInst::WgmmaWaitGroup { max_pending } => put_wait_group(out, *max_pending, Ghost(t)),
+        KernelInst::RsqrtApproxFtzF32 { dst_f, src_f } => put_two_words(
+            out,
+            57,
+            dst_f.id,
+            src_f.id,
+            Ghost(t),
+        ),
+        KernelInst::LdGlobalU32 { dst_r, addr_rd } => put_two_words(
+            out,
+            58,
+            dst_r.id,
+            addr_rd.id,
+            Ghost(t),
+        ),
+        KernelInst::StGlobalU32 { addr_rd, val_r } => put_two_words(
+            out,
+            59,
+            addr_rd.id,
+            val_r.id,
+            Ghost(t),
+        ),
+        KernelInst::LdGlobalU64 { dst_rd, addr_rd } => put_two_words(
+            out,
+            60,
+            dst_rd.id,
+            addr_rd.id,
+            Ghost(t),
+        ),
+        KernelInst::LdAcquireSysGlobalU32 { dst_r, addr_rd } => put_two_words(
+            out,
+            61,
+            dst_r.id,
+            addr_rd.id,
+            Ghost(t),
+        ),
+        KernelInst::StReleaseSysGlobalU32 { addr_rd, val_r } => put_two_words(
+            out,
+            62,
+            addr_rd.id,
+            val_r.id,
+            Ghost(t),
+        ),
     }
 }
 

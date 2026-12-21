@@ -177,6 +177,7 @@ proof fn lemma_epilogue_facts(
 }
 
 /// Epilogue part 1 (2 steps): `rcp.approx.ftz` + `mul.rn`.
+#[verifier::rlimit(50)]
 pub(super) proof fn lemma_epilogue_div(
     s: &OpSpec,
     l: &CoreLaunch,

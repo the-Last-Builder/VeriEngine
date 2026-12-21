@@ -42,6 +42,14 @@ pub open spec fn empty_ideal() -> IdealValues {
     IdealValues { regs: Map::empty(), words: Map::empty() }
 }
 
+/// Ill-formed sentinel cut marking an address last written by a non-floating
+/// integer store. Because `!nonfloat_cut().wf()` and `nonfloat_cut() != Cut::point(x)`,
+/// it can never be loaded into `%f` or satisfy `quantity::agrees` on a floating cell.
+#[verifier::opaque]
+pub open spec fn nonfloat_cut() -> Cut {
+    Cut { lower: ISet::new(|_q: real| false) }
+}
+
 // The two Options answer different questions. A missing override permits
 // decoding; a missing result means there is no usable ideal value. Even an
 // override cannot turn nonfinite bits into a valid arithmetic operand.
@@ -121,6 +129,9 @@ pub open spec fn store_provenance(inst: KernelInst, pre: ThreadState, v: IdealVa
             Some(x) => Some(Some(x)),
             None => None,
         },
+        KernelInst::StGlobalU32 { .. } | KernelInst::StReleaseSysGlobalU32 { .. } => Some(
+            Some(nonfloat_cut()),
+        ),
         _ => None,
     }
 }
@@ -164,7 +175,9 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             Err(_) => None,
         },
         KernelInst::StGlobalF32 { addr_rd, .. }
-        | KernelInst::StGlobalF32AsBf16 { addr_rd, .. } => match (
+        | KernelInst::StGlobalF32AsBf16 { addr_rd, .. }
+        | KernelInst::StGlobalU32 { addr_rd, .. }
+        | KernelInst::StReleaseSysGlobalU32 { addr_rd, .. } => match (
             spec_current_rd(pre, addr_rd),
             store_provenance(inst, pre, v),
         ) {
@@ -224,6 +237,17 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             ),
             _ => None,
         },
+        KernelInst::RsqrtApproxFtzF32 { dst_f, src_f } => match ideal_reg(pre, v, src_f) {
+            Some(x) if x.wf() && x.above(0real) => Some(
+                write_ideal_reg(v, dst_f, Some(crate::hardware::rsqrt::ideal(x))),
+            ),
+            _ => None,
+        },
+        // Integer loads supply indices without altering floating provenance;
+        // integer stores are handled above by writing `nonfloat_cut()`.
+        KernelInst::LdGlobalU32 { .. }
+        | KernelInst::LdGlobalU64 { .. }
+        | KernelInst::LdAcquireSysGlobalU32 { .. } => Some(v),
         // Max is arithmetic, not a predicate-controlled move. Two physical
         // ones can stand for 1 and 1 + 2^-24; take the larger exact value.
         KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => match (

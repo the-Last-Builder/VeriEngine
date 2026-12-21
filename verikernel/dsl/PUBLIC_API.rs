@@ -153,6 +153,8 @@ pub enum Error {
     NestedParamDeclaration,
     /// Tensor-map rank, box dimensions, or element strides are out of range.
     InvalidTensorMapShape,
+    /// Peer pointer table must name at least one rank.
+    InvalidRankCount(u32),
     /// Static shared barrier region is smaller than 8 bytes.
     ShortBarrierRegion,
     /// Barrier expected arrival count must be in `1..(1 << 20)`.
@@ -179,7 +181,7 @@ pub enum Error {
     OpBoundAbi,
     /// Parameter name is not a valid unique PTX identifier.
     InvalidParamName,
-    /// Pointer parameter storage must be F32 or BF16.
+    /// Pointer parameter storage must be F32, BF16, U32, I32 or U64.
     UnsupportedPointerStorage(Storage),
     /// Operator math-interface projection failed.
     Projection(Error),
@@ -244,6 +246,29 @@ impl<'k> Kernel<'k> {
     pub fn mbarrier_arrive(&mut self, target: impl Into<Mbarrier<'k>>) -> Result<()>;
     /// Lowering retries `try_wait.parity` until the returned predicate is true.
     pub fn mbarrier_wait_parity(&mut self, dst: Reg<'k, Pred>, target: impl Into<Mbarrier<'k>>, parity: impl Into<Source<'k, Reg32>>) -> Result<Def<'k, Pred>>;
+    /// Load a 32-bit unsigned word from global memory (`ld.global.u32`).
+    pub fn ld_global_u32(&mut self, dst: Reg<'k, Reg32>, addr: Def<'k, Reg64>) -> Result<Def<'k, Reg32>>;
+    /// Store a 32-bit unsigned word to global memory (`st.global.u32`).
+    pub fn st_global_u32(&mut self, addr: Def<'k, Reg64>, value: Def<'k, Reg32>) -> Result<()>;
+    /// Load a 64-bit unsigned word, such as one peer base address, from
+    /// global memory (`ld.global.u64`).
+    pub fn ld_global_u64(&mut self, dst: Reg<'k, Reg64>, addr: Def<'k, Reg64>) -> Result<Def<'k, Reg64>>;
+    /// Perform one system-scope acquire load of a 32-bit mailbox word
+    /// (`ld.acquire.sys.global.u32`). It neither polls nor waits for a value.
+    pub fn ld_acquire_sys_global_u32(&mut self, dst: Reg<'k, Reg32>, addr: Def<'k, Reg64>) -> Result<Def<'k, Reg32>>;
+    /// Perform one system-scope release store of a 32-bit mailbox word
+    /// (`st.release.sys.global.u32`).
+    pub fn st_release_sys_global_u32(&mut self, addr: Def<'k, Reg64>, value: Def<'k, Reg32>) -> Result<()>;
+    /// Approximate the reciprocal square root with `rsqrt.approx.ftz.f32`.
+    pub fn rsqrt_approx_ftz_f32(&mut self, dst: Reg<'k, RegF32>, src: Def<'k, RegF32>) -> Result<Def<'k, RegF32>>;
+    /// Append a `.u64` peer pointer table parameter after the ordinary
+    /// arguments and load its address. The table holds `rank_count`
+    /// little-endian 64-bit base addresses of symmetric copies of the
+    /// buffer behind `port`; it is not that buffer.
+    pub fn peer_ptr_table<A, D, const R: usize>(&mut self, dst: Reg<'k, Reg64>, port: Port<'k, A, D, R>, rank_count: u32) -> Result<Def<'k, Reg64>>;
+    /// Declare and load a named peer pointer table parameter in a standalone
+    /// `build_unverified` kernel opening. Rejected in `OpSpec`-bound `build`.
+    pub fn param_peer_ptr_table(&mut self, dst: Reg<'k, Reg64>, name: &str, rank_count: u32) -> Result<Def<'k, Reg64>>;
     /// Observe an F32 definition for top-level `represents` or scoped
     /// (`represents_point`, `represents_symbolic`, `represents_prefix`) hints.
     /// Top-level `represents` on a nested definition fails finalization with
@@ -302,9 +327,10 @@ impl<'k> Kernel<'k> {
     pub fn param_u32(&mut self, dst: Reg<'k, Reg32>, name: &str) -> Result<Def<'k, Reg32>>;
     /// Load a 32-bit unsigned scalar parameter (`Storage::U32`) into a 32-bit register.
     pub fn ld_param_u32<A>(&mut self, dst: Reg<'k, Reg32>, port: Port<'k, A, Int, 0>) -> Result<Def<'k, Reg32>>;
-    /// Load the global byte address of an F32 or BF16 tensor parameter.
-    /// Address arithmetic and the choice of transfer instruction remain explicit.
-    pub fn ld_param_u64<A, const R: usize>(&mut self, dst: Reg<'k, Reg64>, port: Port<'k, A, Real, R>) -> Result<Def<'k, Reg64>>;
+    /// Load the global byte address of an F32, BF16, U32 or I32 buffer.
+    /// For a table of 64-bit peer addresses, use `peer_ptr_table` or
+    /// `param_peer_ptr_table`.
+    pub fn ld_param_u64<A, D, const R: usize>(&mut self, dst: Reg<'k, Reg64>, port: Port<'k, A, D, R>) -> Result<Def<'k, Reg64>>;
     /// Read a PTX special register such as thread or CTA coordinates.
     pub fn read_special(&mut self, dst: Reg<'k, Reg32>, reg: SpecialReg) -> Result<Def<'k, Reg32>>;
     /// Copy or materialize a 32-bit unsigned value (`mov.u32`).

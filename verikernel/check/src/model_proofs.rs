@@ -31,6 +31,7 @@ pub mod operational_bounds;
 pub mod operational_events;
 pub mod operational_state;
 pub mod operational_step;
+pub mod peer;
 pub mod satisfaction;
 pub mod satisfaction_bridge;
 pub mod satisfaction_grid;

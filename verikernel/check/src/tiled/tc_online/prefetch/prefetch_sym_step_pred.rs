@@ -244,6 +244,9 @@ fn pf_step_selp(
                 ),
                 _ => {},
             }
+            let v = pf_eval_u32(l, place, ctx, ec, val)->Some_0;
+            assert(0 <= v < 4294967296);
+            assert(spec_eval_selp_u32(th, a_u32, b_u32, pred) == Ok(v));
             lemma_pf_agrees_set_r(*st, next, ac, th, iv, dst_r);
         }
     }

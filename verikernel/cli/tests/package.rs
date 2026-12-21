@@ -3,6 +3,7 @@
 
 mod tiled_sota;
 mod verigraph_binder;
+mod word_access;
 
 use std::collections::BTreeMap;
 use std::fs;

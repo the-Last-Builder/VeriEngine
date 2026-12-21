@@ -261,6 +261,7 @@ pub mod index {
 
     verus! {
 
+#[verifier::rlimit(30)]
 pub proof fn lemma_grid_index_steps(
     l: &CoreLaunch,
     base: ThreadContext,

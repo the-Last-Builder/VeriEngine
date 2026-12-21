@@ -3,6 +3,7 @@
 mod decode_bulk;
 mod decode_float;
 mod decode_int;
+mod decode_word;
 mod encode;
 
 use super::operands::*;
@@ -10,6 +11,7 @@ use crate::wire::*;
 use decode_bulk::{get_barrier, get_bulk, get_matrix, get_memory};
 use decode_float::{get_float, get_select_and_convert};
 use decode_int::{get_inputs, get_integer, get_wide_and_predicate};
+use decode_word::get_word_access;
 pub(super) use encode::put_inst;
 use verikernel_model::ir::*;
 use verikernel_model::machine::*;
@@ -221,6 +223,18 @@ pub open spec fn inst_parts(v: KernelInst, t: Seq<u8>) -> (u8, Seq<u8>) {
         ),
         KernelInst::WgmmaCommitGroup => (55, t),
         KernelInst::WgmmaWaitGroup { max_pending } => (56, word(max_pending, t)),
+        KernelInst::RsqrtApproxFtzF32 { dst_f, src_f } => (57, word(dst_f.id, word(src_f.id, t))),
+        KernelInst::LdGlobalU32 { dst_r, addr_rd } => (58, word(dst_r.id, word(addr_rd.id, t))),
+        KernelInst::StGlobalU32 { addr_rd, val_r } => (59, word(addr_rd.id, word(val_r.id, t))),
+        KernelInst::LdGlobalU64 { dst_rd, addr_rd } => (60, word(dst_rd.id, word(addr_rd.id, t))),
+        KernelInst::LdAcquireSysGlobalU32 { dst_r, addr_rd } => (
+            61,
+            word(dst_r.id, word(addr_rd.id, t)),
+        ),
+        KernelInst::StReleaseSysGlobalU32 { addr_rd, val_r } => (
+            62,
+            word(addr_rd.id, word(val_r.id, t)),
+        ),
     }
 }
 
@@ -289,6 +303,9 @@ pub(super) fn get_inst(s: &[u8]) -> (r: Result<(KernelInst, &[u8]), WireError>)
     }
     if op <= 56 {
         return get_matrix(op, s);
+    }
+    if op <= 62 {
+        return get_word_access(op, s);
     }
     proof {
         reveal(inst_parts);

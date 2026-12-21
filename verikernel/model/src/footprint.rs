@@ -28,15 +28,6 @@ pub open spec fn spec_candidate_prefix(
         }
 }
 
-/// Floating-point data can affect success, but never a branch or address in this subset.
-pub open spec fn spec_same_control(a: ThreadState, b: ThreadState) -> bool {
-    &&& a == ThreadState { h: a.h, f: a.f, mem: a.mem, ..b }
-    &&& a.h.len() == b.h.len()
-    &&& forall|i: int| 0 <= i < a.h.len() ==> (#[trigger] a.h[i] is Some) == (b.h[i] is Some)
-    &&& a.f.len() == b.f.len()
-    &&& forall|i: int| 0 <= i < a.f.len() ==> (#[trigger] a.f[i] is Some) == (b.f[i] is Some)
-}
-
 /// Match the fetched instruction and its evaluated byte address *before* checking
 /// whether the candidate can commit. No candidate byte need be present.
 pub open spec fn spec_matches_attempt(

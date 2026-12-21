@@ -1,4 +1,4 @@
-//! Total ideal execution before the first store or reciprocal. A raw move
+//! Total ideal execution before the first store, reciprocal or root. A raw move
 //! may carry a nonfinite word. Only an arithmetic use needs finite operands,
 //! which follows from the physical scalar step, not an initial register bound.
 use super::*;
@@ -22,7 +22,9 @@ pub open spec fn read_only(line: FlatPtxLine) -> bool {
     match line {
         FlatPtxLine::Inst { inst } => {
             &&& machine::constant_valid(inst)
-            &&& !(inst is StGlobalF32 || inst is StGlobalF32AsBf16 || inst is RcpApproxFtzF32)
+            &&& !(inst is StGlobalF32 || inst is StGlobalF32AsBf16 || inst is StGlobalU32
+                || inst is StReleaseSysGlobalU32 || inst is RcpApproxFtzF32
+                || inst is RsqrtApproxFtzF32)
         },
         _ => true,
     }

@@ -44,10 +44,10 @@ pub(super) proof fn lemma_load_eq_on_span(
     addr: int,
 )
     requires
-        d is Bf16 || d is F32,
+        element::transferable(d),
         m1.dom().contains(addr) && m1[addr] == m2[addr],
         m1.dom().contains(addr + 1) && m1[addr + 1] == m2[addr + 1],
-        d is F32 ==> m1.dom().contains(addr + 2) && m1[addr + 2] == m2[addr + 2]
+        element::width(d) == 4 ==> m1.dom().contains(addr + 2) && m1[addr + 2] == m2[addr + 2]
             && m1.dom().contains(addr + 3) && m1[addr + 3] == m2[addr + 3],
     ensures
         spec_bytes_initialized(m1, addr, element::width(d)),
@@ -518,6 +518,7 @@ proof fn lemma_offset_lt_size(sh: Shape, p: Shape)
 /// Pointwise extraction of input-buffer disjointness from `out_buf` and initial
 /// memory load for one non-output cell `(bi, pos)`, keeping `general::binding`
 /// opaque inside `lemma_general_effects`.
+#[verifier::rlimit(80)]
 pub(super) proof fn lemma_general_input_cell_disjoint(
     s: &OpSpec,
     l: &CoreLaunch,
@@ -542,15 +543,40 @@ pub(super) proof fn lemma_general_input_cell_disjoint(
             let out_w = element::width(sp.out_dtype) as int;
             let out_base = base.params_u64[sp.out_buf] as int;
             let out_end = out_base + out_w * (size(buffer_shape(s, inp, sp.out_buf as int)) as int);
-            &&& element::supported(d)
+            &&& element::transferable(d)
+            &&& (bi == sp.q_buf || bi == sp.k_buf || bi == sp.v_buf ==> d is Bf16)
             &&& (a0 + dw <= out_base || out_end <= a0)
             &&& spec_bytes_initialized(mem, a0, dw as nat)
             &&& element::load(d, mem, a0) == old_bits(inp, bi as int, pos)
             &&& (forall|k: int| 0 <= k < dw ==> #[trigger] mem.dom().contains(a0 + k))
+            &&& (element::integer(d) ==> forall|
+                gc: OnlineGridCtx,
+                ns: Seq<nat>,
+                after: Map<int, int>,
+                a: int,
+            |
+                #![trigger grid_completion(gc.mem, after, gc.traces(ns)), after.dom().contains(a)]
+                #![trigger grid_completion(gc.mem, after, gc.traces(ns)), after[a]]
+                a0 <= a < a0 + dw && gc.mem == mem && ns.len() == gc.ctxs().len()
+                    && grid_completion(gc.mem, after, gc.traces(ns)) && gc.all_threads_ok(ns)
+                    && gc.view().out_base == out_base && gc.view().out_dtype == sp.out_dtype
+                    && gc.view().q_elems() == size(buffer_shape(s, inp, sp.out_buf as int)) && (
+                forall|t: int|
+                    0 <= t < gc.ctxs().len() ==> {
+                        let v = gc.view();
+                        let (b, h, i, c) = gc.env.layout.thread_coords_tuple(
+                            v,
+                            #[trigger] gc.ctxs()[t],
+                        );
+                        0 <= b < v.batch_prod && 0 <= h < v.heads && 0 <= i < v.seq_len && 0 <= c
+                            < 128
+                    }) ==> after.dom().contains(a) && after[a] == mem[a])
         }),
 {
     reveal(OnlineReduceSpec::valid);
     reveal(general::binding);
+    assert(general::buffer_interval(s, l, inp, base, bi));
+    assert(general::buffer_interval(s, l, inp, base, sp.out_buf));
     let d = buffer_dtype_at(s, bi as int);
     let dw = element::width(d) as int;
     let a0 = general::cell_address(s, inp, base, bi, pos);
@@ -559,8 +585,6 @@ pub(super) proof fn lemma_general_input_cell_disjoint(
     let out_w = element::width(sp.out_dtype) as int;
     let out_base = base.params_u64[sp.out_buf] as int;
     let out_end = out_base + out_w * (size(o_sh) as int);
-    assert(general::buffer_interval(s, l, inp, base, bi));
-    assert(general::buffer_interval(s, l, inp, base, sp.out_buf));
     let _ = (base.params_u64[bi], base.params_u64[sp.out_buf]);
     assert(general::cell(s, inp, bi, pos));
     assert(readable_buffer(s, bi as int));
@@ -589,8 +613,75 @@ pub(super) proof fn lemma_general_input_cell_disjoint(
     ;
     reveal_with_fuel(spec_bytes_initialized, 5);
     assert(mem.dom().contains(a0) && mem.dom().contains(a0 + 1));
-    if d is F32 {
+    if dw == 4 {
         assert(mem.dom().contains(a0 + 2) && mem.dom().contains(a0 + 3));
+    }
+    assert(forall|k: int| 0 <= k < dw ==> #[trigger] mem.dom().contains(a0 + k));
+    assert(a0 + dw <= out_base || out_end <= a0);
+    assert(o_sh == buffer_shape(s, inp, sp.out_buf as int));
+    if element::integer(d) {
+        // An extra integer input is outside the output span just like a floating input.
+        // Every thread writes only its last event, within that span.
+        assert forall|gc: OnlineGridCtx, ns: Seq<nat>, after: Map<int, int>, a: int|
+            #![trigger grid_completion(gc.mem, after, gc.traces(ns)), after.dom().contains(a)]
+            #![trigger grid_completion(gc.mem, after, gc.traces(ns)), after[a]]
+            a0 <= a < a0 + dw && gc.mem == mem && ns.len() == gc.ctxs().len() && grid_completion(
+                gc.mem,
+                after,
+                gc.traces(ns),
+            ) && gc.all_threads_ok(ns) && gc.view().out_base == out_base && gc.view().out_dtype
+                == sp.out_dtype && gc.view().q_elems() == size(
+                buffer_shape(s, inp, sp.out_buf as int),
+            ) && (forall|t: int|
+                0 <= t < gc.ctxs().len() ==> {
+                    let v = gc.view();
+                    let (b, h, i, c) = gc.env.layout.thread_coords_tuple(
+                        v,
+                        #[trigger] gc.ctxs()[t],
+                    );
+                    0 <= b < v.batch_prod && 0 <= h < v.heads && 0 <= i < v.seq_len && 0 <= c < 128
+                }) implies after.dom().contains(a) && after[a] == mem[a] by {
+            let traces = gc.traces(ns);
+            let v = gc.view();
+            assert(grid_byte_effect(gc.mem, after, traces, a));
+            assert forall|t: int| !#[trigger] thread_writes_byte(traces, t, a) by {
+                if thread_writes_byte(traces, t, a) {
+                    let m = choose|m: int|
+                        occurrence(traces, t, m) && writes_byte(#[trigger] traces[t][m], a);
+                    let (b, h, i, c) = gc.env.layout.thread_coords_tuple(v, gc.ctxs()[t]);
+                    let row = (b * (v.heads as int) + h) * (v.seq_len as int) + i;
+                    lemma_thread_run_events(
+                        gc.lines(),
+                        gc.ctxs()[t],
+                        gc.init(),
+                        v,
+                        gc.sp.mask,
+                        gc.sp.abs_tol,
+                        row,
+                        b * (v.kv_heads as int) + h / (v.per_group as int),
+                        i,
+                        c,
+                        ns[t],
+                    );
+                    if m < traces[t].len() - 1 {
+                        assert(v.read_event_valid(traces[t].drop_last()[m]));
+                    }
+                    assert(m == traces[t].len() - 1);
+                    assert(0 <= row * 128 + c < v.q_elems()) by (nonlinear_arith)
+                        requires
+                            0 <= b < v.batch_prod,
+                            0 <= h < v.heads,
+                            0 <= i < v.seq_len,
+                            0 <= c < 128,
+                            row == (b * (v.heads as int) + h) * (v.seq_len as int) + i,
+                            v.q_elems() == v.batch_prod * v.heads * v.seq_len * 128,
+                    ;
+                    assert(out_base <= a < out_end);
+                }
+            }
+            assert(mem.dom().contains(a0 + (a - a0)));
+            assert(byte_unchanged(gc.mem, after, a));
+        }
     }
 }
 

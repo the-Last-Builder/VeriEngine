@@ -321,6 +321,7 @@ fn valid_inst_regs(p: &KernelProgram, inst: &KernelInst, Ghost(l): Ghost<&CoreLa
             && valid_f32_operand(p, *a_f32) && b_f.id < p.reg_f_count && pred.id < p.reg_p_count,
         KernelInst::Ex2ApproxF32 { dst_f, src_f, .. }
         | KernelInst::RcpApproxFtzF32 { dst_f, src_f }
+        | KernelInst::RsqrtApproxFtzF32 { dst_f, src_f }
         | KernelInst::ShflSyncBflyF32 { dst_f, src_f, .. } => dst_f.id < p.reg_f_count && src_f.id
             < p.reg_f_count,
         KernelInst::CvtRnBf16x2F32 { dst_r, hi_f, lo_f } => dst_r.id < p.reg_r_count && hi_f.id
@@ -329,6 +330,14 @@ fn valid_inst_regs(p: &KernelProgram, inst: &KernelInst, Ghost(l): Ghost<&CoreLa
             < p.reg_rd_count,
         KernelInst::StGlobalF32 { addr_rd, val_f } => addr_rd.id < p.reg_rd_count && val_f.id
             < p.reg_f_count,
+        KernelInst::LdGlobalU32 { dst_r, addr_rd }
+        | KernelInst::LdAcquireSysGlobalU32 { dst_r, addr_rd } => dst_r.id < p.reg_r_count
+            && addr_rd.id < p.reg_rd_count,
+        KernelInst::StGlobalU32 { addr_rd, val_r }
+        | KernelInst::StReleaseSysGlobalU32 { addr_rd, val_r } => addr_rd.id < p.reg_rd_count
+            && val_r.id < p.reg_r_count,
+        KernelInst::LdGlobalU64 { dst_rd, addr_rd } => dst_rd.id < p.reg_rd_count && addr_rd.id
+            < p.reg_rd_count,
         KernelInst::LdGlobalBf16ToF32 { dst_f, tmp_h, addr_rd } => dst_f.id < p.reg_f_count
             && tmp_h.id < p.reg_h_count && addr_rd.id < p.reg_rd_count,
         KernelInst::StGlobalF32AsBf16 { addr_rd, tmp_h, val_f } => addr_rd.id < p.reg_rd_count

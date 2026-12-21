@@ -105,6 +105,8 @@ pub proof fn lemma_epi_stmatrix_unpack(
     hide(smem_free_of_pending_wgmma);
     hide(smem_free_of_unread_stores);
     hide(warp_mat::stored);
+    hide(warp_mat::matrix_addr);
+    hide(warp_mat::footprint);
     reveal(cta_step_warp);
     let leader = 32 * gw_pc.0;
     let w_pre = pre.threads.subrange(leader, leader + 32);
@@ -147,6 +149,19 @@ pub proof fn lemma_epi_stmatrix_unpack(
         }
     }
     let fp = warp_mat::footprint(args.2);
+    assert forall|a: int| #[trigger] fp.contains(a) implies post.smem.dom().contains(a)
+        && post.smem.dom().contains(a + 1) && 0 <= post.smem[a] < 256 && 0 <= post.smem[a + 1]
+        < 256 by {
+        let half = warp_mat::stored(
+            env.warp_state(pre, gw_pc.0),
+            smem_halves(pre.smem),
+            r,
+            args.0,
+            false,
+        )[a];
+        assert(post.smem.get(a) == Some((half % 256) as int));
+        assert(post.smem.get(a + 1) == Some((half / 256) as int));
+    }
     let wb = fp.union(fp.map(|a: int| a + 1));
     assert forall|a: int| !wb.contains(a) implies !fp.contains(a) && !fp.contains(a - 1) by {
         if fp.contains(a - 1) {

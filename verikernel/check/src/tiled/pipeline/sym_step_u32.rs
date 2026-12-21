@@ -557,12 +557,15 @@ pub fn step_u32_and(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &Sy
 }
 
 /// Helper: step `AndB32` for WGMMA low-14 and swizzle masks.
-#[verifier::rlimit(25)]
 pub fn step_u32_and_mask(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env: &SymEnv) -> (out:
     Option<SymRegFile>)
     ensures
         out is Some ==> pure_step_valid(l, *env, *st, *inst, out->Some_0),
 {
+    hide(spec_and_b32);
+    hide(eval_sym_u32);
+    hide(LocalMatRow::eval_row);
+    hide(LocalMatRow::eval_col_base);
     match *inst {
         KernelInst::AndB32 { dst_r, src_r, mask } => {
             if (dst_r.id as usize) >= st.r.len() || (src_r.id as usize) >= st.r.len() {
@@ -622,20 +625,30 @@ pub fn step_u32_and_mask(st: &SymRegFile, inst: &KernelInst, l: &CoreLaunch, env
                 } by {
                     lemma_agrees_shapes(st, &s, l, &inp, place, ctx, ec, th, iv);
                     let sv = eval_sym_u32(&s, l, &inp, place, ctx, ec, lv)->Some_0;
+                    assert(eval_sym_u32(&s, l, &inp, place, ctx, ec, lv) == Some(sv)) by {
+                        reveal(eval_sym_u32);
+                    }
                     lemma_agrees_r(st, &s, l, &inp, place, ctx, ec, th, iv, src_r, sv);
                     lemma_and_b32(sv as u32, mask);
-                    lemma_and_mask_props(sv as u32);
-                    match (lv, mask) {
-                        (SymU32::GmmaShr4 { region, slot_stride, const_off }, 0x3fff) => {
-                            let _ = placement::general_binding(l, place, region);
+                    assert(spec_eval_and_b32(th, src_r, mask) == Ok(((sv as u32) & mask) as int));
+                    let out_v = ((sv as u32) & mask) as int;
+                    assert(eval_sym_u32(&s, l, &inp, place, ctx, ec, res) == Some(out_v)) by {
+                        reveal(eval_sym_u32);
+                        if let SymU32::GmmaShr4 { region, slot_stride, const_off } = lv {
                             let slot = (ec.iter % ec.stages) as int;
                             let base = region_base_addr(l, place, region)->Some_0;
                             let addr = base + slot * (slot_stride as int) + (const_off as int);
-                            assert((addr / 16) % 16384 == (addr % 262144) / 16);
-                        },
-                        _ => {},
+                            assert(sv == addr / 16 && mask == 0x3fff);
+                            lemma_and_mask_props(sv as u32);
+                            lemma_mod_breakdown(addr, 16, 16384);
+                            lemma_fundamental_div_mod_converse(
+                                addr % 262144,
+                                16,
+                                sv % 16384,
+                                addr % 16,
+                            );
+                        }
                     }
-                    let out_v = eval_sym_u32(&s, l, &inp, place, ctx, ec, res)->Some_0;
                     lemma_agrees_update_r(
                         st,
                         &next,

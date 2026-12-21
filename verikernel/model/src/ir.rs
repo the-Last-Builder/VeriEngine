@@ -142,6 +142,7 @@ pub enum KernelInst {
     SelpF32 { dst_f: RegF32, a_f32: F32Operand, b_f: RegF32, pred: Pred },
     Ex2ApproxF32 { dst_f: RegF32, src_f: RegF32, ftz: bool },
     RcpApproxFtzF32 { dst_f: RegF32, src_f: RegF32 },
+    RsqrtApproxFtzF32 { dst_f: RegF32, src_f: RegF32 },
     CvtRnBf16x2F32 { dst_r: Reg32, hi_f: RegF32, lo_f: RegF32 },
     ShflSyncBflyF32 { dst_f: RegF32, src_f: RegF32, offset: u32, clamp: u32, membermask: u32 },
     // --- Global and matrix load/store ---
@@ -151,6 +152,15 @@ pub enum KernelInst {
     // pair. Counting only the F32 value and address misses a register use.
     LdGlobalBf16ToF32 { dst_f: RegF32, tmp_h: Reg16, addr_rd: Reg64 },
     StGlobalF32AsBf16 { addr_rd: Reg64, tmp_h: Reg16, val_f: RegF32 },
+    // Integer words use the aligned little-endian transfer of F32 words; the
+    // 64-bit load also reads peer base addresses from a pointer table.
+    LdGlobalU32 { dst_r: Reg32, addr_rd: Reg64 },
+    StGlobalU32 { addr_rd: Reg64, val_r: Reg32 },
+    LdGlobalU64 { dst_rd: Reg64, addr_rd: Reg64 },
+    // System-scope acquire load and release store of one mailbox word. Each
+    // is a single access: neither polls, retries nor waits for a value.
+    LdAcquireSysGlobalU32 { dst_r: Reg32, addr_rd: Reg64 },
+    StReleaseSysGlobalU32 { addr_rd: Reg64, val_r: Reg32 },
     LdMatrixX4B16 { dst_r4: [Reg32; 4], addr_r: Reg32, trans: bool },
     StMatrixX4B16 { addr_r: Reg32, vals_r4: [Reg32; 4], trans: bool },
     // --- TMA bulk async and proxy fences ---

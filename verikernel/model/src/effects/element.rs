@@ -8,13 +8,25 @@ pub open spec fn supported(d: Storage) -> bool {
     d is F32 || d is Bf16
 }
 
+/// 32-bit integer words moved by `operational::word`, laid out like F32 cells.
+/// They carry no F32 provenance; any value bound comes from the declared input
+/// range, not from the kernel. A 64-bit integer buffer has no cell here.
+pub open spec fn integer(d: Storage) -> bool {
+    d is U32 || d is I32
+}
+
+/// Floating or integer storage with a modeled global transfer of one whole cell.
+pub open spec fn transferable(d: Storage) -> bool {
+    supported(d) || integer(d)
+}
+
 pub open spec fn width(d: Storage) -> nat {
     d.bits() / 8
 }
 
 pub open spec fn address(d: Storage, base: int, i: int) -> int
     recommends
-        supported(d),
+        transferable(d),
 {
     base + (if d is Bf16 {
         2 * i
@@ -25,7 +37,7 @@ pub open spec fn address(d: Storage, base: int, i: int) -> int
 
 pub open spec fn load(d: Storage, mem: Map<int, int>, a: int) -> int
     recommends
-        supported(d),
+        transferable(d),
 {
     if d is Bf16 {
         spec_load_u16_le(mem, a)
@@ -36,7 +48,7 @@ pub open spec fn load(d: Storage, mem: Map<int, int>, a: int) -> int
 
 pub open spec fn bytes(d: Storage, word: int) -> Seq<int>
     recommends
-        supported(d),
+        transferable(d),
 {
     spec_u32_le_bytes(word).take(width(d) as int)
 }

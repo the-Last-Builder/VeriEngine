@@ -6,6 +6,7 @@ use verikernel_model::fragments::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::general::*;
 use verikernel_model::warp::matrix as warp_mat;
+use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
 verus! {
@@ -32,16 +33,23 @@ pub proof fn lemma_epi_lane(ctx: TcCtaCtx, gw: int, ord: int, r: int, c: int)
             &&& tc_o_row(ctx, t, oi) == tc_o_row(ctx, t, 8 * ord + 2 * i)
         }),
 {
+    hide(TcCtaCtx::q_cta_row0);
     let lane = 4 * (r % 8) + (c % 8) / 2;
     let i = (r % 16) / 8 + 2 * ((c % 16) / 8);
     let h = c % 2;
     let t = 32 * gw + lane;
     let oi = 8 * ord + 2 * i + h;
     let p = 8 * i + lane / 4;
+    lemma_fundamental_div_mod_converse(lane, 4, r % 8, (c % 8) / 2);
+    assert(r % 16 == 8 * ((r % 16) / 8) + r % 8);
+    assert(c % 16 == 8 * ((c % 16) / 8) + c % 8);
     assert(lane / 4 == r % 8 && 2 * (lane % 4) + h == c % 8);
-    assert(p % 16 == r % 16 && p / 16 == (c % 16) / 8);
+    lemma_fundamental_div_mod_converse(p, 16, (c % 16) / 8, r % 16);
+    lemma_fundamental_div_mod_converse(t, 32, gw, lane);
+    lemma_fundamental_div_mod_converse(t, 128, gw / 4, 32 * (gw % 4) + lane);
     assert(ctx.t_wg(t) == gw / 4 && ctx.t_warp(t) == gw % 4 && ctx.t_lane(t) == lane);
-    assert(oi / 4 == 2 * ord + (c % 16) / 8 && oi % 4 == 2 * ((r % 16) / 8) + h);
+    lemma_fundamental_div_mod_converse(oi, 4, 2 * ord + (c % 16) / 8, 2 * ((r % 16) / 8) + h);
+    assert(oi % 2 == h && (8 * ord + 2 * i) % 4 == 2 * ((r % 16) / 8));
 }
 
 pub proof fn lemma_epi_lane_value(

@@ -497,6 +497,14 @@ pub fn build_candidate(
                     swizzle,
                 }));
             }
+            CoreParamKind::PeerPtrTable { buf_id, .. } => {
+                if (buf_id as usize) >= spec.domain.buffers.len() {
+                    return Err(CandidateError::MissingBuffer(buf_id));
+                }
+                let param_idx =
+                    u32::try_from(idx).map_err(|_| CandidateError::MissingBuffer(buf_id))?;
+                args.push(KernelArgJson::Slice(ResourceSliceJson::param(param_idx)));
+            }
         }
     }
 

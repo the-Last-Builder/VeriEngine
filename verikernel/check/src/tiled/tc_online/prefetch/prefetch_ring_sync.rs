@@ -150,6 +150,20 @@ proof fn lemma_pf_wait_empty_empty_bars(
                 && slj.waited_empty && slj.lap == done_c) || (slj.active && slj.lap == done_c))
                 ==> b.observed)
         }
+        &&& (forall|g: nat|
+            #![trigger post.barrier_phase_vclock.dom().contains((mbj, g))]
+            #![trigger post.barrier_phase_tma.dom().contains((mbj, g))]
+            g < b.generation ==> {
+                let key = (mbj, g);
+                &&& post.barrier_phase_vclock.dom().contains(key)
+                &&& post.barrier_phase_vclock[key].len() == n
+                &&& post.barrier_phase_tma.dom().contains(key)
+                &&& tma_has_acquired(
+                    post.barrier_phase_tma[key],
+                    pf_full_bar(&rc.l, rc.place, rc.lay, sj),
+                    g,
+                )
+            })
     } by {
         let mbj = pf_empty_bar(&rc.l, rc.place, rc.lay, sj);
         if sj != si {
@@ -162,6 +176,7 @@ proof fn lemma_pf_wait_empty_empty_bars(
                 && post.barriers[mb].address == pre.barriers[mb].address && (
             pre.barriers[mb].observed ==> post.barriers[mb].observed));
         }
+        assert(post.barriers[mbj].generation == pre.barriers[mbj].generation);
     }
 }
 

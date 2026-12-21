@@ -144,14 +144,20 @@ proof fn lemma_init_pair(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, s: nat, ful
         tc_step_env(ctx).step_single(st, post, 0),
         post.threads[0].pc == st.threads[0].pc + 1,
 {
+    hide(tc_phase_ok);
+    hide(tc_unpub_ok);
+    hide(tc_bar_thread_ok);
+    hide(verikernel_model::launch::placement::general_binding);
     lemma_cta_regions_valid(ctx);
-    reveal(tc_inv_barriers);
-    assert(tc_bar_slot_ok(ctx, st, g, s));
     let a = if full {
         ctx.full_bar_addr(s)
     } else {
         ctx.empty_bar_addr(s)
     };
+    assert(!st.barriers.dom().contains(a)) by {
+        reveal(tc_inv_barriers);
+        assert(tc_bar_slot_ok(ctx, st, g, s));
+    }
     assert(a % 8 == 0 && smem_span_bound(&ctx.l, ctx.place(), a, 8));
     lemma_init_next(
         ctx,
@@ -166,6 +172,7 @@ proof fn lemma_init_pair(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, s: nat, ful
     )
 }
 
+#[verifier::rlimit(40)]
 pub proof fn lemma_tc_init_next(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> (post: CtaState)
     requires
         tc_full_cta_inv(ctx, st, g),
@@ -174,10 +181,18 @@ pub proof fn lemma_tc_init_next(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> (
         tc_step_env(ctx).step_single(st, post, 0),
         post.threads[0].pc == st.threads[0].pc + 1,
 {
+    hide(tc_phase_ok);
+    hide(tc_unpub_ok);
+    hide(tc_bar_slot_ok);
+    hide(tc_bar_thread_ok);
+    hide(spec_step);
+    hide(super::plan_types::persist_r_ids);
     lemma_prologue_geo_facts(ctx);
     lemma_prologue_pc_order(ctx);
     lemma_init_block_plan(ctx);
-    reveal(tc_inv_shapes);
+    assert(st.threads.len() == ctx.n_threads()) by {
+        reveal(tc_inv_shapes);
+    }
     lemma_init_leader_pre_facts(ctx, st, g);
     let th = st.threads[0];
     let pc = th.pc as int;
@@ -185,6 +200,9 @@ pub proof fn lemma_tc_init_next(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> (
     let start = pm.init_if_pc as int + 2;
     reveal(init_ring_bars_at);
     if pc == pm.bar0_pc - 2 {
+        assert(ctx.lines()[pc] == (FlatPtxLine::Inst {
+            inst: KernelInst::FenceMbarrierInitReleaseCluster,
+        }));
         let post = CtaState {
             threads: st.threads.update(0, spec_with_pc(th, th.pc + 1)),
             barrier_released: next_barrier_released(st, 0),
@@ -199,7 +217,10 @@ pub proof fn lemma_tc_init_next(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> (
     } else if pc < start {
         lemma_qbar_binding(ctx);
         lemma_q_bar_span(ctx);
-        reveal(tc_inv_barriers);
+        assert(!st.barriers.dom().contains(ctx.q_bar_addr())) by {
+            assert(g.q_phase is Uninit);
+            reveal(tc_inv_barriers);
+        }
         lemma_init_next(ctx, st, g, ctx.q_bar_addr(), 1)
     } else if pc < start + 2 {
         lemma_init_pair(ctx, st, g, 0, pc == start)
@@ -208,8 +229,10 @@ pub proof fn lemma_tc_init_next(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> (
         let s = 1 + off / 4;
         let part = off % 4;
         assert(1 <= s < ctx.geo().stages && (s * 8) as u32 as int == s * 8);
+        assert(pc == start + 2 + 4 * (s - 1) + part);
         let _ = ctx.lines()[start + 2 + 4 * (s - 1)];
         if part == 0 || part == 2 {
+            assert(ctx.lines()[pc]->Inst_inst is AddU32);
             let base = if part == 0 {
                 ctx.full_bar_addr(0)
             } else {
@@ -217,6 +240,7 @@ pub proof fn lemma_tc_init_next(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost) -> (
             };
             lemma_exec_u32_alu(tc_step_env(ctx), st, 0, pm.init_addr_r, (base + s * 8) % 4294967296)
         } else {
+            assert(ctx.lines()[pc]->Inst_inst is MbarrierInit);
             lemma_init_pair(ctx, st, g, s as nat, part == 1)
         }
     }

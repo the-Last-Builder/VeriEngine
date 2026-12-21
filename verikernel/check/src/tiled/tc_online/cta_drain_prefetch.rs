@@ -217,37 +217,23 @@ proof fn lemma_prefetch_expect(ctx: TcCtaCtx, st: CtaState, g: TcCtaGhost, s: in
         post.threads[0].pc == st.threads[0].pc + 1,
 {
     hide(persist_r_ids);
+    hide(tma_load_4d_at);
+    hide(tc_phase_ok);
     lemma_prologue_geo_facts(ctx);
     lemma_prologue_pc_order(ctx);
-    lemma_prologue_loop_pcs(ctx);
     lemma_prefetch_layout(ctx);
-    lemma_geo_byte_sizes(ctx);
     lemma_cta_regions_valid(ctx);
-    lemma_cta_ctx_coords(ctx);
     reveal(tc_inv_shapes);
-    lemma_load_leader_regs(ctx, st, g);
     lemma_issue_thread(ctx, st, g);
     lemma_prefetch_input(ctx, st, g, s);
     lemma_tc_idle_group(ctx, st, g, 0);
-    assert(st.pending_stores.len() == 0) by {
-        reveal(tc_inv_pending);
-        if st.pending_stores.len() > 0 {
-            assert(tc_pending_store_ok(ctx, g, st.pending_stores[0]));
-        }
-    }
     let geo = ctx.geo();
-    let pc = st.threads[0].pc as int;
     let env = tc_step_env(ctx);
     let mb = ctx.full_bar_addr(s as nat);
-    lemma_prefetch_bound(ctx, s);
-    lemma_kv_offsets(ctx, s as nat, 0);
     assert(mb % 8 == 0 && smem_span_bound(&ctx.l, ctx.place(), mb, 8));
     lemma_prefetch_arrival_plan(ctx, s);
     lemma_kv_expect_tx_ready(ctx, st, g, s as nat);
-    assert(st.barriers[mb].generation == 0) by {
-        reveal(tc_inv_barriers);
-        assert(tc_bar_slot_ok(ctx, st, g, s as nat));
-    }
+    assert(spec_current_r(st.threads[0], ctx.pm.pref_f_r) == Ok(mb));
     lemma_exec_mbar_expect_tx(env, st, 0, mb, (2 * geo.kv_tile_bytes) as u32)
 }
 

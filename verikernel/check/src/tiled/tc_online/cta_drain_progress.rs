@@ -83,7 +83,7 @@ proof fn lemma_hopper_peers(ctx: TcCtaCtx, st: CtaState, post: CtaState)
             0 <= t < n && hopper_pc(ctx, st.threads[t].pc) && #[trigger] hopper_step_env(
                 ctx,
             ).step_single(st, post, t);
-        reveal(cta_step_single_thread);
+        super::cta_drain_clocks::lemma_scalar_effect(hopper_step_env(ctx), st, post, t);
     } else if exists|w: int, pc: nat|
         0 <= w && 32 * w + 32 <= n && hopper_pc(ctx, pc) && #[trigger] hopper_vt_env(ctx).step_warp(
             st,
@@ -96,12 +96,11 @@ proof fn lemma_hopper_peers(ctx: TcCtaCtx, st: CtaState, post: CtaState)
                 ctx,
             ).step_warp(st, post, w, pc);
         lemma_tc_warp_scope(ctx, st, post, w, pc);
+        super::cta_drain_peers::lemma_warp_peers(ctx, st, post, w, pc);
         assert forall|u: int| 0 <= u < n implies hopper_pc(ctx, st.threads[u].pc) || (
         #[trigger] post.threads[u]) == st.threads[u] by {
             if 32 * w <= u < 32 * w + 32 {
                 assert(st.threads[32 * w + (u - 32 * w)].pc == pc);
-            } else {
-                reveal(cta_step_warp);
             }
         }
     } else if exists|w: int, pc: nat|

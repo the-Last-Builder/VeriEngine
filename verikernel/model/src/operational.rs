@@ -22,7 +22,8 @@
 //! operand faults.
 //!
 //! F32 arithmetic: explicit `.rn` add, subtract, multiply and fused multiply-add,
-//! plus `max.f32`, `ex2.approx.ftz.f32` and `rcp.approx.ftz.f32`, use the
+//! plus `max.f32`, `ex2.approx.ftz.f32`, `rcp.approx.ftz.f32` and
+//! `rsqrt.approx.ftz.f32`, use the
 //! target's scalar relations. Non-FTZ `ex2` is unsupported. Each successful arithmetic
 //! step consumes one dynamic choice, even on a loop revisit. A
 //! definite exceptional result and an unsupported numerical case are distinct faults.
@@ -30,8 +31,10 @@
 //! Global F32 loads and stores transfer four aligned little-endian bytes.
 //! `LdGlobalBf16ToF32` and `StGlobalF32AsBf16` transfer two aligned bytes and
 //! write the real halfword scratch register. Widening is exact; narrowing
-//! consumes one dynamic choice. The first absent input byte faults. A store
-//! initializes every byte it transfers. Other instructions outside this
+//! consumes one dynamic choice. `word` transfers aligned integer words: four
+//! bytes to or from `%r` (including the system-scope acquire load and release
+//! store) and eight bytes into `%rd`. The first absent input byte faults. A
+//! store initializes every byte it transfers. Other instructions outside this
 //! subset fault with `UnsupportedInstruction`; see `spec_supported_inst`.
 //!
 //! Successful global memory reads and writes are recorded as ordered `MemoryEvent` values by
@@ -86,6 +89,7 @@
 //!    not assert final-kernel correctness or authorize `PASS`.
 pub mod bf16;
 pub mod scalar;
+pub mod word;
 
 use crate::ir::*;
 use crate::launch::{CmpOp, TargetArch};
@@ -990,7 +994,9 @@ pub open spec fn spec_transport_inst(inst: KernelInst) -> bool {
 pub open spec fn spec_supported_inst(inst: KernelInst) -> bool {
     spec_transport_inst(inst) || inst is MovF32 || inst is SelpF32 || scalar::spec_scalar_dst(
         inst,
-    ) is Some || inst is LdGlobalBf16ToF32 || inst is StGlobalF32AsBf16
+    ) is Some || inst is LdGlobalBf16ToF32 || inst is StGlobalF32AsBf16 || inst is LdGlobalU32
+        || inst is StGlobalU32 || inst is LdGlobalU64 || inst is LdAcquireSysGlobalU32
+        || inst is StReleaseSysGlobalU32
 }
 
 /// Executes one supported instruction without changing `pc`. Every unsupported variant
@@ -1099,6 +1105,14 @@ pub open spec fn spec_exec_inst(inst: KernelInst, ctx: ThreadContext, s: ThreadS
             val_f,
             0,
         ) {
+            Ok((t, _)) => Ok(t),
+            Err(f) => Err(f),
+        },
+        KernelInst::LdGlobalU32 { .. }
+        | KernelInst::StGlobalU32 { .. }
+        | KernelInst::LdGlobalU64 { .. }
+        | KernelInst::LdAcquireSysGlobalU32 { .. }
+        | KernelInst::StReleaseSysGlobalU32 { .. } => match word::spec_exec(s, inst, 0) {
             Ok((t, _)) => Ok(t),
             Err(f) => Err(f),
         },
@@ -1323,6 +1337,13 @@ pub open spec fn spec_fetched_access(line: FlatPtxLine) -> Option<(Reg64, bool, 
         FlatPtxLine::Inst { inst: KernelInst::StGlobalF32AsBf16 { addr_rd, .. } } => Some(
             (addr_rd, true, 2),
         ),
+        FlatPtxLine::Inst { inst: KernelInst::LdGlobalU32 { .. } }
+        | FlatPtxLine::Inst { inst: KernelInst::StGlobalU32 { .. } }
+        | FlatPtxLine::Inst { inst: KernelInst::LdGlobalU64 { .. } }
+        | FlatPtxLine::Inst { inst: KernelInst::LdAcquireSysGlobalU32 { .. } }
+        | FlatPtxLine::Inst { inst: KernelInst::StReleaseSysGlobalU32 { .. } } => word::spec_access(
+            line->Inst_inst,
+        ),
         _ => None,
     }
 }
@@ -1330,10 +1351,12 @@ pub open spec fn spec_fetched_access(line: FlatPtxLine) -> Option<(Reg64, bool, 
 /// Only the requested bytes participate, even for a load at the address limit.
 pub open spec fn spec_access_bytes(mem: Map<int, int>, addr: int, width: nat) -> Seq<int>
     recommends
-        width == 2 || width == 4,
+        width == 2 || width == 4 || width == 8,
 {
     if width == 2 {
         seq![mem[addr] % 256, mem[addr + 1] % 256]
+    } else if width == 8 {
+        word::spec_load_bytes(mem, addr, 8)
     } else {
         spec_mem_bytes_le(mem, addr)
     }
@@ -1395,6 +1418,16 @@ pub open spec fn spec_step_mem_event(
             FlatPtxLine::Inst {
                 inst: KernelInst::StGlobalF32AsBf16 { addr_rd, tmp_h, val_f },
             } => match bf16::spec_store(ctx, s, addr_rd, tmp_h, val_f, step_index) {
+                Ok((_, e)) => Some(e),
+                Err(_) => None,
+            },
+            FlatPtxLine::Inst { inst: KernelInst::LdGlobalU32 { .. } }
+            | FlatPtxLine::Inst { inst: KernelInst::StGlobalU32 { .. } }
+            | FlatPtxLine::Inst { inst: KernelInst::LdGlobalU64 { .. } }
+            | FlatPtxLine::Inst { inst: KernelInst::LdAcquireSysGlobalU32 { .. } }
+            | FlatPtxLine::Inst {
+                inst: KernelInst::StReleaseSysGlobalU32 { .. },
+            } => match word::spec_exec(s, lines[s.pc as int]->Inst_inst, step_index) {
                 Ok((_, e)) => Some(e),
                 Err(_) => None,
             },
@@ -1536,7 +1569,8 @@ pub open spec fn spec_mem_event_fields(
     &&& s.pc < lines.len()
     &&& e.step_index == step_index
     &&& e.pc == s.pc
-    &&& (e.width == 2 && e.addr % 2 == 0) || (e.width == 4 && e.addr % 4 == 0)
+    &&& (e.width == 2 && e.addr % 2 == 0) || (e.width == 4 && e.addr % 4 == 0) || (e.width == 8
+        && e.addr % 8 == 0)
     &&& 0 <= e.addr && e.addr + e.width <= 18446744073709551616
     &&& e.bytes.len() == e.width
     &&& forall|i: int| 0 <= i < e.width ==> 0 <= #[trigger] e.bytes[i] < 256
@@ -1576,6 +1610,14 @@ pub open spec fn spec_mem_event_fields(
                 _ => false,
             }
         },
+        FlatPtxLine::Inst { inst: KernelInst::LdGlobalU32 { .. } }
+        | FlatPtxLine::Inst { inst: KernelInst::LdGlobalU64 { .. } }
+        | FlatPtxLine::Inst { inst: KernelInst::LdAcquireSysGlobalU32 { .. } } => word_event_fields(
+            lines,
+            ctx,
+            s,
+            e,
+        ),
         _ => false,
     })
     &&& (e.is_write ==> match lines[s.pc as int] {
@@ -1625,8 +1667,28 @@ pub open spec fn spec_mem_event_fields(
                 Err(_) => false,
             }
         },
+        FlatPtxLine::Inst { inst: KernelInst::StGlobalU32 { .. } }
+        | FlatPtxLine::Inst { inst: KernelInst::StReleaseSysGlobalU32 { .. } } => word_event_fields(
+            lines,
+            ctx,
+            s,
+            e,
+        ),
         _ => false,
     })
+}
+
+/// An integer word access commits exactly the state and event of `word::spec_exec`.
+pub open spec fn word_event_fields(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    e: MemoryEvent,
+) -> bool {
+    word::spec_exec(s, lines[s.pc as int]->Inst_inst, e.step_index) matches Ok((t, committed))
+        && committed == e && spec_step(lines, ctx, s) == StepOutcome::Next(
+        spec_with_pc(t, s.pc + 1),
+    )
 }
 
 } // verus!

@@ -97,6 +97,7 @@ impl SymEnv {
                 CoreParamKind::ScalarDim { dim_id } => ctx.params_u32.dom().contains(i as u32) && (
                 ctx.params_u32[i as u32] as int) == scalar_dim_param_value(s, inp, dim_id),
                 CoreParamKind::TensorMap { .. } => ctx.params_u64.dom().contains(i as u32),
+                CoreParamKind::PeerPtrTable { .. } => false,
             })
         &&& (forall|rid: u32|
             match #[trigger] placement::general_binding(l, place, rid) {
@@ -794,6 +795,8 @@ proof fn lemma_step_u64_or_one(
     hide(eval_sym_u32);
     hide(eval_sym_pred);
     hide(eval_sym_f32);
+    hide(spec_exec_inst);
+    hide(spec_or_low);
     lemma_agrees_shapes(st, s, l, inp, place, ctx, ec, th, iv);
     let _ = placement::general_binding(l, place, region);
     let slot = (ec.iter % ec.stages) as int;
@@ -816,9 +819,12 @@ proof fn lemma_step_u64_or_one(
     assert(addr % 16 == 0);
     let sv = eval_sym_u64(l, inp, place, ctx, ec, st.rd@[src_rd.id as int])->Some_0;
     lemma_agrees_rd(st, s, l, inp, place, ctx, ec, th, iv, src_rd, sv);
+    assert(sv == (addr % 262144) / 16);
     lemma_exec_or_b64_imm(ctx, th, dst_rd, src_rd, sv as u64, imm64);
+    lemma_or_b64(sv as u64, imm64);
     lemma_gmma_desc_or(addr, sw);
     let out_v = eval_sym_u64(l, inp, place, ctx, ec, next.rd@[dst_rd.id as int])->Some_0;
+    assert(out_v == ((sv as u64) | imm64) as int);
     lemma_agrees_update_rd(
         st,
         next,
@@ -1688,6 +1694,40 @@ proof fn lemma_spec_exec_preserves_other_r(
     }
 }
 
+/// Register agreement is independent of memory. On an empty memory a word
+/// load faults and a successful word store necessarily changes memory.
+proof fn lemma_pure_step_no_word(
+    ac: SymAgreeCtx,
+    env: SymEnv,
+    pre: SymRegFile,
+    inst: KernelInst,
+    post: SymRegFile,
+    th: ThreadState,
+    iv: IdealValues,
+)
+    requires
+        env.valid_at(&ac.s, &ac.l, &ac.inp, ac.place, ac.ctx, ac.ec),
+        pre.agrees(&ac.s, &ac.l, &ac.inp, ac.place, ac.ctx, ac.ec, th, iv),
+        pure_step_valid(&ac.l, env, pre, inst, post),
+    ensures
+        word::spec_access(inst) is None,
+{
+    if let Some((rd, write, width)) = word::spec_access(inst) {
+        let probe = ThreadState { mem: Map::empty(), ..th };
+        assert(pre.agrees(&ac.s, &ac.l, &ac.inp, ac.place, ac.ctx, ac.ec, probe, iv)) by {
+            reveal(SymRegFile::agrees);
+        }
+        assert(spec_exec_inst(inst, ac.ctx, probe) matches Ok(next) && next.mem == probe.mem);
+        let addr = word::spec_address(probe, rd, width)->Ok_0;
+        if write {
+            assert(spec_exec_inst(inst, ac.ctx, probe)->Ok_0.mem.dom().contains(addr));
+        } else {
+            assert(spec_first_uninit_byte(probe.mem, addr, width) == Some(addr));
+            assert(word::spec_read(probe, rd, width, 0) is Err);
+        }
+    }
+}
+
 /// Lift any `pure_step_valid` instruction directly to `cta_step_single_thread`
 /// existence and frame preservation.
 pub proof fn lemma_pure_step_cta(
@@ -1781,10 +1821,21 @@ pub proof fn lemma_pure_step_cta(
             == pre.warp_branch_history && post.wg_branch_history == pre.wg_branch_history,
         post.global_ideal == pre.global_ideal,
 {
+    hide(word::spec_exec);
+    hide(ideal_transfer);
     reveal(cta_step_single_thread);
     let th = pre.threads[t];
     let ctx = contexts[t];
     let iv = IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal };
+    lemma_pure_step_no_word(
+        SymAgreeCtx { s: *s, l: *l, inp: *inp, place, ctx, ec },
+        env,
+        pre_sym,
+        inst,
+        post_sym,
+        th,
+        iv,
+    );
     match inst {
         KernelInst::SmemBase { dst_r, region_id } => {
             let r = placement::general_binding(l, place, region_id)->Some_0;

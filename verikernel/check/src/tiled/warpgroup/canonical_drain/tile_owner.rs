@@ -354,11 +354,7 @@ proof fn lemma_wg_tma_s2g_pair_ne(
     assert(verikernel_model::effects::element::width(buffer_dtype_at(&ctx.s, out_buf as int)) > 0)
         by {
         reveal(binding);
-        reveal(parameters_valid);
-        let _ = ctx.l.params@[out_buf as int];
-        assert(verikernel_model::effects::element::supported(
-            ctx.s.domain.buffers@[out_buf as int].dtype,
-        ));
+        assert(buffer_interval(&ctx.s, &ctx.l, &ctx.inp, ctx.base, out_buf));
     }
 }
 

@@ -222,6 +222,19 @@ pub proof fn lemma_step_byte(
                         assert(a == e.addr || a == e.addr + 1);
                     }
                 },
+                KernelInst::StGlobalU32 { addr_rd, val_r }
+                | KernelInst::StReleaseSysGlobalU32 { addr_rd, val_r } => {
+                    let addr = spec_current_rd(state, addr_rd)->Ok_0;
+                    let word = spec_current_r(state, val_r)->Ok_0;
+                    assert(spec_next_state(lines, ctx, state).mem == spec_store_u32_le(
+                        state.mem,
+                        addr,
+                        word,
+                    ));
+                    if addr <= a < addr + 4 {
+                        assert(a == addr || a == addr + 1 || a == addr + 2 || a == addr + 3);
+                    }
+                },
                 _ => {
                     assert(spec_next_state(lines, ctx, state).mem == state.mem);
                 },

@@ -388,6 +388,9 @@ proof fn lemma_pf_poll_progress(
     assert(pf_prod_k_next(plan, g2, post) == pf_prod_k_next(plan, g, pre));
     assert(pf_slots_match_pc0(plan, g2, post));
     assert(pf_ring_data_frame(se, gp, sp, t));
+    assert(pf_ring_history(sp));
+    assert(pf_ring_inv(rc, g2.ring, post));
+    assert(g2.ring.cur_waited_full == (g.ring.cur_waited_full || (q.full && passed)));
     assert(cta_threads_well_formed(post)) by {
         assert forall|u: int| 0 <= u < post.threads.len() implies #[trigger] spec_state_well_formed(
             post.threads[u],
@@ -395,9 +398,34 @@ proof fn lemma_pf_poll_progress(
             assert(spec_state_well_formed(pre.threads[u]));
         }
     }
-    assert(pf_ring_progress(se, plan, gp, sp, t)) by {
+    let stages = rc.lay.stages as nat;
+    assert forall|si: nat| si < stages implies {
+        let e = #[trigger] pf_empty_bar(&rc.l, rc.place, rc.lay, si);
+        let c = pre.consumer_cursor[0];
+        (if c.dom().contains(e) {
+            c[e]
+        } else {
+            0nat
+        }) == g.ring.slots[si as int].lap
+    } by {
         reveal(pf_ctrl_inv);
     }
+    assert forall|si: nat| si < stages implies {
+        let e = pf_empty_bar(&rc.l, rc.place, rc.lay, si);
+        let c = post.consumer_cursor[0];
+        (if c.dom().contains(e) {
+            c[e]
+        } else {
+            0nat
+        }) == (#[trigger] g2.ring.slots[si as int]).lap
+    } by {
+        let e = pf_empty_bar(&rc.l, rc.place, rc.lay, si);
+        if q.full || si != q.si {
+            assert(e != w.addr);
+            assert(post.consumer_cursor[0].get(e) == pre.consumer_cursor[0].get(e));
+        }
+    }
+    assert(pf_ring_progress(se, plan, gp, sp, t));
     g2
 }
 

@@ -61,6 +61,7 @@ pub open spec fn local_coord_owner(kind: PipelineKind, r_loc: int, c_loc: int) -
     }
 }
 
+#[verifier::rlimit(60)]
 pub proof fn lemma_local_coord_bijection(kind: PipelineKind, rl: RingLayout, r_loc: int, c_loc: int)
     requires
         match kind {

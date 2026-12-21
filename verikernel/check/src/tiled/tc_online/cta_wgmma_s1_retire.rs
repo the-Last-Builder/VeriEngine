@@ -477,11 +477,11 @@ pub(super) proof fn lemma_s1_wait_local(
                 }
             } else {
                 assert forall|lt: int| 0 <= lt < 128 implies {
-                    let u = 128 * wg2 + lt;
-                    (#[trigger] post.threads[128 * wg2 + lt]) == pre.threads[u]
-                        && post.ideal_regs[u] == pre.ideal_regs[u]
+                    (#[trigger] post.threads[128 * wg2 + lt]) == pre.threads[128 * wg2 + lt]
+                        && post.ideal_regs[128 * wg2 + lt] == pre.ideal_regs[128 * wg2 + lt]
                 } by {
-                    touch(post.threads[128 * wg2 + lt]);
+                    let u = 128 * wg2 + lt;
+                    assert(0 <= u < n && !(leader <= u < leader + 128));
                 }
                 lemma_hopper_wg_other_preserved(ctx, pre, post, g, g, wg2);
             }
