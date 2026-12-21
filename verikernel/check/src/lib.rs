@@ -48,7 +48,8 @@ pub mod tiled;
 pub mod graph_bind;
 
 pub use access::{bind_ptx, BoundPtx};
-pub use graph_bind::{verify_certified_graph, CheckedGraph, GraphBindError};
+pub use graph_bind::GraphBindError;
 pub use scalar::guidance::Work;
 pub use scalar::truth::Violation;
 pub use scalar::verdict::{verify, CheckedKernel, Pending, Report, Verdict};
+pub use tiled::paged_split::graph_dispatch::{verify_certified_graph, CheckedGraph};

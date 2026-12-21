@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
+mod decode_sota;
 mod indexed_ops;
 mod tiled_sota;
 mod verigraph_binder;
