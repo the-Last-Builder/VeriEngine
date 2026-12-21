@@ -10,6 +10,16 @@ root = pathlib.Path(sys.argv[1])
 graph = json.loads((root / "starter_graph.json").read_text(encoding="utf-8"))
 fwd = next(p for p in graph["programs"] if p["name"] == "forward")
 assert len(fwd["calls"]) == 3
+assert graph["vars"] == [{"name": "tokens", "min": 1, "max": 64}]
+assert [op["name"] for op in graph["ops"]] == ["branch_left", "branch_right", "merge_add"]
+assert len(graph["modules"]) == 2
+for m in graph["modules"]:
+    assert m["sha256"] == m["source"] and len(set(m["sha256"])) > 1
+    assert len(bytes.fromhex(m["sha256"])) == 32 and m["target_sm"] == "sm_120"
+for op in graph["ops"]:
+    launch, = op["launches"]
+    assert launch["action"]["Kernel"]["grid"][0] == {"Param": 2}
+    assert launch["action"]["Kernel"]["block"] == [32, 1, 1]
 
 recipe = tomllib.loads((root / "recipes" / "optimize.toml").read_text(encoding="utf-8"))
 assert recipe["name"] == "starter_parallel_and_pdl"

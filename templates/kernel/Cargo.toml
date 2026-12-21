@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "kernel-artifacts"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+verimath = { path = "../../verimath/api" }
+verikernel = { path = "../../verikernel/dsl" }
+verikernel-check = { path = "../../verikernel/check" }
+verikernel-cli = { path = "../../verikernel/cli" }
+serde_json = "1"
+
+[dev-dependencies]
+verimath-model = { path = "../../verimath/model" }
+verikernel-format = { path = "../../verikernel/format" }
+verikernel-model = { path = "../../verikernel/model" }
+verikernel-sim = { path = "../../tools/ptx-sim" }
+veriengine = { path = "../../veriengine/sdk" }
+veriengine-testing = { path = "../../veriengine/testing" }
+veriengine-model-package-template = { path = "../model-package" }

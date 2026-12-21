@@ -1,11 +1,10 @@
-//! Toy model configuration parsing and northbound [`Capabilities`] advertisement.
+//! Toy model configuration and northbound [`Capabilities`] advertisement.
 
-use serde::{Deserialize, Serialize};
 use veriengine::Diagnostic;
 use veriengine::model::Capabilities;
 
 /// Configuration for the 2-layer exact-oracle Toy reference model.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ToyModelConfig {
     pub vocab_size: u32,
     pub hidden_size: u32,
@@ -41,21 +40,21 @@ impl ToyModelConfig {
 
     /// Validates configuration invariants required by the Toy `StepGraph` and kernels.
     pub fn validate(&self) -> Result<(), Diagnostic> {
-        if self.vocab_size == 0 {
+        if self.vocab_size == 0 || self.vocab_size > 64 {
             return Err(Diagnostic::verify(
                 "ToyModelConfig.vocab_size",
-                ">= 1",
-                "0",
-                "vocab_size must be >= 1",
+                "1..=64",
+                self.vocab_size.to_string(),
+                "head size outside certified row counts",
             ));
         }
-        if self.hidden_size == 0 || self.hidden_size > 1024 {
+        if self.hidden_size != 32 {
             return Err(Diagnostic::verify(
                 "ToyModelConfig.hidden_size",
-                "1..=1024 (one thread per hidden dim)",
+                "32",
                 self.hidden_size.to_string(),
                 format!(
-                    "hidden_size must be in 1..=1024 (one thread per hidden dim), got {}",
+                    "certified entries require 32 columns, got {}",
                     self.hidden_size
                 ),
             ));
@@ -68,42 +67,49 @@ impl ToyModelConfig {
                 "tokens_per_page must be >= 1",
             ));
         }
-        if self.max_context_tokens == 0 || u32::try_from(self.max_context_tokens).is_err() {
+        if self.max_context_tokens == 0 || self.max_context_tokens > 128 {
             return Err(Diagnostic::verify(
                 "ToyModelConfig.max_context_tokens",
-                "1..=u32::MAX",
+                "1..=128",
                 self.max_context_tokens.to_string(),
-                "max_context_tokens must be in 1..=u32::MAX",
+                "max_context_tokens must be in 1..=128",
             ));
         }
-        if self.max_batch_tokens == 0 || self.max_batch_seqs == 0 {
+        if !(1..=64).contains(&self.max_batch_tokens) || self.max_batch_seqs == 0 {
             return Err(Diagnostic::verify(
                 "ToyModelConfig.max_batch",
-                "max_batch_tokens >= 1 and max_batch_seqs >= 1",
+                "1..=64 tokens and at least one sequence",
                 format!(
                     "max_batch_tokens={}, max_batch_seqs={}",
                     self.max_batch_tokens, self.max_batch_seqs
                 ),
-                "max_batch_tokens and max_batch_seqs must be >= 1",
+                "batch size outside the certified launch range",
             ));
         }
-        if !self.rec_decay.is_finite() || !self.derive_head_scale.is_finite() {
+        let page_row_bytes = u64::from(self.max_pages_per_seq()) * 4;
+        if self.max_batch_seqs.checked_mul(page_row_bytes).is_none() {
+            return Err(Diagnostic::verify(
+                "ToyModelConfig.max_batch_seqs",
+                "page table size in bytes must fit in U64",
+                format!(
+                    "{} sequences at {page_row_bytes} bytes each",
+                    self.max_batch_seqs
+                ),
+                "page table size overflow",
+            ));
+        }
+        if self.rec_decay != 0.5 || !matches!(self.derive_head_scale, 0.5 | 1.0) {
             return Err(Diagnostic::verify(
                 "ToyModelConfig.scales",
-                "finite rec_decay and derive_head_scale",
+                "rec_decay 0.5 and derive_head_scale 0.5 or 1.0",
                 format!(
                     "rec_decay={}, derive_head_scale={}",
                     self.rec_decay, self.derive_head_scale
                 ),
-                "rec_decay and derive_head_scale must be finite",
+                "scale outside the certified kernel catalog",
             ));
         }
         Ok(())
-    }
-
-    /// Parses configuration from a JSON string (mirrors HuggingFace `config.json` loading).
-    pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(raw)
     }
 
     /// Advertises model capabilities across the northbound Step Contract.

@@ -70,11 +70,27 @@ enum Command {
     /// Verify a complete multi-cut graph via verify_certified_graph and package
     /// every certified kernel into zero-spill .cubin + OpCandidate JSON artifacts.
     PackageGraph(PackageGraphArgs),
+    /// Verify whole-step wiring, guards, page writes and shard reductions.
+    VerifyStep {
+        /// JSON step manifest providing the original frozen kernel inputs.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Rebuild and compare every referenced file in this bundle.
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Assembler for byte comparison. Defaults to ptxas.
+        #[arg(long, requires = "bundle")]
+        ptxas: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify and publish a StepGraph and its complete guarded candidates.
+    PackageStep(PackageGraphArgs),
 }
 
 #[derive(Args)]
 struct PackageGraphArgs {
-    /// Path to the JSON graph manifest binding reference spec and cut submissions.
+    /// JSON manifest for the selected graph or step command.
     #[arg(long)]
     manifest: PathBuf,
     /// Output directory for content-addressed <sha256> cubin blobs and candidate JSONs.
@@ -170,6 +186,8 @@ struct CliReport {
     artifacts: Option<Vec<GraphArtifactReport>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<verikernel_cli::step_graph::StepReport>,
 }
 
 #[derive(Serialize)]
@@ -216,6 +234,7 @@ impl CliReport {
             verified_states: None,
             artifacts: None,
             detail: None,
+            step: None,
         }
     }
 }
@@ -809,6 +828,32 @@ fn run_package_graph(args: PackageGraphArgs) -> ExitCode {
     }
 }
 
+fn run_step(
+    cmd: &'static str,
+    json: bool,
+    operation: impl FnOnce() -> Result<
+        verikernel_cli::step_graph::StepReport,
+        verikernel_cli::step_graph::Error,
+    >,
+) -> ExitCode {
+    let start = Instant::now();
+    let step = match operation() {
+        Ok(step) => step,
+        Err(e) if e.inconclusive() => {
+            return inconclusive_report(cmd, e.to_string(), None, None, start, json);
+        }
+        Err(e) => return fail_report(cmd, e.category(), e.to_string(), start, json),
+    };
+    let mut report = CliReport::empty(cmd, "PASS", 0, elapsed_ms(start));
+    let fact = format!(
+        "{cmd} · calls={} slots={} buckets={} · {}ms",
+        step.calls, step.slots, step.buckets, report.duration_ms
+    );
+    report.target_sm = Some(step.target_sm.clone());
+    report.step = Some(step);
+    emit_report(&report, &[fact], json)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -822,5 +867,24 @@ fn main() -> ExitCode {
         Command::Package(args) => run_package(args),
         Command::VerifyGraph { manifest, json } => run_verify_graph(&manifest, json),
         Command::PackageGraph(args) => run_package_graph(args),
+        Command::VerifyStep {
+            manifest,
+            bundle,
+            ptxas,
+            json,
+        } => run_step("verify-step", json, || {
+            if let Some(dir) = bundle {
+                verikernel_cli::step_graph::verify_bundle(
+                    &manifest,
+                    &dir,
+                    ptxas.as_deref().unwrap_or("ptxas"),
+                )
+            } else {
+                verikernel_cli::step_graph::verify_step(&manifest)
+            }
+        }),
+        Command::PackageStep(args) => run_step("package-step", args.json, || {
+            verikernel_cli::step_graph::package_step(&args.manifest, &args.out_dir, &args.ptxas)
+        }),
     }
 }

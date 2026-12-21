@@ -4,6 +4,7 @@
 mod collective_p2p;
 mod decode_sota;
 mod indexed_ops;
+mod step_cert;
 mod tiled_sota;
 mod verigraph_binder;
 mod word_access;

@@ -42,6 +42,7 @@ pub mod reduction;
 pub mod scalar;
 pub mod spans;
 pub mod spec_laws;
+pub mod step_cert;
 pub mod swizzle;
 pub mod sym_int;
 pub mod tiled;

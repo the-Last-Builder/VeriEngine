@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use veriengine::Diagnostic;
@@ -28,10 +28,9 @@ use veriengine::app::{
     ModelRuntimeBundle, run_cli_args, run_weightless_with_package, try_parse_cli_env,
 };
 use veriengine::model::{ChatMessage, ModelTokenizer};
-use veriengine::step::{DType, ModuleKind, sha256_hex};
+use veriengine::step::DType;
 use veriengine_model_package_template::{
-    KV_STATE_NAME, REC_STATE_NAME, ToyKernelArtifact, ToyKernelBundle, ToyModelConfig,
-    ToyModelPackage, ToyWeights,
+    KV_STATE_NAME, REC_STATE_NAME, ToyKernelBundle, ToyModelConfig, ToyModelPackage, ToyWeights,
 };
 
 struct ToyByteTokenizer {
@@ -79,19 +78,6 @@ impl ModelTokenizer for ToyByteTokenizer {
     }
 }
 
-fn load_artifact_or_placeholder(dir: &Path, name: &str, target_sm: &str) -> ToyKernelArtifact {
-    let path = dir.join(name);
-    let sha256 = fs::read(&path)
-        .map(|bytes| sha256_hex(&bytes))
-        .unwrap_or_else(|_| std::iter::repeat_n('0', 64).collect());
-    ToyKernelArtifact {
-        sha256,
-        source: name.to_owned(),
-        kind: ModuleKind::Cubin,
-        target_sm: target_sm.to_owned(),
-    }
-}
-
 fn main() -> ExitCode {
     // Stage 1: Parse CLI arguments first so `--help` / invalid usage exit with zero disk I/O.
     let cli_args = match try_parse_cli_env() {
@@ -106,11 +92,14 @@ fn main() -> ExitCode {
     let target_sm = std::env::var("VERIENGINE_TARGET_ARCH").unwrap_or_else(|_| "sm_120".to_owned());
     let artifact_dir = std::env::var("VERIENGINE_TOY_ARTIFACTS")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("kernels/out"));
+        .unwrap_or_else(|_| PathBuf::from("kernels/build").join(&target_sm));
 
-    let bundle_kernels = ToyKernelBundle {
-        init: load_artifact_or_placeholder(&artifact_dir, "toy_init_kernels.cubin", &target_sm),
-        step: load_artifact_or_placeholder(&artifact_dir, "toy_kernels.cubin", &target_sm),
+    let bundle_kernels = match ToyKernelBundle::certified(&target_sm) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(1);
+        }
     };
     let pkg = match ToyModelPackage::try_new(cfg.clone(), bundle_kernels) {
         Ok(p) => p,

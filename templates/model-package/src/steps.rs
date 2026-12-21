@@ -5,12 +5,12 @@ use veriengine::Diagnostic;
 use veriengine::model::{
     BatchRole, InputRole, OutputRole, ServingBindings, StepBatch, StepDispatch, StepInputs,
 };
-use veriengine::step::{
-    Access, DType, DimExpr, KernelArg, ModuleKind, ResourceSlice, StepBuilder, StepGraph,
-};
+use veriengine::step::{Access, DType, DimExpr, KernelArg, ResourceSlice, StepBuilder, StepGraph};
 
+pub use crate::artifacts::{ToyKernelArtifact, ToyKernelBundle};
 use crate::config::ToyModelConfig;
 use crate::state::{KV_STATE_NAME, REC_STATE_NAME, kv_bytes_per_token, rec_bytes_per_seq};
+use crate::{artifacts::Kernels, layers, metadata};
 
 /// Canonical `ProgramKind::Step` name inside the Toy `StepGraph`.
 pub const TOY_STEP_PROGRAM: &str = "forward_step";
@@ -23,53 +23,6 @@ pub const BUF_KV_PT_IN: &str = "in_kv_pt";
 pub const BUF_REC_SLOT_IN: &str = "in_rec_slot";
 pub const BUF_SEQ_LENS_IN: &str = "in_seq_lens";
 pub const BUF_LOGITS_OUT: &str = "out_logits";
-
-/// Module artifact descriptor supplied when building the Toy `StepGraph`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToyKernelArtifact {
-    pub sha256: String,
-    pub source: String,
-    pub kind: ModuleKind,
-    pub target_sm: String,
-}
-
-impl ToyKernelArtifact {
-    /// Deterministic placeholder descriptor for pure-CPU static verification tests (no GPU binary required).
-    pub fn cpu_placeholder(target_sm: &str) -> Self {
-        Self {
-            sha256: std::iter::repeat_n('0', 64).collect(),
-            source: "toy_kernels.cubin".to_owned(),
-            kind: ModuleKind::Cubin,
-            target_sm: target_sm.to_owned(),
-        }
-    }
-}
-
-/// Pair of init (`Init`) and runtime step (`Step`) kernel modules.
-///
-/// Separating load-time init kernels (`toy_init_mod`) from runtime step kernels (`toy_mod`)
-/// allows step-kernel recompilation and optimization to hot-swap cleanly via `Engine::swap_graph`
-/// without altering the `Init` compatibility digest.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToyKernelBundle {
-    pub init: ToyKernelArtifact,
-    pub step: ToyKernelArtifact,
-}
-
-impl ToyKernelBundle {
-    /// Deterministic placeholder bundle for pure-CPU static verification tests (no GPU binary required).
-    pub fn cpu_placeholder(target_sm: &str) -> Self {
-        Self {
-            init: ToyKernelArtifact {
-                sha256: std::iter::repeat_n('1', 64).collect(),
-                source: "toy_init_kernels.cubin".to_owned(),
-                kind: ModuleKind::Cubin,
-                target_sm: target_sm.to_owned(),
-            },
-            step: ToyKernelArtifact::cpu_placeholder(target_sm),
-        }
-    }
-}
 
 /// External northbound serving-role bindings for the Toy `StepGraph`.
 pub fn toy_serving_bindings() -> ServingBindings {
@@ -102,17 +55,24 @@ pub fn build_toy_step_graph(
     cfg: &ToyModelConfig,
     kernels: &ToyKernelBundle,
 ) -> Result<StepGraph, Diagnostic> {
+    cfg.validate()?;
     let d = u64::from(cfg.hidden_size);
     let v = u64::from(cfg.vocab_size);
-    let max_ctx = cfg.max_context_tokens as u64;
     let max_pages = u64::from(cfg.max_pages_per_seq());
-    let tpp = u64::from(cfg.tokens_per_page);
-    let inv_sqrt_d = 1.0f32 / (cfg.hidden_size as f32).sqrt();
-    let d_u32 = cfg.hidden_size;
-
+    let context = u64::try_from(cfg.max_context_tokens).map_err(|_| {
+        Diagnostic::verify(
+            "max_context_tokens",
+            "u64",
+            cfg.max_context_tokens.to_string(),
+            "context length overflow",
+        )
+    })?;
     let mut b = StepBuilder::new();
     let v_tok = b.var("tokens", cfg.max_batch_tokens);
     let v_seq = b.var("seqs", cfg.max_batch_seqs);
+    let rows: Vec<_> = (0..cfg.max_batch_tokens)
+        .map(|i| metadata::Row::declare(&mut b, cfg, context, i))
+        .collect();
     let _tp = b.group("tp", 1);
 
     // Step inputs & output logits.
@@ -133,7 +93,7 @@ pub fn build_toy_step_graph(
 
     // Resident weights (bound externally via WeightBindings or derived during Init).
     let embed_w = b.weight("embed_w", DType::F32, [v, d]);
-    let pos_scale_w = b.weight_derived("pos_scale_w", DType::F32, [max_ctx, d]);
+    let pos_scale_w = b.weight_derived("pos_scale_w", DType::F32, [17u64, d]);
     let l0_qkv_w = b.weight("l0_qkv_w", DType::F32, [3 * d, d]);
     let l0_o_w = b.weight("l0_o_w", DType::F32, [d, d]);
     let l1_in_w = b.weight("l1_in_w", DType::F32, [2 * d, d]);
@@ -141,93 +101,74 @@ pub fn build_toy_step_graph(
     let lm_head_w = b.weight_derived("lm_head_w", DType::F32, [v, d]);
 
     // Step-local workspaces (automatically packed into shared 256B-aligned arena).
-    let ws_h0 = b.workspace("ws_h0", DType::F32, [DimExpr::from(v_tok), d.into()]);
+    // Each residual reads the hidden matrix followed by its projection.
+    // Write the projection directly into the second half of the same buffer.
+    let pair = [DimExpr::from(v_tok), (2 * d).into()];
+    let projection = DimExpr::from(v_tok) * (d * 4);
+    let ws_h0 = b.workspace("ws_h0", DType::F32, pair.clone());
     let ws_qkv = b.workspace("ws_qkv", DType::F32, [DimExpr::from(v_tok), (3 * d).into()]);
     let ws_attn = b.workspace("ws_attn", DType::F32, [DimExpr::from(v_tok), d.into()]);
-    let ws_proj = b.workspace("ws_proj", DType::F32, [DimExpr::from(v_tok), d.into()]);
-    let ws_h1 = b.workspace("ws_h1", DType::F32, [DimExpr::from(v_tok), d.into()]);
+    let ws_h1 = b.workspace("ws_h1", DType::F32, pair);
     let ws_ug = b.workspace("ws_ug", DType::F32, [DimExpr::from(v_tok), (2 * d).into()]);
-    let ws_rec = b.workspace("ws_rec", DType::F32, [DimExpr::from(v_tok), d.into()]);
+    let ws_rec = b.workspace("ws_rec", DType::F32, [cfg.max_batch_tokens, d]);
     let ws_h2 = b.workspace("ws_h2", DType::F32, [DimExpr::from(v_tok), d.into()]);
 
     // Persistent opaque dynamic state pools (single source of truth for VMM & VeriCache framing).
     let kv_state = b.paged_state(KV_STATE_NAME, kv_bytes_per_token(cfg), cfg.tokens_per_page);
     let rec_state = b.per_seq_state(REC_STATE_NAME, rec_bytes_per_seq(cfg));
-    let page_stride_bytes = b.paged_frame_bytes()?.unwrap_or(0);
-    let page_stride_elems = page_stride_bytes / 4;
-    let slot_stride_bytes = b.per_seq_frame_bytes()?.unwrap_or(0);
-    let slot_stride_elems = slot_stride_bytes / 4;
-
-    // Modules.
-    let init_mod = b.module(
-        "toy_init_mod",
-        &kernels.init.sha256,
-        &kernels.init.source,
-        kernels.init.kind,
-        &kernels.init.target_sm,
-    );
-    let step_mod = b.module(
-        "toy_mod",
-        &kernels.step.sha256,
-        &kernels.step.source,
-        kernels.step.kind,
-        &kernels.step.target_sm,
-    );
-
-    // Ops (100% self-contained with op-local Dim params; zero global var leakage).
+    let page_stride = b.paged_frame_bytes()?.ok_or_else(|| {
+        Diagnostic::verify(
+            KV_STATE_NAME,
+            "paged frame stride",
+            "absent",
+            "missing page layout",
+        )
+    })?;
+    // Every declared page ID is a U32. The entire frame, including its
+    // final record, must be addressable even at the top of this domain.
+    if page_stride.checked_mul(u64::from(u32::MAX) + 1).is_none() {
+        return Err(Diagnostic::verify(
+            KV_STATE_NAME,
+            "U32 page IDs times the frame stride must fit in U64",
+            format!("{page_stride} bytes per frame"),
+            "physical page address overflow",
+        ));
+    }
+    let slot_stride = b.per_seq_frame_bytes()?.ok_or_else(|| {
+        Diagnostic::verify(
+            REC_STATE_NAME,
+            "slot frame stride",
+            "absent",
+            "missing recurrent layout",
+        )
+    })?;
+    let k = Kernels::register(&mut b, kernels, cfg.derive_head_scale)?;
     let once_pos_scale = b.op("once_pos_scale", |o| {
+        let shape = o.buf("shape", DType::F32, Access::In);
         let dst = o.buf("dst", DType::F32, Access::Out);
-        o.kernel_1d(
-            init_mod,
-            "toy_once_pos_scale",
-            (max_ctx * d).div_ceil(128),
-            128,
-            vec![
-                KernelArg::param(dst),
-                KernelArg::dim_u32(max_ctx),
-                KernelArg::dim_u32(d),
-            ],
-        );
+        let palette = o.local("palette", DType::F32, [17u64]);
+        let tmp = ResourceSlice::local(o.local("value", DType::F32, [1u64]));
+        let at = |i: u64| ResourceSlice::local(palette).at_byte_offset(i * 4);
+        k.origin
+            .launch(o, 1u64, 1, [ResourceSlice::param(shape), at(0)]);
+        for i in 1..17 {
+            k.advance.launch(o, 1u64, 1, [at(i - 1), tmp.clone()]);
+            k.scalar_copy.launch(o, 1u64, 1, [tmp.clone(), at(i)]);
+        }
+        k.positions
+            .scalar(o, vec![KernelArg::local(palette), KernelArg::param(dst)]);
     });
     let derive_scale_copy = b.op("derive_scale_copy", |o| {
         let src = o.buf("src", DType::F32, Access::In);
         let dst = o.buf("dst", DType::F32, Access::Out);
-        o.kernel_1d(
-            init_mod,
-            "toy_derive_scale_copy",
-            (v * d).div_ceil(128),
-            128,
-            vec![
-                KernelArg::param(src),
-                KernelArg::param(dst),
-                KernelArg::dim_u32(v * d),
-                KernelArg::const_f32(cfg.derive_head_scale),
-            ],
+        k.head.launch(
+            o,
+            v,
+            32,
+            [ResourceSlice::param(src), ResourceSlice::param(dst)],
         );
     });
-    let embed_pos = b.op("embed_pos", |o| {
-        let tok = o.buf("tok", DType::U32, Access::In);
-        let pos = o.buf("pos", DType::U32, Access::In);
-        let embed = o.buf("embed", DType::F32, Access::In);
-        let pos_scale = o.buf("pos_scale", DType::F32, Access::In);
-        let out = o.buf("out", DType::F32, Access::Out);
-        let n_tok = o.dim("tokens");
-        o.kernel_1d(
-            step_mod,
-            "toy_embed_pos",
-            n_tok,
-            d_u32,
-            vec![
-                KernelArg::param(tok),
-                KernelArg::param(pos),
-                KernelArg::param(embed),
-                KernelArg::param(pos_scale),
-                KernelArg::param(out),
-                KernelArg::dim_u32(n_tok),
-                KernelArg::dim_u32(d),
-            ],
-        );
-    });
+    let embed_pos = b.op("embed_pos", |o| layers::embedding(o, &k));
     let linear_f32 = b.op("linear_f32", |o| {
         let x = o.buf("x", DType::F32, Access::In);
         let w = o.buf("w", DType::F32, Access::In);
@@ -245,100 +186,12 @@ pub fn build_toy_step_graph(
         )
         .trans_b(true);
     });
+    let write_kv = b.op("write_kv", |o| layers::write_kv(o, &k, page_stride));
     let paged_attn = b.op("paged_attn", |o| {
-        let qkv = o.buf("qkv", DType::F32, Access::In);
-        let pos = o.buf("pos", DType::U32, Access::In);
-        let seq_idx = o.buf("seq_idx", DType::U32, Access::In);
-        let page_table = o.buf("page_table", DType::U32, Access::In);
-        let seq_lens = o.buf("seq_lens", DType::U32, Access::In);
-        let kv = o.state("kv_state", Access::InOut);
-        let out = o.buf("out", DType::F32, Access::Out);
-        let n_tok = o.dim("tokens");
-        o.kernel_1d(
-            step_mod,
-            "toy_kv_write",
-            n_tok,
-            d_u32,
-            vec![
-                KernelArg::param(qkv),
-                KernelArg::param(pos),
-                KernelArg::param(seq_idx),
-                KernelArg::param(page_table),
-                KernelArg::param(kv),
-                KernelArg::dim_u32(n_tok),
-                KernelArg::dim_u32(d),
-                KernelArg::dim_u32(tpp),
-                KernelArg::dim_u32(max_pages),
-                KernelArg::dim_u32(page_stride_elems),
-            ],
-        );
-        o.kernel_1d(
-            step_mod,
-            "toy_paged_attn",
-            n_tok,
-            d_u32,
-            vec![
-                KernelArg::param(qkv),
-                KernelArg::param(pos),
-                KernelArg::param(seq_idx),
-                KernelArg::param(page_table),
-                KernelArg::param(seq_lens),
-                KernelArg::param(kv),
-                KernelArg::param(out),
-                KernelArg::dim_u32(n_tok),
-                KernelArg::dim_u32(d),
-                KernelArg::dim_u32(tpp),
-                KernelArg::dim_u32(max_pages),
-                KernelArg::dim_u32(page_stride_elems),
-                KernelArg::const_f32(inv_sqrt_d),
-            ],
-        );
+        layers::attention(o, &k, cfg, context, page_stride)
     });
-    let recurrent_mix = b.op("recurrent_mix", |o| {
-        let ug = o.buf("ug", DType::F32, Access::In);
-        let seq_idx = o.buf("seq_idx", DType::U32, Access::In);
-        let slot_ids = o.buf("slot_ids", DType::U32, Access::In);
-        let rec = o.state("rec_state", Access::InOut);
-        let out = o.buf("out", DType::F32, Access::Out);
-        let n_tok = o.dim("tokens");
-        let n_seq = o.dim("seqs");
-        o.kernel_1d(
-            step_mod,
-            "toy_recurrent_mix",
-            n_seq,
-            d_u32,
-            vec![
-                KernelArg::param(ug),
-                KernelArg::param(seq_idx),
-                KernelArg::param(slot_ids),
-                KernelArg::param(rec),
-                KernelArg::param(out),
-                KernelArg::dim_u32(n_tok),
-                KernelArg::dim_u32(n_seq),
-                KernelArg::dim_u32(d),
-                KernelArg::dim_u32(slot_stride_elems),
-                KernelArg::const_f32(cfg.rec_decay),
-            ],
-        );
-    });
-    let residual_add = b.op("residual_add", |o| {
-        let a = o.buf("a", DType::F32, Access::In);
-        let b_in = o.buf("b", DType::F32, Access::In);
-        let out = o.buf("out", DType::F32, Access::Out);
-        let n_tok = o.dim("tokens");
-        o.kernel_1d(
-            step_mod,
-            "toy_residual_add",
-            n_tok,
-            d_u32,
-            vec![
-                KernelArg::param(a),
-                KernelArg::param(b_in),
-                KernelArg::param(out),
-                KernelArg::dim_u32(DimExpr::from(n_tok) * d),
-            ],
-        );
-    });
+    let recurrent_mix = b.op("recurrent_mix", |o| layers::recurrent(o, &k, slot_stride));
+    let residual_add = b.op("residual_add", |o| layers::residual(o, &k));
 
     // Load-time Init programs: derive `lm_head_w` (staging freed automatically) + initialize `pos_scale_w`.
     b.init_program("derive_head", |p| {
@@ -348,21 +201,33 @@ pub fn build_toy_step_graph(
     });
     b.init_program("init_once", |p| {
         p.call(once_pos_scale, |c| {
-            c.buf(pos_scale_w);
+            c.buf(embed_w).buf(pos_scale_w);
         });
     });
 
     // Main per-step forward program (CUDA Graph capturable).
     b.step_program(TOY_STEP_PROGRAM, true, |p| {
         // 0. Embed + position scale -> ws_h0
-        p.call(embed_pos, |c| {
-            c.buf(in_tok)
-                .buf(in_pos)
-                .buf(embed_w)
-                .buf(pos_scale_w)
-                .buf(ws_h0)
-                .dim(v_tok);
-        });
+        // The SDK requires a positive upper bound on every variable.
+        // Restrict a singleton axis to its only legal resource index.
+        let index = |var: veriengine::step::VarId, size: u64| {
+            let value = DimExpr::from(var);
+            if size == 1 { value.clamp(0, 0) } else { value }
+        };
+        let active = |i: u64| DimExpr::from(v_tok).clamp(i, 1);
+        for (i, row) in (0u64..).zip(&rows) {
+            p.call(embed_pos, |c| {
+                c.buf(in_tok)
+                    .buf(in_pos)
+                    .buf(embed_w)
+                    .buf(pos_scale_w)
+                    .buf(ws_h0)
+                    .dim(active(i))
+                    .dim(i)
+                    .dim(index(row.token, v))
+                    .dim(row.position);
+            });
+        }
         // 1. Layer 0 QKV linear -> ws_qkv
         p.call(linear_f32, |c| {
             c.buf(ws_h0)
@@ -373,28 +238,45 @@ pub fn build_toy_step_graph(
                 .dim(d);
         });
         // 2. Layer 0 paged KV update + causal attention -> ws_attn
-        p.call(paged_attn, |c| {
-            c.buf(ws_qkv)
-                .buf(in_pos)
-                .buf(in_seq_idx)
-                .buf(in_kv_pt)
-                .buf(in_seq_lens)
-                .state(kv_state)
-                .buf(ws_attn)
-                .dim(v_tok);
-        });
-        // 3. Layer 0 output projection -> ws_proj
+        for (i, row) in (0u64..).zip(&rows) {
+            p.call(write_kv, |c| {
+                c.buf(ws_qkv)
+                    .state(kv_state)
+                    .dim(active(i))
+                    .dim(i)
+                    .dim(row.page)
+                    .dim(index(row.offset, u64::from(cfg.tokens_per_page)));
+            });
+        }
+        for (i, row) in (0u64..).zip(&rows) {
+            p.call(paged_attn, |c| {
+                c.buf(ws_qkv)
+                    .buf(in_pos)
+                    .buf(in_seq_idx)
+                    .buf(in_kv_pt)
+                    .buf(in_seq_lens)
+                    .state(kv_state)
+                    .buf(ws_attn)
+                    .dim(active(i))
+                    .dim(i)
+                    .dim(index(row.end, context));
+                for &page in &row.history {
+                    c.dim(page);
+                }
+            });
+        }
+        // 3. Layer 0 output projection -> second half of ws_h0
         p.call(linear_f32, |c| {
             c.buf(ws_attn)
                 .buf(l0_o_w)
-                .buf(ws_proj)
+                .buf_at(ws_h0, projection.clone())
                 .dim(v_tok)
                 .dim(d)
                 .dim(d);
         });
         // 4. Layer 0 residual -> ws_h1
         p.call(residual_add, |c| {
-            c.buf(ws_h0).buf(ws_proj).buf(ws_h1).dim(v_tok);
+            c.buf(ws_h0).buf(ws_h1).dim(v_tok);
         });
         // 5. Layer 1 input projection -> ws_ug
         p.call(linear_f32, |c| {
@@ -406,27 +288,30 @@ pub fn build_toy_step_graph(
                 .dim(d);
         });
         // 6. Layer 1 PerSeq recurrent mixing -> ws_rec
-        p.call(recurrent_mix, |c| {
-            c.buf(ws_ug)
-                .buf(in_seq_idx)
-                .buf(in_rec_slot)
-                .state(rec_state)
-                .buf(ws_rec)
-                .dim(v_tok)
-                .dim(v_seq);
-        });
-        // 7. Layer 1 output projection -> ws_proj
+        for (i, row) in (0u64..).zip(&rows) {
+            p.call(recurrent_mix, |c| {
+                c.buf(ws_ug)
+                    .buf(in_seq_idx)
+                    .buf(in_rec_slot)
+                    .state(rec_state)
+                    .buf(ws_rec)
+                    .dim(i)
+                    .dim(row.slot)
+                    .dim(DimExpr::from(row.slot).clamp(0, 1) + 1u64);
+            });
+        }
+        // 7. Layer 1 output projection -> second half of ws_h1
         p.call(linear_f32, |c| {
             c.buf(ws_rec)
                 .buf(l1_out_w)
-                .buf(ws_proj)
+                .buf_at(ws_h1, projection.clone())
                 .dim(v_tok)
                 .dim(d)
                 .dim(d);
         });
         // 8. Layer 1 residual -> ws_h2
         p.call(residual_add, |c| {
-            c.buf(ws_h1).buf(ws_proj).buf(ws_h2).dim(v_tok);
+            c.buf(ws_h1).buf(ws_h2).dim(v_tok);
         });
         // 9. LM head projection -> out_logits
         p.call(linear_f32, |c| {
@@ -443,7 +328,11 @@ pub fn build_toy_step_graph(
 }
 
 /// Host-side dynamic step planner populating `StepInputs` from a [`StepBatch`].
-pub fn plan_toy_step(batch: &StepBatch, out: &mut StepInputs) -> StepDispatch {
+pub fn plan_toy_step(
+    cfg: &ToyModelConfig,
+    batch: &StepBatch,
+    out: &mut StepInputs,
+) -> StepDispatch {
     out.clear();
     out.set_var("tokens", batch.tokens.len() as u64);
     out.set_var("seqs", batch.seq_lens.len() as u64);
@@ -457,5 +346,6 @@ pub fn plan_toy_step(batch: &StepBatch, out: &mut StepInputs) -> StepDispatch {
     if let Some(slots) = batch.slot_ids.get(REC_STATE_NAME) {
         out.set_u32_slice(BUF_REC_SLOT_IN, slots);
     }
+    metadata::stage(cfg, batch, out);
     StepDispatch::program(TOY_STEP_PROGRAM)
 }

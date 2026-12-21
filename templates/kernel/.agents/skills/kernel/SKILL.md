@@ -5,7 +5,7 @@ description: Kernel authoring, certified VeriMath/VeriKernel/VeriGraph packaging
 
 # Kernel Engineering Skill (`templates/kernel/`)
 
-For formally certified kernels, start with the [generated VeriKernel authoring API](../../../../../verikernel/dsl/PUBLIC_API.rs) and the [checkout & verification guide](../../../../../verikernel/docs/development.md). The standalone CUDA C++ build path (`src/residual_add.cu`) remains available for rapid prototyping and benchmarking, while the certified `verimath` + `verikernel` + `verikernel-cli` workflow produces proof-carrying `.cubin` + `OpCandidate` artifacts with zero register spills.
+Start with the [generated authoring API](../../../../../verikernel/dsl/PUBLIC_API.rs) and [verification guide](../../../../../verikernel/docs/development.md). Use the pinned verify container. Every example entry is authored in Rust and checked before assembly.
 
 **Read the compiler-verified wire schema reference first**:
 - `veriengine/sdk/api/schemas.md` -- Section 1 (`OpCandidate` / `OpPatch`) and Section 4 (embedded `StepGraph` IR wire types: `ModuleDecl`, `LocalTempDecl`, `LaunchSpec`, `LaunchAction`, `KernelArg`, `DimExpr`).
@@ -16,7 +16,7 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
 
 ## 2. ABI & Launch Contract
 
-1. Use `.visible .entry` canonical PTX emitted by `verikernel::build` (certified path) or `extern "C" __global__` for standalone CUDA C++ kernels.
+1. Use `.visible .entry` canonical PTX emitted by `verikernel::build`.
 2. Match each entry's parameter order and byte sizes in `LaunchAction::Kernel.args`. Resolve each argument against the original `OpDecl.params` or `OpDecl.locals`.
    - Device pointers (`KernelArg::Slice` with `OpResource::Param` or `OpResource::Local`) pass as 8-byte pointers (with optional `byte_offset`).
    - Scalar expressions pass as `U32`, `I32`, `U64`, or `F32` via `KernelArg::Dim { expr, dtype }` or `KernelArg::Const(ScalarConst)`.
@@ -49,8 +49,11 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
      python3 build.py --verikernel-graph --manifest graph.json --out-dir blobs
      ```
      (`verikernel verify-graph` / `verikernel package-graph` independently certifies every call kernel via `verikernel_check::verify`, proves graph decomposition + canonical cut-to-kernel binding via `verikernel_check::verify_certified_graph` -> `CheckedGraph`, and packages every call kernel into zero-spill `.cubin` + `OpCandidate` JSON artifacts.)
-5. **Standalone CUDA C++ Prototyping Path**:
-   - For uncertified prototyping: `python3 build.py --arch sm_120 --src src/residual_add.cu --out-dir blobs` packages `blobs/<sha256>` and `candidate.json`.
+5. **Whole steps and the row examples**
+   - From the repository root run `python3 templates/kernel/build.py --arch sm_120 --template residual --out-dir target/blobs`. This rebuilds the candidate. Select `--template step` for the starter graph. The author checks all 64 row counts independently. With `grid_from_axis` the checker re-encodes every substituted launch and verifies identical PTX. The builder copies the final CLI artifact byte for byte.
+   - The residual launch reads two consecutive matrices from a single FP32 buffer. The projection starts at byte offset `tokens * 128`. Each input must be in [-4, 4]. The add has absolute error at most 2^-20. The kernel takes two pointers. Dimension parameter 2 controls the grid.
+   - To inspect the original specialization tables and frames, run `cargo run --offline --locked --release --manifest-path templates/kernel/Cargo.toml -- step sm_120 target/rows` in a fresh directory. Run `verikernel verify-step --manifest target/rows/step.json --json` and `verikernel package-step --manifest target/rows/step.json --out-dir target/replay`. Set the engine artifact root to the bundle directory. It contains content-addressed cubins, a graph, per-operator candidates and a binding record.
+   - Treat ptxas and the CUDA driver as part of the deployment trust boundary. The formal checker establishes the canonical PTX contract for inputs in the declared numerical domains. A digest binds the assembled bytes. It cannot prove the behavior of a toolchain or hardware.
 6. **Downstream VeriEngine Gates**:
    - **Static & Local Gate** (budget: <= 2 min): Run `bash checks/pre_commit_gate.sh` (executes `checks/local_unit.py`) and `veriengine verify --candidate candidate.json`.
    - **Subprocess Sandbox Screen** (budget: <= 30 s): Run `veriengine sandbox --candidate candidate.json --timeout-secs 30`.

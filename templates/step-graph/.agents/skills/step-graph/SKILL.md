@@ -8,6 +8,12 @@ description: StepGraph topology optimization, declarative OptRecipe authoring, s
 **Read the compiler-verified wire schema reference first**:
 - `veriengine/sdk/api/schemas.md` — Section 2 (`OptRecipe` / `GraphPass`), Section 3 (`ProfileManifest`), and Section 5 (embedded `StepGraph` IR wire types).
 
+## Rebuild the checked starter
+
+In the verify container run `python3 templates/kernel/build.py --template step --arch sm_120 --out-dir target/blobs` from the repository root. The checked `forward` step copies two branches of one input into disjoint halves of a shared vector. The final call adds corresponding FP32 elements. Each of 1 through 64 rows has 32 elements in [-4, 4]. Both copies and the merge use one warp per row. The builder checks each static shape and confirms identical entries, modules, arguments, blocks and grid specialization across the full domain.
+
+Keep the two producers ahead of the merge. The optimization recipe derives a lane join from their shared workspace. After editing a launch, regenerate the frozen frames and run `verikernel verify-step` and `verikernel package-step` before profiling. Run `verikernel verify-step --manifest <original-step.json> --bundle <directory>` with the same pinned assembler to check that all referenced artifacts match the original submission. Schedule transformations and runtime input ranges still require the engine verifier and numerical gates.
+
 ## 1. Scope & Allowed Paths
 
 Operate strictly within a step-graph optimization workspace (`recipes/`, `profiles/`, `graphs/`, and `splice_and_tile.py`). Never alter `veriengine/*` runtime internals, `vericache/*`, or model weight bindings. Every graph transformation MUST preserve `swap_graph` compatibility so `veriengine bench` and online runtime profile switching incur zero safetensors disk reads and preserve permanent VMM state-pool addresses.

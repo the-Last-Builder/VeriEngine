@@ -18,10 +18,14 @@
 //! Standalone Model Package starter template featuring a 2-layer exact-oracle Toy model
 //! with both `Paged` KV state and `PerSeq` recurrent state.
 
+mod artifacts;
 pub mod config;
+mod layers;
+mod metadata;
 pub mod oracle;
 pub mod state;
 pub mod steps;
+mod vector;
 pub mod weights;
 
 use veriengine::Diagnostic;
@@ -95,9 +99,13 @@ impl ModelPackage for ToyModelPackage {
     }
 
     fn plan_step(&self, batch: &StepBatch, out: &mut StepInputs) -> StepDispatch {
-        plan_toy_step(batch, out)
+        plan_toy_step(&self.config, batch, out)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/alternate.rs"]
+mod alternate;
 
 #[cfg(test)]
 mod tests {
@@ -105,63 +113,16 @@ mod tests {
 
     use veriengine::model::{History, InputRole, OutputRole, SamplingParams};
     use veriengine::policy::{AbortFlag, QueuedRequest, RequestId, TenantId, TerminalState};
-    use veriengine::step::{DimExpr, KernelArg, ModuleId, ModuleKind, ParamIdx, verify};
+    use veriengine::step::verify;
     use veriengine::weights::RankAssignment;
-    use veriengine_testing::opt::{
-        GraphRoleBindings, LaunchAction, LaunchSpec, ModuleDecl, OpCandidate, OpPatch,
-        PatchProvenance, WeightPlan, apply_patch,
-    };
+    use veriengine_testing::opt::{GraphRoleBindings, WeightPlan, apply_patch};
     use veriengine_testing::sim::{
         SafetensorsDir, SchedulerDriver, SimConfig, SimScheduler, resolve_weight_bind,
     };
 
     use super::*;
 
-    fn build_alt_residual_candidate(
-        cfg: &ToyModelConfig,
-        alt_kernel: &ToyKernelArtifact,
-    ) -> OpCandidate {
-        let d = u64::from(cfg.hidden_size);
-        OpCandidate {
-            op: "residual_add".to_owned(),
-            patch: OpPatch {
-                provenance: PatchProvenance {
-                    target_sm: alt_kernel.target_sm.clone(),
-                    repro_cmd: format!("kernels/build_kernels.sh {}", alt_kernel.target_sm),
-                },
-                modules: vec![ModuleDecl {
-                    name: "toy_alt_mod".to_owned(),
-                    sha256: alt_kernel.sha256.clone(),
-                    source: alt_kernel.source.clone(),
-                    kind: alt_kernel.kind,
-                    target_sm: alt_kernel.target_sm.clone(),
-                }],
-                locals: Vec::new(),
-                launches: vec![LaunchSpec {
-                    action: LaunchAction::Kernel {
-                        module: ModuleId(0),
-                        entry: "toy_residual_add_alt".to_owned(),
-                        grid: [
-                            DimExpr::Param(ParamIdx(3)),
-                            DimExpr::Const(1),
-                            DimExpr::Const(1),
-                        ],
-                        block: [cfg.hidden_size, 1, 1],
-                        shared_mem: DimExpr::Const(0),
-                        cluster: None,
-                        pdl: false,
-                        args: vec![
-                            KernelArg::param(ParamIdx(0)),
-                            KernelArg::param(ParamIdx(1)),
-                            KernelArg::param(ParamIdx(2)),
-                            KernelArg::dim_u32(DimExpr::Param(ParamIdx(3)) * d),
-                        ],
-                    },
-                    when: None,
-                }],
-            },
-        }
-    }
+    use super::alternate::build_alt_residual_candidate;
 
     #[test]
     fn toy_model_passes_cpu_static_verify_projection_splicing_and_sim_gates() {
@@ -171,10 +132,12 @@ mod tests {
         bad_cfg.hidden_size = 2048;
         assert!(bad_cfg.validate().is_err());
         assert!(
-            ToyModelPackage::try_new(bad_cfg, ToyKernelBundle::cpu_placeholder("sm_120")).is_err()
+            ToyModelPackage::try_new(bad_cfg, ToyKernelBundle::certified("sm_120").unwrap())
+                .is_err()
         );
-        let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::cpu_placeholder("sm_120"))
-            .expect("default ToyModelConfig must validate");
+        let pkg =
+            ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::certified("sm_120").unwrap())
+                .expect("default ToyModelConfig must validate");
 
         // 1. Exhaustive static verification + GraphRoleBindings projection.
         let verified = verify(pkg.reference_graph()).expect("Toy StepGraph must verify");
@@ -219,12 +182,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
 
         // 3. OpPatch splicing for step-boundary `swap_graph` hot swap verifies cleanly.
-        let alt_kernel = ToyKernelArtifact {
-            sha256: std::iter::repeat_n('f', 64).collect(),
-            source: "toy_kernels_alt.cubin".to_owned(),
-            kind: ModuleKind::Cubin,
-            target_sm: "sm_120".to_owned(),
-        };
+        let alt_kernel = ToyKernelArtifact::certified("sm_120", "toy_kernels_alt.cubin").unwrap();
         let cand = build_alt_residual_candidate(&cfg, &alt_kernel);
         let spliced = apply_patch(verified.graph(), &cand.op, &cand.patch)
             .expect("alternate residual_add candidate must splice cleanly");

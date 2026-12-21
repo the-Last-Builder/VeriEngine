@@ -1,17 +1,17 @@
 {
   "op_name": "residual_add",
-  "entry_reference": "toy_residual_add",
-  "description": "Elementwise FP32 residual addition matching the Toy reference model ABI.",
+  "entry_reference": "add_halves",
+  "description": "Add two consecutive FP32 matrices of shape [tokens, 32]. The projection starts at byte offset tokens * 128 in the pair buffer.",
   "params": [
-    { "name": "a", "kind": "buffer", "dtype": "F32", "access": "in" },
-    { "name": "b", "kind": "buffer", "dtype": "F32", "access": "in" },
+    { "name": "pair", "kind": "buffer", "dtype": "F32", "access": "in" },
     { "name": "out", "kind": "buffer", "dtype": "F32", "access": "out" },
-    { "name": "count", "kind": "scalar", "dtype": "U32", "access": "in" }
+    { "name": "tokens", "kind": "dim", "min": 1, "max": 64 }
   ],
+  "input_range": [-4, 4],
   "tolerances": {
-    "atol": 1e-6,
-    "rtol": 1e-5,
+    "atol": 0.00000095367431640625,
+    "rtol": 0,
     "allow_nan_or_inf": false
   },
-  "boundary_counts": [1, 3, 16, 17, 64, 512, 4096]
+  "boundary_counts": [1, 3, 16, 17, 32, 63, 64]
 }

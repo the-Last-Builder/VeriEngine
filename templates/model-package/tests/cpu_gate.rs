@@ -14,13 +14,13 @@ use veriengine::model::{
     StepInputs, verify_speculative_tokens,
 };
 use veriengine::policy::{PoolError, StateSpec};
-use veriengine::step::{CallId, StateKind, StepGraph, verify, verify_swap_graph_compatible};
+use veriengine::step::{CallId, StateKind, verify, verify_swap_graph_compatible};
 use veriengine_model_package_template::{
-    KV_STATE_NAME, REC_STATE_NAME, TOY_STEP_PROGRAM, ToyKernelBundle, ToyModelConfig,
-    ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
+    KV_STATE_NAME, REC_STATE_NAME, TOY_STEP_PROGRAM, ToyKernelArtifact, ToyKernelBundle,
+    ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
 };
 use veriengine_testing::opt::{
-    GraphRoleBindings, OpCandidate, ProfileKind, apply_patch, compile_recipe, graph_state_kinds,
+    GraphRoleBindings, ProfileKind, apply_patch, compile_recipe, graph_state_kinds,
     load_recipe_file, program_call_schedule, resolve_profile,
 };
 use veriengine_testing::pool::{
@@ -30,9 +30,63 @@ use veriengine_testing::pool::{
 };
 
 #[test]
+fn catalog_rejects_inconsistent_artifacts_and_unaddressable_storage() {
+    let kernels = ToyKernelBundle::certified("sm_120").unwrap();
+    let smallest = ToyModelConfig {
+        vocab_size: 1,
+        max_context_tokens: 1,
+        tokens_per_page: 1,
+        max_batch_tokens: 1,
+        max_batch_seqs: 1,
+        ..ToyModelConfig::default()
+    };
+    let one = ToyModelPackage::try_new(smallest.clone(), kernels.clone()).unwrap();
+    let verified = verify(one.reference_graph()).unwrap();
+    assert_eq!(verified.graph().paged_frame_bytes().unwrap(), Some(4096));
+    let mut invalid = kernels.clone();
+    invalid.step.sha256 = "0".repeat(64);
+    assert!(ToyModelPackage::try_new(smallest.clone(), invalid).is_err());
+    let mut mixed = kernels.clone();
+    mixed.step = ToyKernelBundle::certified("sm_90").unwrap().step;
+    assert!(ToyModelPackage::try_new(smallest.clone(), mixed).is_err());
+    for cfg in [
+        ToyModelConfig {
+            vocab_size: 65,
+            ..smallest.clone()
+        },
+        ToyModelConfig {
+            max_context_tokens: 129,
+            ..smallest.clone()
+        },
+        ToyModelConfig {
+            max_batch_tokens: 65,
+            ..smallest.clone()
+        },
+        ToyModelConfig {
+            max_batch_seqs: u64::MAX,
+            ..smallest.clone()
+        },
+        ToyModelConfig {
+            tokens_per_page: u32::MAX,
+            ..smallest.clone()
+        },
+        ToyModelConfig {
+            rec_decay: 1.,
+            ..smallest.clone()
+        },
+        ToyModelConfig {
+            derive_head_scale: f32::NAN,
+            ..smallest
+        },
+    ] {
+        assert!(ToyModelPackage::try_new(cfg, kernels.clone()).is_err());
+    }
+}
+
+#[test]
 fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
     let cfg = ToyModelConfig::default();
-    let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::cpu_placeholder("sm_120"))
+    let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::certified("sm_120").unwrap())
         .expect("default ToyModelConfig must validate");
     let weights = ToyWeights::deterministic(&cfg);
 
@@ -73,6 +127,21 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
     let dispatch = pkg.plan_step(&batch_prompt, &mut staged);
     assert_eq!(dispatch.program_name, TOY_STEP_PROGRAM);
     assert_eq!(staged.vars["tokens"], 10);
+    assert_eq!(staged.vars["page_0"], u64::from(lease_a.page_table()[0]));
+    assert_eq!(staged.vars["page_8"], u64::from(lease_a.page_table()[1]));
+    let mut malformed = batch_prompt.clone();
+    malformed.page_tables.clear();
+    pkg.plan_step(&malformed, &mut staged);
+    assert!(staged.vars["page_0"] > u64::from(u32::MAX));
+    assert!(staged.vars["history_0_0"] > u64::from(u32::MAX));
+    malformed = batch_prompt.clone();
+    malformed.token_seq_indices[0] = 1;
+    malformed.tokens[1] = cfg.vocab_size;
+    malformed.positions[2] = u32::try_from(cfg.max_context_tokens).unwrap();
+    pkg.plan_step(&malformed, &mut staged);
+    for param in ["page_0", "slot_0", "token_1", "page_2"] {
+        assert!(staged.vars[param] > u64::from(u32::MAX), "{param}");
+    }
     let logits_prompt = oracle.forward_step(&batch_prompt);
     assert_eq!(logits_prompt.len(), 10 * cfg.vocab_size as usize);
     assert!(logits_prompt.iter().all(|x| x.is_finite()));
@@ -128,7 +197,7 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
 #[test]
 fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
     let cfg = ToyModelConfig::default();
-    let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::cpu_placeholder("sm_120"))
+    let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::certified("sm_120").unwrap())
         .expect("default ToyModelConfig must validate");
     assert_eq!(pkg.package_id(), "veriengine-model-package-template");
 
@@ -221,6 +290,9 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
     );
 }
 
+#[path = "support/candidate.rs"]
+mod candidate;
+
 #[test]
 fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifiers() {
     let templates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -228,16 +300,13 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
         .expect("templates parent directory");
 
     // 1. Validate templates/kernel/candidate.json splices cleanly onto Toy's StepGraph!
-    let cand_raw = std::fs::read_to_string(templates_root.join("kernel/candidate.json"))
-        .expect("read templates/kernel/candidate.json");
-    let cand: OpCandidate =
-        serde_json::from_str(&cand_raw).expect("parse templates/kernel/candidate.json");
     let toy_pkg = ToyModelPackage::try_new(
         ToyModelConfig::default(),
-        ToyKernelBundle::cpu_placeholder("sm_120"),
+        ToyKernelBundle::certified("sm_120").unwrap(),
     )
     .expect("toy package");
     let toy_graph = toy_pkg.reference_graph();
+    let cand = candidate::load(&toy_graph, &templates_root.join("kernel/candidate.json"));
     let spliced = apply_patch(&toy_graph, &cand.op, &cand.patch)
         .expect("templates/kernel/candidate.json must splice cleanly onto Toy StepGraph");
     verify_swap_graph_compatible(&toy_graph, spliced.graph())
@@ -245,10 +314,14 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
 
     // 2. Validate templates/step-graph/starter_graph.json, profiles/*.toml, and recipes/optimize.toml.
     let sg_dir = templates_root.join("step-graph");
-    let sg_raw = std::fs::read_to_string(sg_dir.join("starter_graph.json"))
-        .expect("read starter_graph.json");
-    let starter_graph: StepGraph = serde_json::from_str(&sg_raw).expect("parse starter_graph.json");
-    let verified_starter = verify(starter_graph.clone()).expect("verify starter_graph.json");
+    let starter = resolve_profile(
+        &sg_dir.join("profiles/reference.toml"),
+        "starter-step-graph",
+        &toy_graph,
+    )
+    .expect("parse and verify starter_graph.json");
+    let verified_starter = starter.verified_graph;
+    let starter_graph = verified_starter.graph();
 
     let recipe = load_recipe_file(&sg_dir.join("recipes/optimize.toml"))
         .expect("load templates/step-graph/recipes/optimize.toml");
@@ -266,7 +339,7 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
 
     for prof_name in ["reference.toml", "optimized.toml", "batch_invariant.toml"] {
         let prof_path = sg_dir.join("profiles").join(prof_name);
-        resolve_profile(&prof_path, "starter-step-graph", &starter_graph)
+        resolve_profile(&prof_path, "starter-step-graph", starter_graph)
             .unwrap_or_else(|e| panic!("failed to resolve {prof_name}: {e}"));
     }
 }
@@ -274,7 +347,7 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
 #[test]
 fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
     use veriengine::step::{
-        Access, CollectiveOp, DType, DimExpr, KernelArg, ModuleKind, ResourceSlice, StepBuilder,
+        Access, CollectiveOp, DType, DimExpr, KernelArg, ResourceSlice, StepBuilder,
     };
     use veriengine::weights::{RankAssignment, WeightBind, WeightBindings};
 
@@ -304,14 +377,6 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
     sb.export_buffer(out);
     let peer_tbl = sb.peer_table("act_peers", tp, act);
     let mc_buf = sb.multicast_buffer("out_mc", tp, out);
-    let m0 = sb.module(
-        "m0",
-        "a".repeat(64),
-        "m0.cubin",
-        ModuleKind::Cubin,
-        "sm_90a",
-    );
-
     let fp8_op = sb.op("fp8_proj", |op| {
         let pa = op.buf("a", DType::FP8E4M3, Access::In);
         let pb = op.buf("b", DType::FP8E4M3, Access::In);
@@ -332,30 +397,14 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
         .scale_b(ResourceSlice::param(psb))
         .fast_accum(true);
     });
-    let peer_op = sb.op("peer_step", |op| {
-        let pt = op.buf("pt", DType::U64, Access::In);
-        let pr = op.dim("rank");
-        let po = op.buf("o", DType::BF16, Access::Out);
-        op.kernel_1d(
-            m0,
-            "k_peer",
-            1u64,
-            32,
-            vec![
-                KernelArg::param(pt),
-                KernelArg::dim_u32(pr),
-                KernelArg::param(po),
-            ],
-        );
-    });
-    let mc_op = sb.op("mc_step", |op| {
-        let pm = op.buf("pm", DType::BF16, Access::InOut);
-        op.kernel_1d(m0, "k_mc", 1u64, 32, vec![KernelArg::param(pm)]);
-    });
     let comm_op = sb.op("comm_step", |op| {
         let s = op.buf("s", DType::BF16, Access::In);
         let d = op.buf("d", DType::BF16, Access::Out);
         let c = op.dim("c");
+        // Exercise exported aliases and rank substitution on the collective lane.
+        // The native operations transfer the local BF16 operands.
+        op.buf("peers", DType::U64, Access::In);
+        op.dim("rank");
         op.collective(
             CollectiveOp::Broadcast { root: 0 },
             tp,
@@ -363,6 +412,12 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
             ResourceSlice::param(d),
             c,
         );
+    });
+    let exchange = sb.op("exchange", |op| {
+        let s = op.buf("s", DType::BF16, Access::In);
+        let d = op.buf("d", DType::BF16, Access::Out);
+        let c = op.dim("c");
+        op.buf("multicast", DType::BF16, Access::InOut);
         op.collective(
             CollectiveOp::RingSendRecv { delta: 1 },
             tp,
@@ -377,14 +432,20 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
         p.call(fp8_op, |c| {
             c.buf(a).buf(w).buf(act).buf(sa).buf(sb_scale).dim(m_var);
         });
-        p.call(peer_op, |c| {
-            c.buf(peer_tbl).dim(DimExpr::rank(tp)).buf(out).lane(0);
-        });
-        p.call(mc_op, |c| {
-            c.buf(mc_buf).lane(0);
-        });
         p.call(comm_op, |c| {
-            c.buf(act).buf(out).dim(DimExpr::var(m_var) * 32).lane(0);
+            c.buf(act)
+                .buf(out)
+                .dim(DimExpr::var(m_var) * 32)
+                .buf(peer_tbl)
+                .dim(DimExpr::rank(tp))
+                .lane(0);
+        });
+        p.call(exchange, |c| {
+            c.buf(act)
+                .buf(out)
+                .dim(DimExpr::var(m_var) * 32)
+                .buf(mc_buf)
+                .lane(0);
         });
     });
 
@@ -435,24 +496,19 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
     let mut hv = StepBuilder::new();
     let v_tok = hv.var("tokens", 16);
     let v_opt = hv.var_from_zero("vis_tokens", 8);
-    let b_tok = hv.input("tok", DType::U32, [v_tok]);
-    let b_hw = hv.host_weight("hw_table", DType::BF16, [64, 16]);
-    let b_ws = hv.workspace("ws_opt", DType::BF16, [DimExpr::var(v_opt), 16.into()]);
-    let b_out = hv.output("out", DType::BF16, [DimExpr::var(v_tok), 16.into()]);
-    let hm = hv.module(
-        "hm",
-        "3".repeat(64),
-        "hm.cubin",
-        ModuleKind::Cubin,
-        "sm_120",
-    );
+    let b_tok = hv.input("tok", DType::F32, [DimExpr::var(v_tok), 32.into()]);
+    let b_hw = hv.host_weight("hw_table", DType::F32, [64, 32]);
+    let b_ws = hv.workspace("ws_opt", DType::F32, [DimExpr::var(v_opt), 32.into()]);
+    let b_out = hv.output("out", DType::F32, [DimExpr::var(v_tok), 32.into()]);
+    let copy = ToyKernelArtifact::certified("sm_120", "copy_rows.cubin").unwrap();
+    let hm = hv.module("copy", copy.sha256, copy.source, copy.kind, copy.target_sm);
     let op_opt = hv.op("opt_write", |op| {
-        let ph = op.buf("hw", DType::BF16, Access::In);
-        let po = op.buf("o", DType::BF16, Access::Out);
+        let ph = op.buf("hw", DType::F32, Access::In);
+        let po = op.buf("o", DType::F32, Access::Out);
         let nv = op.dim("nv");
         op.kernel_1d(
             hm,
-            "k_opt",
+            "copy_rows",
             nv,
             32,
             vec![KernelArg::param(ph), KernelArg::param(po)],
@@ -460,20 +516,15 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
         .when(nv, 1, 8);
     });
     let op_main = hv.op("main_step", |op| {
-        let pt = op.buf("t", DType::U32, Access::In);
-        let ph = op.buf("hw", DType::BF16, Access::In);
-        let po = op.buf("o", DType::BF16, Access::Out);
+        let pt = op.buf("t", DType::F32, Access::In);
+        let po = op.buf("o", DType::F32, Access::Out);
         let nt = op.dim("nt");
         op.kernel_1d(
             hm,
-            "k_main",
+            "copy_rows",
             nt,
             32,
-            vec![
-                KernelArg::param(pt),
-                KernelArg::param(ph),
-                KernelArg::param(po),
-            ],
+            vec![KernelArg::param(pt), KernelArg::param(po)],
         );
     });
     hv.step_program("step", true, |p| {
@@ -481,7 +532,7 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
             c.buf(b_hw).buf(b_ws).dim(v_opt);
         });
         p.call(op_main, |c| {
-            c.buf(b_tok).buf(b_hw).buf(b_out).dim(v_tok);
+            c.buf(b_tok).buf(b_out).dim(v_tok);
         });
     });
     let hv_verified = hv
@@ -491,4 +542,48 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
         .bind("hw_table", WeightBind::tensor("ple.shard"))
         .validate_against_graph(&hv_verified)
         .expect("host_weight WeightBindings validates");
+}
+
+#[path = "support/speculative.rs"]
+mod speculative;
+
+#[test]
+fn speculative_drafts_project_with_and_without_host_proposals() {
+    for with_drafts in [false, true] {
+        let pkg = speculative::SpeculativePackage {
+            target_sm: "sm_120".to_owned(),
+            with_drafts,
+        };
+        let graph = verify(pkg.reference_graph()).expect("verified stateful speculative graph");
+        let roles = GraphRoleBindings::project(&graph, &pkg.serving_bindings(), 64, None).unwrap();
+        assert_eq!(
+            roles.step_programs[0].draft_tokens_k,
+            if with_drafts { 3 } else { 0 }
+        );
+        let batch = StepBatch {
+            tokens: vec![1, 2, 3],
+            positions: vec![0, 1, 2],
+            token_seq_indices: vec![0; 3],
+            seq_lens: vec![3],
+            query_lens: vec![3],
+            page_tables: BTreeMap::from([("kv".to_owned(), pack_page_tables(&[&[0]], 16))]),
+            slot_ids: BTreeMap::from([("rec".to_owned(), vec![1])]),
+            seq_media_spans: Vec::new(),
+            seq_custom_inputs: Vec::new(),
+        };
+        let mut inputs = StepInputs::default();
+        pkg.plan_step(&batch, &mut inputs);
+        for (i, mode) in [2, 3, 3, 1].into_iter().enumerate() {
+            assert_eq!(inputs.vars[&format!("mode_{i}")], mode);
+        }
+        if with_drafts {
+            let proposals: Vec<u32> = inputs.buffers["proposals"]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| u32::from_le_bytes(*v))
+                .collect();
+            assert_eq!(proposals, [3, 4, 5, 4, 6, 6, 6, 6, 7]);
+        }
+    }
 }

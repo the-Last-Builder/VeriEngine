@@ -10,7 +10,7 @@
 //! 3. `VeriCache` `with_gpu_read_batch_pipelined` 1-hop H2D roundtrip with per-page & per-slot SHA-256 parity;
 //! 4. Load-time rejection of 1-byte `sha256` corruption and 1-parameter ABI width tampering.
 //!
-//! These tests NEVER skip silently when a GPU or `nvcc` is missing.
+//! These tests NEVER skip silently when a GPU or `ptxas` is missing.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,9 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use veriengine::model::{ModelPackage, StepBatch, StepInputs};
-use veriengine::step::{
-    DType, DimExpr, KernelArg, ModuleId, ModuleKind, ParamIdx, sha256_hex, verify,
-};
+use veriengine::step::{DType, DimExpr, KernelArg, ModuleKind, ParamIdx, sha256_hex, verify};
 use veriengine::weights::RankAssignment;
 use veriengine::{Diagnostic, ErrorCategory};
 use veriengine_model_package_template::{
@@ -28,10 +26,7 @@ use veriengine_model_package_template::{
     ToyKernelBundle, ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, build_toy_step_graph,
     pack_page_tables,
 };
-use veriengine_testing::opt::{
-    LaunchAction, LaunchSpec, ModuleDecl, OpCandidate, OpPatch, PatchProvenance, apply_patch,
-    mutate_op_launches,
-};
+use veriengine_testing::opt::{LaunchAction, apply_patch, mutate_op_launches};
 use veriengine_testing::pool::{
     KeyNamespace, Pool, PoolConfig, TierKind, layout_fingerprint, recommended_frame_size,
     state_specs_from_graph,
@@ -41,50 +36,21 @@ use veriengine_testing::whitebox::{
     SafetensorsDir, StatePoolCapacity, StatePoolDebug, StateSpan,
 };
 
-fn build_alt_residual_candidate(
-    cfg: &ToyModelConfig,
-    alt_kernel: &ToyKernelArtifact,
-) -> OpCandidate {
-    let d = u64::from(cfg.hidden_size);
-    OpCandidate {
-        op: "residual_add".to_owned(),
-        patch: OpPatch {
-            provenance: PatchProvenance {
-                target_sm: alt_kernel.target_sm.clone(),
-                repro_cmd: format!("kernels/build_kernels.sh {}", alt_kernel.target_sm),
-            },
-            modules: vec![ModuleDecl {
-                name: "toy_alt_mod".to_owned(),
-                sha256: alt_kernel.sha256.clone(),
-                source: alt_kernel.source.clone(),
-                kind: alt_kernel.kind,
-                target_sm: alt_kernel.target_sm.clone(),
-            }],
-            locals: Vec::new(),
-            launches: vec![LaunchSpec {
-                action: LaunchAction::Kernel {
-                    module: ModuleId(0),
-                    entry: "toy_residual_add_alt".to_owned(),
-                    grid: [
-                        DimExpr::Param(ParamIdx(3)),
-                        DimExpr::Const(1),
-                        DimExpr::Const(1),
-                    ],
-                    block: [cfg.hidden_size, 1, 1],
-                    shared_mem: DimExpr::Const(0),
-                    cluster: None,
-                    pdl: false,
-                    args: vec![
-                        KernelArg::param(ParamIdx(0)),
-                        KernelArg::param(ParamIdx(1)),
-                        KernelArg::param(ParamIdx(2)),
-                        KernelArg::dim_u32(DimExpr::Param(ParamIdx(3)) * d),
-                    ],
-                },
-                when: None,
-            }],
-        },
-    }
+#[path = "support/alternate.rs"]
+mod alternate;
+use alternate::build_alt_residual_candidate;
+
+#[path = "support/candidate.rs"]
+mod candidate;
+
+fn prepare_sandbox(candidate: &Path, graph: Option<&Path>) {
+    let output = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/candidates.py"))
+        .arg(candidate)
+        .args(graph)
+        .output()
+        .expect("prepare sandbox candidates");
+    assert!(output.status.success(), "{output:?}");
 }
 
 fn work_dir(tag: &str) -> PathBuf {
@@ -110,7 +76,7 @@ fn compile_toy_kernels(
         .arg(target_sm)
         .arg(out_dir)
         .output()
-        .expect("kernels/build_kernels.sh requires nvcc");
+        .expect("kernels/build_kernels.sh requires the pinned VeriKernel toolchain");
     assert!(
         output.status.success(),
         "build_kernels.sh failed:\nstdout: {}\nstderr: {}",
@@ -507,20 +473,17 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
         .expect_err("corrupted sha256 must be rejected by swap_graph");
     assert_eq!(err_sha.category, ErrorCategory::KernelArtifact);
 
-    // Negative check 2: swap_graph with tampered parameter width (U64 instead of U32) must fail via cuFuncGetParamInfo!
+    // Negative check 2: swap_graph with tampered parameter width (U32 instead of a pointer) must fail via cuFuncGetParamInfo!
     let mut bad_abi_cand = build_alt_residual_candidate(&cfg, &alt_art);
     if let LaunchAction::Kernel { ref mut args, .. } = bad_abi_cand.patch.launches[0].action {
-        args[3] = KernelArg::Dim {
-            expr: DimExpr::Param(ParamIdx(3)) * u64::from(cfg.hidden_size),
-            dtype: DType::U64,
-        };
+        args[0] = KernelArg::dim_u32(DimExpr::Param(ParamIdx(2)));
     }
     let bad_abi_graph = apply_patch(&base_graph, &bad_abi_cand.op, &bad_abi_cand.patch).unwrap();
     let err_abi = engine
         .swap_graph(bad_abi_graph, std::slice::from_ref(&dir))
         .expect_err("tampered param width must be rejected by cuFuncGetParamInfo");
     assert_eq!(err_abi.category, ErrorCategory::KernelArtifact);
-    assert!(err_abi.to_string().contains("param[3]"));
+    assert!(err_abi.to_string().contains("param[0]"));
 
     // Negative check 3: structural state-layout change must be rejected by swap_graph.
     let mut structural_cfg = cfg.clone();
@@ -1028,16 +991,32 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         "cross-batch bs=1 replay must PASS under self-calibrated bs=4 vs bs=1 noise threshold: {alt_eval_bs1:?}"
     );
 
-    // 3. Tamper 1 scalar constant (`inv_sqrt_d`) inside `paged_attn` launch 1 (`toy_paged_attn`, call index 2)!
+    // Replace score scaling by an identically shaped constant vector.
     let mut tampered_graph = base_graph.clone();
-    assert!(
-        mutate_op_launches(&mut tampered_graph, "paged_attn", |launches| {
-            if let LaunchAction::Kernel { ref mut args, .. } = launches[1].action {
-                *args.last_mut().unwrap() = KernelArg::const_f32(3.5);
+    assert!(mutate_op_launches(
+        &mut tampered_graph,
+        "paged_attn",
+        |launches| {
+            let constant = launches
+                .iter()
+                .find_map(|l| match &l.action {
+                    LaunchAction::Kernel { module, entry, .. } if entry == "one" => Some(*module),
+                    _ => None,
+                })
+                .unwrap();
+            let mut replaced = false;
+            for launch in launches {
+                if let LaunchAction::Kernel { module, entry, .. } = &mut launch.action
+                    && entry == "scale_scores"
+                {
+                    *module = constant;
+                    *entry = "one".to_owned();
+                    replaced = true;
+                }
             }
-        }),
-        "paged_attn op must exist in toy graph"
-    );
+            assert!(replaced);
+        }
+    ));
     let verified_tampered = verify(tampered_graph).unwrap();
 
     let mut bad_side =
@@ -1055,7 +1034,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     );
 
     // 4. 64B write-set Span differential replay swaps A -> B via swap_graph (0 disk reads)
-    //    and accurately pinpoints call index 2 (`paged_attn`)!
+    //    and pinpoints the first changed causal attention row.
     let mut diff_side = GpuSpanDiffRunner::new(
         &runtime_bundle,
         verified_base,
@@ -1076,8 +1055,8 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         .diverging_span
         .as_ref()
         .expect("diverging span must be localized");
-    assert_eq!(div.a_call_range, 2..3);
-    assert_eq!(div.b_call_range, 2..3);
+    assert_eq!(div.a_call_range, div.b_call_range);
+    assert_eq!(div.a_call_range.len(), 1);
     assert_eq!(div.b_ops, vec!["paged_attn".to_owned()]);
     assert!(div.isolated_replay_confirmed);
 
@@ -1963,25 +1942,14 @@ evict_batch_pages = 8
         .parent()
         .expect("templates parent");
     let cand_blobs_dir = dir.join("cand_blobs");
-    let cand_json_path = dir.join("vec4_candidate.json");
+    let cand_json_path = dir.join("packed_candidate.json");
     let build_out = Command::new("python3")
         .arg(templates_root.join("kernel/build.py"))
         .args([
             "--arch",
             &target_sm,
-            "--src",
-            templates_root
-                .join("kernel/src/residual_add.cu")
-                .to_str()
-                .unwrap(),
-            "--entry",
-            "toy_residual_add_vec4",
-            "--target-op",
-            "residual_add",
-            "--block-x",
-            "32",
-            "--hidden",
-            &cfg.hidden_size.to_string(),
+            "--template",
+            "residual",
             "--out-dir",
             cand_blobs_dir.to_str().unwrap(),
             "--candidate-out",
@@ -2008,7 +1976,7 @@ evict_batch_pages = 8
     .expect("run good candidate in sandbox subprocess");
     assert!(
         matches!(good_sb.outcome, SandboxOutcome::Passed { shapes_tested } if shapes_tested >= 1),
-        "valid vec4 candidate must pass sandbox subprocess: {:?}",
+        "valid packed candidate must pass sandbox subprocess: {:?}",
         good_sb.outcome
     );
 
@@ -2039,12 +2007,11 @@ evict_batch_pages = 8
         1,
         3,
     );
-    let vec4_cand: OpCandidate =
-        serde_json::from_str(&fs::read_to_string(&cand_json_path).unwrap()).unwrap();
+    let packed_cand = candidate::load(base_graph.graph(), &cand_json_path);
     let (bench_rep, _confirmed) = run_bench_suite(
         &mut side,
         &wl_roundtrip,
-        &[("vec4_add".to_owned(), vec4_cand)],
+        &[("packed_add".to_owned(), packed_cand)],
         &BenchConfig {
             correctness_max_abs: 1e-4,
             guard_max_regression_ratio: 1.50,
@@ -2078,7 +2045,7 @@ evict_batch_pages = 8
     );
     assert!(
         bench_rep.candidates[0].correctness_ok && bench_rep.candidates[0].max_abs_diff < 1e-5,
-        "vec4 candidate logits must match baseline within 1e-5: {:?}",
+        "packed candidate logits must match baseline within 1e-5: {:?}",
         bench_rep.candidates[0]
     );
     assert_eq!(
@@ -2086,144 +2053,51 @@ evict_batch_pages = 8
         wl_roundtrip.buckets.len()
     );
 
-    // 4. Adversarial Subprocess Sandbox Tests (trap, infinite-loop timeout, NaN output) —
-    //    verify all 3 are cleanly isolated/rejected AND parent CUDA context remains unpoisoned!
-    let make_bad_cand = |tag: &str, body: &str| -> PathBuf {
-        let cu = dir.join(format!("bad_{tag}.cu"));
-        let cubin = dir.join(format!("bad_{tag}.cubin"));
-        let src = format!(
-            r#"
-#include <stdint.h>
-extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* out, uint32_t count) {{
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < count) {{
-        {body}
-    }}
-}}
-"#
-        );
-        fs::write(&cu, src).unwrap();
-        let nv = Command::new("nvcc")
-            .args(["-cubin", &format!("-arch={target_sm}"), "-o"])
-            .arg(&cubin)
-            .arg(&cu)
-            .output()
-            .expect("compile adversarial sandbox kernel");
-        assert!(
-            nv.status.success(),
-            "nvcc bad_{tag} failed: {}",
-            String::from_utf8_lossy(&nv.stderr)
-        );
-        let sha = sha256_hex(&fs::read(&cubin).unwrap());
-        let total = DimExpr::Param(ParamIdx(3)) * u64::from(cfg.hidden_size);
-        let cand = OpCandidate {
-            op: "residual_add".to_owned(),
-            patch: OpPatch {
-                provenance: PatchProvenance {
-                    target_sm: target_sm.clone(),
-                    repro_cmd: format!("bad_{tag}"),
-                },
-                modules: vec![ModuleDecl {
-                    name: format!("bad_mod_{tag}"),
-                    sha256: sha,
-                    source: format!("bad_{tag}.cubin"),
-                    kind: ModuleKind::Cubin,
-                    target_sm: target_sm.clone(),
-                }],
-                locals: Vec::new(),
-                launches: vec![LaunchSpec {
-                    action: LaunchAction::Kernel {
-                        module: ModuleId(0),
-                        entry: format!("bad_res_{tag}"),
-                        grid: [
-                            total.clone().ceil_div(32),
-                            DimExpr::Const(1),
-                            DimExpr::Const(1),
-                        ],
-                        block: [32, 1, 1],
-                        shared_mem: DimExpr::Const(0),
-                        cluster: None,
-                        pdl: false,
-                        args: vec![
-                            KernelArg::param(ParamIdx(0)),
-                            KernelArg::param(ParamIdx(1)),
-                            KernelArg::param(ParamIdx(2)),
-                            KernelArg::dim_u32(total),
-                        ],
-                    },
-                    when: None,
-                }],
-            },
-        };
-        let p = dir.join(format!("bad_{tag}.json"));
-        fs::write(&p, serde_json::to_string_pretty(&cand).unwrap()).unwrap();
-        p
+    // 4. Exercise process isolation without shipping deliberately faulty device programs.
+    // The same valid candidate is supplied to each worker.
+    use std::os::unix::fs::PermissionsExt;
+    let run_worker = |name: &str, script: &str| {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        run_candidate_sandbox_subprocess(
+            base_graph.graph(),
+            &cand_json_path,
+            &[dir.clone(), cand_blobs_dir.clone()],
+            0,
+            2,
+            Some(&path),
+        )
+        .expect("sandbox supervisor")
+        .outcome
     };
+    assert!(matches!(
+        run_worker("terminated", "kill -TERM $$"),
+        SandboxOutcome::Crashed { .. }
+    ));
+    assert!(matches!(
+        run_worker("delayed", "exec sleep 10"),
+        SandboxOutcome::Timeout { .. }
+    ));
 
-    let trap_cand = make_bad_cand(
-        "trap",
-        "if (idx == 0) { __trap(); } out[idx] = a[idx] + b[idx];",
-    );
-    let hang_cand = make_bad_cand(
-        "hang",
-        "unsigned long long t0 = clock64(); while (clock64() - t0 < 500000000000ULL) { out[idx] = (float)(clock64() & 1ULL); }",
-    );
-    let nan_cand = make_bad_cand("nan", "out[idx] = __int_as_float(0x7fc00000);");
-
-    let sb_trap = run_candidate_sandbox_subprocess(
+    // An artifact mismatch goes through the actual engine worker.
+    prepare_sandbox(&cand_json_path, None);
+    let damaged_path = dir.join("damaged.json");
+    let report = run_candidate_sandbox_subprocess(
         base_graph.graph(),
-        &trap_cand,
-        std::slice::from_ref(&dir),
+        &damaged_path,
+        &[dir.clone(), cand_blobs_dir.clone()],
         0,
         15,
         Some(veriengine_bin),
     )
-    .expect("sandbox trap subprocess");
+    .expect("sandbox worker");
     assert!(
-        matches!(
-            sb_trap.outcome,
-            SandboxOutcome::Rejected { .. } | SandboxOutcome::Crashed { .. }
-        ),
-        "__trap() kernel must be rejected/contained by sandbox: {:?}",
-        sb_trap.outcome
+        matches!(report.outcome, SandboxOutcome::Rejected { .. }),
+        "{report:?}"
     );
 
-    let sb_hang = run_candidate_sandbox_subprocess(
-        base_graph.graph(),
-        &hang_cand,
-        std::slice::from_ref(&dir),
-        0,
-        2,
-        Some(veriengine_bin),
-    )
-    .expect("sandbox hang subprocess");
-    assert!(
-        matches!(sb_hang.outcome, SandboxOutcome::Timeout { .. }),
-        "infinite-loop kernel must be killed on timeout by sandbox: {:?}",
-        sb_hang.outcome
-    );
-
-    let sb_nan = run_candidate_sandbox_subprocess(
-        base_graph.graph(),
-        &nan_cand,
-        std::slice::from_ref(&dir),
-        0,
-        15,
-        Some(veriengine_bin),
-    )
-    .expect("sandbox nan subprocess");
-    assert!(
-        matches!(
-            &sb_nan.outcome,
-            SandboxOutcome::Rejected { category, detail, .. }
-                if category == "Verify" && detail.contains("non-finite")
-        ),
-        "NaN kernel must be rejected by finiteness check: {:?}",
-        sb_nan.outcome
-    );
-
-    // Crucial: parent CUDA context (`bench_runner`) MUST remain completely healthy and produce
-    // exact greedy outputs after all 3 adversarial child processes trapped/hung/NaN'd!
+    // The parent must still produce its original greedy output.
     let post_sandbox_out = bench_runner
         .run_single_turn(&prompts[0], max_out, &SamplingParams::greedy())
         .expect("parent CUDA context must stay healthy after adversarial sandbox runs");
@@ -2236,9 +2110,7 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
 }
 
 #[test]
-fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
-    use veriengine_testing::opt::baseline_patch_for_op;
-
+fn toy_cli_e2e_stateful_sandbox_bucket_mismatch_and_bench() {
     let ctx = CudaContext::new(0).expect("CUDA device 0 required");
     let target_sm = ctx.sm_tag();
     let dir = work_dir("cli_e2e_full");
@@ -2264,29 +2136,41 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
     .expect("ToyModelPackage");
     let base_graph = pkg.reference_graph();
     let base_graph_path = dir.join("base_graph.json");
-    fs::write(
-        &base_graph_path,
-        serde_json::to_string_pretty(&base_graph).unwrap(),
-    )
-    .unwrap();
-
     let veriengine_bin = Path::new(env!("CARGO_BIN_EXE_veriengine"));
+    let emitted = Command::new(veriengine_bin)
+        .env("VERIENGINE_TARGET_ARCH", &target_sm)
+        .env("VERIENGINE_TOY_ARTIFACTS", &dir)
+        .args(["verify", "--check-artifacts", "--emit-graph"])
+        .arg(&base_graph_path)
+        .output()
+        .expect("publish verified graph");
+    assert!(emitted.status.success(), "{emitted:?}");
     let templates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("templates parent");
 
     // 1. Stateful op sandboxing via real `veriengine sandbox` CLI binary:
     //    `paged_attn` (Paged KV + SeqLens) and `recurrent_mix` (PerSeq + SlotIds).
-    let attn_cand = OpCandidate {
-        op: "paged_attn".to_owned(),
-        patch: baseline_patch_for_op(&base_graph, "paged_attn").expect("attn patch"),
-    };
+    let cand_blobs_dir = dir.join("cand_blobs");
+    let packed_cand_path = dir.join("packed_add.json");
+    let build_out = Command::new("python3")
+        .arg(templates_root.join("kernel/build.py"))
+        .args([
+            "--arch",
+            &target_sm,
+            "--template",
+            "residual",
+            "--out-dir",
+            cand_blobs_dir.to_str().unwrap(),
+            "--candidate-out",
+            packed_cand_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build packed candidate");
+    assert!(build_out.status.success());
+
+    prepare_sandbox(&packed_cand_path, Some(&base_graph_path));
     let attn_cand_path = dir.join("paged_attn_cand.json");
-    fs::write(
-        &attn_cand_path,
-        serde_json::to_string_pretty(&attn_cand).unwrap(),
-    )
-    .unwrap();
     let sb_attn = Command::new(veriengine_bin)
         .env("VERIENGINE_TARGET_ARCH", &target_sm)
         .env("VERIENGINE_TOY_ARTIFACTS", &dir)
@@ -2310,16 +2194,7 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
         String::from_utf8_lossy(&sb_attn.stderr)
     );
 
-    let rec_cand = OpCandidate {
-        op: "recurrent_mix".to_owned(),
-        patch: baseline_patch_for_op(&base_graph, "recurrent_mix").expect("rec patch"),
-    };
     let rec_cand_path = dir.join("recurrent_mix_cand.json");
-    fs::write(
-        &rec_cand_path,
-        serde_json::to_string_pretty(&rec_cand).unwrap(),
-    )
-    .unwrap();
     let sb_rec = Command::new(veriengine_bin)
         .env("VERIENGINE_TARGET_ARCH", &target_sm)
         .env("VERIENGINE_TOY_ARTIFACTS", &dir)
@@ -2343,72 +2218,8 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
         String::from_utf8_lossy(&sb_rec.stderr)
     );
 
-    // Adversarial PerSeq kernel that emits NaN ONLY when `slot != 0` — proves sandbox fills
-    // `InputRole::SlotIds` with active slot `1` rather than bypassing the kernel via `slot == 0`!
-    let bad_rec_cu = dir.join("bad_rec_active_slot.cu");
-    let bad_rec_cubin = dir.join("bad_rec_active_slot.cubin");
-    fs::write(
-        &bad_rec_cu,
-        r#"
-#include <stdint.h>
-extern "C" __global__ void bad_rec_active(
-    const float* ug,
-    const uint32_t* seq_idx,
-    const uint32_t* slot_ids,
-    float* rec_state,
-    float* out,
-    uint32_t tokens,
-    uint32_t seqs,
-    uint32_t hidden,
-    uint32_t slot_stride_elems,
-    float decay
-) {
-    uint32_t s = blockIdx.x;
-    uint32_t d = threadIdx.x;
-    if (s >= seqs || d >= hidden) return;
-    uint32_t slot = slot_ids[s];
-    for (uint32_t t = 0u; t < tokens; ++t) {
-        if (seq_idx[t] != s) continue;
-        out[t * hidden + d] = (slot != 0u) ? __int_as_float(0x7fc00000) : 0.0f;
-    }
-    if (slot != 0u) {
-        rec_state[slot * slot_stride_elems + d] = decay * ug[0];
-    }
-}
-"#,
-    )
-    .unwrap();
-    let nv_rec = Command::new("nvcc")
-        .args(["-cubin", &format!("-arch={target_sm}"), "-o"])
-        .arg(&bad_rec_cubin)
-        .arg(&bad_rec_cu)
-        .output()
-        .expect("nvcc bad_rec_active");
-    assert!(nv_rec.status.success());
-    let mut bad_rec_cand = rec_cand;
-    let bad_rec_sha = sha256_hex(&fs::read(&bad_rec_cubin).unwrap());
-    bad_rec_cand.patch.modules = vec![ModuleDecl {
-        name: "bad_rec_mod".to_owned(),
-        sha256: bad_rec_sha,
-        source: "bad_rec_active_slot.cubin".to_owned(),
-        kind: ModuleKind::Cubin,
-        target_sm: target_sm.clone(),
-    }];
-    if let LaunchAction::Kernel {
-        ref mut module,
-        ref mut entry,
-        ..
-    } = bad_rec_cand.patch.launches[0].action
-    {
-        *module = ModuleId(0);
-        *entry = "bad_rec_active".to_owned();
-    }
+    // The active-slot store must receive a pointer, never a four-byte scalar.
     let bad_rec_path = dir.join("bad_rec_cand.json");
-    fs::write(
-        &bad_rec_path,
-        serde_json::to_string_pretty(&bad_rec_cand).unwrap(),
-    )
-    .unwrap();
     let sb_bad_rec = Command::new(veriengine_bin)
         .env("VERIENGINE_TARGET_ARCH", &target_sm)
         .env("VERIENGINE_TOY_ARTIFACTS", &dir)
@@ -2428,46 +2239,21 @@ extern "C" __global__ void bad_rec_active(
     assert_eq!(
         sb_bad_rec.status.code(),
         Some(1),
-        "sandbox must reject PerSeq NaN on active slot != 0 (stdout: {})",
+        "sandbox must reject an invalid active-slot store ABI (stdout: {})",
         String::from_utf8_lossy(&sb_bad_rec.stdout)
     );
 
     // 2. End-to-end `veriengine bench --json` CLI invocation -> `splice_and_tile.py` -> `veriengine recipe`
-    //    AND verify multi-sequence grid-truncation bug (exact on seq 0, broken on seq >= 1) FAILS `veriengine bench`!
-    let cand_blobs_dir = dir.join("cand_blobs");
-    let vec4_cand_path = dir.join("vec4_add.json");
-    let build_out = Command::new("python3")
-        .arg(templates_root.join("kernel/build.py"))
-        .args([
-            "--arch",
-            &target_sm,
-            "--src",
-            templates_root
-                .join("kernel/src/residual_add.cu")
-                .to_str()
-                .unwrap(),
-            "--entry",
-            "toy_residual_add_vec4",
-            "--target-op",
-            "residual_add",
-            "--block-x",
-            "32",
-            "--hidden",
-            &cfg.hidden_size.to_string(),
-            "--out-dir",
-            cand_blobs_dir.to_str().unwrap(),
-            "--candidate-out",
-            vec4_cand_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("build vec4 candidate");
-    assert!(build_out.status.success());
-
-    // Copy vec4 blob into `dir` so `VERIENGINE_TOY_ARTIFACTS` resolves it cleanly.
-    let vec4_parsed: OpCandidate =
-        serde_json::from_str(&fs::read_to_string(&vec4_cand_path).unwrap()).unwrap();
-    let vec4_sha = &vec4_parsed.patch.modules[0].sha256;
-    fs::copy(cand_blobs_dir.join(vec4_sha), dir.join(vec4_sha)).unwrap();
+    //    AND verify multi-row dispatch bug (correct for a single row) FAILS `veriengine bench`!
+    // Copy packed blob into `dir` so `VERIENGINE_TOY_ARTIFACTS` resolves it cleanly.
+    let packed_parsed = candidate::load(&base_graph, &packed_cand_path);
+    for module in &packed_parsed.patch.modules {
+        fs::copy(
+            cand_blobs_dir.join(&module.sha256),
+            dir.join(&module.sha256),
+        )
+        .unwrap();
+    }
 
     let table_path = dir.join("bench_table.json");
     let out_graph_path = dir.join("confirmed_graph.json");
@@ -2481,7 +2267,7 @@ extern "C" __global__ void bad_rec_active(
             "--graph",
             base_graph_path.to_str().unwrap(),
             "--candidate",
-            vec4_cand_path.to_str().unwrap(),
+            packed_cand_path.to_str().unwrap(),
             "--warmup",
             "1",
             "--samples",
@@ -2506,11 +2292,6 @@ extern "C" __global__ void bad_rec_active(
 
     // Feed real `veriengine bench --json` output into `templates/step-graph/splice_and_tile.py` -> `veriengine recipe`!
     let cand_map_path = dir.join("cand_map.json");
-    fs::write(
-        &cand_map_path,
-        serde_json::json!({ "vec4_add": vec4_cand_path.display().to_string() }).to_string(),
-    )
-    .unwrap();
     let tiled_recipe_path = dir.join("tiled_recipe.toml");
     let st_out = Command::new("python3")
         .arg(templates_root.join("step-graph/splice_and_tile.py"))
@@ -2550,79 +2331,11 @@ extern "C" __global__ void bad_rec_active(
         String::from_utf8_lossy(&rec_cli.stderr)
     );
 
-    // Multi-sequence grid truncation bug: exact on token 0 (`idx < hidden`), zeroes `idx >= hidden`!
-    let trunc_cu = dir.join("trunc_res.cu");
-    let trunc_cubin = dir.join("trunc_res.cubin");
-    fs::write(
-        &trunc_cu,
-        format!(
-            r#"
-#include <stdint.h>
-extern "C" __global__ void trunc_residual_add(const float* a, const float* b, float* out, uint32_t count) {{
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < count) {{
-        out[idx] = (idx < {}u) ? (a[idx] + b[idx]) : 0.0f;
-    }}
-}}
-"#,
-            cfg.hidden_size
-        ),
-    )
-    .unwrap();
-    let nv_trunc = Command::new("nvcc")
-        .args(["-cubin", &format!("-arch={target_sm}"), "-o"])
-        .arg(&trunc_cubin)
-        .arg(&trunc_cu)
-        .output()
-        .expect("nvcc trunc_res");
-    assert!(nv_trunc.status.success());
-    let trunc_sha = sha256_hex(&fs::read(&trunc_cubin).unwrap());
-    let total = DimExpr::Param(ParamIdx(3)) * u64::from(cfg.hidden_size);
-    let trunc_cand = OpCandidate {
-        op: "residual_add".to_owned(),
-        patch: OpPatch {
-            provenance: PatchProvenance {
-                target_sm: target_sm.clone(),
-                repro_cmd: "trunc_res".to_owned(),
-            },
-            modules: vec![ModuleDecl {
-                name: "trunc_mod".to_owned(),
-                sha256: trunc_sha,
-                source: "trunc_res.cubin".to_owned(),
-                kind: ModuleKind::Cubin,
-                target_sm: target_sm.clone(),
-            }],
-            locals: Vec::new(),
-            launches: vec![LaunchSpec {
-                action: LaunchAction::Kernel {
-                    module: ModuleId(0),
-                    entry: "trunc_residual_add".to_owned(),
-                    grid: [
-                        total.clone().ceil_div(32),
-                        DimExpr::Const(1),
-                        DimExpr::Const(1),
-                    ],
-                    block: [32, 1, 1],
-                    shared_mem: DimExpr::Const(0),
-                    cluster: None,
-                    pdl: false,
-                    args: vec![
-                        KernelArg::param(ParamIdx(0)),
-                        KernelArg::param(ParamIdx(1)),
-                        KernelArg::param(ParamIdx(2)),
-                        KernelArg::dim_u32(total),
-                    ],
-                },
-                when: None,
-            }],
-        },
-    };
+    // Keep one row exact. For longer batches, copy just the first half.
+    // Both entries retain their certified pointer ABI and launch geometry.
     let trunc_cand_path = dir.join("trunc_cand.json");
-    fs::write(
-        &trunc_cand_path,
-        serde_json::to_string_pretty(&trunc_cand).unwrap(),
-    )
-    .unwrap();
+    let trunc_cand = candidate::load(&base_graph, &trunc_cand_path);
+    assert_eq!(trunc_cand.patch.launches.len(), 2);
     let bench_trunc = Command::new(veriengine_bin)
         .env("VERIENGINE_TARGET_ARCH", &target_sm)
         .env("VERIENGINE_TOY_ARTIFACTS", &dir)
@@ -3354,180 +3067,21 @@ fn toy_gpu_backend_grow_fork_evict_nvme_and_request_trace() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-const HYBRID_MTP_MM_CU: &str = r#"
-#include <stdint.h>
-
-__device__ __forceinline__ float step_recurrence(
-    float acc,
-    float prev_kv,
-    uint32_t tok,
-    uint32_t pos,
-    float vb
-) {
-    return acc * 0.5f + prev_kv * 0.25f + (float)((tok & 31u) + 1u) + vb
-         + (float)((pos & 7u) + 1u) * 0.125f;
-}
-
-__device__ __forceinline__ uint32_t pred_token(float next_acc, uint32_t tok, uint32_t pos) {
-    return (((uint32_t)(next_acc * 16.0f)) ^ (pos * 5u + tok * 3u)) & 31u;
-}
-
-extern "C" __global__ void hybrid_step_k0(
-    const uint32_t* tokens,
-    const uint32_t* positions,
-    const uint32_t* query_lens,
-    const uint32_t* page_table,
-    const uint32_t* slot_ids,
-    const float* vision_bias,
-    float* kv_pool,
-    float* rec_pool,
-    float* logits_out,
-    uint32_t seqs,
-    uint32_t max_pages
-) {
-    if (threadIdx.x != 0) return;
-    uint32_t s = blockIdx.x;
-    if (s >= seqs) return;
-    uint32_t tok_start = 0u;
-    for (uint32_t i = 0u; i < s; ++i) {
-        tok_start += query_lens[i];
-    }
-    uint32_t q_len = query_lens[s];
-    uint32_t sid = slot_ids[s];
-    if (sid == 0u) {
-        for (uint32_t k = 0u; k < q_len; ++k) {
-            uint32_t t = tok_start + k;
-            for (uint32_t v = 0u; v < 32u; ++v) {
-                logits_out[t * 32u + v] = 0.0f;
-            }
-        }
-        return;
-    }
-    for (uint32_t k = 0u; k < q_len; ++k) {
-        uint32_t t = tok_start + k;
-        uint32_t tok = tokens[t];
-        uint32_t pos = positions[t];
-        float vb = vision_bias[t];
-        float acc = (pos == 0u) ? 0.0f : rec_pool[sid * 1024u];
-        float prev_kv = 0.0f;
-        if (pos > 0u) {
-            uint32_t p_idx = (pos - 1u) / 4u;
-            uint32_t p_off = (pos - 1u) & 3u;
-            uint32_t phys = page_table[s * max_pages + p_idx];
-            prev_kv = kv_pool[phys * 1024u + p_off * 4u];
-        }
-        float next_acc = step_recurrence(acc, prev_kv, tok, pos, vb);
-        uint32_t cur_phys = page_table[s * max_pages + (pos / 4u)];
-        kv_pool[cur_phys * 1024u + (pos & 3u) * 4u] = next_acc;
-        rec_pool[sid * 1024u] = next_acc;
-        uint32_t pred = pred_token(next_acc, tok, pos);
-        for (uint32_t v = 0u; v < 32u; ++v) {
-            logits_out[t * 32u + v] = (v == pred) ? 10.0f : 0.0f;
-        }
-    }
-}
-
-extern "C" __global__ void hybrid_step_k3(
-    const uint32_t* tokens,
-    const uint32_t* positions,
-    const uint32_t* query_lens,
-    const uint32_t* page_table,
-    const uint32_t* slot_ids,
-    const float* vision_bias,
-    float* kv_pool,
-    float* rec_pool,
-    float* logits_out,
-    uint32_t* draft_out,
-    uint32_t seqs,
-    uint32_t max_pages
-) {
-    if (threadIdx.x != 0) return;
-    uint32_t s = blockIdx.x;
-    if (s >= seqs) return;
-    uint32_t tok_start = 0u;
-    for (uint32_t i = 0u; i < s; ++i) {
-        tok_start += query_lens[i];
-    }
-    uint32_t q_len = query_lens[s];
-    uint32_t sid = slot_ids[s];
-    if (sid == 0u) {
-        for (uint32_t k = 0u; k < q_len; ++k) {
-            uint32_t t = tok_start + k;
-            for (uint32_t v = 0u; v < 32u; ++v) {
-                logits_out[t * 32u + v] = 0.0f;
-            }
-            draft_out[t * 3u + 0u] = 0u;
-            draft_out[t * 3u + 1u] = 0u;
-            draft_out[t * 3u + 2u] = 0u;
-        }
-        return;
-    }
-    for (uint32_t k = 0u; k < q_len; ++k) {
-        uint32_t t = tok_start + k;
-        uint32_t tok = tokens[t];
-        uint32_t pos = positions[t];
-        float vb = vision_bias[t];
-        float acc = (pos == 0u) ? 0.0f : rec_pool[sid * 1024u];
-        float prev_kv = 0.0f;
-        if (pos > 0u) {
-            uint32_t p_idx = (pos - 1u) / 4u;
-            uint32_t p_off = (pos - 1u) & 3u;
-            uint32_t phys = page_table[s * max_pages + p_idx];
-            prev_kv = kv_pool[phys * 1024u + p_off * 4u];
-        }
-        float next_acc = step_recurrence(acc, prev_kv, tok, pos, vb);
-        uint32_t cur_phys = page_table[s * max_pages + (pos / 4u)];
-        kv_pool[cur_phys * 1024u + (pos & 3u) * 4u] = next_acc;
-        rec_pool[sid * 1024u] = next_acc;
-        uint32_t pred = pred_token(next_acc, tok, pos);
-        for (uint32_t v = 0u; v < 32u; ++v) {
-            logits_out[t * 32u + v] = (v == pred) ? 10.0f : 0.0f;
-        }
-        // Simulate next 3 greedy steps in registers to form MTP draft proposals.
-        float sim_acc = next_acc;
-        float sim_kv = next_acc;
-        uint32_t sim_tok = pred;
-        uint32_t d[3];
-        for (uint32_t j = 0u; j < 3u; ++j) {
-            uint32_t sim_pos = pos + 1u + j;
-            float na = step_recurrence(sim_acc, sim_kv, sim_tok, sim_pos, 0.0f);
-            uint32_t p = pred_token(na, sim_tok, sim_pos);
-            d[j] = p;
-            sim_acc = na;
-            sim_kv = na;
-            sim_tok = p;
-        }
-        // Exercise all 3 acceptance regimes deterministically:
-        // pos % 3 == 0 -> 3/3 exact accept; pos % 3 == 1 -> 1/3 partial reject; pos % 3 == 2 -> 0/3 reject.
-        uint32_t regime = pos % 3u;
-        if (regime == 1u) {
-            d[1] = (d[1] + 1u) & 31u;
-        } else if (regime == 2u) {
-            d[0] = (d[0] + 1u) & 31u;
-        }
-        draft_out[t * 3u + 0u] = d[0];
-        draft_out[t * 3u + 1u] = d[1];
-        draft_out[t * 3u + 2u] = d[2];
-    }
-}
-"#;
+#[path = "support/speculative.rs"]
+mod speculative;
 
 #[test]
 fn toy_hybrid_mtp_speculative_and_multimodal_media_span_gpu_gate() {
     use std::sync::{Arc, Mutex};
 
     use veriengine::app::ModelRuntimeBundle;
-    use veriengine::model::{
-        BatchRole, Capabilities, History, InputRole, MediaModality, MediaSpan, OutputRole,
-        SamplingParams, ServingBindings, StepDispatch,
-    };
+    use veriengine::model::{History, MediaModality, MediaSpan, SamplingParams};
     use veriengine::policy::{
         AbortFlag, BackendInfo, BackendPoolStats, BaselineParams, BaselineScheduler,
         ExecutionBackend, FatalEngineError, FinishReason, PoolError, PrefixProbe, QueuedRequest,
         RequestId, SchedulerFactory, StepExecOutput, StepItem, TenantId, TerminalState,
     };
-    use veriengine::step::{Access, StepBuilder, StepGraph};
-    use veriengine::weights::{WeightBindings, write_safetensors};
+    use veriengine::weights::write_safetensors;
     use veriengine_testing::gpu::{
         GpuSchedulerConfig, spawn_gpu_scheduler, spawn_gpu_scheduler_with,
     };
@@ -3538,26 +3092,7 @@ fn toy_hybrid_mtp_speculative_and_multimodal_media_span_gpu_gate() {
     drop(ctx);
 
     let dir = work_dir("mtp_mm_gpu");
-    let cu_path = dir.join("hybrid_mtp_mm.cu");
-    let cubin_path = dir.join("hybrid_mtp_mm.cubin");
-    fs::write(&cu_path, HYBRID_MTP_MM_CU).expect("write hybrid_mtp_mm.cu");
-    let nvcc_out = Command::new("nvcc")
-        .args([
-            "-cubin",
-            "-arch",
-            &target_sm,
-            cu_path.to_str().unwrap(),
-            "-o",
-            cubin_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("nvcc must be available for gpu_toy");
-    assert!(
-        nvcc_out.status.success(),
-        "nvcc failed:\n{}",
-        String::from_utf8_lossy(&nvcc_out.stderr)
-    );
-    let cubin_sha = sha256_hex(&fs::read(&cubin_path).expect("read cubin"));
+    compile_toy_kernels(&dir, &target_sm);
 
     let wt_path = dir.join("dummy.safetensors");
     write_safetensors(
@@ -3566,261 +3101,10 @@ fn toy_hybrid_mtp_speculative_and_multimodal_media_span_gpu_gate() {
     )
     .expect("write dummy safetensors");
 
-    struct HybridMtpMmPkg {
-        with_drafts: bool,
-        cubin_sha: String,
-        target_sm: String,
-    }
-
-    impl HybridMtpMmPkg {
-        const MAX_CTX: usize = 64;
-        const TPP: u32 = 4;
-        const MAX_PAGES: usize = 16;
-        const MAX_TOKS: u64 = 64;
-        const MAX_SEQS: u64 = 8;
-        const VOCAB: u64 = 32;
-    }
-
-    impl ModelPackage for HybridMtpMmPkg {
-        fn package_id(&self) -> &str {
-            if self.with_drafts {
-                "hybrid-mtp-mm-k3"
-            } else {
-                "hybrid-mtp-mm-k0"
-            }
-        }
-
-        fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                supports_sampling: true,
-                supports_logprobs: false,
-                supports_logit_mask: false,
-                max_context_tokens: Self::MAX_CTX,
-                tool_parser_hint: None,
-                requires_turn_boundaries: true,
-                max_speculative_tokens: if self.with_drafts { 3 } else { 0 },
-                supported_modalities: vec![MediaModality::Image],
-                batch_invariant: false,
-            }
-        }
-
-        fn serving_bindings(&self) -> ServingBindings {
-            let mut sb = ServingBindings::new()
-                .input(InputRole::TokenIds, "in_tokens")
-                .input(InputRole::Positions, "in_positions")
-                .input(InputRole::QueryLens, "in_query_lens")
-                .input(
-                    InputRole::PageTable {
-                        state: "kv".to_owned(),
-                    },
-                    "in_page_table",
-                )
-                .input(
-                    InputRole::SlotIds {
-                        state: "rec".to_owned(),
-                    },
-                    "in_slot_ids",
-                )
-                .input(
-                    InputRole::Custom("vision_bias".to_owned()),
-                    "in_vision_bias",
-                )
-                .output(OutputRole::Logits, "out_logits")
-                .program_batch("step", BatchRole::tokens_and_seqs("tokens", "seqs"));
-            if self.with_drafts {
-                sb = sb.output(OutputRole::DraftTokens, "out_draft_tokens");
-            }
-            sb
-        }
-
-        fn weight_bindings(&self) -> WeightBindings {
-            WeightBindings::new()
-        }
-
-        fn reference_graph(&self) -> StepGraph {
-            let mut b = StepBuilder::new();
-            let v_tok = b.var("tokens", Self::MAX_TOKS);
-            let v_seq = b.var("seqs", Self::MAX_SEQS);
-            let in_tok = b.input("in_tokens", DType::U32, [v_tok]);
-            let in_pos = b.input("in_positions", DType::U32, [v_tok]);
-            let in_ql = b.input("in_query_lens", DType::U32, [v_seq]);
-            let in_pt = b.input(
-                "in_page_table",
-                DType::U32,
-                [DimExpr::var(v_seq) * (Self::MAX_PAGES as u64)],
-            );
-            let in_sid = b.input("in_slot_ids", DType::U32, [v_seq]);
-            let in_vb = b.input("in_vision_bias", DType::F32, [v_tok]);
-            let st_kv = b.paged_state("kv", 16, Self::TPP);
-            let st_rec = b.per_seq_state("rec", 16);
-            let out_logits = b.output(
-                "out_logits",
-                DType::F32,
-                [DimExpr::var(v_tok), DimExpr::Const(Self::VOCAB)],
-            );
-            let m = b.module(
-                "hybrid_mod",
-                &self.cubin_sha,
-                "hybrid_mtp_mm.cubin",
-                ModuleKind::Cubin,
-                &self.target_sm,
-            );
-            if self.with_drafts {
-                let out_draft = b.output(
-                    "out_draft_tokens",
-                    DType::U32,
-                    [DimExpr::var(v_tok), DimExpr::Const(3)],
-                );
-                let op = b.op("hybrid_k3", |o| {
-                    let p_tok = o.buf("tok", DType::U32, Access::In);
-                    let p_pos = o.buf("pos", DType::U32, Access::In);
-                    let p_ql = o.buf("ql", DType::U32, Access::In);
-                    let p_pt = o.buf("pt", DType::U32, Access::In);
-                    let p_sid = o.buf("sid", DType::U32, Access::In);
-                    let p_vb = o.buf("vb", DType::F32, Access::In);
-                    let p_kv = o.state("kv", Access::InOut);
-                    let p_rec = o.state("rec", Access::InOut);
-                    let p_log = o.buf("logits", DType::F32, Access::Out);
-                    let p_dr = o.buf("draft", DType::U32, Access::Out);
-                    let d_seq = o.dim("seqs");
-                    o.kernel_1d(
-                        m,
-                        "hybrid_step_k3",
-                        DimExpr::Param(d_seq),
-                        32,
-                        vec![
-                            KernelArg::param(p_tok),
-                            KernelArg::param(p_pos),
-                            KernelArg::param(p_ql),
-                            KernelArg::param(p_pt),
-                            KernelArg::param(p_sid),
-                            KernelArg::param(p_vb),
-                            KernelArg::param(p_kv),
-                            KernelArg::param(p_rec),
-                            KernelArg::param(p_log),
-                            KernelArg::param(p_dr),
-                            KernelArg::dim_u32(d_seq),
-                            KernelArg::dim_u32(DimExpr::Const(Self::MAX_PAGES as u64)),
-                        ],
-                    );
-                });
-                b.step_program("step", true, |p| {
-                    p.call(op, |c| {
-                        c.buf(in_tok)
-                            .buf(in_pos)
-                            .buf(in_ql)
-                            .buf(in_pt)
-                            .buf(in_sid)
-                            .buf(in_vb)
-                            .state(st_kv)
-                            .state(st_rec)
-                            .buf(out_logits)
-                            .buf(out_draft)
-                            .dim(v_seq);
-                    });
-                });
-            } else {
-                let op = b.op("hybrid_k0", |o| {
-                    let p_tok = o.buf("tok", DType::U32, Access::In);
-                    let p_pos = o.buf("pos", DType::U32, Access::In);
-                    let p_ql = o.buf("ql", DType::U32, Access::In);
-                    let p_pt = o.buf("pt", DType::U32, Access::In);
-                    let p_sid = o.buf("sid", DType::U32, Access::In);
-                    let p_vb = o.buf("vb", DType::F32, Access::In);
-                    let p_kv = o.state("kv", Access::InOut);
-                    let p_rec = o.state("rec", Access::InOut);
-                    let p_log = o.buf("logits", DType::F32, Access::Out);
-                    let d_seq = o.dim("seqs");
-                    o.kernel_1d(
-                        m,
-                        "hybrid_step_k0",
-                        DimExpr::Param(d_seq),
-                        32,
-                        vec![
-                            KernelArg::param(p_tok),
-                            KernelArg::param(p_pos),
-                            KernelArg::param(p_ql),
-                            KernelArg::param(p_pt),
-                            KernelArg::param(p_sid),
-                            KernelArg::param(p_vb),
-                            KernelArg::param(p_kv),
-                            KernelArg::param(p_rec),
-                            KernelArg::param(p_log),
-                            KernelArg::dim_u32(d_seq),
-                            KernelArg::dim_u32(DimExpr::Const(Self::MAX_PAGES as u64)),
-                        ],
-                    );
-                });
-                b.step_program("step", true, |p| {
-                    p.call(op, |c| {
-                        c.buf(in_tok)
-                            .buf(in_pos)
-                            .buf(in_ql)
-                            .buf(in_pt)
-                            .buf(in_sid)
-                            .buf(in_vb)
-                            .state(st_kv)
-                            .state(st_rec)
-                            .buf(out_logits)
-                            .dim(v_seq);
-                    });
-                });
-            }
-            b.build()
-        }
-
-        fn plan_step(&self, batch: &StepBatch, out: &mut StepInputs) -> StepDispatch {
-            out.set_var("tokens", batch.tokens.len() as u64);
-            out.set_var("seqs", batch.seq_lens.len() as u64);
-            out.set_u32_slice("in_tokens", &batch.tokens);
-            out.set_u32_slice("in_positions", &batch.positions);
-            out.set_u32_slice("in_query_lens", &batch.query_lens);
-            if let Some(pt) = batch.page_tables.get("kv") {
-                out.set_u32_slice("in_page_table", pt);
-            }
-            if let Some(sids) = batch.slot_ids.get("rec") {
-                out.set_u32_slice("in_slot_ids", sids);
-            }
-            let mut vb = vec![0.0f32; batch.tokens.len()];
-            let mut tok_cursor = 0usize;
-            for (s, &ql) in batch.query_lens.iter().enumerate() {
-                let q = ql as usize;
-                if let (Some(spans), Some(custom)) =
-                    (batch.seq_media_spans.get(s), batch.seq_custom_inputs.get(s))
-                    && let Some(raw_bytes) = custom.get("vision_bias")
-                {
-                    let floats: Vec<f32> = raw_bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&c| f32::from_le_bytes(c))
-                        .collect();
-                    let mut float_offset = 0usize;
-                    for span in spans {
-                        for local_k in 0..q {
-                            let pos = batch.positions[tok_cursor + local_k] as usize;
-                            if pos >= span.start_pos && pos < span.end_pos() {
-                                let idx = float_offset + (pos - span.start_pos);
-                                if let Some(&val) = floats.get(idx) {
-                                    vb[tok_cursor + local_k] = val;
-                                }
-                            }
-                        }
-                        float_offset += span.token_len;
-                    }
-                }
-                tok_cursor += q;
-            }
-            out.set_f32_slice("in_vision_bias", &vb);
-            StepDispatch::program("step")
-        }
-    }
-
     let make_bundle = |with_drafts: bool| {
         ModelRuntimeBundle::new(
-            Box::new(HybridMtpMmPkg {
+            Box::new(speculative::SpeculativePackage {
                 with_drafts,
-                cubin_sha: cubin_sha.clone(),
                 target_sm: target_sm.clone(),
             }),
             &wt_path,

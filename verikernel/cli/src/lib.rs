@@ -18,6 +18,7 @@
 pub mod candidate;
 pub mod graph_manifest;
 pub mod package;
+pub mod step_graph;
 
 pub use candidate::{
     CandidateError, DTypeJson, DimExprJson, KernelArgJson, LaunchActionJson, LaunchSpecJson,

@@ -29,7 +29,7 @@ This skill guides standalone model package authoring strictly through the curate
 my-model-sm120/
 ├── Cargo.toml                           # [dependencies]: veriengine (features = ["cli"] or ["serve"]); [dev-dependencies]: veriengine-testing (features = ["gpu"])
 ├── src/
-│   ├── config.rs                        # Model config JSON parser + Capabilities
+│   ├── config.rs                        # Typed configuration + Capabilities
 │   ├── weights.rs                       # Declarative WeightBindings + veriengine::weights::write_safetensors
 │   ├── state.rs                         # Persistent state names and byte-geometry helpers
 │   ├── steps.rs                         # Typed-ID StepBuilder reference StepGraph + ServingBindings + dynamic plan_step
@@ -40,8 +40,8 @@ my-model-sm120/
 │   ├── cpu_gate.rs                      # Pure-CPU VeriCache + Pool + profile gate (#![forbid(unsafe_code)])
 │   └── gpu_toy.rs                       # Explicit GPU verification suite (#![forbid(unsafe_code)])
 ├── kernels/
-│   ├── *.cu                             # Minimal device kernels compiled for exact target_sm
-│   └── build_kernels.sh                 # Builds .cubin / .so (.nv_fatbin)
+│   ├── sm_*.sha256                      # Certified device code digests per target
+│   └── build_kernels.sh                 # Rechecks canonical frames and pins .cubin / .so (.nv_fatbin)
 ├── profiles/
 │   ├── reference.toml                   # Root anchor profile (`kind = "reference"`, `package`, `target_sm`, optional frozen `[baselines.*]` with `sha256`)
 │   └── optimized.toml                   # Candidate profile (`kind = "optimized"`, `inherits = "reference.toml"`, optional offline `graph` & `graph_digest`)
@@ -51,6 +51,22 @@ my-model-sm120/
 ```
 
 ---
+
+## Reproducing the reference artifacts
+
+Run these commands from the repository root in the pinned verification container.
+
+```bash
+templates/model-package/kernels/build_kernels.sh sm_120 target/checked-model
+VERIENGINE_TOY_ARTIFACTS="$PWD/target/checked-model" cargo run --offline --locked \
+  -p veriengine-model-package-template --bin veriengine -- verify --check-artifacts
+cargo test --offline --locked --release --manifest-path templates/kernel/Cargo.toml \
+  --target-dir target/template-build --test replay -- --nocapture
+```
+
+The offline author in `templates/kernel` certifies each dimension and retains the canonical spec, program and launch under `frames/`. It packages an entry once when the emitted PTX bytes agree, records the covered sizes in `catalog.json`, and checks for spills. The build embeds the same verified step binary in the shared library. Use `VERIKERNEL_TEMPLATE_ROOT` to locate the author from a standalone package. From the package root the default artifact directory for the build and CLI is `kernels/build/<target_sm>`. Set `VERIENGINE_TOY_ARTIFACTS` to select a different directory. The only runtime inputs to the module loader are the packaged binaries and pinned SHA-256 identities for `sm_90`, `sm_90a`, `sm_120` or `sm_120a`. Review changes to the author and regenerate the digests with the pinned assembler before updating a catalog.
+
+The reference uses 32 columns, up to 64 vocabulary rows and 64 tokens per batch, at most 128 context tokens, recurrent decay 0.5 and a head multiplier of 0.5 or 1. The planner supplies token indices and physical page offsets. Page zero is valid. A null recurrent slot suppresses recurrent reads and writes. Native matrix products use the engine's GEMM path. Checked FP32 stages implement a degree-nine exponential approximation and Newton reciprocal iterations for the deterministic weights. Each stage has its own input range and rounding contract. CPU replay compares the resulting logits with the independent oracle and checks inactive state bits. Repeat the GPU parity gate for each hardware target and weight change.
 
 ## Expected Time Budgets
 

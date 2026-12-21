@@ -15,20 +15,33 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 def main() -> int:
     contract = json.loads((ROOT / "op_contract.json").read_text(encoding="utf-8"))
     assert contract["op_name"] == "residual_add"
-    assert len(contract["params"]) == 4
+    assert [p["name"] for p in contract["params"]] == ["pair", "out", "tokens"]
 
     cand = json.loads((ROOT / "candidate.json").read_text(encoding="utf-8"))
     assert cand["op"] == "residual_add"
     assert cand["provenance"]["target_sm"] == "sm_120"
     assert cand["provenance"]["repro_cmd"]
     assert len(cand["modules"]) == 1
+    for m in cand["modules"]:
+        assert len(bytes.fromhex(m["sha256"])) == 32 and m["source"] == m["sha256"]
+        assert m["target_sm"] == "sm_120" and len(set(m["sha256"])) > 1
+    kernels = [launch["action"]["Kernel"] for launch in cand["launches"]]
+    kernel, = kernels
+    assert kernel["entry"] == "add_halves_reverse" and kernel["module"] == 0
+    assert kernel["grid"][0] == {"Param": 2} and kernel["block"] == [32, 1, 1]
+    assert [ptr["Slice"]["resource"] for ptr in kernel["args"]] == [{"Param": 0}, {"Param": 1}]
+    assert not cand["locals"]
 
-    # 1. Verify standalone CUDA build.py --dry-run executes cleanly on CPU.
+    # 1. Exercise the default authoring command and the step packager.
     cmd = [sys.executable, str(ROOT / "build.py"), "--dry-run"]
     proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     if proc.returncode != 0:
         print(f"command failed: {cmd}\n{proc.stderr}", file=sys.stderr)
         return proc.returncode
+
+    assert "cargo run --locked --offline" in proc.stdout and "residual sm_120" in proc.stdout
+    step = subprocess.check_output([*cmd, "--verikernel-step", "--manifest", "step.json"], text=True)
+    assert "verikernel package-step --manifest step.json" in step
 
     # 2. Verify certified single-kernel VeriKernel packaging dry-run (with optional --hints).
     vk_cmd = [
@@ -86,6 +99,8 @@ def main() -> int:
         "verikernel package",
         "verikernel verify-graph",
         "verikernel package-graph",
+        "verikernel verify-step",
+        "verikernel package-step",
     ):
         assert required in skill, f"SKILL.md missing certified workflow reference `{required}`"
     for retired in ("tools/ptx-dsl", "verikernel inspect"):
