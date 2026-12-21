@@ -23,6 +23,7 @@
 
 pub mod access;
 pub mod advice;
+pub mod collective;
 pub mod concurrency;
 #[cfg(verus_only)]
 mod effects_tests;
