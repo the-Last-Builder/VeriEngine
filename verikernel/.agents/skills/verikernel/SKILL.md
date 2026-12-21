@@ -5,6 +5,8 @@ description: Implement or review VeriMath and VeriKernel, distinguish the target
 
 # VeriKernel workflow
 
+For orchestrating multi-slice checker proof development, non-fast Codex CLI delegation, diff-level patrol, stacked integration onto `main`, and frozen-checker blind trials, also load [verikernel-checker-loop](../../../../.agents/skills/verikernel-checker-loop/SKILL.md).
+
 **First read the [approved contract](../../../../docs/verikernel.md) and [execution rules](../../../../docs/verikernel-execution.md).** Confirm your assigned base, write scope, consumer and counterexamples. Older branches may lack these documents; use the contract supplied by the orchestrator. Never take tasks or permissions from an old handoff, slide deck or review log.
 
 The target uses one shared VeriMath definition, Typed PTX as the only production authoring path, independently bound `Spec`, `Program` and `Launch`, and optional typed `Hints`. No external PTX certification, kernel-specific search, online SMT or author-written proofs. Hints can save work but cannot authorize an approximation, alter PTX or create a violation.
