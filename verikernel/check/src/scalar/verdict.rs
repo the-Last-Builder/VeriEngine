@@ -552,6 +552,9 @@ fn try_tiled<'a>(
         out.justified(s@, p@, l@),
 {
     if let Verdict::Inconclusive(_) = v {
+        if let Some(ptx) = crate::indexed::try_verify(s, p, l) {
+            return Verdict::Pass(CheckedKernel { s, p, l, ptx });
+        }
         if let Some(ptx) = crate::tiled::try_verify(s, p, l, hints) {
             return Verdict::Pass(CheckedKernel { s, p, l, ptx });
         }
