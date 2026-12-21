@@ -137,9 +137,7 @@ pub(super) fn eval_abs_read(
     assert(call_well_formed(ref_spec, graph, ci as int));
     let b = buf as usize;
     if b >= call.spec.domain.buffers.len()
-        || !matches!(call.spec.effects.access[b], Access::In | Access::InOut) || is_integer_storage(
-        call.spec.domain.buffers[b].dtype,
-    ) {
+        || !matches!(call.spec.effects.access[b], Access::In | Access::InOut) {
         return None;
     }
     let Some(AbsVal::Int(idx_b)) = eval_abs_node(
@@ -186,6 +184,11 @@ pub(super) fn eval_abs_read(
     let ideal_mag = dy_range_abs_max(tr.env.ideal_lo, tr.env.ideal_hi)?;
     let conc_mag_hi = dy_max(raw_conc_mag, ideal_mag);
     let ar = AbsReal { env: tr.env, conc_mag_hi, exact_zero_err: tr.exact_zero_err };
+    let result = if is_integer_storage(call.spec.domain.buffers[b].dtype) {
+        AbsVal::Int(AbsInt { lo: tr.conc_lo.m, hi: tr.conc_hi.m })
+    } else {
+        AbsVal::Real(ar)
+    };
     proof {
         lemma_abs_max_ge_bounds(tr.conc_lo, tr.conc_hi, raw_conc_mag);
         lemma_abs_max_ge_bounds(tr.env.ideal_lo, tr.env.ideal_hi, ideal_mag);
@@ -213,7 +216,7 @@ pub(super) fn eval_abs_read(
             let cinp = call_input_state(ref_spec, graph, &inp, &mem, ci as int);
             let cbufs = call_ideal_bufs(graph, &ideal_mem, ci as int);
             abs_val_sound(
-                AbsVal::Real(ar),
+                result,
                 eval_node(&call.spec, call.spec.math.nodes@, &cinp, coords, lc, &e),
                 eval_node_ideal(
                     &call.spec,
@@ -299,7 +302,7 @@ pub(super) fn eval_abs_read(
             let csc = call_ideal_scalars(graph, &inp, ci as int);
             let cbufs = call_ideal_bufs(graph, &ideal_mem, ci as int);
             abs_val_ideal_sound(
-                AbsVal::Real(ar),
+                result,
                 eval_node_ideal(
                     &call.spec,
                     call.spec.math.nodes@,
@@ -357,11 +360,13 @@ pub(super) fn eval_abs_read(
                 lemma_coord_inside(sh, idx);
                 let p = coord(sh, idx);
                 let val_i = ((ideal_mem.tensors)(sid as u32).at)(p);
-                lemma_ideal_slot_abs_witness(tr, ideal_mag, conc_mag_hi, val_i);
+                if !call.spec.domain.buffers@[b as int].dtype.integer() {
+                    lemma_ideal_slot_abs_witness(tr, ideal_mag, conc_mag_hi, val_i);
+                }
             }
         };
     }
-    Some(AbsVal::Real(ar))
+    Some(result)
 }
 
 } // verus!

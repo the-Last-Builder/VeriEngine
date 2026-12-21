@@ -801,7 +801,7 @@ pub(crate) fn abs_real_neg(a: AbsReal) -> (out: Option<AbsReal>)
     Some(AbsReal { env, conc_mag_hi: a.conc_mag_hi, exact_zero_err: a.exact_zero_err })
 }
 
-proof fn lemma_eval_unary_neg_q(v: Value)
+pub(super) proof fn lemma_eval_unary_neg_q(v: Value)
     requires
         Quantity::read(v) is Some && Quantity::read(v)->Some_0.valid(),
     ensures
@@ -1953,11 +1953,7 @@ pub(crate) fn abs_real_apply_bounded(
     let raw_lo = dy_sub_down(z.env.ideal_lo, total_err)?;
     let raw_hi = dy_add_up(z.env.ideal_hi, total_err)?;
     let (conc_lo, conc_hi) = if matches!(dtype, Storage::F32 | Storage::Bf16 | Storage::F16) {
-        let mf = match dtype {
-            Storage::F32 => CoreDy { m: 16777215, e: 104 },
-            Storage::Bf16 => CoreDy { m: 255, e: 120 },
-            _ => CoreDy { m: 2047, e: 5 },
-        };
+        let mf = float_max_finite(dtype);
         let neg_mf = CoreDy { m: -mf.m, e: mf.e };
         (dy_max(raw_lo, neg_mf), dy_min(raw_hi, mf))
     } else {
@@ -2283,24 +2279,7 @@ pub(crate) fn abs_real_apply_exact_bits(z: AbsReal, dtype: Storage) -> (out: Opt
                 }
         },
 {
-    let (u, eta, mf) = match dtype {
-        Storage::F32 => (
-            CoreDy { m: 1, e: -24 },
-            CoreDy { m: 1, e: -150 },
-            CoreDy { m: 16777215, e: 104 },
-        ),
-        Storage::Bf16 => (
-            CoreDy { m: 1, e: -8 },
-            CoreDy { m: 1, e: -134 },
-            CoreDy { m: 255, e: 120 },
-        ),
-        Storage::F16 => (
-            CoreDy { m: 1, e: -11 },
-            CoreDy { m: 1, e: -25 },
-            CoreDy { m: 2047, e: 5 },
-        ),
-        _ => return None,
-    };
+    let (u, eta, mf) = rounding_parameters(dtype)?;
     if z.env.max_abs_err.m < 0 {
         return None;
     }

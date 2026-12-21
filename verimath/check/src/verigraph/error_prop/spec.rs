@@ -38,10 +38,28 @@ pub(crate) struct AbsInt {
     pub hi: i128,
 }
 
-/// Abstract value tracking exact integer intervals or completed-real error envelopes.
+/// Both evaluations choose the same truth value, even when it varies across a domain.
+#[derive(Clone, Copy, Debug)]
+#[allow(clippy::enum_variant_names)]
+pub(crate) enum AbsBool {
+    ExactTrue,
+    ExactFalse,
+    ExactEither,
+}
+
+pub(crate) open spec fn bool_contains(b: AbsBool, v: Value) -> bool {
+    match b {
+        AbsBool::ExactTrue => v == Value::Bool(true),
+        AbsBool::ExactFalse => v == Value::Bool(false),
+        AbsBool::ExactEither => v is Bool,
+    }
+}
+
+/// Exact discrete values and completed-real error envelopes.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AbsVal {
+    Bool(AbsBool),
     Int(AbsInt),
     Real(AbsReal),
 }
@@ -72,6 +90,7 @@ pub(crate) open spec fn dim_env_ok(dims: Seq<DimBound>, dim_env: spec_fn(u32) ->
 
 pub(crate) open spec fn abs_val_sound(av: AbsVal, vc: Value, vi: Value) -> bool {
     match av {
+        AbsVal::Bool(b) => vc == vi && bool_contains(b, vi),
         AbsVal::Int(ai) => match (vc, vi) {
             (Value::Int(ic), Value::Int(ii)) => ic == ii && ai.lo as int <= ic && ic
                 <= ai.hi as int,
@@ -88,6 +107,7 @@ pub(crate) open spec fn abs_real_witness_ok(ar: AbsReal, vc: Value, vi: Value) -
 
 pub(crate) open spec fn abs_val_ideal_sound(av: AbsVal, vi: Value) -> bool {
     match av {
+        AbsVal::Bool(b) => bool_contains(b, vi),
         AbsVal::Int(ai) => match vi {
             Value::Int(ii) => ai.lo as int <= ii && ii <= ai.hi as int,
             _ => false,
@@ -127,6 +147,62 @@ pub(crate) open spec fn coord_bounds_sound(bounds: Seq<AbsInt>, coords: Seq<int>
         bounds[a].hi as int)
 }
 
+pub(crate) open spec fn nonnegative_errors(e: CoreErrorEnvelope) -> bool {
+    &&& 0real <= real_dy(e.max_abs_err)
+    &&& 0real <= real_dy(e.exact_rel) && 0real <= real_dy(e.exact_abs)
+    &&& 0real <= real_dy(e.mag_rel) && 0real <= real_dy(e.mag_abs)
+}
+
+/// Integer tensors carry the same mathematical integer through both evaluations.
+pub(crate) open spec fn index_value(tr: SlotTrack, t: Storage, v: Value) -> bool {
+    &&& v is Int
+    &&& int_representable(t, v->Int_0)
+    &&& tr.conc_lo.m <= v->Int_0 <= tr.conc_hi.m
+    &&& tr.env.ideal_lo == tr.conc_lo && tr.env.ideal_hi == tr.conc_hi
+    &&& real_dy(tr.env.ideal_lo) <= (v->Int_0 as real) <= real_dy(tr.env.ideal_hi)
+    &&& real_dy(tr.env.max_abs_err) == 0real
+}
+
+pub(crate) open spec fn tracked_ideal(tr: SlotTrack, t: Storage, v: Value) -> bool {
+    if t.integer() {
+        index_value(tr, t, v)
+    } else {
+        &&& Quantity::read(v) is Some
+        &&& Quantity::read(v)->Some_0.valid()
+        &&& !Quantity::read(v)->Some_0.x.below(real_dy(tr.env.ideal_lo))
+        &&& !Quantity::read(v)->Some_0.x.above(real_dy(tr.env.ideal_hi))
+        &&& !Quantity::read(v)->Some_0.mag.below(real_dy(tr.env.mag_lo))
+        &&& !Quantity::read(v)->Some_0.mag.above(real_dy(tr.env.mag_hi))
+        &&& (tr.exact_zero_err ==> Quantity::read(v)->Some_0.mag == Quantity::read(
+            v,
+        )->Some_0.x.abs())
+    }
+}
+
+pub(crate) open spec fn stored_value(tr: SlotTrack, t: Storage, bits: int, v: Value) -> bool {
+    let x = t.decode(bits);
+    &&& t.finite(bits)
+    &&& real_dy(tr.conc_lo) <= x <= real_dy(tr.conc_hi)
+    &&& (tr.exact_bits_unperturbed ==> t == tr.exact_bits_dtype && reference_bits_defined(t, v)
+        && bits == reference_bits(t, v))
+    &&& if t.integer() {
+        &&& index_value(tr, t, v)
+        &&& decode_bits_value(t, bits) == v
+        &&& cut_env_sound(
+            tr.env,
+            Cut::point(x),
+            Cut::point(v->Int_0 as real),
+            Cut::point(abs(v->Int_0 as real)),
+        )
+    } else {
+        let q = Quantity::read(v);
+        &&& q is Some && q->Some_0.valid()
+        &&& cut_env_sound(tr.env, Cut::point(x), q->Some_0.x, q->Some_0.mag)
+        &&& (tr.exact_zero_err ==> Cut::point(x) == q->Some_0.x && Cut::point(abs(x))
+            == q->Some_0.mag)
+    }
+}
+
 pub(crate) open spec fn slot_track_sound_one(
     ref_spec: &OpSpec,
     graph: &GraphSpec,
@@ -143,7 +219,8 @@ pub(crate) open spec fn slot_track_sound_one(
     &&& match sl.kind {
         SlotKind::ExternalIn { ref_buf } => {
             let rsh = buffer_shape(ref_spec, inp, ref_buf as int);
-            forall|p: Shape|
+            &&& (mem.tensors)(sid as u32) == (inp.tensors)(ref_buf)
+            &&& forall|p: Shape|
                 inside(rsh, p) ==> (mem.writes)(sid as u32, p) == 0nat && (mem.tensors)(
                     sid as u32,
                 ).get(p) == old_bits(inp, ref_buf as int, p)
@@ -167,26 +244,7 @@ pub(crate) open spec fn slot_track_sound_one(
                 inside(sh, p) ==> {
                     let bits = (tc.at)(p);
                     let iv = (ti.at)(p);
-                    &&& sl.dtype.finite(bits)
-                    &&& real_dy(tr.conc_lo) <= sl.dtype.decode(bits) <= real_dy(tr.conc_hi)
-                    &&& Quantity::read(iv) is Some
-                    &&& Quantity::read(iv)->Some_0.valid()
-                    &&& cut_env_sound(
-                        tr.env,
-                        Cut::point(sl.dtype.decode(bits)),
-                        Quantity::read(iv)->Some_0.x,
-                        Quantity::read(iv)->Some_0.mag,
-                    )
-                    &&& (tr.exact_zero_err ==> Cut::point(sl.dtype.decode(bits)) == Quantity::read(
-                        iv,
-                    )->Some_0.x && Cut::point(abs(sl.dtype.decode(bits))) == Quantity::read(
-                        iv,
-                    )->Some_0.mag)
-                    &&& (tr.exact_bits_unperturbed ==> sl.dtype == tr.exact_bits_dtype
-                        && reference_bits_defined(sl.dtype, iv) && bits == reference_bits(
-                        sl.dtype,
-                        iv,
-                    ))
+                    stored_value(tr, sl.dtype, bits, iv)
                 }
         },
     }
@@ -229,21 +287,11 @@ pub(crate) open spec fn ideal_slot_sound_one(
         Some(tr) => {
             let ti = (ideal_mem.tensors)(sid as u32);
             &&& ti.defined && ti.dims == sh
-            &&& 0real <= real_dy(tr.env.max_abs_err)
-            &&& 0real <= real_dy(tr.env.exact_rel) && 0real <= real_dy(tr.env.exact_abs)
-            &&& 0real <= real_dy(tr.env.mag_rel) && 0real <= real_dy(tr.env.mag_abs)
+            &&& nonnegative_errors(tr.env)
             &&& forall|p: Shape|
                 inside(sh, p) ==> {
                     let iv = (ti.at)(p);
-                    &&& Quantity::read(iv) is Some
-                    &&& Quantity::read(iv)->Some_0.valid()
-                    &&& !Quantity::read(iv)->Some_0.x.below(real_dy(tr.env.ideal_lo))
-                    &&& !Quantity::read(iv)->Some_0.x.above(real_dy(tr.env.ideal_hi))
-                    &&& !Quantity::read(iv)->Some_0.mag.below(real_dy(tr.env.mag_lo))
-                    &&& !Quantity::read(iv)->Some_0.mag.above(real_dy(tr.env.mag_hi))
-                    &&& (tr.exact_zero_err ==> Quantity::read(iv)->Some_0.mag == Quantity::read(
-                        iv,
-                    )->Some_0.x.abs())
+                    tracked_ideal(tr, graph.slots@[sid].dtype, iv)
                 }
         },
     }
@@ -269,7 +317,7 @@ pub(crate) open spec fn ideal_tracks_sound_at(
         )
 }
 
-pub(crate) open spec fn execs_valid_prefix(
+pub open spec fn execs_valid_prefix(
     ref_spec: &OpSpec,
     graph: &GraphSpec,
     inp: &InputState,
@@ -353,6 +401,40 @@ pub(crate) open spec fn outputs_ideally_match(
         }
 }
 
+/// Uniqueness is inherited only from an immutable reference tensor.
+pub(super) open spec fn inherits_invariant(s: &OpSpec, slot: &SlotDecl, b: &BufferDecl) -> bool {
+    b.elem_invariant is None || match slot.kind {
+        SlotKind::ExternalIn { ref_buf } => {
+            let inv = s.domain.buffers@[ref_buf as int].elem_invariant;
+            inv == b.elem_invariant || inv == Some(Uniqueness::Unique)
+        },
+        _ => false,
+    }
+}
+
+pub(super) open spec fn accepts(
+    s: &OpSpec,
+    graph: &GraphSpec,
+    call: &CallCut,
+    tracks: Seq<Option<SlotTrack>>,
+    bi: int,
+) -> bool {
+    let b = &call.spec.domain.buffers@[bi];
+    let sid = call.binding.buffers@[bi] as int;
+    &&& tracks[sid] is Some
+    &&& inherits_invariant(s, &graph.slots@[sid], b)
+    &&& match b.value_range {
+        None => true,
+        Some(r) => {
+            let tr = tracks[sid]->Some_0;
+            &&& real_dy(r.lo) <= real_dy(tr.conc_lo) && real_dy(tr.conc_hi) <= real_dy(r.hi)
+            &&& real_dy(r.lo) <= real_dy(tr.env.ideal_lo) && real_dy(tr.env.ideal_hi) <= real_dy(
+                r.hi,
+            )
+        },
+    }
+}
+
 pub(crate) open spec fn call_eval_env_valid(
     ref_spec: &OpSpec,
     graph: &GraphSpec,
@@ -396,9 +478,7 @@ pub(crate) open spec fn call_output_update_ok(
     let out_sid = call.binding.buffers@[o.target as int];
     &&& usid == out_sid as usize
     &&& !utr.exact_zero_err
-    &&& 0real <= real_dy(utr.env.max_abs_err)
-    &&& 0real <= real_dy(utr.env.exact_rel) && 0real <= real_dy(utr.env.exact_abs)
-    &&& 0real <= real_dy(utr.env.mag_rel) && 0real <= real_dy(utr.env.mag_abs)
+    &&& nonnegative_errors(utr.env)
     &&& forall|inp: InputState, ideal_mem: IdealMem|
         ideal_eval_env_valid(ref_spec, graph, ci, &inp, &ideal_mem, tracks) ==> {
             let sh = slot_shape(ref_spec, graph, &inp, out_sid as int);
@@ -417,12 +497,7 @@ pub(crate) open spec fn call_output_update_ok(
                         Seq::empty(),
                         &o.body,
                     );
-                    &&& Quantity::read(iv) is Some
-                    &&& Quantity::read(iv)->Some_0.valid()
-                    &&& !Quantity::read(iv)->Some_0.x.below(real_dy(utr.env.ideal_lo))
-                    &&& !Quantity::read(iv)->Some_0.x.above(real_dy(utr.env.ideal_hi))
-                    &&& !Quantity::read(iv)->Some_0.mag.below(real_dy(utr.env.mag_lo))
-                    &&& !Quantity::read(iv)->Some_0.mag.above(real_dy(utr.env.mag_hi))
+                    tracked_ideal(utr, graph.slots@[out_sid as int].dtype, iv)
                 }
         }
     &&& forall|inp: InputState, mem: GraphMem, ideal_mem: IdealMem, exec: Execution|
@@ -449,18 +524,7 @@ pub(crate) open spec fn call_output_update_ok(
                         Seq::empty(),
                         &o.body,
                     );
-                    &&& dtype.finite(bits)
-                    &&& real_dy(utr.conc_lo) <= dtype.decode(bits) <= real_dy(utr.conc_hi)
-                    &&& Quantity::read(iv) is Some
-                    &&& Quantity::read(iv)->Some_0.valid()
-                    &&& cut_env_sound(
-                        utr.env,
-                        Cut::point(dtype.decode(bits)),
-                        Quantity::read(iv)->Some_0.x,
-                        Quantity::read(iv)->Some_0.mag,
-                    )
-                    &&& (utr.exact_bits_unperturbed ==> dtype == utr.exact_bits_dtype
-                        && reference_bits_defined(dtype, iv) && bits == reference_bits(dtype, iv))
+                    stored_value(utr, dtype, bits, iv)
                 }
         }
 }
@@ -475,7 +539,6 @@ pub(crate) open spec fn output_envelope_ok(
     let o = ref_spec.math.outputs@[oi];
     let sid = layout.ref_buf_to_slot@[o.target as int];
     &&& tracks[sid as int] is Some
-    &&& !ref_spec.domain.buffers@[o.target as int].dtype.integer()
     &&& forall|inp: InputState|
         input_valid(ref_spec, &inp) ==> {
             let sh = buffer_shape(ref_spec, &inp, o.target as int);

@@ -6,8 +6,6 @@ use super::super::rounding_err::*;
 use super::super::types::*;
 use super::super::well_formed::*;
 use super::super::witness::*;
-use super::advance::*;
-use super::init::*;
 use super::lemmas::*;
 use super::spec::*;
 use crate::model_proofs::analysis::addition::*;
@@ -60,17 +58,13 @@ fn check_one_output_envelope(
     let Some(tr) = tracks[sid as usize] else {
         return Err(GraphInconclusive::Unsupported { reason: UnsupportedReason::UnsupportedExpr });
     };
-    if !is_acc_float_storage(dtype) {
+    if !is_acc_float_storage(dtype) && !matches!(dtype, Storage::U32 | Storage::I32) {
         return Err(
             GraphInconclusive::Unsupported { reason: UnsupportedReason::UnsupportedStorage },
         );
     }
-    if ref_spec.numerics.require_finite {
-        let mf = match dtype {
-            Storage::F32 => CoreDy { m: 16777215, e: 104 },
-            Storage::Bf16 => CoreDy { m: 255, e: 120 },
-            _ => CoreDy { m: 2047, e: 5 },
-        };
+    if ref_spec.numerics.require_finite && !is_integer_storage(dtype) {
+        let mf = float_max_finite(dtype);
         let neg_mf = CoreDy { m: -mf.m, e: mf.e };
         if !dy_le(neg_mf, tr.env.ideal_lo) || !dy_le(tr.env.ideal_hi, mf) {
             return Err(
@@ -205,7 +199,7 @@ fn check_one_output_envelope(
                     },
                     _ => {},
                 }
-                if ref_spec.numerics.require_finite {
+                if ref_spec.numerics.require_finite && !dtype.integer() {
                     let mf = acc_float_max_finite_dy(dtype);
                     cut_proofs::lemma_point(-real_dy(mf));
                     cut_proofs::lemma_point(real_dy(mf));
@@ -315,7 +309,9 @@ proof fn lemma_finalize_ideal_agreement(
                     (t.at)(p),
                 ) by {
                     let v = (t.at)(p);
-                    assert(Quantity::read(v) is Some && Quantity::read(v)->Some_0.valid());
+                    assert(v is Int || (Quantity::read(v) is Some && Quantity::read(
+                        v,
+                    )->Some_0.valid()));
                 };
             },
             _ => {},
@@ -924,44 +920,9 @@ pub(crate) fn check_graph_numerics(
                 }
         },
 {
-    // 1. Check all slot shapes are strictly positive on all legal inputs.
-    let mut s_chk = 0;
-    while s_chk < graph.slots.len()
-        invariant
-            graph_well_formed(ref_spec, graph),
-            s_chk <= graph.slots.len(),
-            forall|s: int, inp: InputState|
-                0 <= s < s_chk && input_valid(ref_spec, &inp) ==> positive(
-                    #[trigger] slot_shape(ref_spec, graph, &inp, s),
-                ),
-        decreases graph.slots.len() - s_chk,
-    {
-        if !check_shape_positive(ref_spec, &graph.slots[s_chk].shape) {
-            return Err(
-                GraphInconclusive::Unsupported { reason: UnsupportedReason::NonConstExtent },
-            );
-        }
-        s_chk += 1;
-    }
+    let tracks = super::advance::propagate_tracks(ref_spec, graph)?;
 
-    // 2. Initialize slot tracks for step 0.
-    let mut tracks = init_slot_tracks(ref_spec, graph)?;
-
-    // 3. Propagate through calls `ci = 0..graph.calls.len()` (1-line loop body).
-    let mut ci = 0;
-    while ci < graph.calls.len()
-        invariant
-            graph_well_formed(ref_spec, graph),
-            all_slots_positive(ref_spec, graph),
-            ci <= graph.calls.len(),
-            step_invariant_at(ref_spec, graph, ci as int, tracks@),
-        decreases graph.calls.len() - ci,
-    {
-        propagate_one_call(ref_spec, graph, ci, &mut tracks)?;
-        ci += 1;
-    }
-
-    // 4. Verify every `ref_spec` output against its tolerance policy and `require_finite`.
+    // Verify every `ref_spec` output against its tolerance policy and `require_finite`.
     let mut output_envelopes: Vec<(u32, CoreErrorEnvelope)> = Vec::with_capacity(
         ref_spec.math.outputs.len(),
     );
@@ -984,7 +945,7 @@ pub(crate) fn check_graph_numerics(
         oi += 1;
     }
 
-    // 5. Finalize `outputs_defined`, `value_agrees_exact`, and `graph_final_obligations`.
+    // Finalize `outputs_defined`, `value_agrees_exact`, and `graph_final_obligations`.
     proof {
         lemma_finalize_ideal_agreement(ref_spec, graph, layout, tracks@);
         lemma_finalize_graph_obligations(ref_spec, graph, layout, tracks@);

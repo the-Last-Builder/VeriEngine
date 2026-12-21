@@ -6,6 +6,7 @@ use super::super::rounding_err::*;
 use super::super::types::*;
 use super::super::well_formed::*;
 use super::super::witness::*;
+use super::discrete::*;
 use super::eval_leaf::*;
 use super::eval_node::*;
 use super::lemmas::*;
@@ -145,61 +146,70 @@ pub(super) fn eval_abs_unary(
         arg,
     )?;
     match (unary_op, av) {
-        (UnaryOp::Neg, AbsVal::Real(r)) => {
-            let out = abs_real_neg(r)?;
-            proof {
-                assert forall|vi: Value|
-                    abs_val_ideal_sound(AbsVal::Real(r), vi) implies abs_val_ideal_sound(
-                    AbsVal::Real(out),
-                    eval_unary(UnaryOp::Neg, vi),
-                ) by {
-                    let vc = lemma_extract_abs_real_witness(r, vi);
-                    lemma_witness_abs_real_ideal(
-                        out,
-                        eval_unary(UnaryOp::Neg, vc),
-                        eval_unary(UnaryOp::Neg, vi),
-                    );
-                };
-            }
-            Some(AbsVal::Real(out))
-        },
-        (UnaryOp::Abs, AbsVal::Real(r)) => {
-            let out = abs_real_abs(r)?;
-            proof {
-                assert forall|vi: Value|
-                    abs_val_ideal_sound(AbsVal::Real(r), vi) implies abs_val_ideal_sound(
-                    AbsVal::Real(out),
-                    eval_unary(UnaryOp::Abs, vi),
-                ) by {
-                    let vc = lemma_extract_abs_real_witness(r, vi);
-                    lemma_witness_abs_real_ideal(
-                        out,
-                        eval_unary(UnaryOp::Abs, vc),
-                        eval_unary(UnaryOp::Abs, vi),
-                    );
-                };
-            }
-            Some(AbsVal::Real(out))
-        },
-        (UnaryOp::Rsqrt, AbsVal::Real(r)) => {
-            let out = abs_real_rsqrt(r)?;
-            proof {
-                assert forall|vi: Value|
-                    abs_val_ideal_sound(AbsVal::Real(r), vi) implies abs_val_ideal_sound(
-                    AbsVal::Real(out),
-                    eval_unary(UnaryOp::Rsqrt, vi),
-                ) by {
-                    let vc = lemma_extract_abs_real_witness(r, vi);
-                    lemma_witness_abs_real_ideal(
-                        out,
-                        eval_unary(UnaryOp::Rsqrt, vc),
-                        eval_unary(UnaryOp::Rsqrt, vi),
-                    );
-                };
-            }
-            Some(AbsVal::Real(out))
-        },
+        (UnaryOp::Not, AbsVal::Bool(b)) => Some(AbsVal::Bool(negate(b))),
         (UnaryOp::ToReal, AbsVal::Int(ai)) => eval_abs_to_real(ai),
+        (_, AbsVal::Real(r)) => {
+            let out = real_unary(unary_op, r)?;
+            proof {
+                assert forall|vi: Value|
+                    abs_val_ideal_sound(AbsVal::Real(r), vi) implies abs_val_ideal_sound(
+                    AbsVal::Real(out),
+                    eval_unary(unary_op, vi),
+                ) by {
+                    let vc = lemma_extract_abs_real_witness(r, vi);
+                    lemma_witness_abs_real_ideal(
+                        out,
+                        eval_unary(unary_op, vc),
+                        eval_unary(unary_op, vi),
+                    );
+                }
+            }
+            Some(AbsVal::Real(out))
+        },
+        _ => None,
+    }
+}
+
+fn real_unary(op: UnaryOp, a: AbsReal) -> (out: Option<AbsReal>)
+    ensures
+        out is Some ==> forall|vc: Value, vi: Value|
+            abs_real_sound(a, vc, vi) ==> abs_real_sound(
+                out->Some_0,
+                eval_unary(op, vc),
+                eval_unary(op, vi),
+            ),
+{
+    match op {
+        UnaryOp::Neg => abs_real_neg(a),
+        UnaryOp::Abs => abs_real_abs(a),
+        UnaryOp::Rsqrt => abs_real_rsqrt(a),
+        UnaryOp::Exp => abs_real_exp(a),
+        UnaryOp::Sin | UnaryOp::Cos => abs_real_trig(op, a),
+        UnaryOp::Silu => abs_real_silu(a),
+        UnaryOp::Tanh => abs_real_tanh(a),
+        UnaryOp::Sigmoid => abs_real_sigmoid(a),
+        UnaryOp::Sqrt => abs_real_sqrt(a),
+        UnaryOp::Log => abs_real_log(a),
+        _ => None,
+    }
+}
+
+fn real_binary(op: BinaryOp, a: AbsReal, b: AbsReal) -> (out: Option<AbsReal>)
+    ensures
+        out is Some ==> !(op is And || op is Or),
+        out is Some ==> forall|xc: Value, xi: Value, yc: Value, yi: Value|
+            abs_real_sound(a, xc, xi) && abs_real_sound(b, yc, yi) ==> abs_real_sound(
+                out->Some_0,
+                eval_binary(op, xc, yc),
+                eval_binary(op, xi, yi),
+            ),
+{
+    match op {
+        BinaryOp::Add => abs_real_add(a, b),
+        BinaryOp::Sub => abs_real_sub(a, b),
+        BinaryOp::Mul => abs_real_mul(a, b),
+        BinaryOp::Div => abs_real_div(a, b),
+        BinaryOp::Min | BinaryOp::Max => Some(abs_real_minmax(op, a, b)),
         _ => None,
     }
 }
@@ -319,6 +329,11 @@ pub(super) fn eval_abs_binary(
         local_doms,
         lhs,
     )?;
+    if matches!((binary_op, lv),
+        (BinaryOp::And, AbsVal::Bool(AbsBool::ExactFalse))
+        | (BinaryOp::Or, AbsVal::Bool(AbsBool::ExactTrue))) {
+        return Some(lv);
+    }
     let rv = eval_abs_node(
         ref_spec,
         graph,
@@ -330,180 +345,53 @@ pub(super) fn eval_abs_binary(
         local_doms,
         rhs,
     )?;
-    match (binary_op, lv, rv) {
-        (BinaryOp::Add, AbsVal::Int(a), AbsVal::Int(b)) => {
-            let lo = a.lo.checked_add(b.lo)?;
-            let hi = a.hi.checked_add(b.hi)?;
-            Some(AbsVal::Int(AbsInt { lo, hi }))
-        },
-        (BinaryOp::Sub, AbsVal::Int(a), AbsVal::Int(b)) => {
-            let lo = a.lo.checked_sub(b.hi)?;
-            let hi = a.hi.checked_sub(b.lo)?;
-            Some(AbsVal::Int(AbsInt { lo, hi }))
-        },
-        (BinaryOp::Mul, AbsVal::Int(a), AbsVal::Int(b)) if a.lo >= 0 && b.lo >= 0 => {
-            let lo = a.lo.checked_mul(b.lo)?;
-            let hi = a.hi.checked_mul(b.hi)?;
-            proof {
-                assert forall|vx: Value, vy: Value|
-                    abs_val_ideal_sound(AbsVal::Int(a), vx) && abs_val_ideal_sound(
-                        AbsVal::Int(b),
-                        vy,
-                    ) implies abs_val_ideal_sound(
-                    AbsVal::Int(AbsInt { lo, hi }),
-                    eval_binary(BinaryOp::Mul, vx, vy),
-                ) by {
-                    if let (Value::Int(x), Value::Int(y)) = (vx, vy) {
-                        assert((a.lo as int) * (b.lo as int) <= x * y && x * y <= (a.hi as int) * (
-                        b.hi as int)) by (nonlinear_arith)
-                            requires
-                                0 <= a.lo as int <= x <= a.hi as int,
-                                0 <= b.lo as int <= y <= b.hi as int,
-                        ;
-                    }
-                };
-            }
-            Some(AbsVal::Int(AbsInt { lo, hi }))
-        },
-        (BinaryOp::FloorDiv, AbsVal::Int(a), AbsVal::Int(b)) if a.lo >= 0 && b.lo > 0 && b.lo
-            <= b.hi => {
-            let lo = a.lo / b.hi;
-            let hi = a.hi / b.lo;
-            proof {
-                assert forall|vx: Value, vy: Value|
-                    abs_val_ideal_sound(AbsVal::Int(a), vx) && abs_val_ideal_sound(
-                        AbsVal::Int(b),
-                        vy,
-                    ) implies abs_val_ideal_sound(
-                    AbsVal::Int(AbsInt { lo, hi }),
-                    eval_binary(BinaryOp::FloorDiv, vx, vy),
-                ) by {
-                    if let (Value::Int(x), Value::Int(y)) = (vx, vy) {
-                        lemma_int_floor_div(x, y);
-                        vstd::arithmetic::div_mod::lemma_div_is_ordered(a.lo as int, x, y);
-                        vstd::arithmetic::div_mod::lemma_div_is_ordered_by_denominator(
-                            a.lo as int,
-                            y,
-                            b.hi as int,
-                        );
-                        vstd::arithmetic::div_mod::lemma_div_is_ordered(x, a.hi as int, y);
-                        vstd::arithmetic::div_mod::lemma_div_is_ordered_by_denominator(
-                            a.hi as int,
-                            b.lo as int,
-                            y,
-                        );
-                    }
-                };
-            }
-            Some(AbsVal::Int(AbsInt { lo, hi }))
-        },
-        (BinaryOp::Add, AbsVal::Real(a), AbsVal::Real(b)) => {
-            let out = abs_real_add(a, b)?;
-            proof {
-                assert forall|vi1: Value, vi2: Value|
-                    abs_val_ideal_sound(AbsVal::Real(a), vi1) && abs_val_ideal_sound(
-                        AbsVal::Real(b),
-                        vi2,
-                    ) implies abs_val_ideal_sound(
-                    AbsVal::Real(out),
-                    eval_binary(BinaryOp::Add, vi1, vi2),
-                ) by {
-                    let vc1 = lemma_extract_abs_real_witness(a, vi1);
-                    let vc2 = lemma_extract_abs_real_witness(b, vi2);
-                    lemma_witness_abs_real_ideal(
-                        out,
-                        eval_binary(BinaryOp::Add, vc1, vc2),
-                        eval_binary(BinaryOp::Add, vi1, vi2),
-                    );
-                };
-            }
-            Some(AbsVal::Real(out))
-        },
-        (BinaryOp::Sub, AbsVal::Real(a), AbsVal::Real(b)) => {
-            let out = abs_real_sub(a, b)?;
-            proof {
-                assert forall|vi1: Value, vi2: Value|
-                    abs_val_ideal_sound(AbsVal::Real(a), vi1) && abs_val_ideal_sound(
-                        AbsVal::Real(b),
-                        vi2,
-                    ) implies abs_val_ideal_sound(
-                    AbsVal::Real(out),
-                    eval_binary(BinaryOp::Sub, vi1, vi2),
-                ) by {
-                    let vc1 = lemma_extract_abs_real_witness(a, vi1);
-                    let vc2 = lemma_extract_abs_real_witness(b, vi2);
-                    lemma_witness_abs_real_ideal(
-                        out,
-                        eval_binary(BinaryOp::Sub, vc1, vc2),
-                        eval_binary(BinaryOp::Sub, vi1, vi2),
-                    );
-                };
-            }
-            Some(AbsVal::Real(out))
-        },
-        (BinaryOp::Mul, AbsVal::Real(a), AbsVal::Real(b)) => {
-            if lhs.node == rhs.node && lhs.output == rhs.output {
+    match (lv, rv) {
+        (AbsVal::Real(a), AbsVal::Real(b)) => {
+            if matches!(binary_op, BinaryOp::Mul) && lhs.node == rhs.node && lhs.output
+                == rhs.output {
                 let out = abs_real_square(a)?;
                 proof {
                     assert forall|vi: Value|
                         abs_val_ideal_sound(AbsVal::Real(a), vi) implies abs_val_ideal_sound(
                         AbsVal::Real(out),
-                        eval_binary(BinaryOp::Mul, vi, vi),
+                        eval_binary(binary_op, vi, vi),
                     ) by {
                         let vc = lemma_extract_abs_real_witness(a, vi);
                         lemma_witness_abs_real_ideal(
                             out,
-                            eval_binary(BinaryOp::Mul, vc, vc),
-                            eval_binary(BinaryOp::Mul, vi, vi),
+                            eval_binary(binary_op, vc, vc),
+                            eval_binary(binary_op, vi, vi),
                         );
-                    };
+                    }
                 }
-                Some(AbsVal::Real(out))
-            } else {
-                let out = abs_real_mul(a, b)?;
-                proof {
-                    assert forall|vi1: Value, vi2: Value|
-                        abs_val_ideal_sound(AbsVal::Real(a), vi1) && abs_val_ideal_sound(
-                            AbsVal::Real(b),
-                            vi2,
-                        ) implies abs_val_ideal_sound(
-                        AbsVal::Real(out),
-                        eval_binary(BinaryOp::Mul, vi1, vi2),
-                    ) by {
-                        let vc1 = lemma_extract_abs_real_witness(a, vi1);
-                        let vc2 = lemma_extract_abs_real_witness(b, vi2);
-                        lemma_witness_abs_real_ideal(
-                            out,
-                            eval_binary(BinaryOp::Mul, vc1, vc2),
-                            eval_binary(BinaryOp::Mul, vi1, vi2),
-                        );
-                    };
-                }
-                Some(AbsVal::Real(out))
+                return Some(AbsVal::Real(out));
             }
-        },
-        (BinaryOp::Div, AbsVal::Real(a), AbsVal::Real(b)) => {
-            let out = abs_real_div_pos(a, b)?;
+            let out = real_binary(binary_op, a, b)?;
             proof {
-                assert forall|vi1: Value, vi2: Value|
-                    abs_val_ideal_sound(AbsVal::Real(a), vi1) && abs_val_ideal_sound(
+                assert forall|xi: Value, yi: Value|
+                    abs_val_ideal_sound(AbsVal::Real(a), xi) && abs_val_ideal_sound(
                         AbsVal::Real(b),
-                        vi2,
+                        yi,
                     ) implies abs_val_ideal_sound(
                     AbsVal::Real(out),
-                    eval_binary(BinaryOp::Div, vi1, vi2),
+                    eval_binary(binary_op, xi, yi),
                 ) by {
-                    let vc1 = lemma_extract_abs_real_witness(a, vi1);
-                    let vc2 = lemma_extract_abs_real_witness(b, vi2);
+                    let xc = lemma_extract_abs_real_witness(a, xi);
+                    let yc = lemma_extract_abs_real_witness(b, yi);
                     lemma_witness_abs_real_ideal(
                         out,
-                        eval_binary(BinaryOp::Div, vc1, vc2),
-                        eval_binary(BinaryOp::Div, vi1, vi2),
+                        eval_binary(binary_op, xc, yc),
+                        eval_binary(binary_op, xi, yi),
                     );
-                };
+                }
             }
             Some(AbsVal::Real(out))
         },
+        (AbsVal::Bool(_), AbsVal::Bool(_)) | (AbsVal::Int(_), AbsVal::Int(_)) => discrete_pair(
+            binary_op,
+            lv,
+            rv,
+        ),
         _ => None,
     }
 }

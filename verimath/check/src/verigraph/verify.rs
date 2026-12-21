@@ -1905,6 +1905,72 @@ mod tests {
     }
 
     #[test]
+    fn three_call_residual_rmsnorm_accounts_for_intermediate_precision() {
+        use crate::verigraph::propagate_chain_envelopes;
+
+        let (rows, cols) = (4, 8);
+        let kernel = tol_exact(-20);
+        let call = |spec, scalars, buffers| CallCut {
+            spec,
+            binding: CallBinding {
+                dims: vec![],
+                scalars,
+                buffers,
+            },
+        };
+        let build = |dtype| {
+            let mut slots = rmsnorm_base_slots(rows, cols);
+            slots.push(SlotDecl {
+                kind: SlotKind::Intermediate,
+                dtype,
+                shape: cshape(&[rows, cols]),
+                value_range: None,
+            });
+            slots.push(SlotDecl {
+                kind: SlotKind::Intermediate,
+                dtype: Storage::F32,
+                shape: cshape(&[rows, 1]),
+                value_range: None,
+            });
+            let add =
+                build_add_2d_kernel(rows, cols, Storage::F32, dtype, TolerancePolicy::ExactBits);
+            let scale = build_rms_scale_kernel(rows, cols, dtype, kernel);
+            let output = build_stage2_y_z_kernel(rows, cols, dtype, kernel);
+            GraphSpec {
+                slots,
+                states: vec![],
+                calls: vec![
+                    call(add, vec![], vec![0, 1, 5]),
+                    call(scale, vec![0], vec![5, 6]),
+                    call(output, vec![], vec![5, 6, 2, 3, 4]),
+                ],
+            }
+        };
+        let (tight, ..) = build_rmsnorm_residual_ref(rows, cols, tol_exact(-10));
+        let (loose, ..) = build_rmsnorm_residual_ref(rows, cols, tol_exact(-2));
+        let fp = build(Storage::F32);
+        let bf = build(Storage::Bf16);
+        let GraphVerdict::Pass(full) = verify_graph_decomposition(&tight, &fp) else {
+            panic!("expected the FP32 residual to fit the tight budget")
+        };
+        assert!(matches!(
+            verify_graph_decomposition(&tight, &bf),
+            GraphVerdict::Inconclusive(GraphInconclusive::ErrorBudgetExceeded { .. })
+        ));
+        let result = verify_graph_decomposition(&loose, &bf);
+        let GraphVerdict::Pass(reduced) = result else {
+            panic!("expected the BF16 residual to fit the loose budget, got {result:?}")
+        };
+        assert_eq!(reduced.call_count, 3);
+        let chain = propagate_chain_envelopes(&loose, &bf).unwrap();
+        for ((buf, a), (other, b)) in full.output_envelopes.iter().zip(&reduced.output_envelopes) {
+            assert_eq!(buf, other);
+            assert!(crate::numerics::dy_lt(a.max_abs_err, b.max_abs_err));
+            assert_eq!(*b, chain[*buf as usize].unwrap().envelope);
+        }
+    }
+
+    #[test]
     fn bf16_intermediate_h_returns_inconclusive_on_tight_budget_and_pass_on_sufficient_budget() {
         let rows = 4;
         let cols = 8;

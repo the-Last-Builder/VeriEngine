@@ -106,7 +106,7 @@ pub(super) proof fn lemma_abs_val_valid(av: AbsVal, vc: Value, vi: Value)
         value_valid(vi),
 {
     match av {
-        AbsVal::Int(_) => {},
+        AbsVal::Int(_) | AbsVal::Bool(_) => {},
         AbsVal::Real(_) => {
             match vc {
                 Value::Real(n) => {
@@ -133,7 +133,7 @@ pub(super) proof fn lemma_abs_val_ideal_valid(av: AbsVal, vi: Value)
         value_valid(vi),
 {
     match av {
-        AbsVal::Int(_) => {},
+        AbsVal::Int(_) | AbsVal::Bool(_) => {},
         AbsVal::Real(ar) => {
             let vc = lemma_extract_abs_real_witness(ar, vi);
             lemma_abs_val_valid(AbsVal::Real(ar), vc, vi);

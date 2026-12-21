@@ -53,21 +53,7 @@ proof fn lemma_advance_step_invariant(
             0 <= j < graph.calls@[ci].spec.domain.buffers@.len() && readable_buffer(
                 &graph.calls@[ci].spec,
                 j,
-            ) ==> {
-                let b = &graph.calls@[ci].spec.domain.buffers@[j];
-                let target_sid = graph.calls@[ci].binding.buffers@[j] as int;
-                &&& prev_tracks[target_sid] is Some
-                &&& b.elem_invariant is None
-                &&& match b.value_range {
-                    None => true,
-                    Some(cr) => {
-                        let tr = prev_tracks[target_sid]->Some_0;
-                        real_dy(cr.lo) <= real_dy(tr.conc_lo) && real_dy(tr.conc_hi) <= real_dy(
-                            cr.hi,
-                        )
-                    },
-                }
-            },
+            ) ==> accepts(ref_spec, graph, &graph.calls@[ci], prev_tracks, j),
         updates.len() == graph.calls@[ci].spec.math.outputs@.len(),
         forall|j: int|
             0 <= j < updates.len() ==> call_output_update_ok(
@@ -191,6 +177,58 @@ pub(super) fn propagate_one_call(
         lemma_advance_step_invariant(ref_spec, graph, ci as int, prev_tracks, updates@, tracks@);
     }
     Ok(())
+}
+
+pub(super) fn propagate_tracks(ref_spec: &OpSpec, graph: &GraphSpec) -> (out: Result<
+    Vec<Option<SlotTrack>>,
+    GraphInconclusive,
+>)
+    requires
+        graph_well_formed(ref_spec, graph),
+    ensures
+        out is Ok ==> all_slots_positive(ref_spec, graph) && step_invariant_at(
+            ref_spec,
+            graph,
+            graph.calls@.len() as int,
+            out->Ok_0@,
+        ),
+{
+    // Check all slot shapes are strictly positive on all legal inputs.
+    let mut s_chk = 0;
+    while s_chk < graph.slots.len()
+        invariant
+            graph_well_formed(ref_spec, graph),
+            s_chk <= graph.slots.len(),
+            forall|s: int, inp: InputState|
+                0 <= s < s_chk && input_valid(ref_spec, &inp) ==> positive(
+                    #[trigger] slot_shape(ref_spec, graph, &inp, s),
+                ),
+        decreases graph.slots.len() - s_chk,
+    {
+        if !check_shape_positive(ref_spec, &graph.slots[s_chk].shape) {
+            return Err(
+                GraphInconclusive::Unsupported { reason: UnsupportedReason::NonConstExtent },
+            );
+        }
+        s_chk += 1;
+    }
+
+    let mut tracks = init_slot_tracks(ref_spec, graph)?;
+
+    let mut ci = 0;
+    while ci < graph.calls.len()
+        invariant
+            graph_well_formed(ref_spec, graph),
+            all_slots_positive(ref_spec, graph),
+            ci <= graph.calls.len(),
+            step_invariant_at(ref_spec, graph, ci as int, tracks@),
+        decreases graph.calls.len() - ci,
+    {
+        propagate_one_call(ref_spec, graph, ci, &mut tracks)?;
+        ci += 1;
+    }
+
+    Ok(tracks)
 }
 
 } // verus!

@@ -1,6 +1,7 @@
 //! Abstract evaluators for scalar constants and integer-to-real casts.
 use super::super::compose::*;
 use super::super::cut_env::*;
+use super::super::integer::*;
 use super::super::lemmas::*;
 use super::super::rounding_err::*;
 use super::super::types::*;
@@ -58,16 +59,25 @@ pub(super) fn eval_abs_scalar(ref_spec: &OpSpec, graph: &GraphSpec, ci: usize, i
     }
     let sc = call.spec.domain.scalars[si];
     if is_integer_storage(sc.dtype) {
-        return None;
+        let r = index_range(sc.dtype, sc.value_range)?;
+        proof {
+            assert forall|inp: InputState| input_valid(ref_spec, &inp) implies {
+                let bits = call_ideal_scalars(graph, &inp, ci as int)(id);
+                abs_val_ideal_sound(AbsVal::Int(r), decode_bits_value(sc.dtype, bits))
+            } by {
+                let rs = call.binding.scalars@[si as int];
+                assert(scalar_input_ok(ref_spec, &inp, rs as int));
+                let bits = call_ideal_scalars(graph, &inp, ci as int)(id);
+                decode_index(sc.dtype, bits);
+                assert(allowed(sc.dtype, sc.value_range, decode_int_bits(sc.dtype, bits)));
+            }
+        }
+        return Some(AbsVal::Int(r));
     }
     let (lo, hi) = if let Some(r) = sc.value_range {
         (r.lo, r.hi)
     } else if is_acc_float_storage(sc.dtype) {
-        let mf = match sc.dtype {
-            Storage::F32 => CoreDy { m: 16777215, e: 104 },
-            Storage::Bf16 => CoreDy { m: 255, e: 120 },
-            _ => CoreDy { m: 2047, e: 5 },
-        };
+        let mf = float_max_finite(sc.dtype);
         (CoreDy { m: -mf.m, e: mf.e }, mf)
     } else {
         return None;
@@ -100,6 +110,7 @@ pub(super) fn eval_abs_scalar(ref_spec: &OpSpec, graph: &GraphSpec, ci: usize, i
 
 pub(super) fn eval_abs_to_real(ai: AbsInt) -> (res: Option<AbsVal>)
     ensures
+        res is Some ==> res->Some_0 is Real,
         res is Some ==> forall|vc: Value, vi: Value|
             abs_val_sound(AbsVal::Int(ai), vc, vi) ==> abs_val_sound(
                 res->Some_0,
@@ -156,6 +167,56 @@ pub(super) fn eval_abs_to_real(ai: AbsInt) -> (res: Option<AbsVal>)
         };
     }
     Some(AbsVal::Real(ar))
+}
+
+pub(super) fn eval_abs_cast(t: Storage, v: AbsVal) -> (res: Option<AbsVal>)
+    ensures
+        res is Some ==> forall|vc: Value, vi: Value|
+            abs_val_sound(v, vc, vi) ==> abs_val_sound(
+                res->Some_0,
+                value_cast(t, vc),
+                value_cast(t, vi),
+            ),
+        res is Some ==> forall|vi: Value|
+            abs_val_ideal_sound(v, vi) ==> abs_val_ideal_sound(res->Some_0, value_cast(t, vi)),
+{
+    let a = match v {
+        AbsVal::Real(a) => a,
+        AbsVal::Int(i) => {
+            let AbsVal::Real(r) = eval_abs_to_real(i)? else {
+                return None;
+            };
+            r
+        },
+        _ => return None,
+    };
+    let r = abs_real_cast(t, a)?;
+    proof {
+        assert forall|vi: Value| abs_val_ideal_sound(v, vi) implies abs_val_ideal_sound(
+            AbsVal::Real(r),
+            value_cast(t, vi),
+        ) by {
+            let x = if v is Int {
+                eval_unary(UnaryOp::ToReal, vi)
+            } else {
+                vi
+            };
+            let c = lemma_extract_abs_real_witness(a, x);
+            lemma_witness_abs_real_ideal(r, value_cast(t, c), value_cast(t, x));
+        }
+        assert forall|vc: Value, vi: Value| abs_val_sound(v, vc, vi) implies abs_val_sound(
+            AbsVal::Real(r),
+            value_cast(t, vc),
+            value_cast(t, vi),
+        ) by {
+            if v is Int {
+                let x = eval_unary(UnaryOp::ToReal, vi);
+                assert(abs_real_sound(a, x, x));
+                assert(value_cast(t, vi) == value_cast(t, x));
+            }
+        }
+    }
+    Some(AbsVal::Real(r))
 }
 
 } // verus!

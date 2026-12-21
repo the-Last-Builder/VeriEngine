@@ -21,6 +21,9 @@ use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
+mod nearest;
+pub(crate) use nearest::*;
+
 verus! {
 
 /// Exact unit roundoff `u = 2^-(p+1)` for IEEE/BF16 accumulator float formats.
@@ -54,6 +57,40 @@ pub open spec fn acc_float_max_finite_dy(t: Storage) -> CoreDy {
         Storage::F16 => CoreDy { m: 2047, e: 5 },
         _ => CoreDy { m: 0, e: 0 },
     }
+}
+
+/// Executable finite cap shared by input, output, cast, and storage bounds.
+pub(crate) fn float_max_finite(t: Storage) -> (cap: CoreDy)
+    requires
+        t.is_acc_float(),
+    ensures
+        cap == acc_float_max_finite_dy(t),
+        cap.m > 0,
+{
+    match t {
+        Storage::F32 => CoreDy { m: 16777215, e: 104 },
+        Storage::Bf16 => CoreDy { m: 255, e: 120 },
+        _ => CoreDy { m: 2047, e: 5 },
+    }
+}
+
+/// Return the unit roundoff, subnormal half-step, and finite cap.
+pub(crate) fn rounding_parameters(t: Storage) -> (r: Option<(CoreDy, CoreDy, CoreDy)>)
+    ensures
+        r is Some <==> t.is_acc_float(),
+        r is Some ==> r->Some_0 == (
+            acc_float_rel_dy(t),
+            acc_float_abs_dy(t),
+            acc_float_max_finite_dy(t),
+        ),
+{
+    let (rel, abs) = match t {
+        Storage::F32 => (-24i64, -150i64),
+        Storage::Bf16 => (-8i64, -134i64),
+        Storage::F16 => (-11i64, -25i64),
+        _ => return None,
+    };
+    Some((CoreDy { m: 1, e: rel }, CoreDy { m: 1, e: abs }, float_max_finite(t)))
 }
 
 spec fn float_unit(t: Storage) -> int {
@@ -116,24 +153,43 @@ proof fn lemma_float_layout(t: Storage, b: int)
     reveal(vstd::arithmetic::power::pow);
     match t {
         Storage::F32 => {
+            assert(Storage::F32.sign_bit() / (2 * float_unit(Storage::F32)) - 1 == float_bias(
+                Storage::F32,
+            )) by (compute);
             assert(Storage::F32.sign_bit() == 0x80000000 && pow2(Storage::F32.bits()) == 0x100000000
                 && pow2(Storage::F32.fraction_bits()) == 8388608 && Storage::F32.finite(0)
                 && Storage::F32.decode(0) == 0real && Storage::F32.finite(0x80000000)
                 && Storage::F32.decode(0x80000000) == 0real) by (compute);
         },
         Storage::Bf16 => {
+            assert(Storage::Bf16.sign_bit() / (2 * float_unit(Storage::Bf16)) - 1 == float_bias(
+                Storage::Bf16,
+            )) by (compute);
             assert(Storage::Bf16.sign_bit() == 0x8000 && pow2(Storage::Bf16.bits()) == 0x10000
                 && pow2(Storage::Bf16.fraction_bits()) == 128 && Storage::Bf16.finite(0)
                 && Storage::Bf16.decode(0) == 0real && Storage::Bf16.finite(0x8000)
                 && Storage::Bf16.decode(0x8000) == 0real) by (compute);
         },
         Storage::F16 => {
+            assert(Storage::F16.sign_bit() / (2 * float_unit(Storage::F16)) - 1 == float_bias(
+                Storage::F16,
+            )) by (compute);
             assert(Storage::F16.sign_bit() == 0x8000 && pow2(Storage::F16.bits()) == 0x10000
                 && pow2(Storage::F16.fraction_bits()) == 1024 && Storage::F16.finite(0)
                 && Storage::F16.decode(0) == 0real && Storage::F16.finite(0x8000)
                 && Storage::F16.decode(0x8000) == 0real) by (compute);
         },
         _ => {},
+    }
+    let sign = t.sign_bit();
+    assert(pow2(t.bits()) == 2 * sign && sign > 0);
+    if 0 <= b < 2 * sign {
+        if b < sign {
+            lemma_small_mod(b as nat, sign as nat);
+        } else {
+            lemma_small_mod((b - sign) as nat, sign as nat);
+            lemma_mod_multiples_vanish(1, b - sign, sign);
+        }
     }
 }
 
@@ -352,37 +408,6 @@ proof fn lemma_float_max_finite(t: Storage, b: int)
             )) * (2047real * two(5))) by (compute);
         },
         _ => {},
-    }
-}
-
-proof fn lemma_float_bracket_cut(t: Storage, b: int, m: Cut) -> (lo: int)
-    requires
-        t.is_acc_float(),
-        m.wf(),
-        t.finite(b),
-        Cut::point(float_mag(t, b)).le(m),
-    ensures
-        t.finite(lo),
-        (lo >= t.sign_bit()) == (b >= t.sign_bit()),
-        Cut::point(float_mag(t, lo)).le(m),
-        t.finite(lo + 1) ==> m.below(float_mag(t, lo + 1)),
-    decreases (2 * t.sign_bit() - b),
-{
-    lemma_float_layout(t, b);
-    lemma_float_layout(t, b + 1);
-    if t.finite(b + 1) {
-        assert((b + 1 >= t.sign_bit()) == (b >= t.sign_bit()));
-        let next = Cut::point(float_mag(t, b + 1));
-        cut_proofs::lemma_point(float_mag(t, b + 1));
-        cut_proofs::lemma_order(next, m);
-        if next.le(m) {
-            lemma_float_bracket_cut(t, b + 1, m)
-        } else {
-            limits_proofs::lemma_endpoints(m, float_mag(t, b + 1));
-            b
-        }
-    } else {
-        b
     }
 }
 
@@ -802,24 +827,6 @@ pub proof fn lemma_float_nearest_error(t: Storage, x: Cut)
         lemma_mul(Cut::point(float_mag(t, lo)), u);
         lemma_mul(m, u);
         assert(d.le(u.mul(m)));
-    }
-}
-
-proof fn lemma_float_mag_le_max_step(t: Storage, b: int)
-    requires
-        t.is_acc_float(),
-        t.finite(b),
-    ensures
-        float_mag(t, b) <= real_dy(acc_float_max_finite_dy(t)),
-    decreases (2 * t.sign_bit() - b),
-{
-    lemma_float_layout(t, b);
-    lemma_float_layout(t, b + 1);
-    if t.finite(b + 1) {
-        lemma_float_spacing(t, b);
-        lemma_float_mag_le_max_step(t, b + 1);
-    } else {
-        lemma_float_max_finite(t, b);
     }
 }
 

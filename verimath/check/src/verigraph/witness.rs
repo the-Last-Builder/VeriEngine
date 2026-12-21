@@ -3,6 +3,7 @@
 //! (`try_refute_mismatch`).
 mod construct;
 mod eval;
+mod indices;
 mod lemmas;
 mod refute;
 

@@ -156,7 +156,7 @@ fn eval_interval_leaf(
     }
 }
 
-fn compute_shape_total_and_stride(
+pub(super) fn compute_shape_total_and_stride(
     sh: &Vec<u64>,
     watch_axis: Option<usize>,
     s: Ghost<Shape>,
@@ -300,6 +300,7 @@ proof fn lemma_eval_read_witness_sound(
             eval_node(ref_spec, nodes, &w.to_input_state(ref_spec), coords_seq(coords), locals, &e),
         ),
 {
+    reveal(super::indices::index_bits);
     let inp = w.to_input_state(ref_spec);
     let s = shape(ref_spec.domain.buffers@[buf as int].shape@, inp.dims);
     lemma_coord_inside(s, idx);
@@ -1317,6 +1318,11 @@ fn eval_interval_reduce(
             ),
     decreases e.node, 0nat,
 {
+    hide(WitnessInput::wf);
+    hide(WitnessInput::to_input_state);
+    hide(well_formed);
+    hide(eval_node);
+    hide(eval_steps);
     if !matches!(kind, ReduceKind::Sum) {
         return None;
     }
@@ -1431,6 +1437,8 @@ fn eval_interval_reduce(
                 &e,
             ),
         ) by {
+            reveal(eval_node);
+            reveal(eval_steps);
             let inp = w.to_input_state(ref_spec);
             let p = coords_seq(coords@);
             assert(eval_node(ref_spec, nodes@, &inp, p, locals, &lo) == Value::Int(l as int));

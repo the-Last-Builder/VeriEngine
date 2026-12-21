@@ -137,6 +137,7 @@ pub(super) fn eval_abs_node(
     let op = call.spec.math.nodes[e.node as usize];
     assert(operands_before(op, e.node as int));
     match op {
+        Expr::BoolLit { bool_val } => Some(AbsVal::Bool(super::discrete::boolean(bool_val))),
         Expr::IntLit { int_val } => {
             let v = int_val as i128;
             Some(AbsVal::Int(AbsInt { lo: v, hi: v }))
@@ -237,6 +238,34 @@ pub(super) fn eval_abs_node(
             e,
             buf,
             index,
+        ),
+        Expr::Cast { to, arg } => {
+            let v = eval_abs_node(
+                ref_spec,
+                graph,
+                ci,
+                tracks,
+                out_shape,
+                coord_bounds,
+                abs_locals,
+                local_doms,
+                arg,
+            )?;
+            eval_abs_cast(to, v)
+        },
+        Expr::If { cond, then_expr, else_expr } => super::branch::eval_if(
+            ref_spec,
+            graph,
+            ci,
+            tracks,
+            out_shape,
+            coord_bounds,
+            abs_locals,
+            local_doms,
+            e,
+            cond,
+            then_expr,
+            else_expr,
         ),
         Expr::Unary { unary_op, arg } => eval_abs_unary(
             ref_spec,

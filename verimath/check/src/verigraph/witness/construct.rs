@@ -3,6 +3,7 @@ use super::super::compose::*;
 use super::super::lemmas::*;
 use super::super::types::*;
 use super::super::well_formed::*;
+use super::indices::*;
 use super::lemmas::*;
 use crate::model_proofs::analysis::addition::*;
 use crate::model_proofs::analysis::cut as cut_proofs;
@@ -140,7 +141,7 @@ fn encode_zero(dtype: Storage) -> (out: Option<(u64, CoreDy)>)
     }
 }
 
-fn encode_int_val(dtype: Storage, v: i64) -> (out: Option<(u64, CoreDy)>)
+pub(super) fn encode_int_val(dtype: Storage, v: i64) -> (out: Option<(u64, CoreDy)>)
     ensures
         out is Some ==> {
             let (bits, val) = out->Some_0;
@@ -594,7 +595,12 @@ impl WitnessInput {
                         true,
                         |p: Shape|
                             match self.buffers@[b as int] {
-                                BufPattern::Const { bits, .. } => bits as int,
+                                BufPattern::Const { bits, .. } => index_bits(
+                                    &ref_spec.domain.buffers@[b as int],
+                                    sh,
+                                    bits as int,
+                                    p,
+                                ),
                                 BufPattern::AxisTwo { axis, bits0, bits1, .. } => if (axis as int)
                                     < p.len() && p[axis as int] == 0 {
                                     bits0 as int
@@ -941,7 +947,7 @@ pub(crate) fn build_witness_mode(
                             },
                     );
                     &&& positive(sh)
-                    &&& b.elem_invariant is None
+                    &&& b.elem_invariant is Some ==> pattern_ok(b, sh, buffers@[k])
                     &&& match #[trigger] buffers@[k] {
                         BufPattern::Const { bits, val } => b.dtype.finite(bits as int)
                             && b.dtype.decode(bits as int) == real_dy(val) && input_bits_value_ok(
@@ -966,21 +972,25 @@ pub(crate) fn build_witness_mode(
         decreases n_buf - bi,
     {
         let b = &ref_spec.domain.buffers[bi];
-        if b.elem_invariant.is_some() {
+        let dims_b = eval_shape_concrete(&dims, &b.shape)?;
+        if dims_b.is_empty() {
             return None;
         }
-        if eval_shape_concrete(&dims, &b.shape).is_none() {
-            return None;
-        }
-        let pat = match buf_overrides[bi] {
-            Some(p) => p,
-            None => {
-                let cands = pick_values_in_range(b.dtype, false, b.value_range);
-                if cands.is_empty() {
-                    return None;
-                }
-                BufPattern::Const { bits: cands[0].0, val: cands[0].1 }
-            },
+        let ghost sh = shape(b.shape@, witness_dims_fn(dims@));
+        let pat = if b.elem_invariant.is_some() || (buf_overrides[bi].is_none()
+            && matches!(b.dtype, Storage::U32 | Storage::I32)) {
+            index_pattern(b, &dims_b, Ghost(sh))?
+        } else {
+            match buf_overrides[bi] {
+                Some(p) => p,
+                None => {
+                    let cands = pick_values_in_range(b.dtype, false, b.value_range);
+                    if cands.is_empty() {
+                        return None;
+                    }
+                    BufPattern::Const { bits: cands[0].0, val: cands[0].1 }
+                },
+            }
         };
         buffers.push(pat);
         bi += 1;
@@ -989,6 +999,7 @@ pub(crate) fn build_witness_mode(
     let w = WitnessInput { dims, scalars, buffers };
     proof {
         let inp = w.to_input_state(ref_spec);
+        reveal(index_bits);
         assert forall|d: int| 0 <= d < ref_spec.domain.dims@.len() implies dim_assignment_ok(
             ref_spec,
             &inp,
@@ -1008,7 +1019,11 @@ pub(crate) fn build_witness_mode(
             &inp,
             b,
         ) by {
-            let _v = w.buffers@[b];
+            let pat = w.buffers@[b];
+            let decl = &ref_spec.domain.buffers@[b];
+            if decl.elem_invariant is Some {
+                valid_indices(decl, buffer_shape(ref_spec, &inp, b), pat, (inp.tensors)(b as u32));
+            }
         };
         assert(input_valid(ref_spec, &inp));
     }

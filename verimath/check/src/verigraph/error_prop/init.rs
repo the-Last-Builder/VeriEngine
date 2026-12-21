@@ -8,6 +8,7 @@ use super::super::well_formed::*;
 use super::super::witness::*;
 use super::bounds::*;
 use super::eval_node::*;
+use super::index_slots::*;
 use super::lemmas::*;
 use super::spec::*;
 use crate::model_proofs::analysis::addition::*;
@@ -66,6 +67,9 @@ fn init_one_slot_track(ref_spec: &OpSpec, graph: &GraphSpec, sid: usize) -> (res
     assert(slot_well_formed(ref_spec, graph, sid as int));
     match sl.kind {
         SlotKind::ExternalIn { ref_buf } | SlotKind::State { ref_buf } => {
+            if is_integer_storage(sl.dtype) {
+                return initial_index(ref_spec, graph, sid, ref_buf);
+            }
             if !is_acc_float_storage(sl.dtype) {
                 return Err(
                     GraphInconclusive::Unsupported {
@@ -77,11 +81,7 @@ fn init_one_slot_track(ref_spec: &OpSpec, graph: &GraphSpec, sid: usize) -> (res
             let (lo, hi) = if let Some(r) = b.value_range {
                 (r.lo, r.hi)
             } else {
-                let mf = match sl.dtype {
-                    Storage::F32 => CoreDy { m: 16777215, e: 104 },
-                    Storage::Bf16 => CoreDy { m: 255, e: 120 },
-                    _ => CoreDy { m: 2047, e: 5 },
-                };
+                let mf = float_max_finite(sl.dtype);
                 (CoreDy { m: -mf.m, e: mf.e }, mf)
             };
             let Some(mag) = dy_range_abs_max(lo, hi) else {
@@ -226,21 +226,7 @@ pub(super) proof fn lemma_call_input_valid_step(
             0 <= bi < graph.calls@[ci].spec.domain.buffers@.len() && readable_buffer(
                 &graph.calls@[ci].spec,
                 bi,
-            ) ==> {
-                let b = &graph.calls@[ci].spec.domain.buffers@[bi];
-                let sid = graph.calls@[ci].binding.buffers@[bi] as int;
-                &&& tracks[sid] is Some
-                &&& b.elem_invariant is None
-                &&& match b.value_range {
-                    None => true,
-                    Some(cr) => {
-                        let tr = tracks[sid]->Some_0;
-                        real_dy(cr.lo) <= real_dy(tr.conc_lo) && real_dy(tr.conc_hi) <= real_dy(
-                            cr.hi,
-                        )
-                    },
-                }
-            },
+            ) ==> accepts(ref_spec, graph, &graph.calls@[ci], tracks, bi),
     ensures
         call_inputs_ready(graph, mem, ci),
         input_valid(&graph.calls@[ci].spec, &call_input_state(ref_spec, graph, inp, mem, ci)),
@@ -294,8 +280,42 @@ pub(super) proof fn lemma_call_input_valid_step(
                 sid as int,
                 tracks[sid as int],
             ));
+            assert(accepts(ref_spec, graph, call, tracks, bi));
+            if call.spec.domain.buffers@[bi].elem_invariant is Some {
+                assert(slot_well_formed(ref_spec, graph, sid as int));
+                if let SlotKind::ExternalIn { ref_buf } = graph.slots@[sid as int].kind {
+                    assert(buffer_input_ok(ref_spec, inp, ref_buf as int));
+                    lemma_shape_eq(
+                        graph.slots@[sid as int].shape@,
+                        ref_spec.domain.buffers@[ref_buf as int].shape@,
+                        inp.dims,
+                    );
+                }
+            }
         }
     };
+}
+
+fn covers(r: CoreValueRange, tr: SlotTrack) -> (ok: bool)
+    ensures
+        ok ==> {
+            &&& real_dy(r.lo) <= real_dy(tr.conc_lo) && real_dy(tr.conc_hi) <= real_dy(r.hi)
+            &&& real_dy(r.lo) <= real_dy(tr.env.ideal_lo) && real_dy(tr.env.ideal_hi) <= real_dy(
+                r.hi,
+            )
+        },
+{
+    if !dy_le(r.lo, tr.conc_lo) || !dy_le(tr.conc_hi, r.hi) || !dy_le(r.lo, tr.env.ideal_lo)
+        || !dy_le(tr.env.ideal_hi, r.hi) {
+        return false;
+    }
+    proof {
+        lemma_dy_le_real(r.lo, tr.conc_lo);
+        lemma_dy_le_real(tr.conc_hi, r.hi);
+        lemma_dy_le_real(r.lo, tr.env.ideal_lo);
+        lemma_dy_le_real(tr.env.ideal_hi, r.hi);
+    }
+    true
 }
 
 pub(super) fn check_call_inputs(
@@ -313,21 +333,8 @@ pub(super) fn check_call_inputs(
             let call = &graph.calls@[ci as int];
             &&& call.spec.domain.constraints@.len() == 0
             &&& forall|j: int|
-                0 <= j < call.spec.domain.buffers@.len() && readable_buffer(&call.spec, j) ==> {
-                    let b = &call.spec.domain.buffers@[j];
-                    let target_sid = call.binding.buffers@[j] as int;
-                    &&& tracks@[target_sid] is Some
-                    &&& b.elem_invariant is None
-                    &&& match b.value_range {
-                        None => true,
-                        Some(cr) => {
-                            let tr = tracks@[target_sid]->Some_0;
-                            real_dy(cr.lo) <= real_dy(tr.conc_lo) && real_dy(tr.conc_hi) <= real_dy(
-                                cr.hi,
-                            )
-                        },
-                    }
-                }
+                0 <= j < call.spec.domain.buffers@.len() && readable_buffer(&call.spec, j)
+                    ==> accepts(ref_spec, graph, call, tracks@, j)
         },
 {
     let call = &graph.calls[ci];
@@ -345,38 +352,46 @@ pub(super) fn check_call_inputs(
             tracks.len() == graph.slots.len(),
             bi <= call.spec.domain.buffers.len(),
             forall|j: int|
-                0 <= j < bi && readable_buffer(&call.spec, j) ==> {
-                    let b = &call.spec.domain.buffers@[j];
-                    let target_sid = call.binding.buffers@[j] as int;
-                    &&& tracks@[target_sid] is Some
-                    &&& b.elem_invariant is None
-                    &&& match b.value_range {
-                        None => true,
-                        Some(cr) => {
-                            let tr = tracks@[target_sid]->Some_0;
-                            real_dy(cr.lo) <= real_dy(tr.conc_lo) && real_dy(tr.conc_hi) <= real_dy(
-                                cr.hi,
-                            )
-                        },
-                    }
-                },
+                0 <= j < bi && readable_buffer(&call.spec, j) ==> accepts(
+                    ref_spec,
+                    graph,
+                    call,
+                    tracks@,
+                    j,
+                ),
         decreases call.spec.domain.buffers.len() - bi,
     {
         if matches!(call.spec.effects.access[bi], Access::In | Access::InOut) {
             let b = &call.spec.domain.buffers[bi];
-            if b.elem_invariant.is_some() {
-                return Err(
-                    GraphInconclusive::Unsupported { reason: UnsupportedReason::UnsupportedExpr },
-                );
-            }
             let target_sid = call.binding.buffers[bi];
+            let slot = &graph.slots[target_sid as usize];
+            assert(slot_well_formed(ref_spec, graph, target_sid as int));
+            if let Some(required) = b.elem_invariant {
+                let SlotKind::ExternalIn { ref_buf } = slot.kind else {
+                    return Err(
+                        GraphInconclusive::Unsupported {
+                            reason: UnsupportedReason::UnsupportedExpr,
+                        },
+                    );
+                };
+                match (ref_spec.domain.buffers[ref_buf as usize].elem_invariant, required) {
+                    (Some(Uniqueness::Unique), _) => {},
+                    (Some(Uniqueness::UniqueExcept(v)), Uniqueness::UniqueExcept(w)) if v
+                        == w => {},
+                    _ => return Err(
+                        GraphInconclusive::Unsupported {
+                            reason: UnsupportedReason::UnsupportedExpr,
+                        },
+                    ),
+                }
+            }
             let Some(tr) = tracks[target_sid as usize] else {
                 return Err(
                     GraphInconclusive::Unsupported { reason: UnsupportedReason::UnsupportedExpr },
                 );
             };
             if let Some(cr) = b.value_range {
-                if !dy_le(cr.lo, tr.conc_lo) || !dy_le(tr.conc_hi, cr.hi) {
+                if !covers(cr, tr) {
                     return Err(
                         GraphInconclusive::IntermediateRangeExceeded {
                             call: ci,
@@ -385,10 +400,6 @@ pub(super) fn check_call_inputs(
                             propagated: tr.env,
                         },
                     );
-                }
-                proof {
-                    lemma_dy_le_real(cr.lo, tr.conc_lo);
-                    lemma_dy_le_real(tr.conc_hi, cr.hi);
                 }
             }
         }
@@ -435,7 +446,7 @@ pub(super) fn eval_one_call_output(
     };
     let mut abs_locals: Vec<AbsVal> = Vec::new();
     let mut local_doms: Vec<IntDomain> = Vec::new();
-    let Some(AbsVal::Real(abs_z)) = eval_abs_node(
+    let Some(z) = eval_abs_node(
         ref_spec,
         graph,
         ci,
@@ -451,42 +462,22 @@ pub(super) fn eval_one_call_output(
     let Some(pol) = policy_at(&call.spec, target_bi) else {
         return Err(GraphInconclusive::Unsupported { reason: UnsupportedReason::UnsupportedExpr });
     };
-    let (new_env, conc_lo, conc_hi, exact_bits_unperturbed) = match pol {
-        TolerancePolicy::Bounded { abs_tol, rel_tol, scale } => {
-            let Some((e, clo, chi)) = abs_real_apply_bounded(
-                abs_z,
-                out_dtype,
-                abs_tol,
-                rel_tol,
-                scale,
-            ) else {
+    let utr = super::store::output_track(out_dtype, pol, z)?;
+    let slot = &graph.slots[out_sid];
+    if matches!(slot.kind, SlotKind::Intermediate) {
+        if let Some(cr) = slot.value_range {
+            if !covers(cr, utr) {
                 return Err(
-                    GraphInconclusive::Unsupported {
-                        reason: UnsupportedReason::ArithmeticOverflow,
+                    GraphInconclusive::IntermediateRangeExceeded {
+                        call: ci,
+                        local_buf: o.target,
+                        slot: out_sid as u32,
+                        propagated: utr.env,
                     },
                 );
-            };
-            (e, clo, chi, false)
-        },
-        TolerancePolicy::ExactBits => {
-            let Some((e, clo, chi)) = abs_real_apply_exact_bits(abs_z, out_dtype) else {
-                return Err(
-                    GraphInconclusive::Unsupported {
-                        reason: UnsupportedReason::UnsupportedStorage,
-                    },
-                );
-            };
-            (e, clo, chi, abs_z.exact_zero_err)
-        },
-    };
-    let utr = SlotTrack {
-        env: new_env,
-        conc_lo,
-        conc_hi,
-        exact_zero_err: false,
-        exact_bits_unperturbed,
-        exact_bits_dtype: out_dtype,
-    };
+            }
+        }
+    }
     proof {
         assert forall|inp: InputState, mem: GraphMem, ideal_mem: IdealMem, exec: Execution|
             call_eval_env_valid(ref_spec, graph, ci as int, &inp, &mem, &ideal_mem, tracks@)
@@ -513,18 +504,7 @@ pub(super) fn eval_one_call_output(
                         Seq::empty(),
                         &o.body,
                     );
-                    &&& dtype.finite(bits)
-                    &&& real_dy(utr.conc_lo) <= dtype.decode(bits) <= real_dy(utr.conc_hi)
-                    &&& Quantity::read(iv) is Some
-                    &&& Quantity::read(iv)->Some_0.valid()
-                    &&& cut_env_sound(
-                        utr.env,
-                        Cut::point(dtype.decode(bits)),
-                        Quantity::read(iv)->Some_0.x,
-                        Quantity::read(iv)->Some_0.mag,
-                    )
-                    &&& (utr.exact_bits_unperturbed ==> dtype == utr.exact_bits_dtype
-                        && reference_bits_defined(dtype, iv) && bits == reference_bits(dtype, iv))
+                    stored_value(utr, dtype, bits, iv)
                 }
         } by {
             let cinp = call_input_state(ref_spec, graph, &inp, &mem, ci as int);
@@ -550,21 +530,7 @@ pub(super) fn eval_one_call_output(
                     Seq::empty(),
                     &o.body,
                 );
-                &&& out_dtype.finite(bits)
-                &&& real_dy(utr.conc_lo) <= out_dtype.decode(bits) <= real_dy(utr.conc_hi)
-                &&& Quantity::read(iv) is Some
-                &&& Quantity::read(iv)->Some_0.valid()
-                &&& cut_env_sound(
-                    utr.env,
-                    Cut::point(out_dtype.decode(bits)),
-                    Quantity::read(iv)->Some_0.x,
-                    Quantity::read(iv)->Some_0.mag,
-                )
-                &&& (utr.exact_bits_unperturbed ==> out_dtype == utr.exact_bits_dtype
-                    && reference_bits_defined(out_dtype, iv) && bits == reference_bits(
-                    out_dtype,
-                    iv,
-                ))
+                stored_value(utr, out_dtype, bits, iv)
             } by {
                 assert(coord_bounds_sound(cbounds@, p));
                 assert(abs_locals_sound(Seq::empty(), Seq::empty(), Seq::empty()));
@@ -594,12 +560,7 @@ pub(super) fn eval_one_call_output(
                         Seq::empty(),
                         &o.body,
                     );
-                    &&& Quantity::read(iv) is Some
-                    &&& Quantity::read(iv)->Some_0.valid()
-                    &&& !Quantity::read(iv)->Some_0.x.below(real_dy(utr.env.ideal_lo))
-                    &&& !Quantity::read(iv)->Some_0.x.above(real_dy(utr.env.ideal_hi))
-                    &&& !Quantity::read(iv)->Some_0.mag.below(real_dy(utr.env.mag_lo))
-                    &&& !Quantity::read(iv)->Some_0.mag.above(real_dy(utr.env.mag_hi))
+                    tracked_ideal(utr, out_dtype, iv)
                 }
         } by {
             let cdims = call_ideal_dims(graph, &inp, ci as int);
@@ -625,12 +586,7 @@ pub(super) fn eval_one_call_output(
                     Seq::empty(),
                     &o.body,
                 );
-                &&& Quantity::read(iv) is Some
-                &&& Quantity::read(iv)->Some_0.valid()
-                &&& !Quantity::read(iv)->Some_0.x.below(real_dy(utr.env.ideal_lo))
-                &&& !Quantity::read(iv)->Some_0.x.above(real_dy(utr.env.ideal_hi))
-                &&& !Quantity::read(iv)->Some_0.mag.below(real_dy(utr.env.mag_lo))
-                &&& !Quantity::read(iv)->Some_0.mag.above(real_dy(utr.env.mag_hi))
+                tracked_ideal(utr, out_dtype, iv)
             } by {
                 assert(coord_bounds_sound(cbounds@, p));
                 assert(abs_locals_ideal_sound(Seq::empty(), Seq::empty()));
@@ -645,15 +601,7 @@ pub(super) fn eval_one_call_output(
                     Seq::empty(),
                     &o.body,
                 );
-                let _vc = lemma_extract_abs_real_witness(abs_z, iv);
-                let qi = Quantity::read(iv)->Some_0;
-                lemma_dy_zero_real();
-                cut_proofs::lemma_point(0real);
-                lemma_abs(qi.x);
-                assert(Cut::point(0real).le(qi.mag)) by {
-                    assert(qi.x.abs().nonnegative());
-                };
-                lemma_cut_in_range_iff(qi.mag, 0real, real_dy(abs_z.env.mag_hi));
+                assert(tracked_ideal(utr, out_dtype, iv));
             };
         };
     }

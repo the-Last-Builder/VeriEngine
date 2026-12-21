@@ -7,10 +7,10 @@ use super::super::types::*;
 use super::super::well_formed::*;
 use super::super::witness::*;
 use super::eval_node::*;
+use super::fold::*;
 use super::lemmas::*;
+use super::reduction::*;
 use super::spec::*;
-use super::sum_concrete::*;
-use super::sum_ideal::*;
 use crate::model_proofs::analysis::addition::*;
 use crate::model_proofs::analysis::cut as cut_proofs;
 use crate::model_proofs::analysis::limits as limits_proofs;
@@ -143,7 +143,7 @@ pub(super) fn eval_abs_reduce(
             },
     decreases e.node, 0nat,
 {
-    if !matches!(kind, ReduceKind::Sum) {
+    if !matches!(kind, ReduceKind::Sum | ReduceKind::Max | ReduceKind::Min) {
         return None;
     }
     let Some(AbsVal::Int(lo_b)) = eval_abs_node(
@@ -205,13 +205,49 @@ pub(super) fn eval_abs_reduce(
         body,
     );
     let _ = abs_locals.pop();
-    let _ = local_doms.pop();
+    let dom = local_doms.pop()?;
     assert(abs_locals@ =~= orig);
     assert(local_doms@ =~= orig_doms);
     let Some(AbsVal::Real(abs_b)) = b_opt else {
         return None;
     };
-    let out = abs_real_sum_repeat(abs_b, k_min_i as u64, k_max_i as u64)?;
+    let uniform = if matches!(kind, ReduceKind::Sum) {
+        abs_real_sum_repeat(abs_b, k_min_i as u64, k_max_i as u64)?
+    } else {
+        join_real(abs_b, abs_b)
+    };
+    // A masked sum can have a zero uniform lower bound even when its
+    // first element is unconditionally present. Evaluate that index separately.
+    let ghost mut first: Option<AbsReal> = None;
+    let mut out = uniform;
+    if matches!(kind, ReduceKind::Sum) && abs_b.env.ideal_lo.m == 0 && lo_b.hi < idx_hi
+        && matches!(call.spec.math.nodes[body.node as usize], Expr::If { .. }) {
+        abs_locals.push(AbsVal::Int(lo_b));
+        local_doms.push(dom);
+        let f = eval_abs_node(
+            ref_spec,
+            graph,
+            ci,
+            tracks,
+            out_shape,
+            coord_bounds,
+            abs_locals,
+            local_doms,
+            body,
+        );
+        let _ = abs_locals.pop();
+        let _ = local_doms.pop();
+        assert(abs_locals@ =~= orig);
+        assert(local_doms@ =~= orig_doms);
+        if let Some(AbsVal::Real(bound)) = f {
+            if bound.env.ideal_lo.m > 0 {
+                proof {
+                    first = Some(bound);
+                }
+                out.env.ideal_lo = bound.env.ideal_lo;
+            }
+        }
+    }
     proof {
         assert forall|
             inp: InputState,
@@ -311,62 +347,39 @@ pub(super) fn eval_abs_reduce(
                         Value::Int(k),
                     );
                     assert(int_domain_holds_env(cinp.dims, rdom_g, Value::Int(k)));
-                    let ext_doms = orig_doms.push(rdom_g);
-                    let ext_li = seq![Value::Int(k)] + li;
-                    assert(local_domains_hold_env(cinp.dims, ext_doms, ext_li)) by {
-                        assert forall|d: int| 0 <= d < ext_doms.len() implies int_domain_holds_env(
-                            cinp.dims,
-                            #[trigger] ext_doms[ext_doms.len() - 1 - d],
-                            ext_li[d],
-                        ) by {
-                            if d > 0 {
-                                assert(ext_doms[ext_doms.len() - 1 - d] == orig_doms[orig_doms.len()
-                                    - 1 - (d - 1)]);
-                                assert(ext_li[d] == li[d - 1]);
-                            }
-                        };
-                    };
+                    extend_domain(cinp.dims, orig_doms, li, rdom_g, k);
                 };
-                let fc = eval_node(
-                    &call.spec,
-                    call.spec.math.nodes@,
-                    &cinp,
+                let fold = Reduction {
+                    s: call.spec,
+                    dims: cinp.dims,
+                    scalars: cinp.scalar_bits,
+                    bufs: cbufs,
                     coords,
-                    seq![Value::Int(l)] + lc,
-                    &body,
-                );
-                let fi = eval_node_ideal(
-                    &call.spec,
-                    call.spec.math.nodes@,
-                    cinp.dims,
-                    cinp.scalar_bits,
-                    cbufs,
-                    coords,
-                    seq![Value::Int(l)] + li,
-                    &body,
-                );
-                lemma_abs_val_valid(AbsVal::Real(abs_b), fc, fi);
-                assert(abs_sum_scaled(abs_b, 1, fc, fi)) by {
-                    let qfi = Quantity::read(fi)->Some_0;
-                    lemma_cut_in_range_iff(qfi.mag, 0real, real_dy(abs_b.env.mag_hi));
+                    locals: li,
+                    kind,
+                    body,
+                    hi: h,
+                    bound: abs_b,
                 };
-                if l + 1 < h {
-                    lemma_eval_steps_abs_sum(
-                        &call.spec,
-                        &cinp,
-                        cbufs,
-                        coords,
+                if let Some(bound) = first {
+                    lemma_push_abs_local(
+                        orig,
                         lc,
                         li,
-                        body,
-                        l + 1,
-                        h,
-                        1,
-                        fc,
-                        fi,
-                        abs_b,
+                        AbsVal::Int(lo_b),
+                        Value::Int(l),
+                        Value::Int(l),
+                    );
+                    extend_domain(cinp.dims, orig_doms, li, rdom_g, l);
+                    lemma_witness_abs_real_ideal(
+                        bound,
+                        fold.concrete_term(&cinp, lc, l),
+                        fold.term(l),
                     );
                 }
+                let report = FoldBounds { first, uniform, out };
+                assert(fold.fits(l, report));
+                fold.finish(&cinp, lc, l, report);
             }
         };
         assert forall|inp: InputState, ideal_mem: IdealMem, coords: Seq<int>, li: Seq<Value>|
@@ -449,74 +462,28 @@ pub(super) fn eval_abs_reduce(
                         Value::Int(k),
                     );
                     assert(int_domain_holds_env(cdims, rdom_g, Value::Int(k)));
-                    let ext_doms = orig_doms.push(rdom_g);
-                    let ext_li = seq![Value::Int(k)] + li;
-                    assert(local_domains_hold_env(cdims, ext_doms, ext_li)) by {
-                        assert forall|d: int| 0 <= d < ext_doms.len() implies int_domain_holds_env(
-                            cdims,
-                            #[trigger] ext_doms[ext_doms.len() - 1 - d],
-                            ext_li[d],
-                        ) by {
-                            if d > 0 {
-                                assert(ext_doms[ext_doms.len() - 1 - d] == orig_doms[orig_doms.len()
-                                    - 1 - (d - 1)]);
-                                assert(ext_li[d] == li[d - 1]);
-                            }
-                        };
-                    };
+                    extend_domain(cdims, orig_doms, li, rdom_g, k);
                 };
-                let fi = eval_node_ideal(
-                    &call.spec,
-                    call.spec.math.nodes@,
-                    cdims,
-                    csc,
-                    cbufs,
+                let fold = Reduction {
+                    s: call.spec,
+                    dims: cdims,
+                    scalars: csc,
+                    bufs: cbufs,
                     coords,
-                    seq![Value::Int(l)] + li,
-                    &body,
-                );
-                let fc = lemma_extract_abs_real_witness(abs_b, fi);
-                lemma_abs_val_valid(AbsVal::Real(abs_b), fc, fi);
-                assert(abs_sum_scaled(abs_b, 1, fc, fi)) by {
-                    let qfi = Quantity::read(fi)->Some_0;
-                    lemma_cut_in_range_iff(qfi.mag, 0real, real_dy(abs_b.env.mag_hi));
+                    locals: li,
+                    kind,
+                    body,
+                    hi: h,
+                    bound: abs_b,
                 };
-                if l + 1 < h {
-                    lemma_eval_steps_abs_sum_ideal(
-                        &call.spec,
-                        cdims,
-                        csc,
-                        cbufs,
-                        coords,
-                        li,
-                        body,
-                        l + 1,
-                        h,
-                        1,
-                        fc,
-                        fi,
-                        abs_b,
-                    );
-                    let res_i = eval_steps_ideal(
-                        &call.spec,
-                        call.spec.math.nodes@,
-                        cdims,
-                        csc,
-                        cbufs,
-                        coords,
-                        li,
-                        Some(ReduceKind::Sum),
-                        body,
-                        l + 1,
-                        h,
-                        fi,
-                    );
-                    let res_c = choose|rc: Value| #[trigger]
-                        abs_sum_scaled(abs_b, h - l, rc, res_i);
-                    lemma_witness_abs_real_ideal(out, res_c, res_i);
-                } else {
-                    lemma_witness_abs_real_ideal(out, fc, fi);
+                if let Some(bound) = first {
+                    lemma_push_abs_local_ideal(orig, li, AbsVal::Int(lo_b), Value::Int(l));
+                    extend_domain(cdims, orig_doms, li, rdom_g, l);
+                    assert(abs_val_ideal_sound(AbsVal::Real(bound), fold.term(l)));
                 }
+                let report = FoldBounds { first, uniform, out };
+                assert(fold.fits(l, report));
+                fold.finish_ideal(l, report);
             }
         };
     }

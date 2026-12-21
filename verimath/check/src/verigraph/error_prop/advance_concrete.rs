@@ -175,21 +175,7 @@ pub(super) proof fn lemma_advance_concrete_tracks(
             0 <= j < graph.calls@[ci].spec.domain.buffers@.len() && readable_buffer(
                 &graph.calls@[ci].spec,
                 j,
-            ) ==> {
-                let b = &graph.calls@[ci].spec.domain.buffers@[j];
-                let target_sid = graph.calls@[ci].binding.buffers@[j] as int;
-                &&& prev_tracks[target_sid] is Some
-                &&& b.elem_invariant is None
-                &&& match b.value_range {
-                    None => true,
-                    Some(cr) => {
-                        let tr = prev_tracks[target_sid]->Some_0;
-                        real_dy(cr.lo) <= real_dy(tr.conc_lo) && real_dy(tr.conc_hi) <= real_dy(
-                            cr.hi,
-                        )
-                    },
-                }
-            },
+            ) ==> accepts(ref_spec, graph, &graph.calls@[ci], prev_tracks, j),
         updates.len() == graph.calls@[ci].spec.math.outputs@.len(),
         forall|j: int|
             0 <= j < updates.len() ==> call_output_update_ok(
